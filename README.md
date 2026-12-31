@@ -11,8 +11,9 @@ A rewrite of [Hermes Agent](https://github.com/NousResearch/hermes-agent) in
 against the original. What is missing says "not ported yet" instead of pretending. The lists are in
 [docs/port](docs/port).
 
-`main` moves with the work: every commit there compiles, but only the builds under
-[Releases](https://github.com/duozokker/hermes-agent-blood/releases) went through the whole test round.
+`main` moves with the work: every commit there passes `blood check`, but a full build may still fail
+now and then. Only the builds under [Releases](https://github.com/duozokker/hermes-agent-blood/releases)
+went through the whole test round.
 
 ## What works
 
