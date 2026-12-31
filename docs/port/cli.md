@@ -1815,8 +1815,8 @@ The same test compares the full variable metadata returned by `core_env_vars()` 
 - [ ] CLI-1644 Profile resolution order: `-p` flag; else a `HERMES_HOME` that already points inside `profiles/<name>` is trusted; else the sticky `<root>/active_profile` file (ignored when gateway-supervised, desktop-SSH or s6) (hermes_cli/main.py:369-446)
 - [x] CLI-1645 A sticky profile that no longer exists prints "Saved profile 'X' no longer exists. Switch back with: hermes profile use default", exit 1; recovery commands instead warn "Warning: saved profile 'X' no longer exists; running this recovery command in the default profile." (hermes_cli/main.py:369-446; hermes_cli/main_profile_recovery.py:1) — test `a saved profile that is gone stops every command but the ways out`
 - [x] CLI-1646 With no provider configured, chat prints "It looks like Hermes isn't configured yet -- no API keys or providers found.", "  Run:  hermes setup", asks "Run setup now? [Y/n] "; declining prints "You can run 'hermes setup' at any time to configure." and exits 1 (hermes_cli/main.py:1356-1389) — test `a chat without a provider says how to set one up and starts no session`; same output as the original without a terminal, side by side on 2026-12-31
-- [ ] CLI-1647 A startup `--model` override that needs consent asks "Use this model for this invocation? [y/N] "; "no" prints "Model override cancelled."; a non-interactive run refuses unless `security.allow_data_training_tiers_noninteractive` allows it (hermes_cli/main.py:957-1038)
-- [ ] CLI-1648 `-c`/`--continue` without a name picks this terminal's breadcrumb session, then the most recent one for the git root or cwd, then the global most recent (hermes_cli/main.py:1041-1292; hermes_cli/terminal_breadcrumbs.py:1) (open: there is no breadcrumb per terminal; the most recent session of the folder or repository, then of all, is taken as in the original)
+- [x] CLI-1647 A startup `--model` override that needs consent asks "Use this model for this invocation? [y/N] "; "no" prints "Model override cancelled."; a non-interactive run refuses unless `security.allow_data_training_tiers_noninteractive` allows it (hermes_cli/main.py:957-1038) — packages/cli/model_guard.blood tests; refusal text compared with bin/old, identical
+- [x] CLI-1648 `-c`/`--continue` without a name picks this terminal's breadcrumb session, then the most recent one for the git root or cwd, then the global most recent (hermes_cli/main.py:1041-1292; hermes_cli/terminal_breadcrumbs.py:1) — packages/cli/crumbs.blood test (this terminal first, then this repository)
 - [x] CLI-1649 `-c <name>` with no match prints "No session found matching 'X'." and "Use 'hermes sessions list' to see available sessions, or pass --create-if-missing to start a new session with that title.", exit 1 (hermes_cli/main.py:1041-1292) — same output and exit code as the original, side by side on 2026-12-31
 - [x] CLI-1650 Continuing when there is no session prints "No previous CLI session to continue. Start a new one with `hermes`, or list sessions with `hermes sessions list`."; `--create-if-missing` without a name prints "--create-if-missing requires a session name: `-c <name> --create-if-missing`" (hermes_cli/main.py:1041-1292) — same output and exit code as the original, side by side on 2026-12-31
 - [x] CLI-1651 Unquoted multi-word names after `-c`/`-r` are joined into one session name (hermes_cli/main.py:2097)
@@ -1915,7 +1915,7 @@ The same test compares the full variable metadata returned by `core_env_vars()` 
 - [x] CLI-1732 `/statusbar battery [on|off|status]` persists `display.battery` and can show a live reading (hermes_cli/cli_status_bar_mixin.py:181) — test `the branch comes from the files of git, the battery from those of the kernel`; Linux only
 - [ ] CLI-1733 The live-work dock lists subagents, background processes, the active goal, loops and queued prompts (hermes_cli/cli_process_dock.py:1; hermes_cli/cli_session_dock.py:1)
 - [ ] CLI-1734 Background-process completions are delivered to their owning session as queued notification turns (hermes_cli/cli_process_notifications.py:1; hermes_cli/gateway_tools_notify.py:1)
-- [ ] CLI-1735 Startup prints one notice line per toolset switched off for unmet requirements (hermes_cli/tool_availability_notices.py:1)
+- [x] CLI-1735 Startup prints one notice line per toolset switched off for unmet requirements (hermes_cli/tool_availability_notices.py:1) — packages/cli/notices.blood "a chat names what is off and the command that helps", "a terminal backend without what it needs says what is missing"; `hermes doctor` gives the same reason
 - [ ] CLI-1736 After an interrupted or replayed connection (`session.replay_gap`) the CLI re-attaches and never splices a reply across the gap (hermes_cli/gateway_replay_gap.py:1)
 
 ### 3.W Setup wizard
@@ -1926,7 +1926,7 @@ The same test compares the full variable metadata returned by `core_env_vars()` 
 - [x] CLI-1740 The config is backed up (tag `pre-setup`) before anything changes; `--reset` writes the defaults and names the backup (hermes_cli/setup.py:694-703)
 - [x] CLI-1741 `--portal` runs only the one-shot Nous Portal setup (hermes_cli/setup.py:710-713; hermes_cli/setup_quick.py:57)
 - [ ] CLI-1742 An existing install gets the full wizard showing current values (Enter keeps); `--quick` asks only missing items; `--reconfigure` is a no-op alias (hermes_cli/setup.py:720-745)
-- [ ] CLI-1743 A first run offers to import from another agent ("Coming from another agent?"), with a checklist when several sources are found (hermes_cli/setup_agent_import.py:62-100)
+- [ ] CLI-1743 A first run offers to import from another agent ("Coming from another agent?"), with a checklist when several sources are found (hermes_cli/setup_agent_import.py:62-100) (open: the importers of the original are a Python plugin from its catalogue (`agent-importers`), which this program cannot run; the offer (packages/migrate/import.blood) stays unasked until there are importers in Blood)
 - [ ] CLI-1744 A first run then asks "How do you want to power Hermes?" (imported model, detected key, Nous Portal, free tier, own key or subscription, Full setup, Blank Slate) (hermes_cli/setup_quick.py:159-200; hermes_cli/setup.py:677-681,746-769)
 - [ ] CLI-1745 Full setup runs Model & Provider, Terminal Backend, Messaging Platforms, Tools; after an import each configured section offers to skip (hermes_cli/setup.py:639-674; hermes_cli/setup_migration.py:1)
 - [ ] CLI-1746 Ctrl+C or cancel prints "Setup cancelled. Remaining sections were not changed."; menus support going back a step (hermes_cli/setup.py:127-260,614-621)
@@ -1937,7 +1937,7 @@ The same test compares the full variable metadata returned by `core_env_vars()` 
 - [ ] CLI-1751 The TTS section offers edge, elevenlabs, openai, xai, minimax, mistral, gemini, neutts, kittentts, the Nous managed option and "Keep current", with API-key prompts and local installs (hermes_cli/setup_tts.py:105-297)
 - [ ] CLI-1752 The gateway section configures platforms (Telegram with token validation, allowlist and home channel; webhooks with port 8644 and HMAC secret), warns about missing home channels and offers to restart the gateway (hermes_cli/setup_platforms.py:19-335)
 - [x] CLI-1753 The telemetry section asks "Send shared metrics to Nous?" and writes both consent keys at once (hermes_cli/setup.py:533-575)
-- [ ] CLI-1754 The wizard ends with a tool availability summary (vision, web, browser, image, video, TTS, STT, Modal, skills hub, terminal) and next commands (hermes_cli/setup_summary.py:95-269)
+- [x] CLI-1754 The wizard ends with a tool availability summary (vision, web, browser, image, video, TTS, STT, Modal, skills hub, terminal) and next commands (hermes_cli/setup_summary.py:95-269) — packages/cli/setup_quick.blood "quick setup asks for the picked keys only, and the summary names what still lacks" (Modal is left out: no commands run there)
 - [ ] CLI-1755 `hermes whatsapp`, `hermes whatsapp-cloud` run their pairing/credential wizards (hermes_cli/main_platform_setup.py:1)
 - [ ] CLI-1756 `hermes slack manifest` prints or writes the Slack app manifest JSON (hermes_cli/slack_cli.py:1)
 
@@ -1954,8 +1954,8 @@ The same test compares the full variable metadata returned by `core_env_vars()` 
 - [x] CLI-1765 Persistence: `--once`/`--session` never persist, `--global` always, first-ever choice persists, otherwise only with `model.persist_switch_by_default: true` (default false) (hermes_cli/model_switch.py:515-525)
 - [x] CLI-1766 "/model --once cannot be combined with --global"; `--once` needs a target; "/model --reasoning takes none, minimal, low, medium, high, xhigh, max, ultra or persistent." (hermes_cli/model_switch.py:555-615)
 - [x] CLI-1767 `/model` with no argument opens an in-REPL picker with type-to-filter, subsequence match and reasoning-level step (hermes_cli/cli_model_switch_mixin.py:728,860-890,966)
-- [ ] CLI-1768 Expensive or data-training models ask for confirmation before switching (hermes_cli/model_cost_guard.py:1; hermes_cli/model_data_policy_guard.py:1; hermes_cli/cli_model_switch_mixin.py:742-778)
-- [ ] CLI-1769 Switching warns when the new model's context will force compression on the next message (hermes_cli/context_switch_guard.py:1)
+- [x] CLI-1768 Expensive or data-training models ask for confirmation before switching (hermes_cli/model_cost_guard.py:1; hermes_cli/model_data_policy_guard.py:1; hermes_cli/cli_model_switch_mixin.py:742-778) — packages/cli/model_guard.blood tests: cost, data policy, large conversation; asked at start, `/model`, `hermes model`, setup
+- [x] CLI-1769 Switching warns when the new model's context will force compression on the next message (hermes_cli/context_switch_guard.py:1) — packages/cli/model_guard.blood test "a smaller window that the conversation no longer fits is told"
 - [ ] CLI-1770 A failed switch restores the previous runtime snapshot; the choice is persisted to the session so resume restores it (hermes_cli/cli_model_switch_mixin.py:39,604-660,795-860)
 - [x] CLI-1771 `/model reset` returns to the configured default route (hermes_cli/cli_model_switch_mixin.py:329,1058)
 - [ ] CLI-1772 `/model --runtime [auto|codex_app_server]` and `hermes codex-runtime migrate` switch the OpenAI runtime and rewrite the managed block in `~/.codex/config.toml` (exit 1 on errors) (hermes_cli/codex_runtime_switch.py:1; hermes_cli/codex_runtime_plugin_migration.py:1)
@@ -2097,7 +2097,7 @@ The same test compares the full variable metadata returned by `core_env_vars()` 
 - [ ] CLI-1893 `/history` shows the conversation with roles and optional timestamps (hermes_cli/cli_session_mixin.py:447)
 - [ ] CLI-1894 `/resume` lists recent sessions or switches by number, id or title; `all`, `full`, `search <query>` widen it (hermes_cli/cli_commands_mixin.py:648; hermes_cli/session_listing.py:52-135)
 - [ ] CLI-1895 `/branch [name]` forks the full history into a new session (hermes_cli/cli_commands_mixin.py:752)
-- [ ] CLI-1896 `/retry` drops the last exchange and resends; "nothing to retry" case handled (hermes_cli/cli_session_mixin.py:812)
+- [x] CLI-1896 `/retry` drops the last exchange and resends; "nothing to retry" case handled (hermes_cli/cli_session_mixin.py:812) — packages/cli/session_slash_tests.blood "chat commands about a conversation" (resend) and "chat commands before the first message, and the switches" (nothing to retry)
 - [ ] CLI-1897 `/undo [N]` rewinds N user turns, soft-deletes rows, prefills the composer and names files those turns changed (hermes_cli/cli_session_mixin.py:858; hermes_cli/cli_undo_hint.py:1)
 - [ ] CLI-1898 `/save json|md|html [filename] [redact]` writes `hermes_session_<id>.<fmt>`; bare `/save` shows usage (hermes_cli/cli_session_mixin.py:166,726; hermes_cli/session_export.py:344-376)
 - [ ] CLI-1899 `/title`, `/compress [here [N]|focus|--preview|--dry-run]`, `/context [all]`, `/usage`, `/insights [--days N] [--source S]` report or change the session (hermes_cli/cli_session_mixin.py:1010; hermes_cli/cli_info_mixin.py:773,838,948)
@@ -2212,7 +2212,7 @@ The same test compares the full variable metadata returned by `core_env_vars()` 
 - [x] CLI-1990 Without an interval the loop is self-paced: 60 s floor, doubling to a 15 min ceiling while replies stay unchanged (hermes_cli/loops.py:180-192, 583-647)
 - [x] CLI-1991 Wakeups are injected as "[/loop wakeup #N ...]\nRecurring task: ..." (plus "Stop condition: ..." with `--until`); a `LOOP_COMPLETE` line of its own ends the loop (hermes_cli/loops.py:37-72, 345-355)
 - [x] CLI-1992 A running goal blocks loop ticks; `/loop` status, pause, resume, stop manage it (hermes_cli/loops.py:648-800)
-- [ ] CLI-1993 `/heartbeat` minimum interval 60 s, polled every 5 s, with status, pause, resume, clear (hermes_cli/heartbeat.py:30-70, 169-270)
+- [x] CLI-1993 `/heartbeat` minimum interval 60 s, polled every 5 s, with status, pause, resume, clear (hermes_cli/heartbeat.py:30-70, 169-270) — the original retired `/heartbeat` into `/loop … --later --forever`; packages/cli/session_slash_tests.blood "every retired name says what it is now", packages/goals/loops_tests.blood for `--later` and `--forever`
 
 ### 3.Y `hermes cloud`
 
@@ -2249,7 +2249,7 @@ The same test compares the full variable metadata returned by `core_env_vars()` 
 - [ ] CLI-2018 `/reload-mcp` asks once/always/cancel before reloading (it breaks the prompt cache) (hermes_cli/cli_info_mixin.py:1085)
 - [ ] CLI-2019 `/reload-skills` rescans and queues a note for the next turn, keeping the prompt cache (hermes_cli/cli_info_mixin.py:1166)
 - [ ] CLI-2020 `/exit`, `/quit` leave; `--delete` also deletes the session (hermes_cli/cli_loops_mixin.py:167)
-- [ ] CLI-2021 `/yolo` toggles approval bypass for this session only and does not change `HERMES_YOLO_MODE` (hermes_cli/cli_session_mixin.py:978)
+- [x] CLI-2021 `/yolo` toggles approval bypass for this session only and does not change `HERMES_YOLO_MODE` (hermes_cli/cli_session_mixin.py:978) — packages/cli/session_slash_tests.blood "/yolo switches the conversation, waits for the first one, and cannot undo --yolo"
 - [ ] CLI-2022 `/rollback` lists checkpoints and restores (hermes_cli/cli_commands_mixin.py:404)
 - [ ] CLI-2023 `/diff` shows working-tree changes; `/snapshot` manages state snapshots (hermes_cli/cli_commands_mixin.py:489, 558)
 - [ ] CLI-2024 `/export`, `/import`, `/resume`, `/branch` act on sessions from inside the REPL (hermes_cli/cli_commands_mixin.py:611, 624, 648, 752)
@@ -2260,25 +2260,25 @@ The same test compares the full variable metadata returned by `core_env_vars()` 
 - [ ] CLI-2029 `/suggestions` lists and accepts suggestions; `/blueprint` with no args lists the catalog, with a name seeds the agent, with `name slot=v` fills it (hermes_cli/cli_commands_mixin.py:1046, 1057)
 - [ ] CLI-2030 `/curator`, `/kanban`, `/skills`, `/memory`, `/bundles` forward to the same code as their subcommands (hermes_cli/cli_commands_mixin.py:1075-1137, 1408)
 - [ ] CLI-2031 `/learn` has the live agent author a skill (hermes_cli/cli_commands_mixin.py:1153)
-- [ ] CLI-2032 `/plan` asks for a plan saved under `.hermes/plans/` without executing it (hermes_cli/cli_commands_mixin.py:1161)
-- [ ] CLI-2033 `/init` asks the agent to generate or update a project AGENTS.md (hermes_cli/cli_commands_mixin.py:1168; hermes_cli/init_command.py:1)
+- [x] CLI-2032 `/plan` asks for a plan saved under `.hermes/plans/` without executing it (hermes_cli/cli_commands_mixin.py:1161) — app/features_talk.blood "the chat's own /diff, /plan and /init"
+- [x] CLI-2033 `/init` asks the agent to generate or update a project AGENTS.md (hermes_cli/cli_commands_mixin.py:1168; hermes_cli/init_command.py:1) — app/features_talk.blood "the chat's own /diff, /plan and /init"
 - [ ] CLI-2034 `/bg <prompt>` runs in a separate session in the background and prints the result (hermes_cli/cli_commands_mixin.py:1178)
 - [ ] CLI-2035 `/login` signs in from the REPL (hermes_cli/cli_commands_mixin.py:1313)
 - [ ] CLI-2036 `/btw <question>` is a one-shot auxiliary call that leaves history untouched (hermes_cli/cli_commands_mixin.py:1356)
 - [ ] CLI-2037 `/browser` attaches the browser tool to a local Chromium CDP port (IPv4 loopback first, then IPv6) (hermes_cli/cli_commands_mixin.py:1431; hermes_cli/browser_connect.py:1)
 - [ ] CLI-2038 `/refine` forks a memory/skill review; `/review` spawns a reviewer subagent whose report re-enters as a delegation completion (hermes_cli/cli_commands_mixin.py:1459, 1480)
 - [ ] CLI-2039 `/prompt` composes the next message in `$EDITOR` (hermes_cli/cli_commands_mixin.py:1601)
-- [ ] CLI-2040 `/focus` toggles the focus view (hermes_cli/cli_commands_mixin.py:1616; hermes_cli/focus_view.py:1)
+- [x] CLI-2040 `/focus` toggles the focus view (hermes_cli/cli_commands_mixin.py:1616; hermes_cli/focus_view.py:1) — the original retired `/focus` into `/verbose focus`; packages/cli/turn_view_tests.blood "focus view keeps the level of the rows for the time after, and is remembered"
 - [ ] CLI-2041 `/approvals [manual|smart|off|preapproved]`: usage line, managed installs refuse, `preapproved` is per chat and never written to the profile (hermes_cli/approval_mode.py:22-125)
 - [ ] CLI-2042 `/footer` toggles `display.runtime_footer.enabled`; `/timestamps` toggles `display.timestamps` ([HH:MM]) (hermes_cli/cli_commands_mixin.py:1726, 1737)
-- [ ] CLI-2043 `/reasoning` and `/fast` apply to the session unless `--global` (`agent.service_tier` for fast); reasoning show/hide is always saved (hermes_cli/cli_commands_mixin.py:1750, 1842)
+- [x] CLI-2043 `/reasoning` and `/fast` apply to the session unless `--global` (`agent.service_tier` for fast); reasoning show/hide is always saved (hermes_cli/cli_commands_mixin.py:1750, 1842) — packages/cli/session_slash_tests.blood "the finer forms of the chat commands: preview, copy, footer, reasoning, queue, save", "/fast names the lane of the model and refuses what no request carries yet"
 - [ ] CLI-2044 `/busy` sets what Enter does while a turn runs; `/indicator kaomoji|emoji|unicode|ascii` writes `display.tui_status_indicator` (hermes_cli/cli_commands_mixin.py:1815, 1828)
 - [ ] CLI-2045 `/update` confirms, exits and relaunches `hermes update`; `/debug` uploads a debug report (hermes_cli/cli_commands_mixin.py:1873, 1878)
 - [ ] CLI-2046 `/voice` controls voice mode; `/wake` writes `wake_word.enabled` (hermes_cli/cli_commands_mixin.py:1900, 1910)
 - [ ] CLI-2047 `/stop` stops the running turn, then background processes and delegations (hermes_cli/cli_commands_session_tools.py:124)
-- [ ] CLI-2048 `/pause` writes the emergency-stop sentinel (hermes_cli/cli_commands_session_tools.py:142)
+- [x] CLI-2048 `/pause` writes the emergency-stop sentinel (hermes_cli/cli_commands_session_tools.py:142) — packages/cli/emergency.blood "pause writes the stop file with its reason, resume removes it, and both say when nothing changed"
 - [ ] CLI-2049 `/agents` shows running agents and tasks; `/journey` the learning timeline (hermes_cli/cli_commands_session_tools.py:148, 173)
-- [ ] CLI-2050 `/paste` attaches a clipboard image, `/copy` copies a reply, `/image <path>` attaches a file (hermes_cli/cli_commands_session_tools.py:196-269)
+- [x] CLI-2050 `/paste` attaches a clipboard image, `/copy` copies a reply, `/image <path>` attaches a file (hermes_cli/cli_commands_session_tools.py:196-269) — packages/cli/pictures_tests.blood (`/paste`, `/image`), packages/cli/session_slash_tests.blood "the finer forms of the chat commands: preview, copy, footer, reasoning, queue, save" (`/copy`)
 - [ ] CLI-2051 `/sessions autoprune` and `/profile` report or change pruning and show the active profile (hermes_cli/cli_commands_session_tools.py:308, 313)
 - [ ] CLI-2052 `!<command>` runs a shell command in the session cwd with no model turn and nothing added to history; 120 s timeout; dangerous commands still need approval; bare `!` prints the usage hint; CLI only (hermes_cli/bang_shell.py:16-130)
 
