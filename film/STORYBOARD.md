@@ -19,7 +19,7 @@ the tag "PREVIEW, NUMBERS TBD". No figure is written in the film's code.
 | 4.18 | | R E B U I L T  I N, with hairlines | fades in, hairlines grow | |
 | 6.0 / 7.5 | 12 / 15 | **Files on disk** {files.old} / **FILES ON DISK** {files.new}, factor at 8.0 | rows of cells; lit rows collapse to the port's share | knock and glass / boom and kick |
 | 10.0 / 11.5 | 20 / 23 | **Install size** {install.old} / {install.new}, factor at 12.0 | square area shrinks to scale | same, hats join |
-| 14.0 / 15.0 | 28 / 30 | **Cold start** {start.old} / {start.new}, factor at 15.5 | two lanes run on one time axis | same |
+| 14.0 / 15.0 | 28 / 30 | **First answer** {start.old} / {start.new}, factor at 15.5 | two lanes run on one time axis | same |
 | 17.0 / 18.0 | 34 / 36 | **Idle memory** {memory.old} / {memory.new}, factor at 18.5 | level in a vessel falls to scale | same |
 | 20.0 | 40 | terminal: "hermes-agent-blood", {port_version}, `session.txt` | commands typed, output line by line | groove drops out; key ticks, a knock per output line |
 | 27.0 | 54 | **CHAT**, then every beat **TOOLS, MODELS, SESSIONS, GATEWAY, CHANNELS**, each "{done} of {total}" | dots light up in proportion to the parity ledger | full groove |
@@ -36,7 +36,7 @@ the tag "PREVIEW, NUMBERS TBD". No figure is written in the film's code.
 - The factor is computed from the two figures and rounded down, so it never claims more than was measured.
 - If the port is the larger or slower one, the words turn round ("× slower") and the chart does too.
 - Charts are true to scale. While a figure is open they are a dashed frame marked "shape TBD".
-- The terminal replays a recorded session at editing speed, not in real time. Only the cold start card
+- The terminal replays a recorded session at editing speed, not in real time. Only the "first answer" card
   makes a claim about speed. If you post the film, say "session shortened" in the post text.
 - The coverage scene shows done **and** total. It does not say "everything" unless the two are equal.
 
