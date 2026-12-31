@@ -1,0 +1,788 @@
+/// What `hermes cron list`, `status`, `doctor`, `runs` and `incidents` print. All of it only reads,
+/// except that the store probe stages and removes a file beside `jobs.json`.
+namespace hermes.cron
+
+/// Grace before a stored `next_run_at` in the past counts as "not firing", for status, list and doctor.
+priv const OVERDUE_GRACE_SECONDS: i64 = 900
+
+pub struct Report {
+    pub text: str
+    /// The exit code of the command.
+    pub code: u64 = 0
+}
+
+priv fn done(lines: Vec<str>, code: u64 = 0) -> Report { Report { text: std.text.join(lines, "\n"), code } }
+
+/// Upstream colours its lines when a terminal wants it; `on` is the caller's answer to that.
+priv struct Ink { on: bool }
+priv fn Ink.of(i: Ink, text: str, code: str) -> str { if i.on { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() } }
+priv fn Ink.red(i: Ink, text: str) -> str { i.of(text, "31") }
+priv fn Ink.green(i: Ink, text: str) -> str { i.of(text, "32") }
+priv fn Ink.yellow(i: Ink, text: str) -> str { i.of(text, "33") }
+priv fn Ink.dim(i: Ink, text: str) -> str { i.of(text, "2") }
+
+/// Names, errors and ids come from jobs, scripts and platforms: nothing in them may drive the terminal.
+priv fn printable(value: str) -> str {
+    let out = ""
+    for c in value.chars() {
+        let n: u32 = c
+        if n == 10 || n == 9 || (n >= 32 && !(n >= 127 && n <= 159) && !(n >= 8234 && n <= 8238) && !(n >= 8294 && n <= 8297)) {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn scrubbed_value(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Str(s) => .Str(printable(s)),
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(scrubbed_value(items[i])) }
+            hermes.core.list(move out)
+        },
+        .Object { .. } => {
+            let o = hermes.core.Obj.new()
+            hermes.core.each_field(v) { k, x => o.put(k, scrubbed_value(x)) }
+            hermes.core.Obj.done(move o)
+        },
+        _ => v.clone(),
+    }
+}
+
+/// A stored record as it may be shown.
+priv fn scrubbed(job: Record) -> Record { Record.from(scrubbed_value(job.value())) ?? Record.new() }
+
+/// `31m`, `2h 30m`, `45s`.
+priv fn lateness(seconds: f64) -> str {
+    let s = std.num.max(seconds.to_i64(), 0)
+    if s < 60 { return "${s}s" }
+    let minutes = s / 60
+    let hours = minutes / 60
+    let days = hours / 24
+    let parts: Vec<str> = []
+    if days != 0 { parts.push("${days}d") }
+    if hours % 24 != 0 { parts.push("${hours % 24}h") }
+    if days == 0 && minutes % 60 != 0 { parts.push("${minutes % 60}m") }
+    if parts.is_empty() { "0m" } else { std.text.join(parts, " ") }
+}
+
+/// The first line of an error, its spaces collapsed, at most `limit` characters.
+priv fn short_reason(text: str, limit: u64 = 120) -> str {
+    let line = text.trim().split("\n")[0]
+    let reason = std.text.join(words(line), " ")
+    if reason.is_empty() { return "no details" }
+    let n: u64 = 0
+    for _ in reason.chars() { n += 1 }
+    if n > limit { "${first_chars(reason, limit - 1)}…" } else { reason }
+}
+
+/// Text of a stored value the way it prints: a list joined with commas, anything else as written.
+priv fn as_line(v: std.json.Value) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .Null => "",
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(as_line(items[i])) }
+            std.text.join(parts, ", ")
+        },
+        _ => v.encode(),
+    }
+}
+
+/// Seconds a job is past its effective due time: `next_run_at` plus its spread. Negative while it
+/// is still ahead, `.None` when the stamp does not read.
+priv fn overdue_seconds(place: Place, job: Record, spread: bool = true) -> Option<i64>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } {
+    let at = moment(place)
+    let due = read_at(job.filled("next_run_at") ?? return .None, at.zone) ?? return .None
+    let held = if spread { spread_seconds(place, job, due) } else { 0 }
+    .Some(at.now.since(due).to_i64() - held)
+}
+
+priv fn delivery_fix_hint(job: Record) -> str {
+    "Check the target with `hermes cron status` or change it with `hermes cron edit ${job.text_or("id", "<id>")} --deliver <target>`."
+}
+
+priv fn missed_fire(job: Record, err: Record) -> str {
+    "missed scheduled fire at ${err.text_or("at", "?")}: ${short_reason(err.text_or("detail", ""))}. The messaging gateway was unreachable. Run `hermes gateway restart`, then `hermes cron run ${job.text_or("id", "<id>")}` to run it now."
+}
+
+priv fn kind_label(kind: str) -> Option<str> {
+    match kind { "catch_up" => .Some("catch-up after missed fire"), "late" => .Some("late"), _ => .None }
+}
+
+priv fn profile_name(place: Place) -> str needs { std.sys.Fs } {
+    provide { std.sys.Env.Fixed(place.env.clone()) } { hermes.config.profile_of(place.home) ?? "custom" }
+}
+
+priv fn banner(ink: Ink, title: str) -> Vec<str> {
+    let rule = "─".repeat(73)
+    let line = "${" ".repeat(25)}$title"
+    let width: u64 = 0
+    for _ in line.chars() { width += 1 }
+    ["", ink.of("┌$rule┐", "36"), ink.of("│$line${" ".repeat(if width < 73 { 73 - width } else { 0 })}│", "36"), ink.of("└$rule┘", "36"), ""].to_vec()
+}
+
+priv fn last_run(ink: Ink, job: Record) -> str {
+    let status = job.text_or("last_status", "")
+    if status == "ok" { return ink.green("ok") }
+    if status == "delivery_queued" { return ink.yellow("finished; delivery is still in progress") }
+    if status == "delivery_failed" {
+        return ink.yellow("ran, but the result was not delivered (${short_reason(job.text_or("last_delivery_error", ""))}). ${delivery_fix_hint(job)}")
+    }
+    let out = ink.red("$status: ${job.text_or("last_error", "?")}")
+    let streak = job.uint_at("failure_streak") ?? 0
+    if streak >= 2 { out = "$out${ink.red("  ($streak failures in a row)")}" }
+    out
+}
+
+priv fn dispatch_line(ink: Ink, job: Record) -> Option<str> {
+    let d = job.record_at("last_dispatch") ?? return .None
+    let scheduled = d.filled("scheduled_at") ?? return .None
+    let actual = d.filled("dispatched_at") ?? return .None
+    let kind = d.filled("kind") ?? return .None
+    if kind == "on_time" { return .Some(ink.dim("on time (scheduled $scheduled)")) }
+    let late = lateness(std.num.parse_f64(as_line(d.get("lateness_seconds"))) ?? 0.0)
+    .Some("${ink.yellow("⚠ ${kind_label(kind) ?? "late"}: ")}scheduled $scheduled, ran $actual ${ink.yellow("($late late)")}")
+}
+
+priv fn detail_rows(place: Place, ink: Ink, job: Record) -> Vec<(str, str)>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } fails { Refused } {
+    let repeat = job.record_at("repeat") ?? Record.new()
+    let times = repeat.uint_at("times") ?? 0
+    let deliver = as_line(job.get("deliver"))
+    // A paused job has the field without a value, which upstream prints as Python writes it.
+    let stamp = job.filled("next_run_at") ?? (if job.fields.any({ f => f.0 == "next_run_at" }) { "None" } else { "?" })
+    let parked = match overdue_seconds(place, job) {
+        .Some(s) => s > OVERDUE_GRACE_SECONDS && job.flag_or("enabled", true) && !one_of(job.text_or("state", ""), ["paused", "completed"]),
+        .None => false,
+    }
+    let next_row = if parked {
+        ("Overdue", ink.yellow("$stamp  (${lateness((overdue_seconds(place, job) ?? 0).to_f64())} ago — the job has not fired; is the scheduler running?)"))
+    } else {
+        ("Next run", stamp)
+    }
+    let rows: Vec<(str, str)> = [
+        ("Name", job.text_or("name", "(unnamed)")),
+        ("Schedule", job.text_or("schedule_display", "?")),
+        ("Repeat", if times > 0 { "${repeat.uint_at("completed") ?? 0}/$times" } else { "∞" }),
+        next_row,
+        ("Deliver", if deliver.is_empty() { "local" } else { deliver }),
+    ].to_vec()
+    let monitor = job.filled("monitor_script") ?? job.filled("monitor_url") ?? ""
+    let changed = (job.record_at("monitor_state") ?? Record.new()).text_or("last_changed_at", "")
+    let latest = Record.new()
+    if std.sys.Fs.exists(place.cron("executions.db")) ?? false {
+        for run in list_runs(place, .Some(job.text_or("id", "")), 1)? { latest = run.clone() }
+    }
+    let optional: Vec<(str, str)> = [
+        ("Skills", std.text.join(skills_of(job), ", ")),
+        ("Script", job.filled("script") ?? ""),
+        ("Monitor", if monitor.is_empty() { "" } else { "$monitor (agent runs only on output change)" }),
+        ("Changed", if monitor.is_empty() { "" } else { changed }),
+        ("Mode", if job.flag_or("no_agent", false) { "${ink.dim("no-agent")} (script stdout delivered directly)" } else { "" }),
+        ("Timezone", job.filled("timezone") ?? ""),
+        ("Grace", match job.uint_at("grace_minutes") { .Some(m) => "$m min", .None => "" }),
+        ("Jitter", match job.uint_at("jitter_seconds") { .Some(s) if s > 0 => "up to ${s}s", _ => "" }),
+        ("Workdir", job.filled("workdir") ?? ""),
+        ("Python", job.filled("interpreter") ?? ""),
+        ("Last run", if job.filled("last_status").is_some() { "${job.text_or("last_run_at", "?")}  ${last_run(ink, job)}" } else { "" }),
+        ("Dispatch", dispatch_line(ink, job) ?? ""),
+        ("Execution", match latest.filled("id") { .Some(id) => "${latest.text_or("status", "?")}  $id", .None => "" }),
+    ].to_vec()
+    for (label, value) in optional { if !value.is_empty() { rows.push((label.clone(), value.clone())) } }
+    rows
+}
+
+priv fn warnings(ink: Ink, job: Record) -> Vec<str> {
+    let lines: Vec<str> = []
+    if job.filled("last_delivery_queued") is .Some(queued) {
+        lines.push("Delivery still in progress (the result was handed off but not confirmed yet): $queued")
+    }
+    if job.filled("last_delivery_error") is .Some(why) {
+        lines.push("${ink.yellow("⚠ The result was not delivered:")} ${short_reason(why)}. ${delivery_fix_hint(job)}")
+    }
+    let unverified = as_line(job.get("last_delivery_unverified"))
+    if !unverified.is_empty() {
+        lines.push("${ink.yellow("⚠ Delivery UNVERIFIED:")} adapter acked $unverified without message_id/raw_response")
+    }
+    if job.record_at("last_fire_error") is .Some(err) && err.filled("detail").is_some() { lines.push(ink.red("⚠ ${missed_fire(job, err)}")) }
+    if job.record_at("last_failure") is .Some(failure) && failure.filled("detail").is_some() {
+        let recovered = one_of(job.text_or("last_status", ""), ["ok", "delivery_queued"])
+        let since = if recovered { " — recovered since" } else { "" }
+        let line = "⚠ Last failure at ${failure.text_or("at", "?")}: ${short_reason(failure.text_or("detail", ""))}$since"
+        lines.push(if recovered { ink.yellow(line) } else { ink.red(line) })
+    }
+    lines
+}
+
+/// Whether some scheduler serves this home: a gateway the caller knows of, or a fresh heartbeat of
+/// a process that still runs.
+priv fn served(place: Place, gateway_pid: Option<u64>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    gateway_pid.is_some() || is_ticking(place)
+}
+
+/// The warning `create` and `list` end with when nothing will fire the jobs.
+pub fn scheduler_warning(place: Place, gateway_pid: Option<u64> = .None, color: bool = false) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if served(place, gateway_pid) { return [] }
+    let ink = Ink { on: color }
+    [ink.yellow("  ⚠  Scheduler is not ready for profile '${profile_name(place)}': no gateway serves it and no fresh ticker heartbeat."),
+     ink.dim("     If no gateway is running: hermes gateway install\n                    sudo hermes gateway install --system  # Linux servers\n     Check status:  hermes cron status")].to_vec()
+}
+
+/// `cron list [--all]`.
+pub fn list_report(place: Place, show_all: bool = false, gateway_pid: Option<u64> = .None, color: bool = false) -> Report
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings } fails { Refused } {
+    let ink = Ink { on: color }
+    let out: Vec<str> = []
+    let broken = probe_report(place)
+    if broken is .Some(r) {
+        out.push(ink.red("⚠ Cron store ${r.text_or("store", "")} is NOT writable (${r.text_or("error", "")}) — scheduled jobs are being skipped; ${r.text_or("fix", "")}. See `hermes cron status`."))
+    }
+    let jobs: Vec<Record> = []
+    match (try list_jobs(place, true)) {
+        .Ok(all) => for job in all {
+            if show_all || job.flag_or("enabled", true) || state_of(job) == "paused" { jobs.push(scrubbed(job)) }
+        },
+        .Err(e) => {
+            if broken.is_none() { fail e }
+            return done(out)
+        },
+    }
+    if jobs.is_empty() {
+        out.push(ink.dim("No scheduled jobs in profile '${profile_name(place)}'.\nCreate one with 'hermes cron create ...' or the /cron command in chat."))
+        return done(out)
+    }
+    for line in banner(ink, "Scheduled Jobs (profile: ${profile_name(place)})") { out.push(line.clone()) }
+    for job in jobs {
+        let badge = match state_of(job) {
+            "paused" => ink.yellow("[paused]"),
+            "completed" => ink.of("[completed]", "34"),
+            _ => if job.flag_or("enabled", true) { ink.green("[active]") } else { ink.red("[disabled]") },
+        }
+        out.push("  ${ink.yellow(job.text_or("id", "?"))} $badge")
+        for (label, value) in detail_rows(place, ink, job)? {
+            let pad = if label.len() + 1 < 11 { 11 - label.len() - 1 } else { 0 }
+            out.push("    $label:${" ".repeat(pad)}$value")
+        }
+        for line in warnings(ink, job) { out.push("    $line") }
+        out.push("")
+    }
+    for line in scheduler_warning(place, gateway_pid, color) { out.push(line.clone()) }
+    done(out)
+}
+
+priv fn headed(ink: Ink, pid_line: str, headline: str) -> Vec<str> {
+    let lines: Vec<str> = [ink.yellow(headline)].to_vec()
+    if !pid_line.is_empty() { lines.push(pid_line.clone()) }
+    lines
+}
+
+/// Whether the ticker of a live gateway really ticks, from the marks it leaves. A pid of 0 is one
+/// the gateway did not record.
+priv fn ticker_health(place: Place, ink: Ink, pid: Option<u64>, restart: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<str> = []
+    let heartbeat = mark_age(place, "ticker_heartbeat")
+    let success = mark_age(place, "ticker_last_success")
+    let raw = std.sys.Fs.read_text(place.cron("ticker_last_error")) ?? ""
+    let last_error = match (try raw.find("\n")) { .Ok(i) => printable(raw[i + 1..].trim()), .Err(_) => "" }
+    let pid_line = match pid { .Some(p) if p > 0 => "  PID: $p", _ => "" }
+    let Some(age) = heartbeat else {
+        out = headed(ink, pid_line, "⚠ Gateway is running but the cron ticker has not reported a heartbeat.")
+        out.push("  Cron jobs will NOT fire until the ticker writes its first heartbeat.\n  If the gateway just started, wait ~60s and re-run `hermes cron status`.\n  If heartbeat never appears, restart: $restart")
+        return out
+    }
+    if !is_fresh(age) {
+        out = headed(ink, pid_line, "⚠ Gateway is running but the cron ticker looks STALLED — no heartbeat for ${age.to_i64()}s (expected every ~60s).")
+        out.push("  Cron jobs may NOT be firing. Restart: $restart")
+        return out
+    }
+    let failing = match success { .Some(ok) => !is_fresh(ok), .None => !last_error.is_empty() }
+    if failing {
+        let since = match success { .Some(ok) => "in ${ok.to_i64()}s", .None => "yet" }
+        out = headed(ink, pid_line, "⚠ Gateway and cron ticker are running, but no tick has succeeded $since — ticks may be failing.")
+        if !last_error.is_empty() {
+            out.push(ink.red("  Last tick error: $last_error"))
+            if last_error.contains("Permission denied") || last_error.contains("permission denied") {
+                out.push(ink.yellow("  Hint: jobs.json may be owned by another user (e.g. rewritten by a root `docker exec hermes hermes cron ...`). Fix ownership to match the gateway user, and prefer `docker exec -u <uid>:<gid>`."))
+            } else if last_error.contains("Too many open files") {
+                out.push(ink.yellow("  Hint: the ticker hit file-descriptor exhaustion (EMFILE). The scheduler now retries with backoff and attempts fd reclamation, but if the leak persists, restart the gateway to recover scheduling."))
+            }
+        }
+        out.push("  Check the gateway log for 'Cron tick error'.")
+        return out
+    }
+    out.push(ink.green("✓ Gateway is running — cron jobs will fire automatically"))
+    if !pid_line.is_empty() { out.push(pid_line.clone()) }
+    out.push("  Ticker heartbeat: ${age.to_i64()}s ago")
+    out
+}
+
+priv fn active_summary(place: Place, ink: Ink, jobs: Vec<Record>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } {
+    if jobs.is_empty() { return ["  No active jobs"].to_vec() }
+    let out: Vec<str> = ["  ${jobs.len()} active job(s)"].to_vec()
+    // By instant, not by text: the stored stamps carry different offsets.
+    let zone = moment(place).zone
+    let first: Option<(i64, u64)> = .None
+    for i in 0..jobs.len() {
+        let due = match read_at(jobs[i].filled("next_run_at") ?? "", zone) { .Some(at) => at, .None => continue }
+        let at = due.us + spread_seconds(place, jobs[i], due) * 1_000_000
+        match first { .Some((best, _)) if best <= at => (), _ => first = .Some((at, i)) }
+    }
+    if first is .Some((_, i)) {
+        let job = jobs[i].clone()
+        let stamp = job.text_or("next_run_at", "")
+        match overdue_seconds(place, job) {
+            .Some(s) if s > OVERDUE_GRACE_SECONDS =>
+                out.push(ink.yellow("  ⚠ Next run $stamp is OVERDUE — passed ${lateness(s.to_f64())} ago but the job has not fired (is the scheduler running?)")),
+            _ => out.push("  Next run: $stamp"),
+        }
+    }
+    let late: Vec<str> = []
+    for job in jobs {
+        let d = match job.record_at("last_dispatch") { .Some(d) => d, .None => continue }
+        let label = match kind_label(d.text_or("kind", "")) { .Some(l) => l, .None => continue }
+        let by = lateness(std.num.parse_f64(as_line(d.get("lateness_seconds"))) ?? 0.0)
+        late.push("    ${job.text_or("id", "?")}  ${job.text_or("name", "(unnamed)")}: $label, scheduled ${d.text_or("scheduled_at", "?")}, ran ${d.text_or("dispatched_at", "?")} ${ink.yellow("($by late)")}")
+    }
+    if !late.is_empty() {
+        out.push("")
+        out.push(ink.yellow("  ⚠ ${late.len()} job(s) last fired late:"))
+        for line in late { out.push(line.clone()) }
+    }
+    out
+}
+
+/// `cron status`. `gateway_pid` is the running gateway of this home, when the caller knows one; else
+/// only a heartbeat shows that something ticks.
+pub fn status_report(place: Place, gateway_pid: Option<u64> = .None, color: bool = false) -> Report
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings } fails { Refused } {
+    let ink = Ink { on: color }
+    let out: Vec<str> = [""].to_vec()
+    let broken = probe_report(place)
+    if broken is .Some(r) {
+        out.push(ink.red("⚠ Cron store is NOT writable — scheduled jobs are being skipped"))
+        out.push(ink.red("  ${r.text_or("store", "")}: ${r.text_or("error", "")} (last successful write ${r.text_or("since", "unknown")})"))
+        out.push(ink.yellow("  Fix: ${r.text_or("fix", "")}. Each due job then fires once on the next tick."))
+    }
+    let jobs: Vec<Record> = []
+    let unread = false
+    match (try list_jobs(place)) {
+        .Ok(found) => for job in found { jobs.push(scrubbed(job)) },
+        .Err(e) => { if broken.is_none() { fail e }
+            unread = true
+        },
+    }
+    if unread {
+        out.push(ink.red("  Jobs could not be read from the unwritable store."))
+    } else if broken.is_some() {
+        let overdue: u64 = 0
+        for job in jobs { if (overdue_seconds(place, job, false) ?? 0) > 0 { overdue += 1 } }
+        out.push(ink.red("  $overdue due run(s) not fired"))
+    }
+    if broken.is_some() { out.push("") }
+    let profile = profile_name(place)
+    if gateway_pid.is_some() {
+        for line in ticker_health(place, ink, gateway_pid, "hermes gateway restart") { out.push(line.clone()) }
+    } else if is_ticking(place) {
+        // No gateway of this home holds its lock, so another process ticks it.
+        out.push("  Scheduler host: an in-process ticker (hermes serve / Desktop backend) ticking profile '$profile'")
+        for line in ticker_health(place, ink, .None, "restart the Hermes Desktop app (or its serve backend)") { out.push(line.clone()) }
+    } else {
+        out.push(ink.red("✗ No scheduler is serving profile '$profile' — its cron jobs will NOT fire"))
+        if mark_age(place, "ticker_heartbeat") is .Some(age) && !is_fresh(age) {
+            out.push(ink.yellow("  Scheduler last ticked ${lateness(age)} ago — jobs that came due since then have not fired."))
+        }
+        out.push("\n  Start the ONE host gateway (it multiplexes every profile, this one included):\n    hermes --profile default gateway install   # user service\n    sudo hermes --profile default gateway install --system  # Linux servers: boot-time service\n    hermes --profile default gateway run       # Or run in foreground")
+        if profile != "default" && profile != "custom" {
+            out.push("\n  It serves this profile automatically. If a per-profile service or gateway\n  from an older release is still installed, fold it in (preflight + dry run):\n      hermes --profile default gateway migrate --multiplex --dry-run\n      hermes --profile default gateway migrate --multiplex\n  Check: hermes cron status from this profile should show its ticker heartbeat.\n")
+        }
+    }
+    out.push("")
+    for line in active_summary(place, ink, jobs) { out.push(line.clone()) }
+    out.push("")
+    done(out)
+}
+
+/// The doctor line for a failed last run. A run blocked for a missing sign-in that works by now says
+/// so, instead of repeating a fix that was already made.
+priv fn failure_issue(place: Place, job: Record, status: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } {
+    let error = job.filled("last_error") ?? "unknown error"
+    let reason = error.clone()
+    if (try reason.find("[blocked_config")) is .Ok(i) && (try reason[i..].find("]")) is .Ok(j) {
+        reason = "${reason[..i]}${reason[i + j + 1..].trim_start()}"
+    }
+    reason = reason.split(". ")[0].clone()
+    if status != "blocked_config" || !reason.starts_with("provider credential missing") || preflight_provider(place, job).is_some() {
+        return "last run failed: $error"
+    }
+    let next = job.filled("next_run_at") ?? "its next scheduled time"
+    "last run was blocked ($reason), but that is fixed now. The job waits for its next run at $next; run it now with `hermes cron run ${job.text_or("id", "<id>")}`."
+}
+
+priv fn script_issue(place: Place, script: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = scripts_dir(place)
+    let root = std.sys.Fs.resolve(dir) ?? dir.clone()
+    let written = place.expand(script)
+    let path = std.path.normalize(if written.starts_with("/") { written } else { std.path.join(root, written) })
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    if !real.starts_with("$root/") { return .Some("script resolves outside $root: '$script'") }
+    if !(std.sys.Fs.exists(real) ?? false) { return .Some("script not found: $real") }
+    if is_file(real) { .None } else { .Some("script path is not a file: $real") }
+}
+
+priv fn job_issues(place: Place, job: Record) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } {
+    let issues: Vec<str> = []
+    let status = std.text.ascii_lower_str(job.text_or("last_status", "").trim())
+    // "delivery_failed": the run itself worked; the delivery line below reports it.
+    if !one_of(status, ["", "ok", "delivery_failed", "delivery_queued"]) { issues.push(failure_issue(place, job, status)) }
+    if job.filled("last_delivery_error") is .Some(why) {
+        issues.push("last run finished but the result was not delivered (${short_reason(why)}). ${delivery_fix_hint(job)}")
+    }
+    let unverified = as_line(job.get("last_delivery_unverified"))
+    if !unverified.is_empty() { issues.push("last delivery unverified (adapter acked without evidence): $unverified") }
+    if job.record_at("last_dispatch") is .Some(d) && kind_label(d.text_or("kind", "")) is .Some(label) {
+        let by = lateness(std.num.parse_f64(as_line(d.get("lateness_seconds"))) ?? 0.0)
+        issues.push("last fire was $label (scheduled ${d.text_or("scheduled_at", "?")}, $by late). This warning clears at the next on-time fire.")
+    }
+    if job.record_at("last_fire_error") is .Some(err) && err.filled("detail").is_some() { issues.push(missed_fire(job, err)) }
+    if job.flag_or("enabled", true) && !one_of(job.text_or("state", ""), ["paused", "completed"]) {
+        if job.filled("next_run_at") is .Some(next) {
+            match overdue_seconds(place, job) {
+                .None => issues.push("next_run_at is not a valid timestamp: '$next'"),
+                .Some(s) if s > OVERDUE_GRACE_SECONDS => {
+                    let amount = if s >= 3600 { "${tenths(s.to_f64() / 3600.0)}h" } else { "${(s.to_f64() / 60.0 + 0.5).to_i64()}m" }
+                    issues.push("next_run_at is $amount overdue — job is not firing (is the scheduler running?)")
+                },
+                _ => (),
+            }
+        } else {
+            issues.push("active job has no next_run_at")
+        }
+    }
+    let script = job.filled("script") ?? ""
+    if job.flag_or("no_agent", false) && script.is_empty() { issues.push("no-agent job has no script") }
+    if !script.is_empty() && script_issue(place, script) is .Some(why) { issues.push(why) }
+    if job.filled("workdir") is .Some(dir) && !(std.sys.Fs.exists(place.expand(dir)) ?? false) { issues.push("workdir not found: $dir") }
+    if job.filled("timezone") is .Some(name) && zone_of(job).is_none() {
+        issues.push("timezone '$name' is not a valid IANA zone; the job falls back to the profile timezone")
+    }
+    let grace = job.get("grace_minutes")
+    if !(grace is .Null) {
+        // The tool's own rule, so a hand-edited value is named the way a create would refuse it.
+        if (try whole_number(grace, "grace_minutes", "minutes", "never catch up", 1440)) is .Err(e) {
+            issues.push("grace_minutes is unusable (${e.why})")
+        } else if kind_of(job) != "cron" {
+            issues.push("grace_minutes has no effect on a non-cron schedule")
+        }
+    }
+    issues
+}
+
+priv fn tenths(x: f64) -> str {
+    let t = (x * 10.0 + 0.5).to_i64()
+    "${t / 10}.${t % 10}"
+}
+
+/// `cron doctor`: exit code 1 when it found something.
+pub fn doctor_report(place: Place, color: bool = false) -> Report
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } fails { Refused } {
+    let ink = Ink { on: color }
+    let jobs = list_jobs(place)?
+    let findings: Vec<str> = []
+    let count: u64 = 0
+    let with: u64 = 0
+    for stored in jobs {
+        let job = scrubbed(stored)
+        let issues = job_issues(place, job)
+        if issues.is_empty() { continue }
+        with += 1
+        count += issues.len()
+        findings.push("  ${ink.yellow(job.text_or("id", "?"))} ${job.text_or("name", "(unnamed)")}")
+        for issue in issues { findings.push("    - ${printable(issue)}") }
+    }
+    if with == 0 {
+        let note = if jobs.is_empty() { "  No active jobs configured." } else { "  Checked ${jobs.len()} active job(s)." }
+        return done([ink.green("✓ Cron doctor found no issues"), ink.dim(note)].to_vec())
+    }
+    let out: Vec<str> = [ink.yellow("Cron doctor found $count issue(s) across $with job(s):"), ""].to_vec()
+    for line in findings { out.push(line.clone()) }
+    out.push("")
+    out.push(ink.dim("Review the findings above, then run `hermes cron doctor` again."))
+    done(out, 1)
+}
+
+priv fn delivery_label(ink: Ink, outcome: str) -> str {
+    match outcome {
+        "" => "-",
+        "delivered" => ink.green("delivered"),
+        "failed" => ink.red("NOT delivered"),
+        "unknown" => ink.yellow("unknown (may have arrived)"),
+        "unverified" => ink.yellow("failed or cut off (queue unreadable)"),
+        "queued" => ink.yellow("delivery pending"),
+        "not_configured" => ink.yellow("not delivered: no target"),
+        "suppressed" => ink.dim("nothing sent"),
+        "suppressed_acked" => ink.dim("notice withheld"),
+        _ => ink.dim(outcome),
+    }
+}
+
+/// `cron runs [job] [--limit n]`.
+pub fn runs_report(place: Place, job_id: Option<str> = .None, limit: u64 = 20, color: bool = false) -> Report
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings } fails { Refused } {
+    let ink = Ink { on: color }
+    let rows = list_runs(place, job_id, limit)?
+    if rows.is_empty() { return done(["No cron execution attempts recorded."].to_vec()) }
+    let out: Vec<str> = []
+    for stored in rows {
+        let row = scrubbed(stored)
+        let status = row.text_or("status", "?")
+        let pad = if status.len() < 9 { 9 - status.len() } else { 0 }
+        out.push("${row.text_or("id", "?")}  $status${" ".repeat(pad)}  delivery=${delivery_label(ink, row.text_or("delivery_outcome", ""))}  job=${row.text_or("job_id", "?")}  source=${row.text_or("source", "?")}  ${row.text_or("claimed_at", "?")}")
+        if row.filled("error") is .Some(why) { out.push("    $why") }
+    }
+    done(out)
+}
+
+/// `cron incidents [--state s]`.
+pub fn incidents_report(place: Place, state: Option<str> = .None, color: bool = false) -> Report
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings } fails { Refused } {
+    let ink = Ink { on: color }
+    let rows = list_incidents(place, state)?
+    if rows.is_empty() {
+        let out: Vec<str> = [ink.dim("No cron failure incidents recorded.")].to_vec()
+        if state is .Some(s) { out.push(ink.dim("  (filtered by state '$s')")) }
+        return done(out)
+    }
+    let out = banner(ink, "Cron Failure Incidents")
+    for stored in rows {
+        let row = scrubbed(stored)
+        let error = std.text.join(words(row.text_or("error", "")), " ")
+        let n: u64 = 0
+        for _ in error.chars() { n += 1 }
+        if n > 160 { error = "${first_chars(error, 157).trim_end()}..." }
+        let now = row.text_or("state", "")
+        let shade = match now { "detected" => ink.red(now), "alerted" => ink.yellow(now), "resolved" => ink.green(now), _ => ink.dim(now) }
+        out.push("  ${ink.yellow(row.text_or("id", ""))}  $shade")
+        for (label, value) in [
+            ("Job", row.text_or("job_id", "")), ("Type", row.text_or("failure_type", "unknown")),
+            ("First seen", row.text_or("first_seen_at", "?")), ("Last seen", row.text_or("last_seen_at", "?")),
+            ("Error", error), ("Output", row.text_or("output_file", "")),
+        ] {
+            if label == "Output" && value.is_empty() { continue }
+            out.push("    $label:${" ".repeat(12 - label.len() - 1)}$value")
+        }
+        out.push("")
+    }
+    out.push(ink.dim("  ${rows.len()} incident(s)  |  ack one with: hermes cron incidents ack <id>"))
+    done(out)
+}
+
+/// `cron incidents ack <id>`.
+pub fn ack_report(place: Place, id: str, color: bool = false) -> Report
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } fails { Refused } {
+    let ink = Ink { on: color }
+    if id.is_empty() { return done([ink.red("✗ Incident ID required: hermes cron incidents ack <incident_id>")].to_vec(), 1) }
+    if set_incident(place, id, "closed")? { return done([ink.green("✓ Incident ${printable(id)} acknowledged (closed).")].to_vec()) }
+    done([ink.yellow("Incident ${printable(id)} not found or already closed.")].to_vec())
+}
+
+/// `cron notepad <job_id> [get|set|delete|list]`.
+pub fn notepad_report(place: Place, id: str, action: str, key: Option<str> = .None, value: Option<str> = .None, color: bool = false) -> Report
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } fails { Refused } {
+    let ink = Ink { on: color }
+    if id.is_empty() { return done([ink.red("A job ID is required.")].to_vec(), 1) }
+    let job = printable(id)
+    if action != "set" && action != "get" && action != "delete" {
+        let notes = list_notes(place, id)?
+        if notes.is_empty() { return done([ink.dim("Notepad for job $job is empty.")].to_vec()) }
+        let out: Vec<str> = []
+        for stored in notes {
+            let note = scrubbed(stored)
+            out.push("  ${ink.yellow(note.text_or("key", ""))} = ${note.text_or("value", "")}")
+            out.push("    ${ink.dim("updated: ${note.text_or("updated_at", "")}")}")
+        }
+        return done(out)
+    }
+    if key.is_none() || action == "set" && value.is_none() {
+        let usage = if action == "set" { "set <key> <value>" } else { "$action <key>" }
+        return done([ink.red("Usage: hermes cron notepad <job_id> $usage")].to_vec(), 1)
+    }
+    let name = key ?? ""
+    let shown_key = printable(name)
+    if action == "set" {
+        set_note(place, id, name, value ?? "")?
+        return done([ink.green("Set notepad key '$shown_key' for job $job.")].to_vec())
+    }
+    if action == "get" {
+        for note in list_notes(place, id)? { if note.text_or("key", "") == name { return done([printable(note.text_or("value", ""))].to_vec()) } }
+    } else if drop_note(place, id, name)? {
+        return done([ink.green("Deleted notepad key '$shown_key' for job $job.")].to_vec())
+    }
+    done([ink.yellow("No notepad key '$shown_key' for job $job.")].to_vec(), 1)
+}
+
+priv fn detail_lines(job: Record) -> Vec<str> {
+    let out: Vec<str> = []
+    if job.filled("script") is .Some(v) { out.push("  Script: $v") }
+    for key in ["monitor_script", "monitor_url"] { if job.filled(key) is .Some(v) { out.push("  Monitor: $v (agent runs only on output change)") } }
+    if job.flag_or("no_agent", false) { out.push("  Mode: no-agent (script stdout delivered directly)") }
+    if job.flag_or("continuity", false) { out.push("  Continuity: on (each run sees the previous run's output)") }
+    if job.filled("timezone") is .Some(v) { out.push("  Timezone: $v (schedule runs on this zone's wall clock)") }
+    if job.filled("workdir") is .Some(v) { out.push("  Workdir: $v") }
+    if job.filled("interpreter") is .Some(v) { out.push("  Python: $v") }
+    out
+}
+
+priv fn command_failed(ink: Ink, verb: str, why: str) -> Report {
+    let what = match verb { "create" => "create job", "update" => "update job", "cancel" => "cancel run", _ => "$verb job" }
+    Report { text: ink.red("Failed to $what: ${printable(why)}"), code: 1 }
+}
+
+/// The skill list `cron edit` asks for, `.None` when it leaves the skills alone.
+priv fn edited_skills(args: Record, existing: Vec<str>) -> Option<Vec<str>> {
+    if args.flag_or("clear_skills", false) { return .Some([]) }
+    if args.has("skills") || args.has("skill") {
+        return .Some(args.texts_at(if args.has("skills") { "skills" } else { "skill" }))
+    }
+    let add = args.texts_at("add_skills")
+    let remove = args.texts_at("remove_skills")
+    if add.is_empty() && remove.is_empty() { return .None }
+    let out: Vec<str> = []
+    for skill in existing { if !remove.contains(skill) { out.push(skill.clone()) } }
+    for skill in add { if !out.contains(skill) { out.push(skill.clone()) } }
+    .Some(out)
+}
+
+/// `cron create|edit|pause|resume|cancel|remove`. `args` holds the job fields by their tool
+/// names, plus `job_id`, and for `edit` `add_skills`, `remove_skills`, `clear_skills`, for `resume`
+/// `run_at` or `run_now`. The command was typed by the user, so nothing is asked back.
+pub fn command_report(place: Place, action: str, args: Record, gateway_pid: Option<u64> = .None, color: bool = false) -> Report
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings, hermes.core.CommandGuard, hermes.core.Courier }
+    fails { Refused }
+{
+    let ink = Ink { on: color }
+    let wanted = args.text_or("job_id", "")
+    let typed = printable(wanted)
+    let verb = match action { "edit" => "update", "add" => "create", "rm" | "delete" => "remove", _ => action.clone() }
+    let not_found = ink.red("Job not found: $typed")
+    if verb == "resume" && (args.filled("run_at").is_some() || args.flag_or("run_now", false)) {
+        if args.filled("run_at").is_some() && args.flag_or("run_now", false) { return done([ink.red("Use exactly one of --at or --run-now.")].to_vec(), 1) }
+        let at = args.filled("run_at") ?? moment(place).now.iso()
+        return match (try rearm_job(place, wanted, at)) {
+            .Ok(.Some(job)) => done([ink.green("Re-armed job: ${printable(job.text_or("name", wanted))} ($typed)"), "  Next run: ${job.text_or("next_run_at", "")}"].to_vec()),
+            .Ok(.None) => done([not_found].to_vec(), 1),
+            .Err(e) => done([ink.red("Failed to re-arm job: ${printable(e.why)}")].to_vec(), 1),
+        }
+    }
+    let asked = args.clone()
+    if verb == "update" {
+        let job = match (try find_job(place, wanted)) {
+            .Ok(.Some(job)) => job.clone(),
+            .Ok(.None) => return done([not_found].to_vec(), 1),
+            .Err(e) => return done([ink.red(printable(e.why))].to_vec(), 1),
+        }
+        if edited_skills(args, skills_of(job)) is .Some(skills) { asked.put("skills", text_list(skills)) }
+        for key in ["skill", "add_skills", "remove_skills", "clear_skills"] { asked.drop(key) }
+    }
+    let answer = manage(place, verb, asked, .None, |_job: Record, _before: Option<Record>| -> Consent { Consent.given() })
+    if !answer.flag_or("success", false) { return command_failed(ink, verb, answer.text_or("error", "unknown error")) }
+    let shown = scrubbed(answer)
+    let job = shown.record_at("job") ?? shown.record_at("removed_job") ?? Record.new()
+    let out: Vec<str> = []
+    match verb {
+        "create" => {
+            out.push(ink.green("Created job: ${shown.text_or("job_id", "")}"))
+            out.push("  Name: ${shown.text_or("name", "")}\n  Schedule: ${shown.text_or("schedule", "")}")
+            let skills = shown.texts_at("skills")
+            if !skills.is_empty() { out.push("  Skills: ${std.text.join(skills, ", ")}") }
+            for line in detail_lines(job) { out.push(line.clone()) }
+            if job.flag_or("enabled", true) { out.push("  Next run: ${shown.text_or("next_run_at", "")}") }
+            else { out.push("  Created PAUSED — resume to schedule, or explicitly run now.") }
+            for line in scheduler_warning(place, gateway_pid, color) { out.push(line.clone()) }
+        },
+        "update" => {
+            out.push(ink.green("Updated job: ${job.text_or("job_id", "")}"))
+            out.push("  Name: ${job.text_or("name", "")}\n  Schedule: ${job.text_or("schedule", "")}")
+            let skills = job.texts_at("skills")
+            out.push(if skills.is_empty() { "  Skills: none" } else { "  Skills: ${std.text.join(skills, ", ")}" })
+            for line in detail_lines(job) { out.push(line.clone()) }
+        },
+        "cancel" => {
+            let label = "${job.text_or("name", wanted)} ($typed)"
+            if !shown.flag_or("cancelled", false) { return done([ink.yellow("Nothing to cancel for $label")].to_vec()) }
+            out.push(ink.green("Cancel requested for $label"))
+            out.push("  Execution: ${shown.text_or("execution_id", "")} (pid ${as_line(shown.get("pid"))})")
+            out.push("  ${shown.text_or("detail", "")}")
+        },
+        _ => {
+            let past = match verb { "pause" => "Paused", "resume" => "Resumed", _ => "Removed" }
+            out.push(ink.green("$past job: ${job.text_or("name", wanted)} ($typed)"))
+            if verb == "resume" && job.filled("next_run_at") is .Some(next) { out.push("  Next run: $next") }
+        },
+    }
+    done(out)
+}
+
+/// Claims the job and runs it in this process. The text is why it was not run, `.None` when it was.
+priv fn run_here(place: Place, job: Record) -> Option<str>
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, hermes.core.Settings, hermes.core.CommandGuard,
+        hermes.core.Turns, hermes.core.Courier, http.Client, hermes.net.Targets,
+    }
+    fails { Refused }
+{
+    let id = job.text_or("id", "")
+    let busy = "Job is already running (a scheduler tick or another manual run is executing it); not started again."
+    if live_run(place, id)?.is_some() { return .Some(busy) }
+    let .Some(claimed) = claim_fire(place, id, true, false)? else {
+        return .Some(if is_runnable(job) { "Job is already being fired by the scheduler; not run again." } else { "Job is paused/disabled; resume it before running." })
+    }
+    let run_id = open_run(place, id, "manual", .None)?
+    if (try run_job(place, claimed, run_id, .None)) is .Err(e) { let _ = try close_run(place, run_id, "failed", .Some(e.why.clone()), .None) }
+    .None
+}
+
+/// `cron run`: a command typed by hand runs the job now and says how it went.
+pub fn run_report(place: Place, wanted: str, color: bool = false) -> Report
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, hermes.core.Settings, hermes.core.CommandGuard,
+        hermes.core.Turns, hermes.core.Courier, http.Client, hermes.net.Targets,
+    }
+    fails { Refused }
+{
+    let ink = Ink { on: color }
+    let job = match (try find_job(place, wanted)) {
+        .Ok(.Some(job)) => job.clone(),
+        .Ok(.None) => return command_failed(ink, "run", "Job with ID or name '$wanted' not found. Use cronjob(action='list') to inspect jobs."),
+        .Err(e) => return command_failed(ink, "run", e.why),
+    }
+    let id = job.text_or("id", "")
+    let skipped = run_here(place, job)?
+    let after = find_job(place, id)? ?? job.clone()
+    let out: Vec<str> = [ink.green("Triggered job: ${printable(job.text_or("name", wanted))} (${printable(wanted)})")].to_vec()
+    if after.filled("next_run_at") is .Some(next) { out.push("  Next run: $next") }
+    if skipped is .Some(why) {
+        out.push("  $why")
+        return done(out)
+    }
+    let status = after.text_or("last_status", "")
+    let row = list_runs(place, .Some(id), 1)?
+    let ended = if row.is_empty() { "" } else { row[0].text_or("status", "") }
+    let code: u64 = 0
+    if status == "cancelled" || ended == "cancelled" {
+        out.push("  Ran now: cancelled.")
+    } else if one_of(status, ["ok", "delivery_queued"]) && ended == "completed" {
+        out.push("  Ran now: succeeded.")
+    } else {
+        out.push("  Ran now: failed.")
+        code = 1
+    }
+    done(out, code)
+}

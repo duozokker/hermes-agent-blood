@@ -1,0 +1,115 @@
+namespace hermes.cli
+
+fn session_upkeep(mut db: bsqlite.Database, home: str, profile: str, args: Invocation) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    match args.path {
+        "sessions refresh-prompts" => refresh_prompts(mut db, profile, args)?,
+        "sessions clean-markers" => clean_markers(mut db, home, args)?,
+        // The search index of this store has only ever had the compact layout.
+        "sessions optimize-storage" => Outcome { text: "Search index is already on the compact layout — nothing to do." },
+        _ => missing(args.path),
+    }
+}
+
+/// A chat keeps the system prompt it was started with. Without a stored one the next turn builds it anew
+/// from SOUL.md, skills and context files, also in a gateway that is running.
+priv fn refresh_prompts(mut db: bsqlite.Database, profile: str, args: Invocation) -> Outcome needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let target = args.value("session")
+    let id = ""
+    if !target.is_empty() {
+        let none = session_error("No session matches '$target'.")
+        id = hermes.store.resolve_id(mut db, target)? ?? return none
+        if !hermes.store.owns_session(mut db, id, profile)? { return none }
+    }
+    let mine = "(?1='' AND coalesce(nullif(profile_name,''),'default')=?2 OR id=?1) AND (system_prompt IS NOT NULL OR system_prompt_hash IS NOT NULL)"
+    let bind = [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(profile)]
+    let count = db.query_params("SELECT count(*) FROM sessions WHERE $mine", bind)?.rows[0].vals[0].as_i64() ?? 0
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    {
+        errdefer { let _ = try db.exec("ROLLBACK") }
+        // The mark of the stable part belongs to the old text.
+        let _ = db.exec_params("DELETE FROM state_meta WHERE key IN (SELECT 'cache-prefix:'||id FROM sessions WHERE $mine)", bind)?
+        let _ = db.exec_params("UPDATE sessions SET system_prompt=NULL, system_prompt_hash=NULL WHERE $mine", bind)?
+        let _ = db.exec("COMMIT")?
+    }
+    if args.has("json") {
+        let row = hermes.core.Obj.new()
+        row.uint("epoch", (std.sys.Clock.wall().ns / 1000000000).to_u64())
+        row.put("session_id", if id.is_empty() { .Null } else { .Str(id.clone()) })
+        row.uint("sessions", count.to_u64())
+        return Outcome { text: hermes.core.Obj.done(move row).encode() }
+    }
+    let scope = if id.is_empty() { "every session in this profile" } else { id.clone() }
+    Outcome { text: "Requested a system prompt refresh for $scope ($count session(s) with a stored prompt).\nEach rebuilds its prompt from the current SOUL.md, skills and context files on its next turn (one prompt-cache miss per session); conversation history is kept." }
+}
+
+/// "[memory]": a name in brackets and nothing else.
+priv fn bare_marker(text: str) -> bool {
+    let t = text.trim()
+    if t.len() < 3 || !t.starts_with("[") || !t.ends_with("]") { return false }
+    for i in 1..t.len() - 1 {
+        let c = t.byte(i)
+        let letter = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+        let later = (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 45u8
+        if !letter && !(i > 1 && later) { return false }
+    }
+    true
+}
+
+priv fn private_copy(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 0o600u32)?
+    if (try f.write_all(data)) is .Err(e) {
+        f.abort()
+        fail e
+    }
+    f.commit_durable(.Stable)?
+}
+
+priv fn clean_markers(mut db: bsqlite.Database, home: str, args: Invocation) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let dry = args.has("dry_run")
+    write("${if dry { "Dry run — scanning" } else { "Scanning" }} for stale tool-call marker rows (#78148)…\n")
+    let ids: Vec<i64> = []
+    for row in db.query("SELECT id,content FROM messages WHERE role='assistant' AND tool_calls IS NOT NULL AND trim(content) LIKE '[%]' ORDER BY id")?.rows {
+        if bare_marker(row.vals[1].as_str() ?? "") { ids.push(row.vals[0].as_i64() ?? continue) }
+    }
+    if ids.is_empty() { return Outcome { text: "✓ No affected rows found — nothing to clean." } }
+    if dry { return Outcome { text: "Would clear ${ids.len()} row(s): ids [${std.text.join(ids.map({ id => "$id" }), ", ")}]" } }
+    let text = ""
+    if !args.has("no_backup") {
+        let now = std.sys.Clock.wall()
+        let copy = "${hermes.store.choose_path(home)}.pre-clean-markers-backup-${std.time.format_civil(std.time.at_offset(now, std.sys.Clock.zone_offset(now) ?? 0), "%Y%m%d-%H%M%S")}"
+        let image = db.export_bytes()?
+        if (try private_copy(copy, image)).is_err() { return session_error("Cannot write $copy. Nothing was changed.") }
+        text = "  backup: $copy\n"
+    }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    {
+        errdefer { let _ = try db.exec("ROLLBACK") }
+        for id in ids { let _ = db.exec_params("UPDATE messages SET content='' WHERE id=?", [bsqlite.OwnedVal.Int(id)])? }
+        let _ = db.exec("COMMIT")?
+    }
+    Outcome { text: "$text✓ Cleared ${ids.len()} row(s)." }
+}
+
+test "prompts are rebuilt on request and stray tool-call markers are cleared once" {
+    provide { std.sys.Host } { provide { hermes.core.Hooks.None, hermes.core.Settings.None, hermes.core.CommandGuard.AskUnlessReadOnly, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("upkeep")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        {
+            let db = hermes.store.open(hermes.store.choose_path(home))?
+            defer db.close()
+            let _ = db.exec("INSERT INTO sessions(id,source,started_at,profile_name,system_prompt) VALUES('one','cli',1,'default','old'),('two','cli',2,'default',NULL),('far','cli',3,'other','old')")?
+            let _ = db.exec("INSERT INTO messages(session_id,role,content,tool_calls,timestamp) VALUES('one','assistant','[memory]','[]',1),('one','assistant','[not a marker]','[]',2),('one','assistant','[memory]',NULL,3)")?
+        }
+        assert sessions(home, parse(["sessions", "refresh-prompts", "--session", "nosuch"])?).code == 1
+        assert sessions(home, parse(["sessions", "refresh-prompts"])?).text.starts_with("Requested a system prompt refresh for every session in this profile (1 session(s) with a stored prompt).")
+        assert sessions(home, parse(["sessions", "refresh-prompts", "--session", "one", "--json"])?).text.contains("\"sessions\":0")
+        assert sessions(home, parse(["sessions", "clean-markers", "--dry-run"])?).text == "Would clear 1 row(s): ids [1]"
+        assert sessions(home, parse(["sessions", "clean-markers"])?).text.ends_with("✓ Cleared 1 row(s).")
+        assert sessions(home, parse(["sessions", "clean-markers"])?).text == "✓ No affected rows found — nothing to clean."
+        let db = hermes.store.open(hermes.store.choose_path(home))?
+        defer db.close()
+        assert db.query("SELECT count(*) FROM sessions WHERE system_prompt='old'")?.rows[0].vals[0].as_i64() == .Some(1)
+    } }
+}

@@ -1,0 +1,437 @@
+/// The review pane: what changed, staging, reverting, committing and handing the branch to GitHub.
+namespace hermes.dashboard
+
+priv const CONTEXT_CHARS: u64 = 120_000
+priv const CONTEXT_NEW_FILES: u64 = 80
+priv const CLEAN_CHARS: u64 = 8_000
+priv const PR_CHUNK: u64 = 50
+priv const PR_CAP: u64 = 300
+priv const PR_FIELDS: str = "number state isDraft isCrossRepository title url headRefName"
+
+priv fn refused(why: str) -> hermes.config.ConfigError { hermes.config.ConfigError.of(why) }
+
+/// A name that is a credential file wherever it lies, or a folder that holds nothing else.
+priv fn holds_secrets(path: str) -> bool {
+    let parts = std.text.ascii_lower_str(path).split("/")
+    let name = parts[parts.len() - 1].clone()
+    if name == ".env" || name.starts_with(".env.") || name == ".envrc" || name.ends_with(".pem") || (name.starts_with(".") && name.ends_with("_history")) { return true }
+    match name {
+        ".netrc" | "_netrc" | ".pgpass" | ".npmrc" | ".pypirc" | ".git-credentials" | "credentials" | "auth.json" | "auth.lock" | "config.yaml" |
+        ".anthropic_oauth.json" | "google_token.json" | "google_client_secret.json" | "google_oauth_pending.json" | "google_oauth.json" |
+        "webhook_subscriptions.json" | "vault.key" | "vault.json.enc" | "proxy_token" | "bws_cache.json" | "bws_cache.enc.json" | "op_cache.json" |
+        "photon-sidecar.json" => return true,
+        _ => {},
+    }
+    for i in 0..parts.len() {
+        match parts[i] {
+            ".git" | ".ssh" | ".aws" | ".azure" | ".gnupg" | ".kube" | ".docker" | ".codex" | "mcp-tokens" => return true,
+            ".config" => if i + 1 < parts.len() && ["gh", "gcloud"].any({ n => n == parts[i + 1] }) { return true },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// A revision someone sent. One that starts with `-` would be read as an option.
+priv fn revision(ref: str) -> str fails { hermes.config.ConfigError } {
+    if ref.starts_with("-") { fail refused("Invalid revision: $ref") }
+    ref.clone()
+}
+
+priv fn branch_base(g: Git) -> str needs { std.sys.Process } {
+    let head = origin_head(g)
+    let from: Vec<str> = if head.is_empty() { [] } else { [head] }
+    for name in ["origin/main", "origin/master", "main", "master"] { from.push(name.clone()) }
+    for name in from {
+        let base = g.line(["merge-base", "HEAD", name.clone()])
+        if !base.is_empty() { return base }
+    }
+    ""
+}
+
+priv struct Row {
+    path: str
+    added: u64
+    removed: u64
+    status: str
+    staged: bool = false
+}
+
+priv fn review_list(r: Request, g: Git) -> Reply needs { std.sys.Fs, std.sys.Process } fails { hermes.config.ConfigError } {
+    let scope = r.param("scope", "uncommitted")
+    let rows: Vec<Row> = []
+    let base = ""
+    if scope == "branch" || scope == "lastTurn" {
+        base = if scope == "branch" { branch_base(g) } else { revision(r.param("base"))? }
+        if !base.is_empty() {
+            let counts = line_counts(g, ["--end-of-options", if scope == "branch" { "$base...HEAD" } else { base.clone() }, "--"])
+            for path in counts.keys() {
+                let (added, removed) = counts.get(path) ?? (0, 0)
+                rows.push(Row { path: path.clone(), added, removed, status: "M" })
+            }
+            if scope == "lastTurn" {
+                for c in changes(status_of(g, false) ?? "") {
+                    if c.tag == "?" && !counts.contains(c.path) { rows.push(Row { path: c.path.clone(), added: 0, removed: 0, status: "?" }) }
+                }
+            }
+        }
+    } else if status_of(g, false) is .Some(raw) {
+        let (staged, unstaged) = (line_counts(g, ["--cached"]), line_counts(g, []))
+        for c in changes(raw) {
+            let ((sa, sr), (ua, ur)) = (staged.get(c.path) ?? (0, 0), unstaged.get(c.path) ?? (0, 0))
+            rows.push(Row { path: c.path.clone(), added: sa + ua, removed: sr + ur, status: c.letter(), staged: c.staged() })
+        }
+    }
+    rows.sort_by({ a, b => std.text.cmp(a.path, b.path) })
+    let files: Vec<std.json.Value> = []
+    for row in rows {
+        let o = hermes.core.Obj.new()
+        o.text("path", row.path)
+        o.uint("added", if row.status == "?" && row.added == 0 && row.removed == 0 { new_lines(g.dir, row.path) } else { row.added })
+        o.uint("removed", row.removed)
+        o.text("status", row.status)
+        o.flag("staged", row.staged)
+        files.push(o.done())
+    }
+    let out = hermes.core.Obj.new()
+    out.list("files", move files)
+    optional(mut out, "base", base)
+    result(move out)
+}
+
+/// The file a diff may show: inside the repository, wherever its links lead, and no credential store.
+priv fn diff_target(g: Git, file: str, root: str) -> Result<str, Reply> needs { std.sys.Fs, std.sys.Process } {
+    if file.trim().is_empty() { return .Err(error(400, "Path is required")) }
+    if file.contains("\0") { return .Err(error(400, "Invalid path")) }
+    let asked = if file.starts_with("/") { std.path.normalize(file) } else { std.path.normalize(std.path.join(g.dir, file)) }
+    let target = settled(asked)
+    let top = g.line(["rev-parse", "--show-toplevel"])
+    let repo = settled(if top.is_empty() { g.dir } else { top })
+    let inside = std.text.strip_prefix(target, "$repo/") ?? ""
+    if inside.is_empty() || !hermes.config.is_within(target, root) { return .Err(error(403, "Path is outside the repository")) }
+    if holds_secrets(asked) || holds_secrets(inside) { return .Err(error(403, "Access to sensitive files is not allowed")) }
+    .Ok(target)
+}
+
+/// The diff of one file. A literal path still means everything below it when it is a folder, also a deleted one.
+priv fn one_diff(g: Git, args: Vec<str>, target: str) -> str needs { std.sys.Fs, std.sys.Process } fails { hermes.config.ConfigError } {
+    let tail: Vec<str> = ["--", ":(literal)$target"]
+    let names: Vec<str> = ["diff", "--no-renames", "--name-only", "-z"]
+    let words: Vec<str> = ["diff", "--no-renames"]
+    for a in args { names.push(a.clone()); words.push(a.clone()) }
+    for t in tail { names.push(t.clone()); words.push(t.clone()) }
+    let found = nul_parts(g.text(names))
+    if found.is_empty() { return "" }
+    let top = g.line(["rev-parse", "--show-toplevel"])
+    for name in found { if settled(std.path.join(top, name)) != target { fail refused("Expected a single file, not a directory") } }
+    g.text(words)
+}
+
+/// A new file shown as added from the first line to the last. This diff ends with 1 when all is well.
+priv fn whole_file(g: Git, target: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    match (try std.sys.Fs.lstat(target)) {
+        .Ok(st) if st.kind == .File => g.read(["diff", "--no-index", "--", "/dev/null", target.clone()]).out,
+        _ => "",
+    }
+}
+
+priv fn review_diff(r: Request, g: Git, target: str) -> str needs { std.sys.Fs, std.sys.Process } fails { hermes.config.ConfigError } {
+    let scope = r.param("scope", "uncommitted")
+    if scope == "branch" {
+        let base = branch_base(g)
+        return if base.is_empty() { "" } else { one_diff(g, ["--end-of-options", "$base...HEAD"], target)? }
+    }
+    if scope == "lastTurn" {
+        let base = revision(r.param("base"))?
+        return if base.is_empty() { "" } else { one_diff(g, ["--end-of-options", base], target)? }
+    }
+    if r.flag("staged") { return one_diff(g, ["--cached"], target)? }
+    let diff = one_diff(g, [], target)?
+    if diff.trim().is_empty() { whole_file(g, target) } else { diff }
+}
+
+/// The working copy against the last commit. Unlike a review it shows nothing for an unchanged file.
+priv fn file_diff(g: Git, target: str) -> str needs { std.sys.Fs, std.sys.Process } fails { hermes.config.ConfigError } {
+    let diff = one_diff(g, ["HEAD"], target)?
+    if !diff.trim().is_empty() { return diff }
+    let state = g.text(["status", "--porcelain", "--", ":(literal)$target"])
+    if state.trim().starts_with("??") { whole_file(g, target) } else { "" }
+}
+
+/// What a commit would hold and the last subjects, to draft its message from. Credential files stay out.
+priv fn commit_context(g: Git) -> Reply needs { std.sys.Process } {
+    let o = hermes.core.Obj.new()
+    let top = g.line(["rev-parse", "--show-toplevel"])
+    let state = status_of(g, false)
+    if state.is_none() || top.is_empty() {
+        o.text("diff", "")
+        o.text("recent", "")
+        return result(move o)
+    }
+    let files = changes(state ?? "")
+    let repo = g.at(top)
+    let against = if files.any({ c => c.staged() }) { "--cached" } else { "HEAD" }
+    let words: Vec<str> = ["diff", against.clone(), "--no-renames", "--"]
+    let shown: u64 = 0
+    for name in nul_parts(repo.text(["diff", against, "--no-renames", "--name-only", "-z"])) {
+        if !holds_secrets(name) { words.push(":(literal)$name"); shown += 1 }
+    }
+    let diff = if shown == 0 { "" } else { repo.text(words) }
+    let chars = std.text.char_count(diff)
+    if chars > CONTEXT_CHARS {
+        diff = "${hermes.cron.first_chars(diff, CONTEXT_CHARS)}\n# diff truncated: ${chars - CONTEXT_CHARS} chars omitted\n"
+    }
+    let fresh: Vec<str> = []
+    for c in files { if c.tag == "?" && !holds_secrets(c.path) { fresh.push(c.path.clone()) } }
+    if !fresh.is_empty() {
+        diff.push("\n# New (untracked) files:\n")
+        for i in 0..std.num.min(fresh.len(), CONTEXT_NEW_FILES) { diff.push("#   ${fresh[i]}\n") }
+        if fresh.len() > CONTEXT_NEW_FILES { diff.push("#   ... ${fresh.len() - CONTEXT_NEW_FILES} more omitted\n") }
+    }
+    o.text("diff", diff)
+    o.text("recent", g.line(["log", "-n", "10", "--pretty=format:%s"]))
+    result(move o)
+}
+
+priv fn with_target(words: Vec<str>, target: Vec<str>) -> Vec<str> {
+    let out = words.clone()
+    for t in target { out.push(t.clone()) }
+    out
+}
+
+/// The old names of renames in the index that a revert of `file`, or of everything in `before`, takes back.
+priv fn rename_sources(g: Git, file: str, before: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    let ran = g.write(["diff", "--cached", "--no-relative", "--name-status", "-M", "-z"])
+    if ran.code != 0 { return out }
+    let parts = ran.out.split("\0")
+    let i: u64 = 0
+    while i < parts.len() {
+        let state = parts[i].clone()
+        i += 1
+        if state.is_empty() { continue }
+        if !state.starts_with("R") && !state.starts_with("C") { i += 1; continue }
+        if i + 1 >= parts.len() { break }
+        let (from, to) = (parts[i].clone(), parts[i + 1].clone())
+        i += 2
+        if state.starts_with("R") && (if file.is_empty() { before.contains(to) } else { to == file }) { out.push(from) }
+    }
+    out
+}
+
+/// Whether a file stands where a folder of `source` has to be, and the revert would not take it away.
+priv fn is_blocked(top: str, source: str, taken: Vec<str>) -> bool needs { std.sys.Fs } {
+    let steps = source.split("/")
+    let at = ""
+    for i in 0..steps.len() - 1 {
+        at = if at.is_empty() { steps[i].clone() } else { "$at/${steps[i]}" }
+        if taken.contains(at) { return false }
+        if (try std.sys.Fs.lstat(std.path.join(top, at))) is .Ok(st) && st.kind != .Dir { return true }
+    }
+    false
+}
+
+/// Takes changes back to the last commit: tracked files are restored, new ones removed. An empty `file` means
+/// everything below the folder.
+priv fn revert(g: Git, file: str) needs { std.sys.Fs, std.sys.Process } fails { hermes.config.ConfigError } {
+    if file.is_empty() {
+        for mark in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"] {
+            let path = g.must(["rev-parse", "--git-path", mark.clone()])?.trim()
+            if path.is_empty() { continue }
+            if hermes.ops.exists(if path.starts_with("/") { path } else { std.path.join(g.dir, path) }) {
+                fail refused("Cannot revert all changes while a git merge, rebase, cherry-pick, or revert is in progress")
+            }
+        }
+    }
+    let target: Vec<str> = ["--", if file.is_empty() { "." } else { ":(top,literal)$file" }]
+    let before = nul_parts(g.must(with_target(["ls-files", "--full-name", "-z"], target))?)
+    let sources = rename_sources(g, file, before)
+    let top = std.text.trim_end(g.must(["rev-parse", "--show-toplevel"])?)
+    for source in sources { if is_blocked(top, source, before) { fail refused("A file prevents restoring $source") } }
+    // Out of the index first: a new file that is in it is neither in the last commit nor in the way of `clean`.
+    let _ = g.must(with_target(["reset", "-q"], target))?
+    let after = nul_parts(g.must(with_target(["ls-files", "--full-name", "-z"], target))?)
+    if !after.is_empty() { let _ = g.must(with_target(["checkout", "HEAD"], target))? }
+    let _ = g.must(with_target(["clean", "-fd"], target))?
+    // A new file that was added against `.gitignore` is still there. Only files: a folder in its place may hold more.
+    let kept: Set<str> = Set.new()
+    for path in after { let _ = kept.insert(path.clone()) }
+    let batch: Vec<str> = []
+    let chars: u64 = 0
+    for path in before {
+        if kept.contains(path) { continue }
+        let st = std.sys.Fs.lstat(std.path.join(top, path)) ?? continue
+        if st.kind != .File && st.kind != .Symlink { continue }
+        let spec = ":(top,literal)$path"
+        if !batch.is_empty() && chars + spec.len() + 1 > CLEAN_CHARS {
+            let _ = g.must(with_target(["clean", "-fdx", "--"], batch))?
+            batch = []
+            chars = 0
+        }
+        chars += spec.len() + 1
+        batch.push(spec)
+    }
+    if !batch.is_empty() { let _ = g.must(with_target(["clean", "-fdx", "--"], batch))? }
+    // The other end of a rename. Something else that now has its name stays.
+    for source in sources {
+        let spec = ":(top,literal)$source"
+        let _ = g.must(["reset", "-q", "HEAD", "--", spec.clone()])?
+        if (try std.sys.Fs.lstat(std.path.join(top, source))).is_err() { let _ = g.must(["checkout", "HEAD", "--", spec])? }
+    }
+}
+
+/// Who commits: git's own answer with the user's configuration, asked on its own. The commit itself runs without it.
+pub fn Git.signed(g: Git) -> Vec<(str, str)> needs { std.sys.Process } fails { hermes.config.ConfigError } {
+    let config: Vec<(str, str)> = []
+    let out: Vec<(str, str)> = []
+    let ask = shut_in(g.base, g.pins, []).filter({ e => !e.starts_with("GIT_CONFIG_GLOBAL=") && !e.starts_with("GIT_CONFIG_SYSTEM=") && !e.starts_with("GIT_CONFIG_NOSYSTEM=") })
+    for (k, v) in g.base { if k == "GIT_CONFIG_GLOBAL" || k == "GIT_CONFIG_SYSTEM" || k == "GIT_CONFIG_NOSYSTEM" { config.push((k.clone(), v.clone())) } }
+    for (k, v) in config { ask.push("$k=$v") }
+    for role in ["AUTHOR", "COMMITTER"] {
+        let ran = launch("git", g.dir, ["var", "GIT_${role}_IDENT"], ask, 5)
+        if ran.code != 0 { fail refused(if ran.err.trim().is_empty() { "git identity lookup failed" } else { ran.err.trim() }) }
+        // `Name <address> 1700000000 +0100`
+        let line = ran.out.trim()
+        let close = line.rfind("> ") ?? fail refused("git returned an invalid commit identity")
+        let open = line[0..close].rfind(" <") ?? fail refused("git returned an invalid commit identity")
+        out.push(("GIT_${role}_NAME", line[0..open].clone()))
+        out.push(("GIT_${role}_EMAIL", line[open + 2..close].clone()))
+    }
+    out
+}
+
+priv fn commit(g: Git, message: str, and_push: bool) needs { std.sys.Process } fails { hermes.config.ConfigError } {
+    let who = g.signed()?
+    if !changes(status_of(g, true) ?? "").any({ c => c.staged() }) { let _ = g.must(["add", "-A"])? }
+    let ran = launch("git", g.dir, ["commit", "-m", message.clone()], shut_in(g.base, g.pins, who))
+    if ran.code != 0 { fail refused(if ran.err.trim().is_empty() { "git commit failed" } else { ran.err.trim() }) }
+    if and_push { push_branch(g)? }
+}
+
+/// Pushes the branch, and lets it follow `origin` when it follows nothing yet.
+priv fn push_branch(g: Git) needs { std.sys.Process } fails { hermes.config.ConfigError } {
+    if !g.fact(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_empty() {
+        let _ = g.must(["push"])?
+        return
+    }
+    let branch = g.fact(["rev-parse", "--abbrev-ref", "HEAD"])
+    if !branch.is_empty() && branch != "HEAD" { let _ = g.must(["push", "-u", "origin", branch])? }
+}
+
+/// `gh` in the repository's folder. Code -1 when it is not installed.
+pub fn Git.hub(g: Git, words: Vec<str>) -> GitRan needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let .Some(gh) = std.sys.which("gh", .AllowScripts) else { return GitRan { code: -1, out: "", err: "" } }
+    launch(gh, g.dir, words, shut_in(g.base, g.pins, [("GH_PROMPT_DISABLED", "1")]))
+}
+
+pub fn Git.hub_json(g: Git, words: Vec<str>) -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let ran = g.hub(words)
+    if ran.code == 0 { std.json.Value.parse(ran.out) ?? .Null } else { .Null }
+}
+
+/// Whether `gh` is there and signed in, and the pull request of this branch.
+priv fn ship_info(g: Git) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let o = hermes.core.Obj.new()
+    // The first ends with 1 when any stored account is stale; the second asks with the one used here.
+    let ready = g.hub(["auth", "status"]).code == 0 || g.hub(["repo", "view", "--json", "url"]).code == 0
+    o.flag("ghReady", ready)
+    let pr = if ready { g.hub_json(["pr", "view", "--json", "url,state,number"]) } else { std.json.Value.Null }
+    if hermes.core.text_or(pr, "url", "").is_empty() { o.null("pr") } else {
+        let row = hermes.core.Obj.new()
+        for k in ["url", "state", "number"] { row.put(k, hermes.core.at(pr, k) ?? .Null) }
+        o.put("pr", row.done())
+    }
+    result(move o)
+}
+
+/// `gh`'s sign-in for the page's hint. Asked anew each time, so there is nothing to refresh.
+pub fn gh_auth(home: str) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let g = Git.open(if hermes.ops.directory(home) { home } else { "/" })
+    let there = std.sys.which("gh", .AllowScripts).is_some()
+    let o = hermes.core.Obj.new()
+    o.flag("available", there)
+    o.flag("authenticated", there && (g.hub(["auth", "status"]).code == 0 || g.hub(["api", "user", "--silent"]).code == 0))
+    result(move o)
+}
+
+priv fn quoted(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
+
+/// Pull requests on `branches` and those asked for by number, each asked for by name instead of paged through.
+priv fn pr_list(g: Git, body: std.json.Value) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let branch_asks: Vec<str> = []
+    let number_asks: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for v in hermes.core.items_at(body, "branches") {
+        let name = v.as_str() ?? ""
+        if name.is_empty() || branch_asks.len() >= PR_CAP || !seen.insert("b$name") { continue }
+        branch_asks.push("pullRequests(headRefName: ${quoted(name)}, first: 5, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { $PR_FIELDS } }")
+    }
+    for v in hermes.core.items_at(body, "numbers") {
+        let n = v.as_u64() ?? 0
+        if n == 0 || number_asks.len() >= PR_CAP || !seen.insert("n$n") { continue }
+        number_asks.push("pullRequest(number: $n) { $PR_FIELDS }")
+    }
+    let o = hermes.core.Obj.new()
+    let ready = false
+    let prs: Vec<std.json.Value> = []
+    if !branch_asks.is_empty() || !number_asks.is_empty() {
+        let named = g.hub(["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])
+        let (owner, name) = match (try named.out.trim().split_once("/")) { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => ("", "") }
+        ready = named.code == 0 && !owner.is_empty() && !name.is_empty()
+        if ready {
+            for (letter, asks) in [("b", branch_asks), ("n", number_asks)] {
+                let from: u64 = 0
+                while from < asks.len() {
+                    let query = "query { repository(owner: ${quoted(owner)}, name: ${quoted(name)}) {\n"
+                    let to = std.num.min(from + PR_CHUNK, asks.len())
+                    for i in from..to { query.push("$letter${i - from}: ${asks[i]}\n") }
+                    query.push("} }")
+                    from = to
+                    // A chunk that fails drops its branches; the rest still answers.
+                    let data = g.hub_json(["api", "graphql", "-f", "query=$query"])
+                    let found = hermes.core.at(hermes.core.at(data, "data") ?? .Null, "repository") ?? .Null
+                    hermes.core.each_field(found) { _key, v => if own_pr(letter == "n", v) is .Some(pr) { prs.push(pr) } }
+                }
+            }
+        }
+    }
+    o.flag("ghReady", ready)
+    o.list("prs", move prs)
+    result(move o)
+}
+
+/// A branch name also finds pull requests from forks with a branch of that name; those are someone else's.
+priv fn own_pr(by_number: bool, found: std.json.Value) -> Option<std.json.Value> {
+    let pr = found.clone()
+    if !by_number {
+        pr = .Null
+        for node in hermes.core.items_at(found, "nodes") {
+            if node.is_object() && hermes.core.flag_at(node, "isCrossRepository") != .Some(true) { pr = node.clone(); break }
+        }
+    }
+    let branch = hermes.core.text_or(pr, "headRefName", "")
+    if branch.is_empty() { return .None }
+    let o = hermes.core.Obj.new()
+    o.text("branch", branch)
+    o.flag("draft", hermes.core.flag_at(pr, "isDraft") ?? false)
+    o.uint("number", hermes.core.uint_at(pr, "number") ?? 0)
+    o.text("state", std.text.lower(hermes.core.text_or(pr, "state", "")))
+    o.text("title", hermes.core.text_or(pr, "title", ""))
+    o.text("url", hermes.core.text_or(pr, "url", ""))
+    .Some(o.done())
+}
+
+/// Pushes the branch and lets `gh` word a pull request from its commits.
+priv fn create_pr(g: Git) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { hermes.config.ConfigError } {
+    let _ = try push_branch(g)
+    let made = g.hub(["pr", "create", "--fill"])
+    if made.code != 0 {
+        let why = hermes.cron.last_chars(made.err.trim(), 400)
+        fail refused("gh pr create failed: ${if why.is_empty() { "is gh installed and authenticated?" } else { why }}")
+    }
+    let url = ""
+    for line in made.out.trim().lines() { if !line.trim().is_empty() { url = line.clone() } }
+    let o = hermes.core.Obj.new()
+    o.text("url", url)
+    result(move o)
+}

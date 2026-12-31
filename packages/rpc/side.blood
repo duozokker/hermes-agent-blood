@@ -1,0 +1,119 @@
+/// `prompt.background` and `prompt.btw`: work beside a conversation that leaves its queue and transcript alone.
+/// Each answers with a task id at once; the answer arrives as `background.complete` or `btw.complete`.
+namespace hermes.rpc
+
+priv const SIDE_TASK: str = "side_question"
+priv const SIDE_INSTRUCTIONS: str = "You are the same AI assistant that is currently working inside the conversation transcribed below. The user has asked a quick SIDE question with /btw while the main work continues.\nRules:\n- Answer ONLY the side question. Do not continue, redo, or critique the main task.\n- Use the transcript as your primary context; it is a snapshot and may not include the very latest activity.\n- If the transcript does not contain enough information to answer, say so plainly instead of guessing.\n- Be concise and direct."
+/// What of the conversation a side question reads: of one message, and of all.
+priv const PER_MESSAGE: u64 = 2000
+priv const TRANSCRIPT_CHARS: u64 = 24000
+
+priv fn side_prompt(h: Host, client: u64, method: str, params: std.json.Value) -> std.json.Value
+    needs { std.sys.Random } fails { Refusal }
+{
+    let text = hermes.core.text_or(params, "text", "")
+    if text.trim().is_empty() { fail refused("invalid_params") }
+    let attachments = hermes.core.items_at(params, "attachments")
+    for x in attachments { if !shape_problems("CanonicalAttachment", x).is_empty() { fail refused("invalid_params") } }
+    let background = method == "prompt.background"
+    if !background && !attachments.is_empty() { fail not_ported("attachments in prompt.btw") }
+    let unique = (try fresh_id()).ok() ?? fail refused("storage_unavailable")
+    let task = "${if background { "bg" } else { "btw" }}_${unique[0..6]}"
+    let session = session_id_of(params)
+    with_session(h, params) { mut s, i =>
+        if needs_view(s, i, client) is .Some(why) { return .Err(why) }
+        if s.closing { return .Err(refused("session_busy")) }
+        s.side.push(task.clone())
+        s.jobs.push(.Side { session_id: session.clone(), task_id: task.clone(), text: text.clone(), attachments: attachments.clone(), background })
+        s.ring.push(WORK_BELL)
+        .Ok(one("task_id", .Str(task.clone())))
+    }?
+}
+
+/// The side job: a turn of its own for `/bg`, one question to the side model for `/btw`.
+priv fn run_side(h: Host, session_id: str, task_id: str, text: str, attachments: Vec<std.json.Value>, background: bool)
+    needs { hermes.core.Turns, hermes.core.HostMethods }
+{
+    let answer: str = if background {
+        let found: Option<(hermes.core.SessionCard, Option<str>, Option<u64>)> = change(h) { mut s =>
+            match s.session(session_id) {
+                .Some(i) => .Some((s.sessions[i].card.clone(), s.sessions[i].effort.clone(), s.sessions[i].max_turns)),
+                .None => .None,
+            }
+        }
+        match found {
+            .Some(of) => {
+                let card = of.0.clone()
+                let report = hermes.core.Turns.run(hermes.core.TurnRequest {
+                    turn_id: task_id.clone(), session_id: task_id.clone(), text: text.clone(), attachments: attachments.clone()
+                    workdir: card.cwd, platform: card.source, model: card.model, provider: card.provider
+                    effort: of.1.clone(), max_turns: of.2, yolo: card.yolo
+                })
+                if report.ending == .Failed { "error: ${report.error}" } else { report.text.clone() }
+            },
+            .None => "",
+        }
+    } else {
+        let o = hermes.core.Obj.new()
+        o.text("session_id", session_id)
+        o.text("question", text)
+        match hermes.core.HostMethods.call("host.side_question", hermes.core.Obj.done(move o)) {
+            .Done { result } => hermes.core.text_or(result, "text", ""),
+            .Refused { message, .. } => "error: $message",
+            .NotMine => "error: side questions are not ported yet",
+        }
+    }
+    change(h) { mut s =>
+        s.side.retain { x => x != task_id }
+        let i = s.session(session_id) ?? return
+        let o = hermes.core.Obj.new()
+        o.text("task_id", task_id)
+        if !background { o.text("question", text) }
+        o.text("text", answer)
+        s.publish(i, if background { "background.complete" } else { "btw.complete" }, hermes.core.Obj.done(move o), .None)
+    }
+}
+
+/// `host.side_question`: the side model answers from the stored conversation.
+priv fn side_question(params: std.json.Value) -> hermes.core.MethodReply
+    needs { hermes.core.Journal, hermes.core.SideModel }
+{
+    let history = hermes.core.Journal.load(session_id_of(params)) catch { e => return .Refused { code: 5000, message: e.message, data: .Null } }
+    let question = hermes.core.text_or(params, "question", "")
+    let messages = [
+        hermes.core.Message.text(.System, SIDE_INSTRUCTIONS)
+        hermes.core.Message.text(.User, "Conversation transcript (snapshot):\n-----\n${transcript_digest(history)}\n-----\n\nSide question: $question")
+    ].to_vec()
+    match (try hermes.core.SideModel.ask(SIDE_TASK, messages)) {
+        .Ok(text) => .Done { result: one("text", .Str(text.clone())) },
+        .Err(e) => .Refused { code: 5000, message: e.message.clone(), data: .Null },
+    }
+}
+
+/// The conversation as plain text, the newest of it first to be kept; tool calls by name.
+priv fn transcript_digest(history: Vec<hermes.core.Message>) -> str {
+    let lines: Vec<str> = []
+    for m in history {
+        let label = match m.role { .User => "USER", .Assistant => "ASSISTANT", .Tool => "TOOL RESULT", _ => continue }
+        if !m.tool_calls.is_empty() {
+            let names: Vec<str> = []
+            for call in m.tool_calls { names.push(call.name.clone()) }
+            lines.push("ASSISTANT [called tools: ${std.text.join(names, ", ")}]")
+        }
+        let text = m.plain()
+        if !text.is_empty() { lines.push("$label: ${hermes.core.clip(text, PER_MESSAGE)}") }
+    }
+    if lines.is_empty() { return "(no prior conversation)" }
+    let used: u64 = 0
+    let first = lines.len()
+    while first > 0 {
+        let cost = std.text.char_count(lines[first - 1]) + 1
+        if used + cost > TRANSCRIPT_CHARS && first < lines.len() { break () }
+        used += cost
+        first -= 1
+    }
+    let kept: Vec<str> = []
+    for k in first..lines.len() { kept.push(lines[k].clone()) }
+    let omitted = if first > 0 { "[...older conversation omitted...]\n" } else { "" }
+    "$omitted${std.text.join(kept, "\n")}"
+}

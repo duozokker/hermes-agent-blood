@@ -1,0 +1,221 @@
+/// Summaries written while the conversation still fits, so that compaction does not have to wait for
+/// one (`compression.prepare_ahead`).
+///
+/// The turn builds and redacts the request and reads the answer; the worker only carries it to the side
+/// model. It is one task that the program starts once, beside its turns: `fork { Ahead.run() }`, ended
+/// with `Ahead.stop()`.
+namespace hermes.compact
+
+/// A pause after a pass that failed, in seconds.
+const RETRY_PASS: u64 = 60
+/// Sessions whose pass is kept at once.
+const KEPT: u64 = 8
+const POLL_MS: i64 = 100
+
+/// A request for the worker, and what its answer will stand for.
+pub struct Pass {
+    pub session_id: str
+    /// Where the summarized rows begin. They end with the last of `rows`.
+    pub head_end: u64
+    /// The conversation up to the end of the summarized rows.
+    pub rows: Vec<hermes.core.Message>
+    /// What the side model is sent, already redacted.
+    pub request: Vec<hermes.core.Message>
+    /// A summarizer of its own gets one more try on the main model.
+    pub own: bool = false
+}
+
+/// What the worker has for a session.
+pub struct Prepared {
+    pub head_end: u64
+    pub rows: Vec<hermes.core.Message>
+    /// `None` while the summary is being written.
+    pub reply: Option<hermes.core.ModelReply> = .None
+}
+
+pub shareable service Ahead {
+    /// Whether the worker's side model is the one a turn of this model would ask.
+    fn serves(model: str, own_summarizer: bool) -> bool;
+    /// Queues a pass. `false` while one is held or running for the session, or one failed just now.
+    fn offer(pass: Pass) -> bool;
+    fn held(session_id: str) -> Option<Prepared>;
+    /// `held`, after waiting for a running pass at most `patience_s` seconds (`0`: as long as it
+    /// takes) or until the user stops.
+    fn wait(session_id: str, patience_s: u64) -> Option<Prepared>;
+    /// Drops what is held and cancels a running pass.
+    fn forget(session_id: str);
+    /// The worker. Returns after `stop`.
+    fn run();
+    fn stop();
+}
+
+/// Every summary is written when compaction runs.
+pub layer Ahead.None: Ahead {
+    fn serves(_model: str, _own_summarizer: bool) -> bool { false }
+    fn offer(_pass: Pass) -> bool { false }
+    fn held(_session_id: str) -> Option<Prepared> { .None }
+    fn wait(_session_id: str, _patience_s: u64) -> Option<Prepared> { .None }
+    fn forget(_session_id: str) {}
+    fn run() {}
+    fn stop() {}
+}
+
+priv struct Slot {
+    /// Tells a pass from an earlier one of the same session.
+    ticket: u64 = 0
+    /// `None` after a pass failed.
+    held: Option<Prepared> = .None
+    failed_until: u64 = 0
+}
+
+priv struct Slots {
+    next: u64 = 0
+    stopped: bool = false
+    by_session: Map<str, Slot> = Map.new<str, Slot>()
+    /// Oldest first.
+    order: Vec<str> = []
+}
+
+priv struct Queued {
+    ticket: u64
+    pass: Pass
+}
+
+priv fn pass_queue() -> std.sync.Channel<Queued> { std.sync.Channel.unbounded<Queued>() }
+priv fn release_passes(move queue: std.sync.Channel<Queued>) { std.sync.Channel.release(move queue) }
+priv fn pass_slots() -> std.sync.Mutex<Slots> { std.sync.Mutex.new(Slots {}) }
+priv fn release_slots(move slots: std.sync.Mutex<Slots>) { let _ = std.sync.Mutex.into_inner(move slots) }
+
+priv fn now_s() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1_000_000_000 }
+
+priv fn Slots.slot(s: Slots, session_id: str) -> Option<Slot> {
+    (try s.by_session.get(session_id)).ok().map({ move slot => slot.clone() })
+}
+
+/// Whether the worker still has to finish the pass with this ticket.
+priv fn Slots.wanted(s: Slots, session_id: str, ticket: u64) -> bool {
+    !s.stopped && s.slot(session_id).map({ move slot => slot.ticket == ticket }) == .Some(true)
+}
+
+priv fn Slots.put(mut s: Slots, session_id: str, move slot: Slot) {
+    s.order.retain({ id => id != session_id })
+    s.order.push(session_id.clone())
+    let _ = s.by_session.insert(session_id.clone(), move slot)
+    while s.order.len() > KEPT {
+        let .Ok(oldest) = try s.order.remove(0) else { break }
+        let _ = s.by_session.remove(oldest)
+    }
+}
+
+/// Keeps what a pass brought, unless it was dropped or overtaken meanwhile.
+priv fn Slots.publish(mut s: Slots, session_id: str, ticket: u64, reply: Option<hermes.core.ModelReply>, now: u64) {
+    if !s.wanted(session_id, ticket) { return }
+    let slot = s.slot(session_id) ?? return
+    match reply {
+        .Some(answer) => {
+            let held = slot.held.clone() ?? return
+            held.reply = .Some(answer.clone())
+            slot.held = .Some(move held)
+        },
+        .None => {
+            slot.held = .None
+            slot.failed_until = now + RETRY_PASS
+        },
+    }
+    s.put(session_id, move slot)
+}
+
+priv fn asked(task: str, request: Vec<hermes.core.Message>) -> Option<hermes.core.ModelReply> needs { hermes.core.SideModel } {
+    (try hermes.core.SideModel.complete(task, hermes.core.ModelRequest { model: "", messages: request.clone() })).ok()
+}
+
+/// One pass, given up when nobody wants it any more.
+priv fn write_ahead(slots: std.sync.Mutex<Slots>, job: Queued) -> Option<hermes.core.ModelReply>
+    needs { hermes.core.SideModel, std.tasks.Tasks }
+{
+    let pass = job.pass
+    let ticket = job.ticket
+    hermes.core.beside({ =>
+        match asked("compression", pass.request.clone()) {
+            .Some(reply) => .Some(reply),
+            .None => if pass.own { asked(MAIN_TASK, pass.request.clone()) } else { .None },
+        }
+    }, { =>
+        if !slots.with({ s => s.wanted(pass.session_id, ticket) }) { return .Some(.None) }
+        std.tasks.sleep(std.time.millis(POLL_MS)) ?? ()
+        .None
+    })
+}
+
+/// The worker of a program. `model` is the main model its side model falls back to: a turn on another
+/// model has its summaries written when compaction runs, unless a summarizer of its own is set.
+pub layer Ahead.Worker(model: str): Ahead
+    needs { hermes.core.SideModel, hermes.core.Front, std.sys.Clock, std.tasks.Tasks }
+{
+    let queue: std.sync.Channel<Queued> = pass_queue()
+    defer release_passes(move queue)
+    let slots: std.sync.Mutex<Slots> = pass_slots()
+    defer release_slots(move slots)
+
+    fn serves(asking: str, own_summarizer: bool) -> bool { own_summarizer || asking == model }
+
+    fn offer(pass: Pass) -> bool {
+        let now = now_s()
+        let ticket = slots.with { s =>
+            let busy = s.slot(pass.session_id).map({ move slot => slot.held is .Some(_) || slot.failed_until > now }) == .Some(true)
+            if s.stopped || busy {
+                0
+            } else {
+                s.next += 1
+                let held = Prepared { head_end: pass.head_end, rows: pass.rows.clone() }
+                s.put(pass.session_id, Slot { ticket: s.next, held: .Some(move held) })
+                s.next
+            }
+        }
+        if ticket == 0 { return false }
+        match queue.try_send(Queued { ticket, pass: pass.clone() }) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+
+    fn held(session_id: str) -> Option<Prepared> {
+        slots.with { s => s.slot(session_id).and_then({ move slot => slot.held.clone() }) }
+    }
+
+    fn wait(session_id: str, patience_s: u64) -> Option<Prepared> {
+        let timer = std.time.Timer.start()
+        loop {
+            let now = slots.with { s => s.slot(session_id).and_then({ move slot => slot.held.clone() }) }
+            let .Some(held) = now else { return .None }
+            if held.reply is .Some(_) { return .Some(held) }
+            if hermes.core.Front.stopped() || (patience_s > 0 && timer.elapsed_ms() >= patience_s * 1_000) { return .Some(held) }
+            std.tasks.sleep(std.time.millis(POLL_MS)) ?? break
+        }
+        .None
+    }
+
+    fn forget(session_id: str) {
+        slots.with { s =>
+            s.order.retain({ id => id != session_id })
+            let _ = s.by_session.remove(session_id)
+        }
+    }
+
+    fn run() {
+        loop {
+            let job = queue.recv() ?? break
+            let id = job.pass.session_id.clone()
+            let ticket = job.ticket
+            if !slots.with({ s => s.wanted(id, ticket) }) { continue }
+            let reply = write_ahead(slots, job)
+            let now = now_s()
+            slots.with { s => s.publish(id, ticket, reply, now) }
+        }
+    }
+
+    fn stop() {
+        slots.with { s => s.stopped = true }
+        queue.close()
+    }
+}

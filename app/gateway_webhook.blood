@@ -40,11 +40,10 @@ fn hook_prompt(template: str, route: str, event: str, data: std.json.Value) -> s
     out
 }
 
-priv fn queue_hook(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, record: std.json.Value) -> bool {
+priv fn queue_hook(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, record: std.json.Value) -> bool needs { std.sys.Fs } {
     let route = hermes.core.text_at(record, "route") ?? return false
     let id = hermes.core.text_at(record, "id") ?? return false
-    let rules = p.extra("webhook").get("routes") ?? return false
-    let rule = rules.get(route) ?? return false
+    let rule = hermes.gateway.hook_rule(p, route) ?? return false
     if !(hermes.core.flag_at(rule, "enabled") ?? true) { return false }
     let payload = record.get("payload") ?? return false
     let text = hook_prompt(hermes.core.text_or(rule, "prompt", ""), route, hermes.core.text_or(record, "event", ""), payload)
@@ -54,6 +53,31 @@ priv fn queue_hook(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mute
         if b.stopped || b.shutdown { return false }
         b.incoming.push(.Message(hermes.gateway.Inbound { source: source.clone(), message_id: id.clone(), text: text.clone() }))
         true
+    }
+}
+
+/// Offers the deliveries again that a crash kept from the gateway's queue. One that is in the queue is settled: the
+/// queue runs it, once, whatever comes of it. One that did not get there on its second chance either is given up:
+/// its route is gone or a plugin does not want it.
+priv fn replay_hooks(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    for entry in (std.sys.Fs.list(dir) ?? []) {
+        let key = entry.name.strip_suffix(".json") ?? continue
+        if key.len() != 64 { continue }
+        let path = "$dir/${entry.name}"
+        let record = hermes.config.read_json(path)
+        if record.get_view("payload").is_none() { continue }
+        let (route, id) = (hermes.core.text_or(record, "route", ""), hermes.core.text_or(record, "id", ""))
+        let is_queued = p.was_admitted("webhook", hook_id(p.name, route, id), id)
+        let left = hermes.core.Obj.new()
+        if is_queued || (hermes.core.flag_at(record, "replayed") ?? false) {
+            if !is_queued { std.sys.Stdio.eprintln("webhook: a delivery on route '$route' was not accepted twice and is given up.") }
+            left.text("status", if is_queued { "admitted" } else { "given_up" })
+            let _ = store_hook(path, left.encode())
+            continue
+        }
+        hermes.core.each_field(record) { name, value => left.put(name, value.clone()) }
+        left.flag("replayed", true)
+        if store_hook(path, left.encode()) { let _ = queue_hook(p, bus, record) }
     }
 }
 
@@ -74,15 +98,18 @@ priv layer HookAdmission(p: hermes.gateway.Profile, bus: std.sync.Shared<std.syn
     }
 }
 
-priv layer HookRoutes(hooks: std.sync.Shared<std.sync.Mutex<hermes.gateway.Webhooks>>): http.App needs { hermes.gateway.Admission, std.sys.Clock, std.sys.Fs } {
+priv layer HookRoutes(hooks: std.sync.Shared<std.sync.Mutex<hermes.gateway.Webhooks>>): http.App needs { hermes.gateway.Admission, std.sys.Clock, std.sys.Fs, std.Log } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 1)?
         b.add(.Post, "/webhooks/{route}", 2)?
         b.add(.Post, "/p/{profile}/webhooks/{route}", 3)?
+        b.add(.Post, "/webhooks/{route}/batch", 4)?
+        b.add(.Post, "/p/{profile}/webhooks/{route}/batch", 4)?
     }
     fn handle(mut r: http.Request) -> http.Response {
         if http.unmatched_response(r) is .Some(refused) { return refused }
         if r.route_id() == 1 { return http.Response.text(200, "ok") }
+        if r.route_id() == 4 { return http.Response.text(501, "Webhook batches are not ported yet") }
         let headers = Map.new<str, str>()
         for key in ["svix-id", "svix-signature", "svix-timestamp", "webhook-id", "webhook-signature", "webhook-timestamp",
             "linear-signature", "x-hub-signature-256", "x-gitlab-token", "x-webhook-signature-v2", "x-webhook-timestamp",
@@ -103,14 +130,11 @@ priv layer HookRoutes(hooks: std.sync.Shared<std.sync.Mutex<hermes.gateway.Webho
 
 fn listen_hooks(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>) needs {
     hermes.platforms.kit.Inbox, hermes.platforms.webhook.State, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll,
-    std.sys.Stdio, std.sys.Env, hermes.core.Settings, std.tasks.Tasks,
+    std.sys.Stdio, std.sys.Env, hermes.core.Settings, std.tasks.Tasks, std.Log,
 } {
     let dir = "${p.home}/webhook-deliveries"
     std.sys.Fs.make_dir_all(dir) ?? return
-    for entry in (std.sys.Fs.list(dir) ?? []) {
-        let key = entry.name.strip_suffix(".json") ?? continue
-        if key.len() == 64 { let _ = queue_hook(p, bus, hermes.config.read_json("$dir/${entry.name}")) }
-    }
+    replay_hooks(p, bus, dir)
     let hooks = std.sync.Shared.new_mutex(hermes.gateway.Webhooks { profile: p.clone() })
     defer { std.sync.Shared.release_mutex(move hooks) }
     let port = hermes.platforms.webhook.port(hermes.platforms.kit.uint_option("webhook", "port", "WEBHOOK_PORT", 8644), 8644)
@@ -127,17 +151,32 @@ fn listen_hooks(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<G
     }
 }
 
+/// `deliver_extra` names the chat (and thread) of a delivery and may use the fields of the event, as the prompt does.
+priv fn hook_target(rule: std.json.Value, target: str, record: std.json.Value) -> str {
+    let extra = hermes.core.at(rule, "deliver_extra") ?? return target.clone()
+    let payload = hermes.core.at(record, "payload") ?? std.json.Value.Null
+    let filled: Vec<str> = []
+    for key in ["chat_id", "message_thread_id", "thread_id"] {
+        let raw = hermes.core.at(extra, key) ?? std.json.Value.Null
+        let text = if raw.is_null() { "" } else { raw.as_str() ?? raw.encode() }
+        filled.push(if text.is_empty() { "" } else { hook_prompt(text, "", hermes.core.text_or(record, "event", ""), payload) })
+    }
+    let chat = filled[0].clone()
+    if chat.is_empty() { return target.clone() }
+    let thread = if filled[1].is_empty() { filled[2].clone() } else { filled[1].clone() }
+    if thread.is_empty() { "$target:$chat" } else { "$target:$chat:$thread" }
+}
+
 fn reply_hook(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, output: hermes.gateway.Output) -> hermes.gateway.Receipt needs { std.sys.Fs, std.sys.Clock } {
     if output.source.profile != p.name || !output.source.chat_id.starts_with("webhook:v2:") { return .Refused }
     let key = std.enc.hex_str(std.crypto.sha256(output.source.chat_id))
     if output.frame == .Preview { return .Refused }
-    let rules = p.extra("webhook").get("routes") ?? return .Refused
-    let rule = rules.get(output.source.user_name) ?? return .Refused
+    let rule = hermes.gateway.hook_rule(p, output.source.user_name) ?? return .Refused
     let target = hermes.core.text_or(rule, "deliver", "log")
     let path = "${p.home}/webhook-deliveries/$key.json"
     let receipt: hermes.gateway.Receipt = .Sent(key.clone())
     if target != "log" {
-        let to = p.target(target, .None) ?? return .Refused
+        let to = p.target(hook_target(rule, target, hermes.config.read_json(path)), .None) ?? return .Refused
         let post = output.clone()
         post.source = to.clone()
         post.reply_to = ""

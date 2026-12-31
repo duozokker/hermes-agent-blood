@@ -1,7 +1,7 @@
 namespace hermes
 
 /// `session_search` reads the session store. The two packages keep equal types so that neither depends on the other.
-layer StoreRecall: hermes.tools.Recall needs { hermes.store.Recall } {
+layer StoreRecall(path: str): hermes.tools.Recall needs { hermes.store.Recall, std.sys.Fs } {
     fn fetch(q: hermes.tools.RecallQuery, caller: hermes.core.ToolContext) -> hermes.tools.Page {
         let page = hermes.store.Recall.fetch(hermes.store.RecallQuery {
             mode: q.mode.clone(), session_id: q.session_id.clone(), profile: q.profile.clone(), query: q.query.clone(), limit: q.limit, window: q.window
@@ -12,4 +12,106 @@ layer StoreRecall: hermes.tools.Recall needs { hermes.store.Recall } {
             warning: page.warning, error: page.error
         }
     }
+    fn spot(session_id: str, anchor: u64, caller: hermes.core.ToolContext) -> hermes.tools.Spot {
+        scroll_spot(path, session_id, anchor.to_i64(), caller.session_id) ?? hermes.tools.Spot {}
+    }
+}
+
+/// The row with this number in one session, undone and compacted ones too.
+priv fn row_of(mut db: bsqlite.Database, session: str, row: i64, mode: hermes.store.Transcript) -> bool needs { std.sys.Fs } fails { bsqlite.Error, hermes.store.Error } {
+    let page = hermes.store.read_transcript(mut db, session, hermes.store.TranscriptRead { mode, limit: 1, after_id: row - 1, include_lineage: false })?
+    !page.messages.is_empty() && page.messages[0].row == row
+}
+
+priv fn scroll_spot(path: str, session: str, anchor: i64, here: str) -> hermes.tools.Spot needs { std.sys.Fs } fails { bsqlite.Error, hermes.store.Error } {
+    let out = hermes.tools.Spot {}
+    if anchor < 1 { return out }
+    let db = hermes.store.open_existing(path)?
+    defer bsqlite.Database.close(move db)
+    for part in hermes.store.lineage(mut db, session)? {
+        if row_of(mut db, part, anchor, .All)? { out.owner = part.clone(); break }
+    }
+    let place = if out.owner.is_empty() { session.clone() } else { out.owner.clone() }
+    // Rows that compaction or an undo took out of the conversation are no longer in front of the caller.
+    if place == here && (out.owner.is_empty() || row_of(mut db, here, anchor, .Active)?) { out.live = true; return out }
+    let after = hermes.store.read_transcript(mut db, place, hermes.store.TranscriptRead { limit: 1, after_id: anchor, include_lineage: false })?
+    if after.messages.is_empty() { after = hermes.store.read_transcript(mut db, place, hermes.store.TranscriptRead { limit: 1, latest: true, include_lineage: false })? }
+    if !after.messages.is_empty() {
+        let row = after.messages[0].row
+        if place != here || !row_of(mut db, here, row, .Active)? { out.nearest = row.to_u64() }
+    }
+    out
+}
+
+test "a scroll knows whose message it is, what the caller still sees and what lies nearest" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let path = t.join("state.db")?
+        {
+            let db = hermes.store.open(path)?
+            defer bsqlite.Database.close(move db)
+            for id in ["first", "other"] { hermes.store.create(mut db, hermes.store.NewSession { id: id.clone(), source: "cli" })? }
+            let _ = hermes.store.append_batch(mut db, "first", [hermes.core.Message.text(.User, "one"), hermes.core.Message.text(.Assistant, "two")])?
+            let _ = hermes.store.append_batch(mut db, "other", [hermes.core.Message.text(.User, "three")])?
+            hermes.store.compress_into(mut db, "first", "second")?
+            let _ = hermes.store.append_batch(mut db, "second", [hermes.core.Message.text(.User, "four"), hermes.core.Message.text(.Assistant, "five")])?
+        }
+        for (session, anchor, here, owner, live, nearest) in [
+            ("first", 1i64, "elsewhere", "first", false, 2u64), ("first", 4i64, "elsewhere", "second", false, 5u64),
+            // The part before the compaction is no longer in the caller's sight, the part after it is.
+            ("first", 2i64, "second", "first", false, 2u64), ("first", 5i64, "second", "second", true, 0u64), ("second", 99i64, "second", "", true, 0u64),
+            // Row 3 belongs to somebody else: the first message after it, or the last one.
+            ("second", 3i64, "elsewhere", "", false, 4u64), ("other", 99i64, "elsewhere", "", false, 3u64), ("nobody", 1i64, "elsewhere", "", false, 0u64),
+        ] {
+            let spot = scroll_spot(path, session, anchor, here)?
+            assert "$session $anchor $here: ${spot.owner} ${spot.live} ${spot.nearest}" == "$session $anchor $here: $owner $live $nearest"
+        }
+    }
+}
+
+/// The store unlinks what a deleted session pointed at. This hands it the saved results that are older than sessions are
+/// kept, and it removes those no message names. Results of a turn that never reached the store go this way.
+fn sweep_archives(home: str, path: str, days: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let old = hermes.tools.old_archives(home, days)
+    if old.is_empty() { return 0 }
+    // Without the store nobody knows what is still named: everything stays.
+    let db = hermes.store.open_existing(path) ?? return 0
+    defer bsqlite.Database.close(move db)
+    for item in old {
+        let name = item.strip_prefix("cache/spillover/") ?? item.clone()
+        let _ = db.exec_params("INSERT OR IGNORE INTO state_meta(key,value) VALUES(?,?)",
+            [bsqlite.OwnedVal.text("gateway.spillover.retired.v1.$name"), bsqlite.OwnedVal.text(std.json.encode(name))]) ?? return 0
+    }
+    let removed = hermes.store.collect_retired_spillover(mut db, home) ?? return 0
+    removed.len()
+}
+
+test "an old saved result goes when no message names it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let (home, path) = (t.path(), t.join("state.db")?)
+        for folder in ["spillover", "pruned"] { std.sys.Fs.make_dir_all("$home/cache/$folder")? }
+        for name in ["spillover/named.txt", "spillover/lost.txt", "spillover/linked.txt", "pruned/lost.json"] { std.sys.write_text("$home/cache/$name", "x")? }
+        std.sys.write_text("$home/cache/pruned/named.json", "<persisted-output>$home/cache/spillover/linked.txt</persisted-output>")?
+        // Nothing is a day old, and without a store nothing is known.
+        assert sweep_archives(home, path, 1) == 0
+        let later = std.sys.Clock.wall().ns + 2 * 86_400_000_000_000
+        provide { Later(later) } { assert hermes.tools.old_archives(home, 1).len() == 5 && sweep_archives(home, path, 1) == 0 }
+        {
+            let db = hermes.store.open(path)?
+            defer bsqlite.Database.close(move db)
+            hermes.store.create(mut db, hermes.store.NewSession { id: "s" })?
+            let _ = hermes.store.append_batch(mut db, "s", [hermes.core.Message.text(.User, "see cache/spillover/named.txt and cache/pruned/named.json")])?
+        }
+        provide { Later(later) } { assert sweep_archives(home, path, 1) == 2 && sweep_archives(home, path, 1) == 0 }
+        let left = hermes.tools.old_archives(home, 0)
+        assert left.len() == 3 && !std.text.join(left, " ").contains("lost")
+    }
+}
+
+priv layer Later(ns: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns } }
+    ..
 }

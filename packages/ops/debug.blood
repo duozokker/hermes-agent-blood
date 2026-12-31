@@ -1,0 +1,380 @@
+/// `hermes debug`: a summary anyone may read goes to a public paste, the logs stay on this machine.
+namespace hermes.ops
+
+priv const PASTE_RS: str = "https://paste.rs/"
+priv const DPASTE: str = "https://dpaste.com/api/"
+priv const PASTE_SECONDS: i64 = 21600
+priv const REPORT_LOGS: [str; 7] = ["agent", "errors", "gateway", "gui", "desktop", "update", "handoff"]
+priv const MAX_LOG_BYTES: u64 = 512000
+
+priv const DEBUG_USAGE: str = """
+    Usage: hermes debug <command>
+
+    Commands:
+      share    Upload an allowlisted debug summary to a public paste
+      delete   Delete a previously uploaded paste
+
+    Options (share):
+      --lines N    Log lines per file in the --local report (default: 200)
+      --expire N   dpaste.com fallback retention in days (default: 1)
+      --local      Print report locally instead of uploading
+      --no-redact  Disable secret redaction of --local logs (default: redact)
+
+    Options (delete):
+      <url> ...    One or more paste URLs to delete
+    """
+
+priv const PRIVACY_NOTICE: str = """
+    ⚠️  This uploads a debug SUMMARY to a PUBLIC paste service (anyone with the
+        link can read it). The summary is built from an allowlist and contains:
+      • Hermes and OS versions
+      • Names of connected platforms and configured built-in toolsets
+      • Which config.yaml keys are set (key names only, never values)
+      • Counts of warnings/errors by logger, error kind and HTTP status
+
+    It contains NO log lines, message text, user names/IDs, paths or config
+    values.
+
+    Pastes auto-delete after 6 hours. If paste.rs is unreachable the upload
+    falls back to dpaste.com, which keeps it for the --expire window
+    (default: 1 day) and CANNOT be deleted with `hermes debug delete`.
+
+    Use --local to view everything on this machine without uploading.
+    """
+
+/// Removes the keys of this profile and everything that looks like a secret; without its rules nothing is shown.
+priv fn debug_redactor(home: str) -> Option<hermes.safety.Redactor> needs { std.sys.Fs, std.sys.Env } {
+    let exact: Vec<str> = []
+    let vars = keys(home)
+    for name in vars.keys_view() { if hermes.config.is_secret_env(name) { exact.push(vars.get(name) ?? "") } }
+    (try hermes.safety.Redactor.load(exact)).ok()
+}
+
+// --- the logs ---
+
+priv struct Tail { note: str = "", lines: Vec<str> = [] }
+
+/// The last lines of a log, or of its first rotation when the log itself is empty.
+priv fn log_tail(a: Args, name: str, most: u64, clean: Option<hermes.safety.Redactor>) -> Tail needs { std.sys.Fs } {
+    let path = file(a, name)
+    let chosen = ""
+    for candidate in [path.clone(), "$path.1"] {
+        let real = std.sys.Fs.resolve(candidate) ?? continue
+        let st = std.sys.Fs.stat(real) ?? continue
+        if st.kind == .File && st.len > 0 { chosen = real; break }
+    }
+    if chosen.is_empty() {
+        if exists(path) { return Tail { note: "(file empty)" } }
+        if name == "desktop" {
+            return Tail { note: "(not on this host: written by Hermes Desktop on the machine running the app, not by this backend. If the desktop connects to a remote/docker/SSH backend, collect it on that client machine — expected at $path)" }
+        }
+        return Tail { note: "(file not found)" }
+    }
+    let raw = std.sys.Fs.read_text(chosen) catch { _ => return Tail { note: "(error reading: not readable)" } }
+    if raw.len() > MAX_LOG_BYTES {
+        let at = raw.len() - MAX_LOG_BYTES
+        while !raw.is_char_boundary(at) { at += 1 }
+        raw = raw[at..raw.len()].clone()
+        // The first line is cut in half: a key could have lost its name.
+        raw = if (try raw.split_once("\n")) is .Ok(cut) { cut.after.clone() } else { "" }
+    }
+    if clean is .Some(r) { raw = hermes.safety.redact(r, raw) }
+    let lines = std.text.lines(raw)
+    if lines.len() > most { lines = lines.slice(lines.len() - most, lines.len()) }
+    Tail { lines }
+}
+
+priv fn log_budget(name: str, lines: u64) -> u64 { if name == "agent" { lines } else { std.num.min(lines, 100) } }
+
+priv fn local_report(a: Args, lines: u64, clean: Option<hermes.safety.Redactor>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let out = dump_text(a)
+    if clean is .Some(r) { out = "[hermes debug share: log content redacted. run with --no-redact to disable]\n${hermes.safety.redact(r, out)}" }
+    for name in REPORT_LOGS {
+        let most = log_budget(name, lines)
+        let tail = log_tail(a, name, most, clean)
+        let text = if tail.note.is_empty() { std.text.join(tail.lines, "\n") } else { tail.note.clone() }
+        out.push("\n\n--- ${log_name(name)}.log (last $most lines) ---\n$text")
+    }
+    out.push("\n")
+    out
+}
+
+// --- the public summary ---
+
+/// The key names of config.yaml. Only names Hermes itself defines are shown, the others are counted.
+priv fn config_shape(raw: std.json.Value, schema: std.json.Value, depth: u64, mut out: Vec<str>) {
+    let indent = std.text.repeat("  ", depth + 1)
+    let names = hermes.config.key_names(raw)
+    names.sort()
+    let unknown: u64 = 0
+    for key in names {
+        let .Some(known) = hermes.core.at(schema, key) else { unknown += 1; continue }
+        let value = raw.get(key) ?? std.json.Value.Null
+        if value.is_object() && known.is_object() && !hermes.config.key_names(known).is_empty() && depth < 2 {
+            out.push("$indent$key:")
+            config_shape(value, known, depth + 1, mut out)
+        } else if value.is_object() { out.push("$indent$key: {${value.len()} entries}") }
+        else if value is .List { out.push("$indent$key: [${value.len()} items]") }
+        else { out.push("$indent$key") }
+    }
+    if unknown > 0 { out.push("$indent(+$unknown other keys)") }
+}
+
+priv const LOGGER_ROOTS: [str; 24] = [
+    "acp_adapter", "agent", "approval", "bots", "browser", "cli", "cron", "gateway", "hermes", "hermes_cli", "hermes_logging",
+    "hermes_state", "model_tools", "plugins", "providers", "run_agent", "speech", "terminal_backends", "toolsets", "tools",
+    "tui_gateway", "utils", "mcp", "hermes_mcp",
+]
+/// Names this program writes itself. A log of an earlier installation may hold others, which can contain a person's words.
+priv const OWN_LOGGERS: [str; 13] = [
+    "agent.conversation_loop", "agent.tool_executor", "agent.turn_context", "agent.status", "gateway.run", "gateway.platforms.webhook",
+    "hermes_cli.chat", "hermes_cli.web_server", "tui_gateway.server", "plugins.platforms.telegram", "plugins.platforms.discord",
+    "plugins.platforms.slack", "plugins.platforms.signal",
+]
+priv const ERROR_KINDS: [str; 15] = [
+    "Auth", "Billing", "RateLimit", "Overloaded", "ServerError", "Timeout", "Network", "ContextOverflow", "PayloadTooLarge",
+    "ModelNotFound", "BadRequest", "ContentPolicy", "Cancelled", "Malformed", "UnsupportedVideo",
+]
+
+priv fn logger_label(name: str) -> str {
+    if OWN_LOGGERS.any({ n => n == name }) { return name.clone() }
+    let root = name.split(".")[0]
+    if !LOGGER_ROOTS.any({ n => n == root }) { return "(other)" }
+    if root == name { root.clone() } else { "$root.*" }
+}
+
+/// Level and logger of a warning or an error; every other line counts only as a line.
+priv fn log_head(line: str) -> Option<(str, str)> {
+    if line.len() < 24 || timestamp(line[0..if line.is_char_boundary(24) { 24u64 } else { return .None }].clone()).is_none() { return .None }
+    let words = std.text.split_whitespace(line)
+    let level = words.get(2) ?? return .None
+    if level != "WARNING" && level != "ERROR" && level != "CRITICAL" { return .None }
+    let at: u64 = 3
+    if (words.get(3) ?? "").starts_with("[") { at = 4 }
+    let name = words.get(at) ?? return .None
+    .Some((level, logger_label(name.strip_suffix(":") ?? return .None)))
+}
+
+priv fn count(mut table: Map<str, u64>, key: str) { table.insert(key.clone(), (table.get(key) ?? 0) + 1) }
+
+priv fn status_code(line: str) -> Option<str> {
+    for mark in ["status=", "HTTP ", "status_code=", "Error code: "] {
+        let at = line.find(mark) ?? continue
+        let from = at + mark.len()
+        let code = if line.len() >= from + 3 && line.is_char_boundary(from + 3) { line[from..from + 3].clone() } else { continue }
+        let n = code.parse_u64() ?? continue
+        let more = line.len() > from + 3 && std.text.is_ascii_digit(line.byte(from + 3))
+        if n >= 100 && n < 600 && !more { return .Some(code) }
+    }
+    .None
+}
+
+priv fn most_common(table: Map<str, u64>) -> Vec<(str, u64)> {
+    let rows: Vec<(str, u64)> = []
+    for key in table.keys_view() { rows.push((key.clone(), table.get(key) ?? 0)) }
+    rows.sort_by({ x, y => if x.1 == y.1 { x.0.cmp(y.0) } else { y.1.cmp(x.1) } })
+    if rows.len() > 20 { rows.slice(0, 20) } else { rows }
+}
+
+/// Only what Hermes itself produces: versions, names it ships, key names and counts. No line of a log.
+priv fn public_summary(a: Args, version: str, lines: u64) -> str needs { std.sys.Fs, std.sys.Env } {
+    let raw = yaml_file("${a.home}/config.yaml") ?? std.json.Value.Null
+    let kernel = (std.sys.Fs.read_text("/proc/sys/kernel/osrelease") ?? "").trim()
+    let system = if std.os.linux() { "Linux" } else if std.os.macos() { "macOS" } else { "other" }
+    let platforms = if a.channels.is_empty() { "none" } else { std.text.join(a.channels, ", ") }
+    let out: Vec<str> = [
+        "[hermes debug share: PUBLIC SUMMARY. Allowlisted fields only (versions, config key shape, error counts); no log lines or message text.]",
+        "--- hermes debug summary ---", "hermes:        $version (unofficial Blood port)", "os:            $system $kernel",
+        "platforms:     $platforms", "", "config.yaml keys (no values):",
+    ].to_vec()
+    let before = out.len()
+    config_shape(raw, hermes.config.default_config(), 0, mut out)
+    if out.len() == before { out.push("  (empty or missing)") }
+    out.push("\nlogs (counts from the recent tail; no line text):")
+    let loggers: Map<str, u64> = Map.new()
+    let kinds: Map<str, u64> = Map.new()
+    let codes: Map<str, u64> = Map.new()
+    for name in REPORT_LOGS {
+        let tail = log_tail(a, name, lines, .None)
+        let title = pad("${log_name(name)}.log", 28)
+        if !tail.note.is_empty() { out.push("  $title absent or empty"); continue }
+        let levels: Map<str, u64> = Map.new()
+        for line in tail.lines {
+            let .Some(head) = log_head(line) else { continue }
+            count(mut levels, head.0)
+            count(mut loggers, "${pad(head.0, 8)} ${head.1}")
+            if (try line.split_once("error_type=")) is .Ok(cut) {
+                let word = std.text.split_whitespace(cut.after).get(0) ?? ""
+                if ERROR_KINDS.any({ k => k == word }) { count(mut kinds, word) }
+            }
+            if status_code(line) is .Some(code) { count(mut codes, code) }
+        }
+        let seen: Vec<str> = []
+        for level in ["WARNING", "ERROR", "CRITICAL"] { let n = levels.get(level) ?? 0
+            if n > 0 { seen.push("$level $n") } }
+        out.push("  $title ${tail.lines.len()} lines scanned; ${if seen.is_empty() { "no warnings/errors" } else { std.text.join(seen, ", ") }}")
+    }
+    for (title, table, width) in [("warnings/errors by logger:", loggers, 57u64), ("error kinds (lines mentioning):", kinds, 56u64), ("http status codes (lines mentioning):", codes, 4u64)] {
+        out.push("\n$title")
+        let rows = most_common(table)
+        if rows.is_empty() { out.push("  none") }
+        for row in rows { out.push("  ${pad(row.0, width)} x${row.1}") }
+    }
+    out.push("--- end summary ---\n")
+    std.text.join(out, "\n")
+}
+
+// --- the pastes ---
+
+priv fn pending_path(home: str) -> str { "$home/pastes/pending.json" }
+
+priv fn pending(home: str) -> Vec<(str, i64)> needs { std.sys.Fs } {
+    let rows: Vec<(str, i64)> = []
+    let raw = std.json.Value.parse(hermes.config.read_regular(pending_path(home)) ?? return []) ?? return []
+    for i in 0..raw.len() {
+        let row = raw.at(i) ?? continue
+        let until = (row.get("expire_at") ?? std.json.Value.Null).as_f64() ?? continue
+        if hermes.core.text_at(row, "url") is .Some(url) { rows.push((url.clone(), until.to_i64())) }
+    }
+    rows
+}
+
+priv fn save_pending(home: str, rows: Vec<(str, i64)>) needs { std.sys.Fs, std.sys.Env } {
+    let list: Vec<std.json.Value> = []
+    for row in rows {
+        let o = hermes.core.Obj.new()
+        o.text("url", row.0)
+        o.put("expire_at", std.json.Value.from_i64(row.1))
+        list.push(o.done())
+    }
+    std.sys.Fs.make_dir_all("$home/pastes") ?? return
+    // Losing this list only means that the user deletes the paste by hand.
+    hermes.config.write_file(pending_path(home), hermes.core.list(move list).encode(), .Some(0o600u32)) ?? ()
+}
+
+priv fn paste_id(url: str) -> Option<str> {
+    let clean = std.text.trim_matches(url.trim(), "/")
+    let id = clean.strip_prefix("https://paste.rs/") ?? clean.strip_prefix("http://paste.rs/") ?? return .None
+    if id.is_empty() || !made_of(id, ".-_") { return .None }
+    .Some(id.clone())
+}
+
+priv fn paste_call(req: http.ClientRequest) -> Result<str, str> needs { http.Client } {
+    let limit = http.ClientTimeout { connect_ms: 10000, headers_ms: 30000, idle_ms: 30000, total_ms: 30000 }
+    let ready = req.clone().with_timeout(limit).with_max_response_bytes(65536).with_header("User-Agent", "hermes-agent-blood/debug-share") ?? return .Err("invalid request")
+    let res = http.Client.execute(ready) ?? return .Err("connection failed")
+    if res.status < 200 || res.status >= 300 { return .Err("HTTP ${res.status}") }
+    .Ok((std.bytes.to_str(res.body) ?? "").trim())
+}
+
+priv fn delete_paste(url: str) -> Result<(), str> needs { http.Client } {
+    let .Some(id) = paste_id(url) else {
+        if url.trim().starts_with("https://dpaste.com/") || url.trim().starts_with("http://dpaste.com/") {
+            return .Err("Cannot delete: dpaste.com pastes cannot be deleted (anonymous uploads have no owner token); they expire on their own.  Got: $url")
+        }
+        return .Err("Cannot delete: only paste.rs URLs are supported.  Got: $url")
+    }
+    match paste_call(http.ClientRequest.delete("$PASTE_RS$id")) { .Ok(_) => .Ok(()), .Err(why) => .Err(why.clone()) }
+}
+
+/// Deletes pastes whose time is over. One that cannot be deleted stays on the list for another day.
+pub fn sweep_pastes(home: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
+    let rows = pending(home)
+    if rows.is_empty() { return }
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let gone: Vec<str> = []
+    for row in rows {
+        if row.1 > now { continue }
+        if delete_paste(row.0).is_ok() || row.1 + 86400 <= now { gone.push(row.0.clone()) }
+    }
+    if gone.is_empty() { return }
+    // The list may have grown while the server answered.
+    save_pending(home, pending(home).filter({ r => r.1 > now || !gone.contains(r.0) }))
+}
+
+priv fn upload(text: str, days: u64) -> Result<str, str> needs { http.Client } {
+    let first = match paste_call(http.ClientRequest.post(PASTE_RS).with_text_body(text)) {
+        .Ok(url) => if url.starts_with("https://") || url.starts_with("http://") { return .Ok(url.clone()) } else { "unexpected response" },
+        .Err(why) => why.clone(),
+    }
+    let mark = "----HermesDebugBoundary9f3c"
+    let body = ""
+    for (name, value) in [("content", text.clone()), ("syntax", "text"), ("expiry_days", "$days")] {
+        body.push("--$mark\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n")
+    }
+    body.push("--$mark--\r\n")
+    let form = http.ClientRequest.post(DPASTE).with_text_body(body).with_header("Content-Type", "multipart/form-data; boundary=$mark") ?? return .Err("invalid request")
+    let second = match paste_call(form) {
+        .Ok(url) => if url.starts_with("https://") || url.starts_with("http://") { return .Ok(url.clone()) } else { "unexpected response" },
+        .Err(why) => why.clone(),
+    }
+    .Err("Failed to upload to any paste service:\n  paste.rs: $first\n  dpaste.com: $second")
+}
+
+priv fn share(a: Args, version: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, http.Client } {
+    let lines = std.num.parse_u64(a.value("lines", "200")) ?? return error("--lines needs a number")
+    let days = std.num.max(std.num.parse_u64(a.value("expire", "1")) ?? return error("--expire needs a number"), 1)
+    if a.has("local") {
+        let clean = debug_redactor(a.home)
+        if a.has("no_redact") { clean = .None }
+        else if clean.is_none() { return error("Cannot load the redaction rules; nothing was printed. --no-redact shows the logs as they are.") }
+        say("Collecting debug report...")
+        say(local_report(a, lines, clean))
+        return 0
+    }
+    if a.has("nous") {
+        say("hermes debug share --nous: not ported yet. This is an unofficial port, and the Nous support storage takes reports of the original program only.")
+        say("Use `hermes debug share --local` to read the full report on this machine.")
+        return 2
+    }
+    say(PRIVACY_NOTICE)
+    if !a.has("yes") {
+        if !std.sys.Stdio.is_tty(0) {
+            std.sys.Stdio.eprintln("ERROR: Non-interactive mode requires --yes to confirm upload.\n       This prevents accidental exposure of personal data.\n       Use --local to view the report without uploading.")
+            return 1
+        }
+        if !confirm("Upload debug report?") { say("Aborted."); return 0 }
+    }
+    say("Collecting debug summary...\nUploading...")
+    let url = match upload(public_summary(a, version, lines), days) {
+        .Ok(found) => found.clone(),
+        .Err(why) => {
+            std.sys.Stdio.eprintln("\nUpload failed: ${hermes.cli.clean(why)}")
+            say("\nRun `hermes debug share --local` to print the report instead.\n")
+            return 1
+        },
+    }
+    say("\nDebug summary uploaded:\n  Report  ${hermes.cli.clean(url)}")
+    if paste_id(url).is_some() {
+        let rows = pending(a.home).filter({ r => r.0 != url })
+        rows.push((url.clone(), std.sys.Clock.wall().ns / 1000000000 + PASTE_SECONDS))
+        save_pending(a.home, rows)
+        say("\n⏱  Pastes will auto-delete in 6 hours.\nTo delete now:  hermes debug delete <url>")
+    } else {
+        say("\n⚠️  The upload fell back to dpaste.com: it stays public for $days day(s) and CANNOT be deleted with `hermes debug delete`.")
+    }
+    say("\nAdd this link to your bug report. If the logs are needed, read `hermes debug share --local` first and send only what you want to show.")
+    0
+}
+
+pub fn debug(a: Args, version: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, http.Client } {
+    sweep_pastes(a.home)
+    match a.path {
+        "debug share" => share(a, version),
+        "debug delete" => {
+            let urls = a.values.get("urls") ?? []
+            if urls.is_empty() { say("Usage: hermes debug delete <url> [<url> ...]\n  Deletes paste.rs pastes uploaded by 'hermes debug share'.") }
+            for url in urls {
+                match delete_paste(url) {
+                    .Ok(_) => {
+                        save_pending(a.home, pending(a.home).filter({ r => r.0 != url }))
+                        say("  ✓ Deleted: ${hermes.cli.clean(url)}")
+                    },
+                    .Err(why) => if why.starts_with("Cannot delete") { say("  ✗ ${hermes.cli.clean(why)}") } else { say("  ✗ Could not delete ${hermes.cli.clean(url)}: $why") },
+                }
+            }
+            0
+        },
+        _ => { say(DEBUG_USAGE); 0 },
+    }
+}

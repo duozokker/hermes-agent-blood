@@ -1,0 +1,212 @@
+namespace hermes.kanban
+
+const HELD: str = "held for a person after repeated blocks; a person can specify, decompose or unblock it on its own"
+
+pub fn status_of(mut db: bsqlite.Database,id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found=rows(mut db,"SELECT status FROM tasks WHERE id=?",[sql(id)])?
+    if found.is_empty() { "" } else { field(found[0],"status") }
+}
+
+pub fn known(mut db: bsqlite.Database,id: str) needs { std.sys.Fs } fails { bsqlite.Error,Refused } {
+    if status_of(mut db,id)?.is_empty() { fail Refused { status:404,message:"no such task: $id" } }
+}
+
+pub fn open_parents(mut db: bsqlite.Database,id: str,status: bool) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let names: Vec<str> = []
+    for p in rows(mut db,"""
+        SELECT p.id,p.status FROM task_links l JOIN tasks p ON p.id=l.parent_id
+        WHERE l.child_id=? AND p.status NOT IN ('done','archived') ORDER BY p.id
+        """,[sql(id)])? {
+        let pid=field(p,"id")
+        names.push(if status { "$pid (${field(p,"status")})" } else { pid.clone() })
+    }
+    std.text.join(names,", ")
+}
+
+// A refusal the original answers with its own sentence; anything else keeps its cause.
+priv fn plain(message: str) -> bool {
+    message.starts_with("cannot move ") || message.starts_with("unknown task")
+}
+
+priv fn permit(mut db: bsqlite.Database,id: str,opts: std.json.Value) -> Option<Lease>
+    needs { std.sys.Fs } fails { bsqlite.Error,Refused } {
+    let t=task(mut db,id)?
+    if field(t,"status")=="running" && (hermes.core.flag_at(opts,"force") ?? false) { .Some(lease(t)) } else { .None }
+}
+
+priv fn finish(mut db: bsqlite.Database,b: Board,id: str,opts: std.json.Value)
+    needs { std.sys.Fs,std.sys.Clock,Checks } fails { bsqlite.Error,Refused } {
+    let by=permit(mut db,id,opts)?
+    let proof=prepare_acceptance(mut db,id,opts,by)?
+    let _ = transition(mut db,id,"done",opts,by,proof)?
+    cleanup(mut db,b,id)?
+}
+
+priv fn finish_refusal(mut db: bsqlite.Database,id: str,opts: std.json.Value,message: str) -> str
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    if message.starts_with("unknown task") { return "cannot complete $id (unknown id or terminal state)" }
+    if message.ends_with("has a live worker") {
+        return "cannot complete $id: a live worker is running it. Wait for the worker, `hermes kanban reclaim $id` to release it, or re-run with --force to close its run and complete anyway."
+    }
+    let said=!field(opts,"summary").trim().is_empty() || !field(opts,"result").trim().is_empty()
+    let silent=if said || !message.starts_with("cannot move ") { false } else {
+        rows(mut db,"SELECT id FROM tasks WHERE id=? AND trim(coalesce(result,''))='' AND status!='review'",[sql(id)])?.len()==1
+    }
+    if silent || message.starts_with("completion blocked") {
+        let seen=hermes.core.Obj.new()
+        seen.null("result_preview")
+        seen.null("summary_preview")
+        event(mut db,id,"completion_blocked_empty_result",hermes.core.Obj.done(move seen))?
+        return "cannot complete $id: completion blocked: $id has no result or summary evidence. Pass --result/--summary describing what was done (an empty completion is not evidence)."
+    }
+    let parents=open_parents(mut db,id,true)?
+    if !parents.is_empty() {
+        return "cannot complete $id: unsatisfied parent dependencies: $parents; complete the parents first, or `hermes kanban unlink <parent> $id`."
+    }
+    if message.starts_with("cannot move ") { "cannot complete $id (unknown id or terminal state)" } else { "cannot complete $id: $message" }
+}
+
+priv fn blocked_line(mut db: bsqlite.Database,id: str,kind: str,suffix: str) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error,Refused } {
+    let t=task(mut db,id)?
+    match field(t,"status") {
+        "todo" => "$id → todo (dependency wait)$suffix",
+        "triage" => {
+            let verdict=if field(t,"block_kind")=="needs_input" { "needs a human decision" } else { "orchestration attention needed" }
+            "$id → triage (unblock loop detected — $verdict)$suffix"
+        },
+        _ => if kind=="dependency" { "Blocked $id as needs_input (no open parent to wait on)$suffix" } else { "Blocked $id$suffix" },
+    }
+}
+
+priv fn change_card(mut db: bsqlite.Database,b: Board,verb: str,id: str,opts: std.json.Value,author: str,alone: bool) -> str
+    needs { std.sys.Fs,std.sys.Clock,Checks } fails { bsqlite.Error,Refused } {
+    let status=status_of(mut db,id)?
+    let reason=field(opts,"reason").trim()
+    let suffix=if reason.is_empty() { "" } else { ": $reason" }
+    let prefix=match verb { "block" => "BLOCKED","schedule" => "SCHEDULED","unblock" => "UNBLOCK",_ => "" }
+    // As upstream: the reason is on record even when the card then refuses.
+    if !prefix.is_empty() && !reason.is_empty() && !status.is_empty() { let _ = comment(mut db,id,author,"$prefix: $reason")? }
+    let refused=""
+    match verb {
+        "block" => {
+            let _ = transition(mut db,id,"blocked",opts) catch {
+                Refused { message,.. } => fail Refused { message:if plain(message) { "cannot block $id" } else { "cannot block $id: $message" } },
+                e => fail e,
+            }
+            blocked_line(mut db,id,field(opts,"kind"),suffix)?
+        },
+        "schedule" => {
+            let _ = transition(mut db,id,"scheduled",schedule(opts)?) catch {
+                Refused { message,.. } => fail Refused { message:if plain(message) { "cannot schedule $id" } else { "cannot schedule $id: $message" } },
+                e => fail e,
+            }
+            "Scheduled $id$suffix"
+        },
+        "unblock" => {
+            let held=["triage","blocked","scheduled"].any({ s => s==status }) && loop_held(mut db,id)?
+            if held && !alone { fail Refused { message:"cannot unblock $id ($HELD)" } }
+            if !held && status!="blocked" && status!="scheduled" { fail Refused { message:"cannot unblock $id (not blocked/scheduled?)" } }
+            let _ = transition(mut db,id,"ready",opts)?
+            "Unblocked $id$suffix"
+        },
+        "archive" => {
+            let _ = transition(mut db,id,"archived",opts) catch {
+                Refused { message,.. } => fail Refused { message:if plain(message) { "cannot archive $id" } else { "cannot archive $id: $message" } },
+                e => fail e,
+            }
+            cleanup(mut db,b,id)?
+            "Archived $id"
+        },
+        "delete" => {
+            if status!="archived" { fail Refused { message:"cannot delete $id (must already be archived)" } }
+            let _ = delete_task(mut db,id)?
+            "Deleted $id"
+        },
+        "reopen-review" => {
+            if status!="review" { fail Refused { message:"cannot reopen $id (not in review?)" } }
+            let _ = transition(mut db,id,"ready",opts)?
+            if !reason.is_empty() { let _ = comment(mut db,id,author,"CHANGES REQUESTED: $reason")? }
+            "Reopened $id$suffix"
+        },
+        "complete" => {
+            finish(mut db,b,id,opts) catch {
+                Refused { message,.. } => { refused=message.clone() },
+                e => fail e,
+            }
+            if !refused.is_empty() { fail Refused { message:finish_refusal(mut db,id,opts,refused)? } }
+            "Completed $id"
+        },
+        _ => fail Refused { message:"kanban $verb not ported yet" },
+    }
+}
+
+// Every card gets its line; one that refuses does not stop the ones after it, and the command then fails.
+pub fn change_cards(mut db: bsqlite.Database,b: Board,verb: str,ids: [str],opts: std.json.Value,author: str) -> str
+    needs { std.sys.Fs,std.sys.Clock,Checks } fails { bsqlite.Error,Refused } {
+    if ids.is_empty() { fail Refused { message:"at least one task_id is required" } }
+    let failed=false
+    let lines: Vec<str> = []
+    for id in ids {
+        let text=change_card(mut db,b,verb,id,opts,author,ids.len()==1) catch {
+            Refused { message,.. } => { failed=true
+                message.clone() },
+            e => fail e,
+        }
+        lines.push(move text)
+    }
+    let text=std.text.join(lines,"\n")
+    if failed { fail Refused { message:text.clone() } }
+    move text
+}
+
+pub fn hand_to_review(mut db: bsqlite.Database,id: str,opts: std.json.Value) -> str
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
+    let why="cannot request review for $id: "
+    let status=status_of(mut db,id)?
+    if status.is_empty() { fail Refused { message:"${why}task not found" } }
+    if !satisfied(mut db,id)? { fail Refused { message:"${why}parent dependencies are not satisfied" } }
+    if status!="running" && status!="ready" {
+        fail Refused { message:"${why}task is not in running/ready (or expected_run_id did not match the current run)" }
+    }
+    let by=permit(mut db,id,opts)?
+    let _ = transition(mut db,id,"review",opts,by) catch {
+        Refused { message,.. } => {
+            let live=message.ends_with("has a live worker")
+            let text=if live { "task is running under a live claim; wait for the worker or pass --force to clear its claim" } else { message.clone() }
+            fail Refused { message:"$why$text" }
+        },
+        e => fail e,
+    }
+    let tries=rows(mut db,"SELECT summary FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",[sql(id)])?
+    let summary=if tries.is_empty() { "" } else { field(tries[0],"summary") }
+    if summary.is_empty() { "Requested review for $id" } else { "Requested review for $id: $summary" }
+}
+
+pub fn send_back(mut db: bsqlite.Database,id: str,opts: std.json.Value) -> str
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
+    let why="cannot request changes for $id: "
+    if field(opts,"reason").trim().is_empty() { fail Refused { message:"${why}reason is required" } }
+    if status_of(mut db,id)?.is_empty() { fail Refused { message:"${why}task not found" } }
+    let t=task(mut db,id)?
+    let run=number(t,"current_run_id")
+    if field(t,"status")!="running" || run==0 { fail Refused { message:"${why}task is not in an active review run" } }
+    if field(previous(mut db,id,"claimed",run)?,"source_status")!="review" { fail Refused { message:"${why}active run was not claimed from review" } }
+    let to=field(previous(mut db,id,"review_requested")?,"implementer")
+    if to.trim().is_empty() { fail Refused { message:"${why}review handoff has no valid implementer provenance" } }
+    // The reviewer's own run ends here, as in the original: its claim is the proof.
+    let _ = transition(mut db,id,"ready",opts,.Some(lease(t)))?
+    "Requested changes for $id; routed to $to"
+}
+
+pub fn started(path: str,profiles: [(str,str)]) -> str {
+    let text="Kanban DB initialized at $path\n\n"
+    if profiles.is_empty() {
+        text.push("No profiles found under ~/.hermes/profiles/.\nCreate one with `hermes -p <name> setup` before assigning tasks.\n")
+    } else {
+        text.push("Discovered ${profiles.len()} profile(s) on disk; any of these can be an --assignee:\n")
+        for p in profiles { text.push("  ${p.0}\n") }
+    }
+    text.push("\nNext step: start the gateway so ready tasks actually get picked up.\n  hermes gateway start\n\nThe gateway hosts an embedded dispatcher that ticks every 60 seconds\nby default (config: kanban.dispatch_interval_seconds). Without a\nrunning gateway, tasks stay in 'ready' forever.")
+    move text
+}

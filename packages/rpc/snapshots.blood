@@ -1,0 +1,209 @@
+/// `rollback.list`, `.diff`, `.restore` and `.session_diff`: `/rollback` and `/diff session` over the checkpoints
+/// of the session's folder.
+namespace hermes.rpc
+
+/// What a diff shows at most of its text.
+priv const DIFF_CHARS: u64 = 4000
+priv const SESSION_DIFF_CHARS: u64 = 4194304
+priv const NEWEST_TURN_ROWS: str = """
+    SELECT max(coalesce(timestamp, 9e18)) FROM messages WHERE session_id=?1 AND active=1 AND id>=?2
+    AND (display_kind IS NULL OR display_kind NOT IN ('model_switch','personality_switch')) AND _compressed_summary=0
+    """
+
+/// When the newest row before a message was written. A summary counts not: it is dated to its compaction.
+priv const KEPT_ROWS: str = "SELECT max(timestamp) FROM messages WHERE session_id=?1 AND active=1 AND id<?2 AND _compressed_summary=0"
+
+/// The checkpoint a list number or the start of a hash names.
+priv fn chosen(list: Vec<hermes.checkpoint.Entry>, choice: str) -> Option<hermes.checkpoint.Entry> {
+    let n: Option<u64> = try std.num.parse_u64(choice)
+    if n is .Some(k) && k > 0 && k <= list.len() { return .Some(list[k - 1].clone()) }
+    if choice.len() < 4 { return .None }
+    let wanted = std.text.ascii_lower_str(choice)
+    let found: Option<hermes.checkpoint.Entry> = .None
+    for row in list {
+        if !row.hash.starts_with(wanted) { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(row.clone())
+    }
+    found
+}
+
+priv fn snapshot_call(h: Host, home: str, method: str, params: std.json.Value) -> std.json.Value
+    needs { hermes.core.Hooks, hermes.core.Settings, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { Refusal }
+{
+    let (c, cwd) = checkpoint_access(h, home, params)?
+    let o = hermes.core.Obj.new()
+    if method == "rollback.list" {
+        o.flag("enabled", c.enabled)
+        let rows: Vec<std.json.Value> = []
+        if c.enabled {
+            for entry in hermes.checkpoint.history(c, cwd) {
+                let row = hermes.core.Obj.new()
+                row.text("hash", entry.hash)
+                row.text("timestamp", entry.timestamp)
+                row.text("message", entry.reason)
+                rows.push(hermes.core.Obj.done(move row))
+            }
+        }
+        o.list("checkpoints", rows)
+        if c.enabled && c.backend == "local" && undo_start(home, h, params) is .Some(since) && undo_hint(c, cwd, since) is .Some(hint) { o.put("undo_hint", hint) }
+        return hermes.core.Obj.done(move o)
+    }
+    if method == "rollback.session_diff" {
+        o.flag("enabled", c.enabled)
+        if !c.enabled { return hermes.core.Obj.done(move o) }
+        if c.backend != "local" {
+            o.flag("success", false)
+            o.text("error", "Checkpoints are only available with the local terminal backend.")
+            return hermes.core.Obj.done(move o)
+        }
+        match (try hermes.checkpoint.diff(c, cwd, "session")) {
+            .Ok(text) => {
+                o.flag("success", true)
+                o.text("stat", hermes.core.clip(stat_text(changes_in(text)).trim(), SESSION_DIFF_CHARS))
+                o.text("diff", hermes.core.clip(text, SESSION_DIFF_CHARS))
+                o.uint("diff_lines", text.lines().len())
+                o.flag("empty", text.is_empty())
+            },
+            .Err(_) => {
+                // Without a checkpoint there is no history of the folder yet, which is no change.
+                if hermes.checkpoint.history(c, cwd).is_empty() {
+                    o.flag("success", true)
+                    o.text("stat", "")
+                    o.text("diff", "")
+                    o.uint("diff_lines", 0)
+                    o.flag("empty", true)
+                } else {
+                    o.flag("success", false)
+                    o.text("error", "Could not read the checkpoint store.")
+                }
+            },
+        }
+        return hermes.core.Obj.done(move o)
+    }
+    let choice = named(params, "hash")?
+    let list = hermes.checkpoint.history(c, cwd)
+    if method == "rollback.diff" {
+        if c.backend != "local" { fail refused("unsupported_terminal_backend") }
+        let .Some(entry) = chosen(list, choice) else { fail refused("invalid_checkpoint") }
+        let text = hermes.checkpoint.diff(c, cwd, entry.hash) catch { _ => fail refused("storage_unavailable") }
+        o.text("stat", stat_text(changes_in(text)).trim())
+        o.text("diff", hermes.core.clip(text, DIFF_CHARS))
+        return hermes.core.Obj.done(move o)
+    }
+    // rollback.restore
+    let file = hermes.core.text_or(params, "file_path", "")
+    let whole = file.is_empty()
+    let id = session_id_of(params)
+    // A whole restore also rewinds the conversation, which a running turn is writing.
+    let (busy, revision) = change(h) { mut s =>
+        match s.session(id) {
+            .Some(i) => (s.sessions[i].running is .Some(_) || !s.sessions[i].queue.is_empty(), s.sessions[i].revision),
+            .None => (false, 0u64),
+        }
+    }
+    if whole && busy { fail refused("session_busy") }
+    let failed: str = if c.backend != "local" { "Checkpoints are only available with the local terminal backend." }
+        else if !c.enabled { "Checkpoints are not enabled." }
+        else if chosen(list, choice) is .None { "Checkpoint '$choice' not found" }
+        else { "" }
+    if !failed.is_empty() {
+        o.flag("success", false)
+        o.text("error", failed)
+        return hermes.core.Obj.done(move o)
+    }
+    let .Some(entry) = chosen(list, choice) else { fail refused("invalid_checkpoint") }
+    let safe = whole && hermes.core.flag_at(params, "all") != .Some(true)
+    let done = try hermes.checkpoint.restore(c, cwd, entry.hash, file, safe)
+    let .Ok(report) = move done else {
+        o.flag("success", false)
+        o.text("error", "Restore failed: the files could not be put back.")
+        return hermes.core.Obj.done(move o)
+    }
+    o.flag("success", true)
+    o.text("restored_to", hermes.core.clip(entry.hash, 8))
+    let reason = if report.restored.is_empty() && !report.skipped.is_empty() { "nothing to restore (all changed files were user-edited)" }
+        else { entry.reason.clone() }
+    o.text("reason", reason)
+    o.text("directory", entry.dir)
+    if !whole { o.text("file", file) }
+    o.put("restored_files", words(report.restored.clone()))
+    o.put("skipped_user_edits", words(report.skipped.clone()))
+    if whole { o.uint("history_removed", rewind_newest(h, home, id, revision, entry.epoch)?) }
+    hermes.core.Obj.done(move o)
+}
+
+/// When the turns an `/undo` took back began: at the undone message, or at the newest row that was kept when that is
+/// later. A message is dated when it was sent, which can be while the turn before it still ran.
+priv fn undo_start(home: str, h: Host, params: std.json.Value) -> Option<f64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let asked = (hermes.core.at(params, "undo_since") ?? return .None).as_f64() ?? return .None
+    let cut = hermes.core.uint_at(params, "undo_message_id") ?? return if asked > 0.0 { .Some(asked) } else { .None }
+    let id = session_id_of(params)
+    let profile = change(h) { mut s => s.profile.clone() }
+    let kept = 0.0
+    if (try owned_store(home, id, profile)) is .Ok(db) {
+        let rows = (try db.query_params(KEPT_ROWS, [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.Int(cut.to_i64())])).ok()
+        if rows is .Some(r) && r.len() > 0 { kept = r.rows[0].vals[0].as_f64() ?? 0.0 }
+        bsqlite.Database.close(move db)
+    }
+    let start = std.num.max(asked, kept)
+    if start > 0.0 { .Some(start) } else { .None }
+}
+
+/// Which files the undone turns changed, and the line about it. `.None` when no checkpoint is that new.
+priv fn undo_hint(c: hermes.checkpoint.Config, cwd: str, start: f64) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Process } {
+    let since = start.to_u64()
+    let text = (try hermes.checkpoint.undo_hint(c, cwd, since)).ok() ?? return .None
+    if text.is_empty() { return .None }
+    let list = hermes.checkpoint.history(c, cwd)
+    // The checkpoint before them, else the oldest one.
+    let base = ""
+    for entry in list { base = entry.hash.clone(); if entry.epoch <= since { break } }
+    let files: Vec<str> = []
+    for f in changes_in(hermes.checkpoint.diff(c, cwd, base) ?? return .None) {
+        files.push(plain_name(f.name))
+        if f.from != f.name { files.push(plain_name(f.from)) }
+    }
+    files.sort()
+    let o = hermes.core.Obj.new()
+    o.put("files", words(files))
+    o.text("text", text)
+    .Some(hermes.core.Obj.done(move o))
+}
+
+/// Takes the newest user turn out of the conversation when it made the checkpoint or came after it, so that
+/// the agent's context matches the files. How many rows went.
+priv fn rewind_newest(h: Host, home: str, id: str, revision: u64, taken: u64) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, hermes.core.Hooks } fails { Refusal }
+{
+    let profile = change(h) { mut s => s.profile.clone() }
+    let target = newest_turn(home, id, profile, taken)
+    let .Some(row) = target else { return 0 }
+    let payload = hermes.core.Obj.new()
+    payload.uint("target_message_id", row)
+    let request = (try fresh_id()).ok() ?? "now"
+    let o = hermes.core.Obj.new()
+    o.text("session_id", id)
+    o.text("request_id", "rollback:$request")
+    o.text("operation", "rewind")
+    o.uint("expected_revision", revision)
+    o.put("payload", hermes.core.Obj.done(move payload))
+    let done = stored_edit(h, home, hermes.core.Obj.done(move o))?
+    hermes.core.uint_at(done, "rewound_count") ?? 0
+}
+
+/// The row of the newest user turn, unless everything of it is older than the checkpoint. A checkpoint is
+/// dated to the second, so a turn inside that second is kept: losing one the user kept is the worse mistake.
+priv fn newest_turn(home: str, id: str, profile: str, taken: u64) -> Option<u64>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let db = (try owned_store(home, id, profile)).ok() ?? return .None
+    defer bsqlite.Database.close(move db)
+    let turns = (try db.query_params(USER_TURNS, [bsqlite.OwnedVal.text(id)])).ok() ?? return .None
+    if turns.len() == 0 { return .None }
+    let row = turns.rows[turns.len() - 1].vals[0].as_i64() ?? return .None
+    let rows = (try db.query_params(NEWEST_TURN_ROWS, [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.Int(row)])).ok() ?? return .None
+    let newest = rows.rows[0].vals[0].as_f64() ?? 9e18
+    if newest >= (taken + 1).to_f64() { .Some(row.to_u64()) } else { .None }
+}

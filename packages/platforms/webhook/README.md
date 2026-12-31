@@ -24,6 +24,12 @@ configured BlueBubbles server. No product layer terminates TLS.
 | `teams.Graph(teams.load_graph())` | `8646/msgraph/webhook` | Check `enabled` first. Change `MSGRAPH_WEBHOOK_PORT` when LINE uses 8646. Supply `teams.GraphPeer` for source addresses and `teams.GraphSink` for plugin selection and durable scheduling. |
 | `google_chat.GoogleChat(google_chat.load())` | `/api/platforms/google_chat/events` on an ephemeral port or Pub/Sub | Supply `webhook.Rsa` and `google_chat.Credentials`. See [Google Chat](../google_chat/README.md) for user OAuth. Call `finish_typing` on abandoned turns. |
 
+A listener binds 127.0.0.1 unless the channel's host setting names another
+address: `WHATSAPP_CLOUD_WEBHOOK_HOST`, `TEAMS_HOST`, `LINE_HOST`,
+`BLUEBUBBLES_WEBHOOK_HOST`, or `host` for Graph. An address others can reach
+needs the channel's secret, and Graph also its source networks; without them
+the adapter refuses to start and says why. Only IPv4 is supported.
+
 Fork `kit.Adapter.listen()`, consume `kit.InboxReader.next`, send with
 `kit.deliver`, then call `kit.Adapter.stop()` and join the listener.
 After `Connected`, `State.port()` gives the bound loopback port. Proxy
@@ -88,7 +94,6 @@ implementations. Loopback coverage does not establish production delivery.
 
 | PLT rows | Remaining work or missing proof |
 | --- | --- |
-| 271, 395, 411, 422 | The shared server binds IPv4 loopback only. Public host overrides and dual-stack routing need the gateway or proxy. |
 | 420 | LINE profile-prefixed ingress needs shared routing. |
 | 427 | BlueBubbles spoken wake-up requires profile-scoped speech recognition. |
 | 396–397 | Blood needs no Python SDK. Teams SDK-specific failure and admission limits under load remain unproved. |

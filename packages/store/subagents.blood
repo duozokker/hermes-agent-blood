@@ -1,0 +1,407 @@
+/// Durable resumable subagent records (`resumable_subagents`): states, TTL/pin limits,
+/// compare-and-swap writes, 2-attempt automatic resume claims, hand-back, dismiss, and boot recovery.
+namespace hermes.store
+
+pub const AUTO_RESUME_MAX_ATTEMPTS: i64 = 2
+pub const SUBAGENT_EXPIRED_RETENTION_S: f64 = 7.0 * 86400.0
+pub const GATEWAY_SHUTDOWN: str = "gateway_shutdown"
+pub const AUTO_RESUME_CANCELLED: str = "Not continued: its parent cancelled the automatic resume"
+
+@derive(Copy, Eq)
+pub enum SubagentState {
+    Running,
+    Claimed,
+    Resumable,
+    Completed,
+    Stopped,
+    Superseded,
+    Expired,
+}
+
+pub fn SubagentState.name(s: SubagentState) -> str {
+    match s {
+        .Running => "running",
+        .Claimed => "claimed",
+        .Resumable => "resumable",
+        .Completed => "completed",
+        .Stopped => "stopped",
+        .Superseded => "superseded",
+        .Expired => "expired",
+    }
+}
+
+pub fn parse_subagent_state(s: str) -> Option<SubagentState> {
+    match s {
+        "running" => .Some(.Running),
+        "claimed" => .Some(.Claimed),
+        "resumable" => .Some(.Resumable),
+        "completed" => .Some(.Completed),
+        "stopped" => .Some(.Stopped),
+        "superseded" => .Some(.Superseded),
+        "expired" => .Some(.Expired),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+pub struct SubagentLimits {
+    pub ttl_hours: f64 = 24.0
+    pub max_resumable: i64 = 20
+}
+
+pub fn subagent_limits(delegation: std.json.Value) -> SubagentLimits {
+    let lim = SubagentLimits {}
+    if hermes.core.at(delegation, "resumable_ttl_hours") is .Some(v) {
+        if v.as_f64() is .Some(h) { lim.ttl_hours = h }
+        else if v.as_i64() is .Some(h) { lim.ttl_hours = h.to_f64() }
+    }
+    if hermes.core.at(delegation, "max_resumable") is .Some(v) {
+        if v.as_i64() is .Some(n) { lim.max_resumable = n }
+    }
+    lim
+}
+
+pub struct SubagentRecord {
+    pub subagent_id: str
+    pub state: SubagentState
+    pub pinned: bool
+    pub stop_cause: Option<str>
+    pub owner_pid: Option<i64>
+    pub owner_started_at: Option<i64>
+    pub document: std.json.Value
+    pub created_at: f64
+    pub updated_at: f64
+    pub expires_at: Option<f64>
+}
+
+pub fn SubagentRecord.owed(r: SubagentRecord) -> bool {
+    (hermes.core.flag_at(r.document, "auto_promised") ?? false) && hermes.core.at(r.document, "auto_gave_up").is_none()
+}
+
+priv fn records_equal(a: SubagentRecord, b: SubagentRecord) -> bool {
+    a.subagent_id == b.subagent_id && a.state == b.state && a.pinned == b.pinned
+        && a.stop_cause == b.stop_cause && a.owner_pid == b.owner_pid && a.owner_started_at == b.owner_started_at
+        && a.created_at == b.created_at && a.updated_at == b.updated_at && a.expires_at == b.expires_at
+        && hermes.agent.canonical(a.document) == hermes.agent.canonical(b.document)
+}
+
+pub struct SubagentWrite {
+    pub state: SubagentState
+    pub pinned: bool
+    pub stop_cause: Option<str> = .None
+    pub owner_pid: Option<i64> = .None
+    pub owner_started_at: Option<i64> = .None
+    pub document: std.json.Value = .Null
+    pub expires_at: Option<f64> = .None
+}
+
+pub struct SubagentRecovery {
+    pub subagent_id: str
+    pub owner_pid: Option<i64> = .None
+    pub owner_started_at: Option<i64> = .None
+    pub write: SubagentWrite
+}
+
+pub struct AutoResumeClaim {
+    pub record: Option<SubagentRecord> = .None
+    pub superseded: Option<str> = .None
+}
+
+priv const SUBAGENT_COLS: str = "subagent_id,state,pinned,stop_cause,owner_pid,owner_started_at,record_json,created_at,updated_at,expires_at"
+priv const OWED_SQL: str = "json_extract(record_json,'$.auto_promised') AND json_extract(record_json,'$.auto_gave_up') IS NULL"
+priv const RETIRABLE_SQL: str = "state IN ('resumable','completed','stopped','superseded')"
+
+priv fn decode_subagent(row: bsqlite.OutRow) -> Option<SubagentRecord> {
+    let v = row.vals
+    let sid = v[0].as_str()?
+    let state = parse_subagent_state(v[1].as_str() ?? "")?
+    let doc = std.json.Value.parse(v[6].as_str() ?? "{}") ?? hermes.core.Obj.done(hermes.core.Obj.new())
+    .Some(SubagentRecord {
+        subagent_id: sid,
+        state,
+        pinned: v[2].as_i64() == .Some(1),
+        stop_cause: v[3].as_str(),
+        owner_pid: v[4].as_i64(),
+        owner_started_at: v[5].as_i64(),
+        document: doc,
+        created_at: real(v[7]),
+        updated_at: real(v[8]),
+        expires_at: if v[9].is_null() { .None } else { .Some(real(v[9])) },
+    })
+}
+
+priv fn fetch_subagent(mut db: bsqlite.Database, id: str) -> Option<SubagentRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT $SUBAGENT_COLS FROM resumable_subagents WHERE subagent_id=?", [bsqlite.OwnedVal.text(id)])?
+    if rows.is_empty() { return .None }
+    decode_subagent(rows.rows[0])
+}
+
+priv fn fetch_subagents(mut db: bsqlite.Database, sql: str, args: [bsqlite.OwnedVal] = []) -> Vec<SubagentRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(sql, args)?
+    let out: Vec<SubagentRecord> = []
+    for row in rows.rows { if decode_subagent(row) is .Some(rec) { out.push(rec) } }
+    out
+}
+
+priv fn optional_int(n: Option<i64>) -> bsqlite.OwnedVal {
+    match n { .Some(x) => .Int(x), .None => .Null }
+}
+
+priv fn upsert_subagent(mut db: bsqlite.Database, id: str, w: SubagentWrite, stamp: f64, previous: Option<SubagentRecord>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean = hermes.core.Obj.new()
+    if w.document.is_object() {
+        hermes.core.each_field(w.document) { k, val =>
+            if k != "state" && k != "stop_cause" && k != "auto_claim" && k != "auto_cancel" {
+                clean.put(k, val.clone())
+            }
+        }
+    }
+    let record = hermes.core.Obj.done(move clean)
+    let state = w.state
+    let pinned = w.pinned
+    if previous is .Some(prev) && hermes.core.at(prev.document, "auto_cancel") is .Some(cancel) && cancel.is_object() {
+        if state == .Running {
+            record = replace_field(record, "auto_cancel", .Some(cancel.clone()))
+        } else if state == .Resumable {
+            if parse_subagent_state(hermes.core.text_or(cancel, "state", "")) is .Some(target) {
+                state = target
+                pinned = pinned && state != .Stopped
+                record = replace_field(record, "auto_gave_up", .None)
+                record = replace_field(record, "auto_promised", .Some(.Bool(false)))
+                record = replace_field(record, "auto_note", .Some(.Str(hermes.core.text_or(cancel, "note", ""))))
+            }
+        }
+    }
+    let _ = db.exec_params("""
+        INSERT INTO resumable_subagents(subagent_id,state,pinned,stop_cause,owner_pid,owner_started_at,
+            record_json,created_at,updated_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(subagent_id) DO UPDATE SET state=excluded.state,pinned=excluded.pinned,
+            stop_cause=excluded.stop_cause,owner_pid=excluded.owner_pid,owner_started_at=excluded.owner_started_at,
+            record_json=excluded.record_json,updated_at=excluded.updated_at,expires_at=excluded.expires_at
+        """, [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(state.name()), bsqlite.OwnedVal.bool(pinned),
+            nullable(w.stop_cause), optional_int(w.owner_pid), optional_int(w.owner_started_at),
+            bsqlite.OwnedVal.text(record.encode()), .Real(stamp), .Real(stamp), optional_real(w.expires_at)])?
+}
+
+priv fn enforce_limits(mut db: bsqlite.Database, limits: SubagentLimits, stamp: f64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE resumable_subagents SET pinned=0,state='expired' WHERE expires_at IS NOT NULL AND expires_at<=? AND $RETIRABLE_SQL",
+        [bsqlite.OwnedVal.Real(stamp)])?
+    let cutoff = stamp - SUBAGENT_EXPIRED_RETENTION_S - limits.ttl_hours * 3600.0
+    let _ = db.exec_params("DELETE FROM resumable_subagents WHERE state='expired' AND updated_at<? AND NOT coalesce(($OWED_SQL),0)",
+        [bsqlite.OwnedVal.Real(cutoff)])?
+    let cap = std.num.max(limits.max_resumable, 0i64)
+    let _ = db.exec_params("""
+        UPDATE resumable_subagents SET pinned=0 WHERE pinned=1 AND subagent_id NOT IN (
+            SELECT subagent_id FROM resumable_subagents WHERE pinned=1 ORDER BY updated_at DESC LIMIT ?)
+        """, [bsqlite.OwnedVal.Int(cap)])?
+}
+
+priv fn is_automatic_end(reason: str) -> bool {
+    match reason {
+        "agent_close" | "ws_orphan_reap" | "superseded_by_resume" | "startup_orphan_reap" |
+        "tui_shutdown" | "ws_disconnect" | "idle_timeout" | "lru_evict" => true,
+        _ => false,
+    }
+}
+
+pub fn subagent_parent_superseded(mut db: bsqlite.Database, parent_session_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let chain = lineage(mut db, parent_session_id)?
+    let tip_id = if chain.is_empty() { parent_session_id.clone() } else { chain[chain.len() - 1].clone() }
+    let rows = db.query_params("SELECT ended_at,end_reason FROM sessions WHERE id=?", [bsqlite.OwnedVal.text(tip_id)])?
+    if rows.is_empty() { return .Some("its parent session no longer exists") }
+    let v = rows.rows[0].vals
+    if v[0].is_null() { return .None }
+    let reason = v[1].as_str() ?? ""
+    if reason.is_empty() || is_automatic_end(reason) { return .None }
+    .Some("its parent session ended ($reason)")
+}
+
+pub fn get_subagent(mut db: bsqlite.Database, id: str) -> Option<SubagentRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    fetch_subagent(mut db, id)?
+}
+
+pub fn list_inflight_subagents(mut db: bsqlite.Database) -> Vec<SubagentRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    fetch_subagents(mut db, "SELECT $SUBAGENT_COLS FROM resumable_subagents WHERE state IN ('running','claimed')")?
+}
+
+pub fn list_continuable_subagents(mut db: bsqlite.Database, unit_id: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("""
+        SELECT subagent_id FROM resumable_subagents WHERE state='resumable'
+          AND coalesce(json_extract(record_json,'$.unit_id'),json_extract(record_json,'$.delegation_id'))=?
+        ORDER BY created_at
+        """, [bsqlite.OwnedVal.text(unit_id)])?
+    let ids: Vec<str> = []
+    for row in rows.rows { if row.vals[0].as_str() is .Some(id) { ids.push(id) } }
+    ids
+}
+
+pub fn list_pinned_subagents(mut db: bsqlite.Database, max_resumable: i64, now_s: Option<f64> = .None) -> Vec<SubagentRecord> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let stamp = now_s ?? now()
+    let cap = std.num.max(max_resumable, 0i64)
+    fetch_subagents(mut db, """
+        SELECT $SUBAGENT_COLS FROM resumable_subagents
+        WHERE pinned=1 AND state IN ('resumable','superseded','running','claimed')
+          AND (expires_at IS NULL OR expires_at>?)
+        ORDER BY updated_at DESC LIMIT ?
+        """, [bsqlite.OwnedVal.Real(stamp), .Int(cap)])?
+}
+
+pub fn list_auto_resume_candidates(mut db: bsqlite.Database, owed_only: bool = false) -> Vec<SubagentRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let extra = if owed_only { " AND $OWED_SQL" } else { "" }
+    fetch_subagents(mut db, "SELECT $SUBAGENT_COLS FROM resumable_subagents WHERE (state='resumable' OR (state='expired' AND $OWED_SQL))$extra ORDER BY updated_at")?
+}
+
+pub fn has_owed_subagents(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !db.query("SELECT 1 FROM resumable_subagents WHERE state IN ('resumable','expired') AND $OWED_SQL LIMIT 1")?.is_empty()
+}
+
+pub fn put_subagent(mut db: bsqlite.Database, id: str, w: SubagentWrite, expected: Option<SubagentRecord>, limits: Option<SubagentLimits> = .None, now_s: Option<f64> = .None) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let stamp = now_s ?? now()
+    write_now(mut db,|mut tx: bsqlite.Database| -> bool {
+        let current = fetch_subagent(mut tx, id)?
+        let matched = match (current.clone(), expected.clone()) {
+            (.None, .None) => true,
+            (.Some(a), .Some(b)) => records_equal(a, b),
+            _ => false,
+        }
+        if !matched { return false }
+        upsert_subagent(mut tx, id, w, stamp, current)?
+        if limits is .Some(lim) { enforce_limits(mut tx, lim, stamp)? }
+        true
+    })?
+}
+
+pub fn apply_subagent_limits(mut db: bsqlite.Database, limits: SubagentLimits, subagent_id: Option<str> = .None, now_s: Option<f64> = .None) -> Option<SubagentRecord> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let stamp = now_s ?? now()
+    write_now(mut db,|mut tx: bsqlite.Database| -> Option<SubagentRecord> {
+        enforce_limits(mut tx, limits, stamp)?
+        match subagent_id {
+            .Some(id) => fetch_subagent(mut tx, id)?,
+            .None => .None,
+        }
+    })?
+}
+
+pub fn claim_subagent(mut db: bsqlite.Database, id: str, expected_state: SubagentState, owner_pid: i64, owner_started_at: Option<i64>, expected_promised: Option<bool> = .None, now_s: Option<f64> = .None) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let stamp = now_s ?? now()
+    write_now(mut db,|mut tx: bsqlite.Database| -> bool {
+        let .Some(row) = fetch_subagent(mut tx, id)? else { return false }
+        if row.state != expected_state { return false }
+        if expected_promised is .Some(want) && (hermes.core.flag_at(row.document, "auto_promised") ?? false) != want { return false }
+        let doc = replace_field(row.document, "auto_promised", .Some(.Bool(false)))
+        tx.exec_params("""
+            UPDATE resumable_subagents SET state='claimed',owner_pid=?,owner_started_at=?,updated_at=?,record_json=?
+            WHERE subagent_id=? AND state=?
+            """, [bsqlite.OwnedVal.Int(owner_pid), optional_int(owner_started_at), .Real(stamp),
+                bsqlite.OwnedVal.text(doc.encode()), bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(expected_state.name())])? == 1
+    })?
+}
+
+pub fn hand_back_subagent(mut db: bsqlite.Database, id: str, state: SubagentState, promised: Option<bool> = .None, owner_pid: Option<i64> = .None) needs { std.sys.Fs } fails { bsqlite.Error } {
+    write_now(mut db,|mut tx: bsqlite.Database| {
+        let .Some(row) = fetch_subagent(mut tx, id)? else { return }
+        if row.state != .Claimed { return }
+        if owner_pid is .Some(pid) && row.owner_pid != .Some(pid) { return }
+        let target = state
+        let pinned = row.pinned
+        let hand_promised = promised
+        let doc = row.document.clone()
+        if hermes.core.at(doc, "auto_cancel") is .Some(cancel) && cancel.is_object() {
+            hand_promised = .Some(false)
+            if target == .Resumable {
+                if parse_subagent_state(hermes.core.text_or(cancel, "state", "")) is .Some(cstate) {
+                    target = cstate
+                    doc = replace_field(doc, "auto_note", .Some(.Str(hermes.core.text_or(cancel, "note", ""))))
+                    if target == .Stopped { pinned = false }
+                }
+            }
+        }
+        if hand_promised is .Some(p) { doc = replace_field(doc, "auto_promised", .Some(.Bool(p))) }
+        doc = replace_field(doc, "auto_claim", .None)
+        doc = replace_field(doc, "auto_cancel", .None)
+        let _ = tx.exec_params("UPDATE resumable_subagents SET state=?,pinned=?,record_json=? WHERE subagent_id=? AND state='claimed'",
+            [bsqlite.OwnedVal.text(target.name()), bsqlite.OwnedVal.bool(pinned), bsqlite.OwnedVal.text(doc.encode()), bsqlite.OwnedVal.text(id)])?
+    })?
+}
+
+/// Claim a promised resumable subagent for automatic resume (at most AUTO_RESUME_MAX_ATTEMPTS = 2 attempts).
+pub fn claim_auto_resume(mut db: bsqlite.Database, id: str, expected_attempts: i64, parent_session_id: str, owner_pid: i64, owner_started_at: Option<i64>, now_s: Option<f64> = .None) -> AutoResumeClaim needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let stamp = now_s ?? now()
+    write_now(mut db,|mut tx: bsqlite.Database| -> AutoResumeClaim {
+        let .Some(row) = fetch_subagent(mut tx, id)? else { return AutoResumeClaim {} }
+        let attempts = (hermes.core.at(row.document, "auto_attempts") ?? .Null).as_i64() ?? 0
+        if row.state != .Resumable || hermes.core.at(row.document, "auto_off").is_some()
+            || !(hermes.core.flag_at(row.document, "auto_promised") ?? false)
+            || attempts != expected_attempts || expected_attempts >= AUTO_RESUME_MAX_ATTEMPTS {
+            return AutoResumeClaim {}
+        }
+        if subagent_parent_superseded(mut tx, parent_session_id)? is .Some(reason) {
+            let doc = replace_field(row.document, "auto_note", .Some(.Str(reason.clone())))
+            doc = replace_field(doc, "auto_promised", .Some(.Bool(false)))
+            doc = replace_field(doc, "auto_claim", .None)
+            let _ = tx.exec_params("UPDATE resumable_subagents SET state='superseded',updated_at=?,record_json=? WHERE subagent_id=?",
+                [bsqlite.OwnedVal.Real(stamp), bsqlite.OwnedVal.text(doc.encode()), bsqlite.OwnedVal.text(id)])?
+            return AutoResumeClaim { superseded: .Some(reason) }
+        }
+        let doc = replace_field(row.document, "auto_attempts", .Some(std.json.Value.from_i64(expected_attempts + 1)))
+        doc = replace_field(doc, "auto_last_at", .Some(.from_f64(stamp)))
+        doc = replace_field(doc, "auto_claim", .Some(.Str(parent_session_id.clone())))
+        let _ = tx.exec_params("""
+            UPDATE resumable_subagents SET state='claimed',owner_pid=?,owner_started_at=?,updated_at=?,record_json=?
+            WHERE subagent_id=? AND state='resumable'
+            """, [bsqlite.OwnedVal.Int(owner_pid), optional_int(owner_started_at), .Real(stamp),
+                bsqlite.OwnedVal.text(doc.encode()), bsqlite.OwnedVal.text(id)])?
+        AutoResumeClaim { record: fetch_subagent(mut tx, id)? }
+    })?
+}
+
+pub fn mark_subagents_gateway_shutdown(mut db: bsqlite.Database, owner_pid: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    exec_now(mut db,"UPDATE resumable_subagents SET stop_cause=? WHERE state='running' AND owner_pid=?",
+        [bsqlite.OwnedVal.text(GATEWAY_SHUTDOWN), .Int(owner_pid)])?
+}
+
+pub fn recover_subagents(mut db: bsqlite.Database, recoveries: [SubagentRecovery], limits: Option<SubagentLimits> = .None, now_s: Option<f64> = .None) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let stamp = now_s ?? now()
+    write_now(mut db,|mut tx: bsqlite.Database| {
+        for rec in recoveries {
+            let .Some(row) = fetch_subagent(mut tx, rec.subagent_id)? else { continue }
+            if (row.state != .Running && row.state != .Claimed)
+                || row.owner_pid != rec.owner_pid || row.owner_started_at != rec.owner_started_at { continue }
+            upsert_subagent(mut tx, rec.subagent_id, rec.write, stamp, .Some(row))?
+            if limits is .Some(lim) { enforce_limits(mut tx, lim, stamp)? }
+        }
+    })?
+}
+
+pub fn dismiss_subagent(mut db: bsqlite.Database, expected: SubagentRecord, note: str, now_s: Option<f64> = .None) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let stamp = now_s ?? now()
+    write_now(mut db,|mut tx: bsqlite.Database| -> Option<str> {
+        let .Some(row) = fetch_subagent(mut tx, expected.subagent_id)? else { return .None }
+        if !records_equal(row, expected) { return .None }
+        if row.state == .Claimed && hermes.core.at(row.document, "auto_claim").is_none() {
+            let cancel = hermes.core.Obj.new()
+            cancel.text("state", "stopped")
+            cancel.text("note", note)
+            let doc = replace_field(row.document, "auto_cancel", .Some(hermes.core.Obj.done(move cancel)))
+            let _ = tx.exec_params("UPDATE resumable_subagents SET updated_at=?,record_json=? WHERE subagent_id=?",
+                [bsqlite.OwnedVal.Real(stamp), bsqlite.OwnedVal.text(doc.encode()), bsqlite.OwnedVal.text(row.subagent_id)])?
+            return .Some("recorded")
+        }
+        if row.state == .Resumable || row.state == .Superseded || (row.state == .Claimed && hermes.core.at(row.document, "auto_claim").is_some()) {
+            let doc = replace_field(row.document, "auto_note", .Some(.Str(note.clone())))
+            doc = replace_field(doc, "auto_promised", .Some(.Bool(false)))
+            doc = replace_field(doc, "auto_claim", .None)
+            let _ = tx.exec_params("UPDATE resumable_subagents SET state='stopped',pinned=0,updated_at=?,record_json=? WHERE subagent_id=?",
+                [bsqlite.OwnedVal.Real(stamp), bsqlite.OwnedVal.text(doc.encode()), bsqlite.OwnedVal.text(row.subagent_id)])?
+            return .Some("dismissed")
+        }
+        if row.state == .Expired && row.owed() {
+            let doc = replace_field(row.document, "auto_note", .Some(.Str(note.clone())))
+            doc = replace_field(doc, "auto_promised", .Some(.Bool(false)))
+            let _ = tx.exec_params("UPDATE resumable_subagents SET updated_at=?,record_json=? WHERE subagent_id=?",
+                [bsqlite.OwnedVal.Real(stamp), bsqlite.OwnedVal.text(doc.encode()), bsqlite.OwnedVal.text(row.subagent_id)])?
+            return .Some("dismissed")
+        }
+        .None
+    })?
+}

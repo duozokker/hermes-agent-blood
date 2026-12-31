@@ -1,0 +1,362 @@
+/// Whether the sign-ins of subscription providers still work: `provider.auth.status`, `provider.auth.refresh`
+/// and the event `provider.auth.changed`. Watching starts when the first client asks.
+namespace hermes.rpc
+
+priv const WATCHED: [str; 3] = ["openai-codex", "anthropic", "nous"]
+/// How often the credential file is looked at, and how often a sign-in close to its end is renewed.
+priv const LOOK_SECONDS: f64 = 2.0
+priv const RENEW_SECONDS: f64 = 120.0
+priv const PROBE_MS: u64 = 8000
+/// What makes a stored credential another one. Counters and cooldowns do not.
+priv const MATERIAL: [str; 8] = ["id", "access_token", "refresh_token", "id_token", "expires_at", "expires_at_ms", "auth_type", "source"]
+
+pub struct SignIn {
+    provider: str
+    /// The payload of its last event; null before the first look.
+    health: std.json.Value = .Null
+    revision: u64 = 0
+    /// What was stored at the last look, and what the provider had refused.
+    seen: Option<str> = .None
+    refused: str = ""
+}
+
+pub struct SignIns {
+    watched: bool = false
+    /// A look is under way.
+    busy: bool = false
+    looked_at: f64 = 0.0
+    renewed_at: f64 = 0.0
+    all: Vec<SignIn> = []
+}
+
+priv fn SignIns.of(mut w: SignIns, provider: str) -> u64 {
+    for i in 0..w.all.len() { if w.all[i].provider == provider { return i } }
+    w.all.push(SignIn { provider: provider.clone() })
+    w.all.len() - 1
+}
+
+/// Queues the next look when it is due, and says how long the host may sleep.
+pub fn State.watch_sign_ins(mut s: State, now: f64) -> std.time.Duration {
+    if !s.signins.watched { return SWEEP }
+    if !s.signins.busy && now - s.signins.looked_at >= LOOK_SECONDS {
+        s.signins.busy = true
+        s.signins.looked_at = now
+        s.jobs.push(.SignIns)
+    }
+    std.time.millis((LOOK_SECONDS * 1000.0).to_i64())
+}
+
+/// What the stored credential says by itself.
+priv enum Grant {
+    Absent,
+    /// The row with the access token.
+    Healthy { row: std.json.Value },
+    Due { row: std.json.Value },
+    Refused { why: str },
+}
+
+/// What came of renewing it.
+priv enum Renewal {
+    Token(str),
+    Refused(str),
+    Unreachable,
+    /// Nothing here can renew it.
+    Impossible,
+}
+
+priv fn provider_auth(h: Host, home: str, method: str, params: std.json.Value) -> hermes.core.MethodReply
+    needs { hermes.core.Settings, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    if method == "host.sign_ins" {
+        look_at_sign_ins(h, home)
+        return .Done { result: .Null }
+    }
+    let provider = std.text.ascii_lower_str(hermes.core.text_or(params, "provider", "").trim())
+    let refresh = method == "provider.auth.refresh"
+    if refresh && provider.is_empty() { return refuse(4002, "provider is required") }
+    let auth = hermes.llm.load_auth(home) catch { e => return refuse(5410, "cannot read ${e.path}") }
+    let rows: Vec<std.json.Value> = []
+    if !refresh {
+        for id in WATCHED {
+            let known: std.json.Value = change(h) { mut s =>
+                let i = s.signins.of(id)
+                s.signins.all[i].health.clone()
+            }
+            let health = if !known.is_null() { known } else {
+                let first = checked(home, auth, id, false) ?? health_of(home, id, "healthy", "", "")
+                change(h) { mut s =>
+                    let i = s.signins.of(id)
+                    if s.signins.all[i].health.is_null() { s.signins.all[i].health = first.clone() }
+                    s.signins.all[i].health.clone()
+                }
+            }
+            if hermes.core.text_or(health, "status", "") != "absent" { rows.push(health) }
+        }
+    }
+    change(h) { mut s =>
+        if !s.signins.watched { s.signins.watched = true; s.ring.push(WORK_BELL) }
+    }
+    if !refresh { return .Done { result: one("providers", hermes.core.list(rows)) } }
+    let health = verified(home, auth, provider)
+    let works = hermes.core.text_or(health, "status", "") == "healthy"
+    let kept = publish_sign_in(h, home, provider, health, works, false, .None)
+    .Done { result: one("health", kept) }
+}
+
+/// One look at the credential file. Only a sign-in that changed there is checked, or all of them when renewing is due.
+priv fn look_at_sign_ins(h: Host, home: str)
+    needs { hermes.core.Settings, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let now = unix_now()
+    let renew = change(h) { mut s =>
+        let due = now - s.signins.renewed_at >= RENEW_SECONDS
+        if due { s.signins.renewed_at = now }
+        due
+    }
+    let auth = hermes.llm.read_object(std.path.join(home, "auth.json"))
+    for id in WATCHED {
+        let print = stored_print(auth, id)
+        let (changed, revision) = change(h) { mut s =>
+            let i = s.signins.of(id)
+            let refused = s.signins.all[i].refused
+            let changed = match s.signins.all[i].seen {
+                .Some(before) => print != before && print != refused,
+                .None => !refused.is_empty() && print != refused,
+            }
+            s.signins.all[i].seen = .Some(print.clone())
+            (changed, s.signins.all[i].revision)
+        }
+        if !changed && !renew { continue }
+        // Without an answer from the provider nothing is known, so nothing is said.
+        let .Some(health) = checked(home, auth, id, renew) else { continue }
+        let _ = publish_sign_in(h, home, id, health, false, !changed, .Some(revision))
+    }
+}
+
+/// Keeps the news and sends the event if it is news. A provider's own refusal is only taken back by another
+/// credential or by asking the provider again, so a look with `timid` leaves it. `revision` is what the look
+/// started from: whoever asked the provider meanwhile knows better.
+priv fn publish_sign_in(h: Host, home: str, provider: str, health: std.json.Value, force: bool, timid: bool, revision: Option<u64>) -> std.json.Value
+    needs { std.sys.Fs }
+{
+    let status = hermes.core.text_or(health, "status", "")
+    let rejected = hermes.core.text_or(health, "reason", "") == "api_rejected_401"
+    let print = if rejected { stored_print(hermes.llm.read_object(std.path.join(home, "auth.json")), provider) } else { "" }
+    let (kept, is_news) = change(h) { mut s =>
+        let i = s.signins.of(provider)
+        let old = s.signins.all[i].health.clone()
+        if revision is .Some(r) && r != s.signins.all[i].revision { return (old, false) }
+        if timid && !s.signins.all[i].refused.is_empty() && status != "stale" { return (old, false) }
+        if rejected { s.signins.all[i].refused = print.clone() }
+        let same = true
+        for key in ["status", "reason", "detail"] { if hermes.core.text_or(old, key, "") != hermes.core.text_or(health, key, "") { same = false } }
+        if same && !force { return (old, false) }
+        s.signins.all[i].health = health.clone()
+        s.signins.all[i].revision += 1
+        if status == "healthy" { s.signins.all[i].refused = "" }
+        (health.clone(), true)
+    }
+    if is_news { h.announce("", "provider.auth.changed", kept) }
+    kept
+}
+
+// ---- one provider
+
+priv fn health_of(home: str, provider: str, status: str, reason: str, detail: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+    let o = hermes.core.Obj.new()
+    o.text("provider", provider)
+    o.text("provider_label", label_of(provider))
+    o.text("status", status)
+    o.text("cli_command", sign_in_command(home, provider))
+    o.float("checked_at", unix_now())
+    if !reason.is_empty() { o.text("reason", reason) }
+    let clean = std.text.join(detail.split_whitespace(), " ")
+    if !clean.is_empty() { o.text("detail", if clean.len() <= 240 { clean } else { "${hermes.core.clip(clean, 239)}…" }) }
+    let profile = profile_of(home)
+    if !profile.is_empty() { o.text("profile", profile) }
+    hermes.core.Obj.done(move o)
+}
+
+priv fn label_of(provider: str) -> str {
+    for p in hermes.core.items_at(std.json.Value.parse(PICKER_DATA) ?? .Null, "providers") {
+        if item_text(p, 0) == provider { return item_text(p, 1) }
+    }
+    provider.clone()
+}
+
+/// The name in messages about its tokens, shorter than the label.
+priv fn short_name(provider: str) -> str {
+    match provider { "openai-codex" => "Codex", "anthropic" => "Anthropic", _ => "Nous Portal" }
+}
+
+priv fn profile_of(home: str) -> str {
+    let above = std.path.parent(home) ?? ""
+    if (std.path.file_name(above) ?? "") == "profiles" { std.path.file_name(home) ?? "" } else { "" }
+}
+
+priv fn sign_in_command(home: str, provider: str) -> str needs { std.sys.Fs } {
+    let name = profile_of(home)
+    if name.is_empty() {
+        // The plain command would follow the profile that is set as the usual one.
+        let usual = (std.sys.Fs.read_text(std.path.join(home, "active_profile")) ?? "").trim()
+        if !usual.is_empty() && usual != "default" { name = "default" }
+    }
+    let option = if name.is_empty() { "" } else { "-p $name " }
+    if provider == "nous" { "hermes ${option}portal" } else { "hermes ${option}auth add $provider --type oauth" }
+}
+
+/// A look without asking the provider, except to renew what ends soon. `.None` when that could not be found out.
+priv fn checked(home: str, auth: std.json.Value, provider: str, renew: bool) -> Option<std.json.Value>
+    needs { hermes.core.Settings, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let healthy = health_of(home, provider, "healthy", "", "")
+    match grant_of(home, auth, provider) {
+        .Absent => .Some(health_of(home, provider, "absent", "", "")),
+        .Refused { why } => .Some(health_of(home, provider, "stale", "refresh_rejected", why)),
+        .Healthy { .. } => .Some(healthy),
+        .Due { row } => {
+            if !renew { return .Some(healthy) }
+            match renewed_token(home, provider, row, false) {
+                .Token(_) => .Some(healthy),
+                .Refused(why) => .Some(health_of(home, provider, "stale", "refresh_rejected", why)),
+                .Unreachable => .None,
+                .Impossible => .Some(if !is_over(provider, row) { healthy }
+                    else { health_of(home, provider, "stale", "expired_no_refresh", "${short_name(provider)} OAuth token could not be refreshed.") }),
+            }
+        },
+    }
+}
+
+/// Renews the sign-in if it must be and asks the provider whether it takes the token.
+priv fn verified(home: str, auth: std.json.Value, provider: str) -> std.json.Value
+    needs { hermes.core.Settings, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    if !is_listed(WATCHED, provider) { return health_of(home, provider, "absent", "", "") }
+    let name = short_name(provider)
+    let unusable = health_of(home, provider, "stale", "missing_tokens", "No usable $name OAuth token found. Sign in again.")
+    let away = health_of(home, provider, "stale", "probe_unreachable", "Could not reach $name to verify token. Click Refresh to retry.")
+    let (row, due) = match grant_of(home, auth, provider) {
+        .Absent => return health_of(home, provider, "absent", "", ""),
+        .Refused { why } => return health_of(home, provider, "stale", "refresh_rejected", why),
+        .Healthy { row } => (row.clone(), false),
+        .Due { row } => (row.clone(), true),
+    }
+    let token = token_of(row)
+    // Nous has no address to ask; renewing is the proof.
+    if due || provider == "nous" {
+        match renewed_token(home, provider, row, provider == "nous") {
+            .Token(new) => token = new.clone(),
+            .Refused(why) => return health_of(home, provider, "stale", "refresh_rejected", why),
+            .Unreachable => return away,
+            .Impossible => if is_over(provider, row) { return unusable },
+        }
+    }
+    if provider == "nous" { return health_of(home, provider, "healthy", "", "") }
+    let status = asked(provider, token) ?? return away
+    if status >= 200 && status < 300 { return health_of(home, provider, "healthy", "", "") }
+    if status == 401 || status == 403 {
+        return health_of(home, provider, "stale", "api_rejected_401", "$name rejected the token (HTTP $status). Sign in again.")
+    }
+    health_of(home, provider, "stale", "probe_unreachable", "Could not verify $name token (HTTP $status). Click Refresh to retry.")
+}
+
+priv fn token_of(row: std.json.Value) -> str { hermes.core.text_or(row, "access_token", hermes.core.text_or(row, "agent_key", "")).trim().clone() }
+
+/// Whether the token itself has ended. `refresh_due` answers two minutes ahead.
+priv fn is_over(provider: str, row: std.json.Value) -> bool needs { std.sys.Clock } {
+    token_of(row).is_empty() || hermes.llm.refresh_due(provider, row, (std.sys.Clock.wall().ns.to_u64() / 1_000_000).saturating_sub(120_000))
+}
+
+priv fn grant_of(home: str, auth: std.json.Value, provider: str) -> Grant needs { std.sys.Fs, std.sys.Clock } {
+    let state = hermes.core.at(hermes.core.at(auth, "providers") ?? .Null, provider) ?? .Null
+    let signed: Vec<std.json.Value> = []
+    let live: Vec<std.json.Value> = []
+    for row in hermes.core.items_at(hermes.core.at(auth, "credential_pool") ?? .Null, provider) {
+        // What Claude Code signed in to is its own business.
+        if hermes.core.text_or(row, "auth_type", "") != "oauth" || hermes.core.text_or(row, "source", "") == "claude_code" { continue }
+        signed.push(row.clone())
+        if hermes.core.text_or(row, "last_status", "") != "dead" && !token_of(row).is_empty() { live.push(row.clone()) }
+    }
+    let has_state = false
+    hermes.core.each_field(state) { _, _ => has_state = true }
+    // A guest of the free tier has not signed in.
+    if provider == "nous" && (!has_state || hermes.core.text_or(state, "auth_method", "") == "anonymous") { return .Absent }
+    if !has_state && signed.is_empty() { return .Absent }
+    let last = hermes.core.at(state, "last_auth_error") ?? .Null
+    if provider == "openai-codex" && hermes.core.flag_at(last, "relogin_required") == .Some(true) {
+        return .Refused { why: hermes.core.text_or(last, "message", "Codex OAuth session expired.") }
+    }
+    let own = match provider {
+        "openai-codex" => hermes.core.at(state, "tokens") ?? .Null,
+        "nous" => state.clone(),
+        _ => std.json.Value.Null,
+    }
+    if !token_of(own).is_empty() { live = [own] }
+    if live.is_empty() {
+        return .Refused { why: match provider {
+            "openai-codex" => "Codex auth state is missing tokens. Run `${sign_in_command(home, provider)}` to re-authenticate.",
+            "anthropic" => "Anthropic OAuth grant requires sign-in again.",
+            _ => "Nous Portal sign-in expired.",
+        } }
+    }
+    let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+    for row in live { if !hermes.llm.refresh_due(provider, row, now) { return .Healthy { row: row.clone() } } }
+    .Due { row: live[0].clone() }
+}
+
+/// Renewing takes the OAuth client the user registered, as `hermes auth refresh` does. Anthropic's has none here.
+priv fn renewed_token(home: str, provider: str, row: std.json.Value, force: bool) -> Renewal
+    needs { hermes.core.Settings, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let token_url = match provider {
+        "openai-codex" => "https://auth.openai.com/oauth/token",
+        "nous" => "https://portal.nousresearch.com/api/oauth/token",
+        _ => return .Impossible,
+    }
+    let client_id = hermes.core.setting_text("auth.$provider.client_id", hermes.core.text_or(row, "client_id", ""))
+    if client_id.trim().is_empty() || hermes.core.text_or(row, "refresh_token", "").trim().is_empty() { return .Impossible }
+    let flow = hermes.llm.DeviceFlow { client_id, device_url: "", token_url }
+    let fresh = hermes.llm.refresh_login(home, provider, row, flow.for_profile(provider), force) catch {
+        std.sys.IoError { .. } => return .Unreachable,
+        hermes.core.ModelError { message, .. } => {
+            // A final refusal has marked the stored sign-in; anything else may pass.
+            let left = grant_of(home, hermes.llm.load_auth(home) ?? .Null, provider)
+            return if left is .Refused { .. } { .Refused(message.clone()) } else { .Unreachable }
+        },
+    }
+    .Token(token_of(fresh))
+}
+
+/// The status the provider answers the token with; `.None` when it cannot be reached.
+priv fn asked(provider: str, token: str) -> Option<u64> needs { http.Client, std.sys.Env } {
+    let url = "https://api.anthropic.com/v1/models"
+    let headers: Vec<(str, str)> = [
+        ("Authorization", "Bearer $token"), ("anthropic-version", "2023-06-01"), ("anthropic-beta", "claude-code-20250219,oauth-2025-04-20"),
+    ]
+    if provider == "openai-codex" {
+        let named = (std.sys.Env.var("HERMES_CODEX_BASE_URL") ?? "").trim()
+        let base = hermes.llm.clean_url(if named.is_empty() { "https://chatgpt.com/backend-api/codex" } else { named })
+        let target = hermes.llm.wire.ResponsesTarget { issuer: "", model: "", is_codex: true, is_xai: false }
+        headers = hermes.llm.wire.responses_headers(hermes.llm.Route { base_url: base.clone(), api_key: token.clone() }, target, "")
+        let root = std.text.strip_suffix(base, "/codex") ?? base.clone()
+        url = if root.contains("/backend-api") { "$root/wham/usage" } else { "$root/api/codex/usage" }
+    }
+    let request = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: PROBE_MS })
+    request.headers.set("Accept", "application/json") ?? ()
+    for (name, value) in headers { if (try request.headers.set(name, value)).is_err() { return .None } }
+    match (try http.Client.execute(request)) { .Ok(reply) => .Some(reply.status.to_u64()), .Err(_) => .None }
+}
+
+/// A mark of the stored credential, which leaves out what changes with every use.
+priv fn stored_print(auth: std.json.Value, provider: str) -> str {
+    let state = hermes.core.at(hermes.core.at(auth, "providers") ?? .Null, provider) ?? .Null
+    let parts: Vec<std.json.Value> = [material(state), material(hermes.core.at(state, "tokens") ?? .Null)]
+    for row in hermes.core.items_at(hermes.core.at(auth, "credential_pool") ?? .Null, provider) { parts.push(material(row)) }
+    std.enc.hex_str(std.crypto.sha256(hermes.core.list(parts).encode()))
+}
+
+priv fn material(row: std.json.Value) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    for key in MATERIAL { if hermes.core.at(row, key) is .Some(v) { o.put(key, v.clone()) } }
+    hermes.core.Obj.done(move o)
+}

@@ -1,104 +1,190 @@
 namespace hermes.web
 
-priv fn krea_job(path: str, key: str, move payload: hermes.core.Obj) -> (str,str)
-    needs { http.Client, hermes.core.Front, std.sys.Clock } fails { Failure }
-{
-    let root = "https://api.krea.ai"
-    let r = request("$root/$path",key,30)?
-    header(mut r,"User-Agent","Hermes-Agent/1.0 (krea-image-gen)")?
-    post(mut r,move payload)
-    let id = field(json(r)?,"job_id")
-    if id.is_empty() || encoded(id)!=id || id.contains(".") { fail Failure { message: "Invalid Krea job_id" } }
-    for _ in 0..90 {
-        if hermes.core.Front.stopped() { fail Failure { message: "Interrupted" } }
-        let check = request("$root/jobs/$id",key,30)?
-        let job = match (try json(check)) {
-            .Ok(result) => result.clone(),
-            .Err(e) => match e.status {
-                408 | 409 | 425 | 429 | 500 | 502 | 503 | 504 => std.json.Value.Null,
-                _ => fail e.clone(),
-            },
-        }
-        let status = field(job,"status")
-        if status=="failed" || status=="cancelled" { fail Failure { message: "Krea job $id $status" } }
-        if status=="completed" || !field(job,"completed_at").is_empty() {
-            let result = child(job,"result")
-            let url = first(result,"urls").as_str() ?? field(result,"url")
-            if url.is_empty() { fail Failure { message: "Krea job returned no image URL" } }
-            return (id,url)
-        }
-        std.sys.Clock.sleep(std.time.millis(2000))
+priv const ROOT: str = "https://api.krea.ai"
+
+priv fn krea_request(url: str, key: str, move body: Option<hermes.core.Obj>) -> http.ClientRequest fails { Refusal } {
+    let req = match (try request(url, key, 30)) {
+        .Ok(r) => r.clone(),
+        .Err(e) => fail Refusal { message: e.message.clone(), code: "api_error" },
     }
-    fail Failure { message: "Krea job $id did not complete within 180s" }
+    if (try header(mut req, "User-Agent", "Hermes-Agent/1.0 (krea-image-gen)")) is .Err(e) { fail Refusal { message: e.message.clone(), code: "api_error" } }
+    if body is .Some(payload) { post(mut req, move payload) }
+    req
 }
 
-pub fn krea(model: str, prompt: str, aspect: str, refs: Vec<std.json.Value>, args: std.json.Value) -> hermes.core.ToolOutput
-    needs { Profile, hermes.core.Settings, http.Client, hermes.net.Targets, hermes.core.Front, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Failure }
+priv fn submit(path: str, key: str, move payload: hermes.core.Obj) -> str needs { http.Client } fails { Refusal } {
+    let reply = match move (try exchange(krea_request("$ROOT/$path", key, .Some(move payload))?)) {
+        .Ok(got) => got.clone(),
+        .Err(e) => fail Refusal {
+            message: if e.code == "timeout" { "Krea submit timed out (30s)" }
+                else if e.code == "connection_error" { "Krea connection error: ${e.message}" } else { e.message.clone() },
+            code: e.code.clone(),
+        },
+    }
+    if !reply.is_ok() { fail Refusal { message: "Krea image generation failed (${reply.status}): ${detail(reply, key)}", code: "api_error" } }
+    let body = std.json.Value.parse_bytes(reply.body) ?? fail Refusal { message: "Krea returned invalid JSON on submit", code: "invalid_response" }
+    let id = field(body, "job_id")
+    // The id becomes part of the poll URL, so nothing that could move it elsewhere.
+    if id.is_empty() || encoded(id) != id || id.contains(".") { fail Refusal { message: "Krea submit response missing job_id", code: "invalid_response" } }
+    id
+}
+
+/// Waits 2 s, then longer up to 5 s, for at most 180 s of waiting.
+priv fn poll(id: str, key: str) -> std.json.Value needs { http.Client, hermes.core.Front, std.sys.Clock } fails { Refusal } {
+    let wait: u64 = 2000
+    let spent: u64 = 0
+    let status = "unknown"
+    while spent < 180_000 {
+        if hermes.core.Front.stopped() { fail Refusal { message: "Interrupted", code: "interrupted" } }
+        std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
+        spent += wait
+        wait = std.num.min(wait * 13 / 10, 5000)
+        let reply = match move (try exchange(krea_request("$ROOT/jobs/$id", key, .None)?)) {
+            .Ok(got) => got.clone(),
+            .Err(e) => { if e.code == "interrupted" { fail e.clone() }; continue },
+        }
+        if !reply.is_ok() {
+            match reply.status {
+                408 | 409 | 425 | 429 | 500 | 502 | 503 | 504 => continue,
+                _ => fail Refusal { message: "Krea poll failed (${reply.status}) for job $id", code: "api_error" },
+            }
+        }
+        let job = std.json.Value.parse_bytes(reply.body) ?? continue
+        if !field(job, "status").is_empty() { status = field(job, "status") }
+        if status == "completed" || status == "failed" || status == "cancelled" || !field(job, "completed_at").is_empty() { return job }
+    }
+    fail Refusal { message: "Krea job $id did not complete within 180s (last status: $status)", code: "timeout" }
+}
+
+priv fn result_url(job: std.json.Value, id: str) -> str fails { Refusal } {
+    let result = child(job, "result")
+    if field(job, "status") == "failed" {
+        let why = field(result, "error")
+        fail Refusal { message: "Krea job $id failed: ${if why.is_empty() { "unknown error" } else { why }}", code: "api_error" }
+    }
+    if field(job, "status") == "cancelled" { fail Refusal { message: "Krea job $id was cancelled", code: "cancelled" } }
+    if !(result is .Object { .. }) { fail Refusal { message: "Krea job completed but result was missing", code: "empty_response" } }
+    for item in hermes.core.items_at(result, "urls") {
+        let url = (item.as_str() ?? "").trim()
+        if !url.is_empty() { return url }
+    }
+    let url = field(result, "url").trim()
+    if url.is_empty() { fail Refusal { message: "Krea result contained no image URL", code: "empty_response" } }
+    url
+}
+
+priv fn mime_of(name: str) -> str {
+    let low = std.text.ascii_lower_str(name)
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") { "image/jpeg" }
+    else if low.ends_with(".webp") { "image/webp" }
+    else if low.ends_with(".gif") { "image/gif" }
+    else { "image/png" }
+}
+
+/// Links pass through; local files travel inline, 3 MiB of them together.
+priv fn krea_sources(items: Vec<std.json.Value>, ctx: hermes.core.ToolContext) -> Vec<std.json.Value>
+    needs { Profile, http.Client, hermes.net.Targets, hermes.core.Settings, hermes.core.ToolAccess, std.sys.Fs } fails { Refusal }
 {
-    let key = env("KREA_API_KEY","")
-    if key.is_empty() { return generation_error("image","KREA_API_KEY not set. Run `hermes tools` → Image Generation → Krea to configure, get a key at https://www.krea.ai/settings/api-tokens, or sign in to a Nous account with the managed Krea gateway enabled (`hermes setup`).","auth_required") }
-    let path = match model {
+    let out: Vec<std.json.Value> = []
+    let total: u64 = 0
+    for item in items {
+        let source = item.as_str() ?? ""
+        let low = std.text.ascii_lower_str(source)
+        if low.starts_with("https://") || low.starts_with("http://") || low.starts_with("data:") {
+            out.push(item.clone())
+            continue
+        }
+        let bytes = match move (try media(source, ctx, 32*1024*1024, 30)) {
+            .Ok(got) => move got,
+            .Err(e) => fail Refusal {
+                message: if e.message == "Could not resolve media file" { "Reference image not found: $source" } else { e.message.clone() },
+                code: "invalid_image_url",
+            },
+        }
+        total += bytes.len()
+        if total > 3*1024*1024 { fail Refusal { message: "Local reference images total over 3 MB; resize them or pass public URLs", code: "source_too_large" } }
+        out.push(.Str("data:${mime_of(source)};base64,${std.enc.base64_str(bytes, .Standard)}"))
+    }
+    out
+}
+
+priv fn creativity_of(args: std.json.Value) -> str needs { hermes.core.Settings } {
+    for candidate in [field(args, "creativity"), hermes.core.setting_text("image_gen.krea.creativity", "")] {
+        let word = std.text.ascii_lower_str(candidate.trim())
+        if word == "raw" || word == "low" || word == "medium" || word == "high" { return word }
+    }
+    "medium"
+}
+
+fn krea(shot: ImageRequest, args: std.json.Value, ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput
+    needs { Profile, hermes.core.Settings, http.Client, hermes.net.Targets, hermes.core.Front, hermes.core.ToolAccess, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Refusal }
+{
+    let key = env("KREA_API_KEY", "")
+    if key.is_empty() {
+        fail Refusal { message: "KREA_API_KEY not set. Run `hermes tools` → Image Generation → Krea to configure, get a key at https://www.krea.ai/settings/api-tokens, or sign in to a Nous account with the managed Krea gateway enabled (`hermes setup`).", code: "auth_required" }
+    }
+    let path = match shot.model {
         "krea-3" => "krea-3",
-        "krea-2-medium" => "krea-2/medium",
         "krea-2-large" => "krea-2/large",
         "krea-2-medium-turbo" => "krea-2/medium-turbo",
-        _ => fail Failure { message: "Unknown Krea model: $model" },
+        _ => "krea-2/medium",
     }
-    let ratio = match aspect { "landscape" => "16:9", "portrait" => "9:16", _ => "1:1" }
-    let edit = model=="krea-3"
+    let edit = shot.model == "krea-3"
+    let cap = if edit { 4 } else { 10 }
+    let listed: Vec<std.json.Value> = []
+    for item in listed_sources(args) {
+        if listed.len() < cap && !listed.contains(item) { listed.push(item.clone()) }
+    }
+    let refs = krea_sources(listed, ctx)?
+    let ratio = match shot.aspect { "landscape" => "16:9", "portrait" => "9:16", _ => "1:1" }
     let p = hermes.core.Obj.new()
-    let o = hermes.core.Obj.new()
-    p.text("prompt",prompt)
-    let res = if edit && field(args,"resolution")=="2K" { "2K" } else { "1K" }
-    p.text("resolution",res)
-    if !edit || refs.is_empty() { p.text("aspect_ratio",ratio); o.text("krea_aspect_ratio",ratio) }
-    if child(args,"seed").as_i64() is .Some(seed) { p.int("seed",seed) }
+    p.text("prompt", shot.prompt)
+    let resolution = if edit && std.text.ascii_upper_str(field(args, "resolution")) == "2K" { "2K" } else { "1K" }
+    p.text("resolution", resolution)
+    let shaped = !edit || refs.is_empty()
+    if shaped { p.text("aspect_ratio", ratio) }
+    if child(args, "seed").as_i64() is .Some(seed) { p.int("seed", seed) }
+    let creativity = ""
+    let thinking = ""
     if edit {
-        let mode = if field(args,"thinking")=="high" { "high" } else { "fast" }
-        p.text("thinking_mode",mode)
-        o.text("thinking_mode",mode)
-        if !refs.is_empty() { p.list("image_urls",refs.clone()) }
+        thinking = if field(args, "thinking") == "high" { "high" } else { "fast" }
+        p.text("thinking_mode", thinking)
+        if !refs.is_empty() { p.list("image_urls", refs.clone()) }
     } else {
-        let creativity = hermes.core.text_or(args,"creativity",hermes.core.setting_text("image_gen.krea.creativity","medium"))
-        match creativity { "raw" | "low" | "medium" | "high" => (), _ => creativity = "medium" }
-        p.text("creativity",creativity)
-        o.text("creativity",creativity)
-        for k in ["intensity","complexity","movement"] {
-            if child(args,k).as_i64() is .Some(n) && n>=-100 && n<=100 { p.int(k,n) }
+        creativity = creativity_of(args)
+        p.text("creativity", creativity)
+        for name in ["intensity", "complexity", "movement"] {
+            if child(args, name).as_i64() is .Some(n) && n >= -100 && n <= 100 { p.int(name, n) }
         }
         let styles: Vec<std.json.Value> = []
         for uri in refs {
-            let ref = hermes.core.Obj.new()
-            ref.put("url",uri.clone())
-            ref.float("strength",0.6)
-            styles.push(hermes.core.Obj.done(move ref))
+            let style = hermes.core.Obj.new()
+            style.put("url", uri.clone())
+            style.float("strength", 0.6)
+            styles.push(hermes.core.Obj.done(move style))
         }
-        if !styles.is_empty() { p.list("image_style_references",move styles) }
+        if !styles.is_empty() { p.list("image_style_references", move styles) }
     }
-    let (id,url) = krea_job("generate/image/krea/$path",key,move p)?
+    let id = submit("generate/image/krea/$path", key, move p)?
+    let url = result_url(poll(id, key)?, id)?
     let upscaled = false
-    if hermes.core.flag_at(args,"upscale") ?? false {
+    if hermes.core.flag_at(args, "upscale") ?? hermes.core.setting_flag("image_gen.krea.upscale", false) {
         let enhance = hermes.core.Obj.new()
-        enhance.text("prompt",prompt)
-        enhance.text("image_url",url)
-        enhance.uint("image_scaling_factor",2)
-        if (try krea_job("generate/enhance/krea/enhance",key,move enhance)) is .Ok(done) {
-            url = done.1.clone()
-            upscaled = true
-            o.uint("upscale_factor",2)
-        }
+        enhance.text("image_url", url)
+        enhance.uint("image_scaling_factor", 2)
+        enhance.text("prompt", shot.prompt)
+        // Best effort: a picture already made is not thrown away because the second pass failed.
+        let sharper: Option<str> = try { result_url(poll(submit("generate/enhance/krea/enhance", key, move enhance)?, key)?, id)? }
+        if sharper is .Some(better) { url = better.clone(); upscaled = true }
     }
-    if hermes.core.Front.stopped() { fail Failure { message: "Interrupted" } }
-    let bytes = media_url(url,100*1024*1024)?
-    o.text("image",save("generated/images","krea_$model","png",bytes)?)
-    o.text("resolution",res)
-    o.text("job_id",id)
-    o.flag("upscaled",upscaled)
-    o.flag("success",true)
-    o.text("provider","krea")
-    o.text("model",model)
-    o.text("prompt",prompt)
-    o.text("aspect_ratio",aspect)
-    o.text("modality",if refs.is_empty() { "text" } else { "image" })
-    hermes.core.ToolOutput.ok(move o)
+    if hermes.core.Front.stopped() { fail Refusal { message: "Interrupted", code: "interrupted" } }
+    let out = accepted(shot, cached("krea_${shot.model}", url), !refs.is_empty())
+    out.text("resolution", resolution)
+    out.text("job_id", id)
+    out.flag("upscaled", upscaled)
+    if upscaled { out.uint("upscale_factor", 2) }
+    if shaped { out.text("krea_aspect_ratio", ratio) }
+    if !creativity.is_empty() { out.text("creativity", creativity) }
+    if !thinking.is_empty() { out.text("thinking_mode", thinking) }
+    media_result(move out, true)
 }

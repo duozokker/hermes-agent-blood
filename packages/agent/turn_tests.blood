@@ -42,6 +42,145 @@ test "calls that only read run side by side and answer in call order" {
     assert is_sound(s)
 }
 
+priv fn effect_of(row: hermes.core.Message) -> str {
+    for f in row.carry { if f.0 == "effect_disposition" { return f.1.as_str() ?? "" } }
+    ""
+}
+
+test "a call that never ran says so on its row" {
+    let calls = [call("a", "stopper", "{}"), call("b", "echo", "{}")].to_vec()
+    let s = play(World { steps: [calling(calls)] }, plain())
+    assert effect_of(s.history[3]) == "" && effect_of(s.history[4]) == "none"
+}
+
+test "each finished step of a round is on record before the next one begins" {
+    let calls = [call("a", "echo", r#"{"say":"1"}"#), call("b", "nowhere", "{}"), call("c", "echo", r#"{"say":"3"}"#), call("d", "echo", r#"{"say":"4"}"#)].to_vec()
+    let s = play(World { steps: [calling(calls), .Say("done")] }, plain())
+    // The user's row and the calls, then one more row for every call that was answered.
+    assert s.world.saved_at_call == [2, 4, 5]
+    assert s.history[4].plain().starts_with("Tool 'nowhere' does not exist.") && s.result.answer == "done"
+    assert is_sound(s)
+}
+
+test "a call that is done is on record while a slower one beside it still runs" {
+    let calls = [call("a", "read_file", r#"{"path":"a","say":"slow"}"#), call("b", "read_file", r#"{"path":"b","say":"fast"}"#)].to_vec()
+    let s = provide { std.tasks.PoolTasks, std.sys.Host, RealNaps } { act(World { steps: [calling(calls), .Say("done")] }, plain()) }
+    assert s.history[3].plain().contains("slow") && s.history[4].plain().contains("fast")
+    assert s.world.journal[2].plain() == s.history[4].plain() && s.world.journal[3].plain() == s.history[3].plain()
+    assert s.world.journal.len() == s.history.len() - 1
+}
+
+test "the row of a tool's answer has the fields other programs read, and says when the effect is unknown" {
+    let row = answer_row(call("a", "terminal", "{}"), "out", [], "unknown").to_json()
+    assert row.encode() == r#"{"role":"tool","content":"out","tool_call_id":"a","name":"terminal","tool_name":"terminal","effect_disposition":"unknown"}"#
+    assert !answer_row(call("a", "terminal", "{}"), "out", [], "").to_json().encode().contains("effect_disposition")
+}
+
+priv fn limit_with(tool: str, args: str, options: TurnOptions) -> u64 needs { hermes.core.Settings } {
+    above_floors(420_000, [call("a", tool, args)], [0], options)
+}
+
+test "a call that may block for longer raises the limit of tools" {
+    provide { hermes.core.Settings.Of([("terminal.timeout", std.json.Value.from_u64(500))]) } {
+        for (tool, args, ms) in [
+            ("terminal", r#"{"timeout":600}"#, 605_000u64), ("terminal", r#"{"timeout":"450"}"#, 455_000), ("terminal", r#"{"timeout":30}"#, 420_000)
+            ("terminal", "{}", 505_000), ("terminal", r#"{"timeout":601}"#, 420_000), ("terminal", r#"{"timeout":600,"background":true}"#, 420_000)
+            ("process_manage", r#"{"action":"wait"}"#, 505_000), ("process_manage", r#"{"action":"wait","timeout":9000}"#, 505_000)
+            ("process_manage", r#"{"action":"wait","timeout":450}"#, 455_000), ("process_manage", r#"{"action":"poll","timeout":450}"#, 420_000)
+            ("read_file", r#"{"timeout":600}"#, 420_000),
+        ] { assert limit_with(tool, args, plain()) == ms }
+        // The environment beats the setting, as it does for the terminal itself.
+        let worker = plain()
+        worker.terminal_seconds = .Some(3_570.0)
+        assert limit_with("terminal", "{}", worker) == 3_575_000
+        // The longest call of a batch counts, and no limit stays no limit.
+        let two = [call("a", "terminal", r#"{"timeout":10}"#), call("b", "terminal", r#"{"timeout":590}"#)].to_vec()
+        assert above_floors(420_000, two, [0, 1], plain()) == 595_000 && above_floors(0, two, [0, 1], plain()) == 0
+        assert tool_deadline_ms(true, .Some(90.0)) == 90_000 && tool_deadline_ms(false, .Some(0.0)) == 0
+    }
+    provide { hermes.core.Settings.Of([("timeouts.tools.concurrent_batch", std.json.Value.from_u64(60))]) } { assert tool_deadline_ms(true, .Some(90.0)) == 60_000 }
+}
+
+test "one picture in a batch holds the batch to the limit of pictures" {
+    let calls = [call("a", "read_file", "{}"), call("b", "image_generate", "{}")].to_vec()
+    provide { hermes.core.Settings.None } { assert side_by_side(calls, [0, 1]) == 4 && side_by_side(calls, [0]) == 8 }
+    for (n, most) in [(2u64, 2u64), (0, 1), (99, 8)] {
+        provide { hermes.core.Settings.Of([("image_gen.max_parallel_requests", std.json.Value.from_u64(n))]) } { assert side_by_side(calls, [0, 1]) == most }
+    }
+}
+
+priv fn outcome_with(end: TurnEnd, answer: str, reason: str) -> str {
+    turn_outcome(TurnResult { end, answer: answer.clone(), reason: reason.clone(), usage: .{}, model_calls: 1 })
+}
+
+test "how a turn ended is one of four words" {
+    assert outcome_with(.Answered, "Hi", "text_response(finish_reason=stop)") == "complete"
+    assert outcome_with(.Stopped, "", "interrupted_during_api_call") == "interrupted"
+    assert outcome_with(.OutOfIterations, "So far.", "max_iterations_reached(3/3)") == "budget_handoff"
+    assert outcome_with(.OutOfIterations, " ", "max_iterations_reached(3/3)") == "unfinished"
+    assert outcome_with(.Partial, "I stopped retrying.", "guardrail_halt") == "complete"
+    assert outcome_with(.Partial, "Half", "truncated") == "unfinished" && outcome_with(.Failed, "No", "auth") == "unfinished"
+}
+
+/// A session whose other tools are found with `tool_search`.
+priv layer Searchable(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.Tools, hermes.core.Children {
+    fn specs() -> Vec<hermes.core.ToolSpec> { [hermes.core.ToolSpec { name: "tool_call", description: "", parameters: .Null }] }
+    fn call(name: str, args: std.json.Value, _ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput {
+        std.sync.Shared.with_mutex(w) { mut s => s.ran.push("$name ${args.encode()}") }
+        hermes.core.ToolOutput { text: "sent" }
+    }
+    fn unlisted_tools() -> Vec<str> { ["tool_call", "text_to_speech"] }
+}
+
+test "a hidden tool called by its own name goes through tool_call" {
+    let calls = [call("a", "text_to_speech", r#"{"text":"hi"}"#), call("b", "text_to_speeches", "{}")].to_vec()
+    let w = std.sync.Shared.new_mutex(World { steps: [calling(calls), .Say("done")] })
+    defer std.sync.Shared.release_mutex(move w)
+    let history: Vec<hermes.core.Message> = [hermes.core.Message.text(.System, "sys")]
+    let res = provide {
+        std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, NoNaps, ScriptModel(w), Searchable(w)
+        Watcher(w), Diary(w), Knobs(w), hermes.core.Compactor.None, hermes.core.CommandGuard.AskUnlessReadOnly, Subagents.None,
+    } { take_turn(mut history, "go", plain()) }
+    let after = std.sync.Shared.with_mutex(w) { mut s => s.clone() }
+    assert res.answer == "done" && after.ran == [r#"tool_call {"calls":[{"name":"text_to_speech","arguments":{"text":"hi"}}]}"#]
+    // The model sees the call it should have made, and only a real name is taken for one.
+    assert history[2].tool_calls[0].name == "tool_call" && history[3].plain() == "sent"
+    assert history[4].plain().starts_with("Tool 'text_to_speeches' does not exist.")
+}
+
+test "a notice may be answered with nothing" {
+    let options = plain()
+    options.kind = "internal_notification"
+    let s = play(World { steps: [ending("", .Stop), .Say("never")] }, options)
+    assert s.result.end == .Answered && s.result.answer.is_empty() && s.result.reason == "notification_no_reply"
+    assert s.world.requests.len() == 1 && s.world.lines.is_empty()
+    assert s.history[1].carry.any({ f => f.0 == "display_kind" && f.1.as_str() == .Some("internal_notification") })
+    assert s.history[2].plain() == "[SILENT]" && s.history[2].carry.any({ f => f.0 == "display_kind" && f.1.as_str() == .Some("hidden") })
+    // A model that began to work on it, or that announced a call, is asked to go on.
+    let busy = play(World { steps: [calling([call("a", "echo", "{}")]), ending("", .Stop), .Say("done")] }, options)
+    assert busy.result.answer == "done" && busy.world.requests.len() == 3
+    let lost = play(World { steps: [ending("", .ToolCalls), .Say("done")] }, options)
+    assert lost.result.answer == "done"
+}
+
+test "a turn starts with fresh counters" {
+    let round = calling([call("a", "echo", r#"{"say":"1"}"#)])
+    let w = std.sync.Shared.new_mutex(World { steps: [round.clone(), .Say("one"), round.clone(), .Say("two"), round, .Say("three")] })
+    defer std.sync.Shared.release_mutex(move w)
+    let history: Vec<hermes.core.Message> = [hermes.core.Message.text(.System, "be brief")]
+    let options = plain()
+    options.max_iterations = .Some(2)
+    for answer in ["one", "two", "three"] {
+        let r = provide {
+            std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, NoNaps, std.sys.Random.Fixed, std.sys.Fs.Empty, ScriptModel(w), Lab(w), Watcher(w), Diary(w)
+            Knobs(w), hermes.core.Compactor.None, hermes.core.Children.None, hermes.core.CommandGuard.AskUnlessReadOnly, Subagents.None,
+        } { take_turn(mut history, "go", options) }
+        assert r.end == .Answered && r.answer == answer && r.model_calls == 2
+    }
+    // The same call in three turns is no repetition.
+    for i in [3u64, 7, 11] { assert history[i].plain() == r#"{"echo":"1"}"# }
+}
+
 test "a stop during a tool skips the calls after it and closes the turn" {
     let calls = [call("a", "stopper", "{}"), call("b", "echo", "{}")].to_vec()
     let s = play(World { steps: [calling(calls), .Say("never")] }, plain())
@@ -82,6 +221,34 @@ test "a tool past its deadline is cancelled and the turn goes on" {
     }
     assert s.result.answer == "done"
     assert s.history[3].plain() == "Error executing tool 'read_file': timed out after 1.0s"
+    assert effect_of(s.history[3]) == "unknown"
+}
+
+test "the time a person takes to answer does not count towards a tool's limit, unless the question outlives its own" {
+    // Each look at the front finds the question a minute older; each look at the clock moves it on by twenty seconds.
+    for (looks, seconds) in [(4u64, 300u64), (900, 60)] {
+        let w = World { steps: [calling([call("a", "read_file", r#"{"path":"a","say":"slow"}"#)]), .Say("done")], open_looks: looks }
+        w.settings = [("timeouts.tools.sequential_call", std.json.Value.from_u64(1)), ("approvals.timeout", std.json.Value.from_u64(seconds))]
+        let s = provide { std.tasks.PoolTasks, std.sys.Clock.Test, RealNaps } {
+            std.sys.Clock.Test.set_step(std.time.seconds(20))
+            act(w, plain())
+        }
+        assert s.history[3].plain() == "Error executing tool 'read_file': timed out after 1.0s"
+        assert if looks == 4 { s.world.open_looks == 0 } else { s.world.open_looks > 800 }
+    }
+}
+
+test "the limits of tools fall back as upstream's do, and zero or less lifts them" {
+    let cases: Vec<(str, str, u64, u64)> = [
+        ("", "", 420_000, 420_000), ("60", "", 60_000, 60_000), ("60", "\"7.5\"", 7_500, 60_000)
+        ("0", "", 0, 0), ("-1", "30", 30_000, 0), ("true", "\"soon\"", 420_000, 420_000),
+    ]
+    for (batch, single, one, many) in cases {
+        let settings: Vec<(str, std.json.Value)> = []
+        if !batch.is_empty() { settings.push(("timeouts.tools.concurrent_batch", std.json.Value.parse(batch)?)) }
+        if !single.is_empty() { settings.push(("timeouts.tools.sequential_call", std.json.Value.parse(single)?)) }
+        provide { hermes.core.Settings.Of(settings) } { assert tool_deadline_ms(false) == one && tool_deadline_ms(true) == many }
+    }
 }
 
 test "text sent during a tool reaches the model after the result" {
@@ -216,6 +383,26 @@ test "overflows that never end stop after three compressions" {
     assert saw_line(s, "❌ Max compression attempts (3) reached.")
 }
 
+test "a model that repeats the compaction summary is asked again once, then counts as silent" {
+    let echo = "${hermes.compact.SUMMARY_PREFIX}\n## Historical Task Snapshot\nUser asked: 'go'"
+    let s = play(World { steps: [.Say(echo.clone()), .Say("done")] }, plain())
+    assert s.result.answer == "done" && s.history.len() == 3
+    assert s.world.requests.len() == 2 && s.world.requests[1].messages[1].plain() == "go\n\n$NUDGE_HANDOFF_ECHO"
+    assert saw_line(s, "↻ Model repeated its compaction summary — asking it to answer")
+    assert is_sound(s)
+
+    // A second echo never reaches the conversation either.
+    let steps: Vec<Step> = []
+    for _ in 0..6 { steps.push(.Say(echo.clone())) }
+    let t = play(World { steps }, plain())
+    assert t.result.end == .Failed && t.result.reason == "empty_response_exhausted"
+    assert !t.history.any({ m => m.plain().contains("CONTEXT COMPACTION") })
+
+    // Talking about the marker is an answer.
+    let quoted = play(World { steps: [.Say("The [CONTEXT COMPACTION — REFERENCE ONLY] line marks a summary.")] }, plain())
+    assert quoted.result.end == .Answered && quoted.world.requests.len() == 1
+}
+
 test "a rate limit is waited out" {
     let e = model_error(.RateLimit, "slow down")
     e.retry_after_ms = .Some(2_000)
@@ -241,6 +428,20 @@ test "an outage is waited out in cycles, then the turn fails without losing the 
     assert s.history[1].plain() == "go"
     assert s.history[2].plain() == "Your request was not processed. Send it again if you still want me to carry it out."
     assert is_sound(s)
+}
+
+test "a finite one-shot outage wait never tells the user to press Esc" {
+    let steps: Vec<Step> = []
+    for _ in 0..4 { steps.push(.Fail(model_error(.Network, "connection refused"))) }
+    steps.push(.Say("recovered"))
+    let w = World { steps, settings: [("agent.auto_recovery_cycles", std.json.Value.from_u64(1))] }
+    let opts = plain()
+    opts.finite = true
+    let s = play(w, opts)
+    assert s.result.end == .Answered && s.result.answer == "recovered"
+    assert s.world.requests[0].finite && s.world.requests[0].platform == "cli"
+    assert saw_line(s, "(cycle 1/1)")
+    assert !saw_line(s, "press Esc")
 }
 
 test "a failure after a tool warns that something may have happened" {
@@ -279,6 +480,7 @@ test "the iteration cap asks for a summary without tools" {
     assert s.result.answer == "I got this far."
     assert s.result.reason == "max_iterations_reached(1/1)"
     assert s.world.requests[1].tools.is_empty()
+    assert saw_line(s, "⚠️ Iteration budget exhausted (1/1) — asking model to summarise")
     assert is_sound(s)
 }
 
@@ -286,12 +488,54 @@ test "the budget warning rides on the last result once" {
     let options = plain()
     options.max_iterations = .Some(4)
     let steps: Vec<Step> = [calling([call("a", "echo", r#"{"say":"1"}"#)]), calling([call("b", "echo", r#"{"say":"2"}"#)]), .Say("done")]
-    let s = play(World { steps: steps.clone(), settings: [("agent.budget_warning_ratio", .Str("x"))] }, options)
-    assert !s.history[3].plain().contains("SYSTEM NOTICE")
-    let half = (try std.json.Value.parse("0.25")).ok() ?? .Null
-    let warned = play(World { steps, settings: [("agent.budget_warning_ratio", half)] }, options)
-    assert warned.history[3].plain().contains("You have used 1 of 4 iterations.")
-    assert !warned.history[5].plain().contains("SYSTEM NOTICE")
+    for bad in [std.json.Value.Str("x"), std.json.Value.from_f64(0.0), std.json.Value.from_f64(1.0), std.json.Value.from_f64(1.5)] {
+        let s = play(World { steps: steps.clone(), settings: [("agent.budget_warning_ratio", bad.clone())] }, options)
+        assert !s.history[3].plain().contains("SYSTEM NOTICE")
+    }
+    for quarter in [std.json.Value.from_f64(0.25), .Str("0.25")] {
+        let warned = play(World { steps: steps.clone(), settings: [("agent.budget_warning_ratio", quarter.clone())] }, options)
+        assert warned.history[3].plain().contains("You have used 1 of 4 iterations.")
+        assert !warned.history[5].plain().contains("SYSTEM NOTICE")
+    }
+}
+
+priv layer KanbanTools: hermes.core.Tools {
+    fn specs() -> Vec<hermes.core.ToolSpec> {
+        [
+            hermes.core.ToolSpec { name: "echo", description: "", parameters: .Null }
+            hermes.core.ToolSpec { name: "kanban_complete", description: "", parameters: .Null }
+        ].to_vec()
+    }
+    fn call(name: str, _args: std.json.Value, _ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput {
+        let o = hermes.core.Obj.new()
+        o.text("ok", name)
+        hermes.core.ToolOutput.ok(move o)
+    }
+}
+
+test "a kanban worker gets the board-tool budget checkpoint wording and stop-nudge opt-out" {
+    let w = std.sync.Shared.new_mutex(World {
+        steps: [calling([call("a", "echo", "{}")]), calling([call("b", "kanban_complete", "{}")]), .Say("done")]
+    })
+    defer std.sync.Shared.release_mutex(move w)
+    let history: Vec<hermes.core.Message> = [hermes.core.Message.text(.System, "sys")]
+    let options = plain()
+    options.max_iterations = .Some(3)
+    options.board_task = .Some("T-9")
+    let res = provide {
+        std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty
+        NoNaps, ScriptModel(w), KanbanTools, Watcher(w), Diary(w), Knobs(w), hermes.core.Compactor.None
+        hermes.core.Children.None, hermes.core.CommandGuard.AskUnlessReadOnly, Subagents.None,
+    } { take_turn(mut history, "go", options) }
+    assert res.end == .Answered && !history[3].plain().contains("SYSTEM NOTICE")
+    assert history[5].plain().contains("You have used 2 of 3 iterations.")
+    assert history[5].plain().contains("call kanban_complete only if all task requirements are verified")
+
+    let off = plain()
+    off.board_task = .Some("T-9")
+    off.board_stop_nudge = false
+    let quiet = play(World { steps: [.Say("done without handoff")] }, off)
+    assert quiet.world.requests.len() == 1 && quiet.result.answer == "done without handoff"
 }
 
 test "a tool that keeps failing the same way ends an unattended turn" {
@@ -302,6 +546,10 @@ test "a tool that keeps failing the same way ends an unattended turn" {
     options.platform = "cron"
     let s = play(World { steps }, options)
     assert s.result.reason == "guardrail_halt"
+    let ruling = s.result.guardrail ?? .Null
+    assert hermes.core.text_or(ruling, "action", "") == "halt" && hermes.core.text_or(ruling, "code", "") == "same_tool_failure_halt"
+    assert hermes.core.text_or(ruling, "tool_name", "") == "broken" && hermes.core.uint_at(ruling, "count") is .Some(_)
+    assert saw_line(s, "⚠️ Tool guardrail halted broken: same_tool_failure_halt")
     assert s.history[s.history.len() - 1].role == .Assistant
     assert is_sound(s)
 }
@@ -339,7 +587,7 @@ test "a turn that ends while a call is asked for again keeps the re-prompt out o
     let options = plain()
     options.max_iterations = .Some(1)
     let s = play(World { steps: [ending("Working.", .ToolCalls), .Say("a summary")] }, options)
-    assert s.result.answer == "a summary"
+    assert s.result.answer.starts_with("a summary\n\n⚠️ No reply: the maximum tool-iteration limit was reached")
     for m in s.world.journal { assert m.plain() != NUDGE_DROPPED_CALL }
     assert is_sound(s)
 }
@@ -534,4 +782,97 @@ priv fn ends_closed(kind: hermes.core.ModelErrorKind, wait_ms: u64, reset_at: Op
     error.retry_after_ms = .Some(wait_ms)
     error.reset_at = reset_at
     play(World { steps: [.Fail(error)] }, plain()).result.closed_for
+}
+
+test "a handoff echo is re-asked once and discarded if repeated" {
+    let handoff = "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns of this conversation were condensed into the summary below.\n## Historical Task Snapshot\n- old"
+    let s = play(World { steps: [.Say(handoff.clone()), .Say("Real answer.")] }, plain())
+    assert s.result.end == .Answered && s.result.answer == "Real answer."
+    assert s.world.requests.len() == 2
+    assert s.world.requests[1].messages[1].plain().ends_with(NUDGE_HANDOFF_ECHO)
+    assert s.history.len() == 3 && s.history[2].plain() == "Real answer."
+    assert saw_line(s, "↻ Model repeated its compaction summary — asking it to answer")
+    // A second handoff echo is discarded into empty-response recovery, never published.
+    let twice = play(World { steps: [.Say(handoff.clone()), .Say(handoff), .Say("Recovered.")] }, plain())
+    assert twice.result.answer == "Recovered." && !twice.history[2].plain().contains("CONTEXT COMPACTION")
+    // Neither echo was shown while it streamed; an answer that only quotes the marker is.
+    assert s.world.streamed == "Real answer." && twice.world.streamed == "Recovered."
+    let quote = "[CONTEXT COMPACTION — REFERENCE ONLY] is the marker you asked about."
+    let told = play(World { steps: [.Say(quote.clone())] }, plain())
+    assert told.result.answer == quote && told.world.streamed == quote
+}
+
+test "a turn that ends short says why below what there is of it" {
+    // The line is for the reader: the conversation keeps only what the model wrote.
+    let s = play(World { steps: [.Lose("Half of the ans"), ending("", .Stop)] }, plain())
+    assert s.result.reason == "partial_stream_recovery"
+    assert s.result.answer == "Half of the ans\n\n⚠️ No reply: streaming stopped early and only a partial response was recovered. Send `continue` to resume from where it stopped."
+    assert s.history[s.history.len() - 1].plain() == "Half of the ans" && is_sound(s)
+    let off = World { steps: [.Lose("Half of the ans"), ending("", .Stop)], settings: [("display.turn_completion_explainer", .Bool(false))] }
+    assert play(off, plain()).result.answer == "Half of the ans"
+    assert explained("", "empty_response_exhausted", "m") == "⚠️ No reply: m didn't produce a reply this time, even after retries. Send `continue` to try again, or switch models with /model."
+    assert explained("scrap", "max_iterations_reached(3/3)", "m").starts_with("scrap\n\n⚠️ No reply: the maximum tool-iteration limit")
+    assert explained("Done.", "max_iterations_reached(3/3)", "m") == "Done." && explained("ok", "text_response(finish_reason=stop)", "m") == "ok"
+    assert explained("noted", "fallback_prior_turn_content", "m") == "noted" && explained("", "guardrail_halt", "m") == ""
+}
+
+test "an absurd run budget is no budget and no crash" {
+    let w = World { steps: [calling([call("a", "echo", "{}")]), .Say("done")], settings: [("agent.run_budget_seconds", std.json.Value.from_f64(1.0e300))] }
+    assert play(w, plain()).result.answer == "done"
+}
+
+test "effect-capable calls with pruned compression markers are refused before execution" {
+    let bad = r#"{"path":"a.py","content":"x\n⟪HERMES-CONTEXT-COMPRESSION: 500 of 900 chars omitted here by Hermes's context compressor.⟫\ny"}"#
+    let s = play(World { steps: [calling([call("w", "write_file", bad)]), .Say("ok")] }, plain())
+    assert s.world.ran.is_empty()
+    assert s.history[3].plain().contains("\"error\":\"suspected_pruned_tool_arguments\"")
+    assert s.history[3].plain().contains("$.content")
+    assert s.result.answer == "ok" && is_sound(s)
+}
+
+test "a run time budget injects a one-time wrap-up notice past 80 percent" {
+    let steps: Vec<Step> = [
+        calling([call("a", "echo", r#"{"say":"1"}"#)])
+        calling([call("b", "echo", r#"{"say":"2"}"#)])
+        .Say("done")
+    ]
+    let w = World { steps: steps.clone(), settings: [("agent.run_budget_seconds", std.json.Value.from_f64(10.0))] }
+    let s = provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, NoNaps } {
+        std.sys.Clock.Test.set_step(std.time.seconds(5))
+        act(w, plain())
+    }
+    assert s.history[3].plain().contains("[SYSTEM NOTICE — run time budget nearly exhausted]")
+    assert !s.history[5].plain().contains("[SYSTEM NOTICE — run time budget nearly exhausted]")
+    // An explicit constructor run_budget_seconds overrides agent.run_budget_seconds.
+    let explicit = plain()
+    explicit.run_budget_seconds = .Some(1_000.0)
+    let w2 = World { steps, settings: [("agent.run_budget_seconds", std.json.Value.from_f64(1.0))] }
+    let s2 = provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, NoNaps } {
+        std.sys.Clock.Test.set_step(std.time.seconds(5))
+        act(w2, explicit)
+    }
+    assert !s2.history[3].plain().contains("[SYSTEM NOTICE — run time budget nearly exhausted]")
+}
+
+test "leftover steer is discarded when the user stops the turn" {
+    let s = play(World { steps: [.StopAt("half")], steer: ["queued steer"] }, plain())
+    assert s.result.end == .Stopped
+    assert s.result.leftover_steer is .None
+}
+
+test "api_max_retries clamps to at least one and auto_recovery_cycles zero disables the ladder" {
+    let s = play(World {
+        steps: [.Fail(model_error(.ServerError, "down")), .Say("never")]
+        settings: [
+            ("agent.api_max_retries", std.json.Value.from_u64(0))
+            ("agent.auto_recovery_cycles", std.json.Value.from_u64(0))
+        ]
+    }, plain())
+    assert s.world.requests.len() == 1 && s.result.end == .Failed
+    assert !saw_line(s, "retrying automatically")
+    // Without settings it is three tries in each of five cycles, and a first round before them.
+    let steps: Vec<Step> = []
+    for _ in 0..19 { steps.push(.Fail(model_error(.ServerError, "down"))) }
+    let all = play(World { steps }, plain())
+    assert all.world.requests.len() == 18 && saw_line(all, "(cycle 5/5)")
 }

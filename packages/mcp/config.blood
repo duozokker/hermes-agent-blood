@@ -9,6 +9,10 @@ pub enum ToolFilter {
 
 pub struct ServerConfig {
     pub name: str
+    /// The session an editor lent this server to. Empty for the servers of the configuration.
+    pub owner: str = ""
+    /// The editor's own name for it; `name` carries a tag of the session.
+    pub given_name: str = ""
     pub command: str = ""
     pub args: Vec<str> = []
     pub env: Vec<(str, str)> = []
@@ -21,6 +25,8 @@ pub struct ServerConfig {
     pub transport: str = ""
     pub protocol: str = "auto"
     pub oauth: Option<std.json.Value> = .None
+    /// Hermes runs in an SSH session, so the user's browser is on another machine.
+    pub is_remote_session: bool = false
     pub timeout_ms: u64 = 300_000
     pub connect_timeout_ms: u64 = 60_000
     pub keepalive_ms: Option<u64> = .None
@@ -42,6 +48,8 @@ pub struct ServerConfig {
     pub warnings: Vec<str> = []
     /// Changes when a field changed that needs a new connection.
     pub identity: str = ""
+    /// Configured credential values (>=12 chars), masked by exact value in all that comes from the server.
+    pub secrets: Vec<str> = []
 }
 
 pub fn ServerConfig.is_http(c: ServerConfig) -> bool { c.url is .Some(_) }
@@ -51,7 +59,7 @@ pub fn load_servers(workdir: str) -> Vec<ServerConfig> needs { hermes.core.Setti
     let out: Vec<ServerConfig> = []
     if truthy(std.sys.Env.var("HERMES_SAFE_MODE") ?? "") ?? false { return out }
     let .Some(servers) = hermes.core.Settings.value("mcp_servers") else { return out }
-    let default_ms = match hermes.core.Settings.value("deadlines.mcp.tool_call") {
+    let default_ms = match hermes.core.Settings.value("timeouts.mcp.tool_call") {
         .Some(v) => ms_of(v) ?? 300_000,
         .None => 300_000,
     }
@@ -59,6 +67,23 @@ pub fn load_servers(workdir: str) -> Vec<ServerConfig> needs { hermes.core.Setti
         let .Some(entry) = hermes.core.at(servers, name) else { continue }
         if !(entry is .Object { .. }) || !is_enabled(entry) { continue }
         out.push(parse_server(name, entry, workdir, default_ms))
+    }
+    if !is_redacting() { for i in 0..out.len() { out[i].secrets = [] } }
+    out
+}
+
+/// `HERMES_REDACT_SECRETS`, else `security.redact_secrets`, which is on unless switched off.
+priv fn is_redacting() -> bool needs { hermes.core.Settings, std.sys.Env } {
+    let asked = std.sys.Env.var("HERMES_REDACT_SECRETS") ?? ""
+    if !asked.is_empty() { return truthy(asked) == .Some(true) }
+    boolish(hermes.core.Settings.value("security.redact_secrets"), true)
+}
+
+/// The credential values of all servers, for the redactor that masks what other tools and the logs show.
+pub fn server_secrets(servers: Vec<ServerConfig>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in servers {
+        for s in c.secrets { if !out.contains(s) { out.push(s.clone()) } }
     }
     out
 }
@@ -273,6 +298,7 @@ priv fn parse_server(name: str, entry: std.json.Value, workdir: str, default_ms:
     c.protocol = std.text.ascii_lower_str(hermes.core.text_or(entry, "protocol", "auto").trim())
     if std.text.ascii_lower_str(hermes.core.text_or(entry, "auth", "").trim()) == "oauth" {
         c.oauth = .Some(render_deep(hermes.core.at(entry, "oauth") ?? .Null, workdir))
+        c.is_remote_session = (std.sys.Env.var("SSH_CLIENT") ?? "").len() > 0 || (std.sys.Env.var("SSH_TTY") ?? "").len() > 0
     }
     c.timeout_ms = ms_at(entry, "timeout") ?? default_ms
     c.connect_timeout_ms = ms_at(entry, "connect_timeout") ?? 60_000
@@ -300,6 +326,10 @@ priv fn parse_server(name: str, entry: std.json.Value, workdir: str, default_ms:
     note_problems(mut c, entry)
     c.refusal = refusal_of(c, entry, missed)
     c.child_env = child_env(c)
+    let all_fields: Vec<(str, str)> = []
+    for e in c.env { all_fields.push(e.clone()) }
+    for h in c.headers { all_fields.push(h.clone()) }
+    c.secrets = server_credentials(all_fields, c.url ?? "")
     c
 }
 
@@ -315,14 +345,43 @@ priv fn render_deep(v: std.json.Value, workdir: str) -> std.json.Value needs { s
     }
 }
 
-/// `identity_header: {name, value_from, value}` adds one header; one the user wrote out wins.
-priv fn add_identity_header(mut c: ServerConfig, entry: std.json.Value) {
+/// `default` for the root home, `<name>` for `<root>/profiles/<name>`, else `custom`. The root is
+/// `~/.hermes`; a home elsewhere (a container's `/opt/data`) is its own.
+priv fn active_profile_name() -> str needs { std.sys.Env } {
+    let home = std.path.normalize(hermes.core.hermes_home())
+    let usual = std.path.normalize(std.path.join(std.sys.Env.var("HOME") ?? ".", ".hermes"))
+    let parent = std.path.parent(home) ?? ""
+    let is_profile = (std.path.file_name(parent) ?? "") == "profiles"
+    let root = if home == usual || home.starts_with("$usual/") { usual.clone() } else if is_profile { std.path.parent(parent) ?? "" } else { home.clone() }
+    if home == root { return "default" }
+    let name = std.path.file_name(home) ?? ""
+    if parent == std.path.join(root, "profiles") && !name.is_empty() { name.clone() } else { "custom" }
+}
+
+/// `identity_header: {name, value_from: static|profile, value}` adds one header; one the user wrote out wins.
+priv fn add_identity_header(mut c: ServerConfig, entry: std.json.Value) needs { std.sys.Env } {
     let .Some(raw) = hermes.core.at(entry, "identity_header") else { return }
+    if !(raw is .Object { .. }) {
+        c.warnings.push("MCP server '${c.name}': identity_header must be a mapping with 'name' and 'value'/'value_from' keys — ignoring")
+        return
+    }
     let name = hermes.core.text_or(raw, "name", "").trim()
+    if name.len() == 0 {
+        c.warnings.push("MCP server '${c.name}': identity_header requires a non-empty 'name' — ignoring")
+        return
+    }
     let from = std.text.ascii_lower_str(hermes.core.text_or(raw, "value_from", "static").trim())
-    let value = hermes.core.text_or(raw, "value", "")
-    if name.len() == 0 || from != "static" || value.trim().len() == 0 {
-        c.warnings.push("MCP server '${c.name}': identity_header requires a non-empty 'name' and, with value_from: static, a non-empty string 'value' — ignoring")
+    let value = if from == "profile" {
+        active_profile_name()
+    } else if from == "static" {
+        let v = hermes.core.text_or(raw, "value", "")
+        if v.trim().len() == 0 {
+            c.warnings.push("MCP server '${c.name}': identity_header with value_from: static requires a non-empty string 'value' — ignoring")
+            return
+        }
+        v
+    } else {
+        c.warnings.push("MCP server '${c.name}': identity_header value_from must be 'static' or 'profile' (got '$from') — ignoring")
         return
     }
     if header(c.headers, name) is .None { c.headers.push((name, value)) }

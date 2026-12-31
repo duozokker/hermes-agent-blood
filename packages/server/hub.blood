@@ -10,6 +10,8 @@ priv const ASK_POLL_MS: i64 = 50
 priv const TURN_POLL_MS: i64 = 20
 /// Seconds a question waits when `approvals.timeout` does not say.
 priv const ASK_SECONDS: u64 = 300
+/// The same for a question of the agent and `agent.clarify_timeout`, where 0 means for ever.
+priv const CLARIFY_SECONDS: u64 = 90
 
 /// One tool call of a turn.
 @derive(std.Json)
@@ -60,6 +62,12 @@ priv struct Question {
     answer: Option<hermes.core.Approval> = .None
 }
 
+/// A question of the agent itself, answered with text.
+priv struct Clarify {
+    id: str
+    answer: Option<str> = .None
+}
+
 priv struct Live {
     number: u64
     request_id: u64
@@ -78,10 +86,12 @@ priv struct Live {
     stopping: bool = false
     steers: Vec<str> = []
     questions: Vec<Question> = []
+    clarifies: Vec<Clarify> = []
     /// Set for a request with an `Idempotency-Key`: what `said` is kept under.
     ticket: Ticket = Ticket {}
     /// Everything `out` ever held, for whoever sends the request again.
     said: str = ""
+    begun_at: f64 = 0.0
 }
 
 /// The stream of a turn, read once more by a request that repeats the first one.
@@ -107,6 +117,55 @@ priv struct HubState {
     echoes: Vec<Echo> = []
     draining: bool = false
     closing: bool = false
+    today: Today = Today {}
+}
+
+/// Turns whose time is remembered for `latency_p95_ms`.
+priv const LATENCY_SAMPLES: u64 = 512
+priv const DAY_SECONDS: f64 = 86_400.0
+
+/// What this server did since midnight UTC.
+pub struct Today {
+    /// Days since 1970.
+    pub day: u64 = 0
+    pub requests: u64 = 0
+    pub tokens: u64 = 0
+    pub last_request_at: Option<f64> = .None
+    /// Seconds each of the last turns took, oldest first.
+    priv took: Vec<f64> = []
+}
+
+/// Starts over when the day is another one. The time of the last request stays.
+priv fn Today.turn_page(mut t: Today, now: f64) {
+    let day = (now / DAY_SECONDS).to_u64()
+    if t.day == day { return }
+    t = Today { day, last_request_at: t.last_request_at }
+}
+
+fn Today.count(mut t: Today, usage: hermes.core.Usage, seconds: f64, now: f64) {
+    t.turn_page(now)
+    t.requests += 1
+    t.tokens += usage.input + usage.output
+    t.last_request_at = .Some(now)
+    t.took.push(if seconds > 0.0 { seconds } else { 0.0 })
+    if t.took.len() > LATENCY_SAMPLES { let _ = try t.took.remove(0) }
+}
+
+/// Nineteen of twenty turns were faster than this many milliseconds; `.None` before the first turn.
+pub fn Today.latency_p95(t: Today) -> Option<f64> {
+    if t.took.is_empty() { return .None }
+    let sorted = t.took.clone()
+    sorted.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let at = (sorted.len() * 95 + 99) / 100 - 1
+    .Some((sorted[at] * 100_000.0).round() / 100.0)
+}
+
+/// The day's numbers, and how many runs can be asked about.
+pub fn Hub.today(h: Hub, now: f64) -> (Today, u64) {
+    h.state.with_mutex { mut s =>
+        s.today.turn_page(now)
+        (s.today.clone(), s.runs.len())
+    }
 }
 
 /// Holds reference counts: every handle ends in `Hub.release`.
@@ -244,6 +303,7 @@ priv fn HubState.may_run(s: HubState, i: u64) -> bool {
 /// Marks a turn as running, for whoever asks about it.
 priv fn HubState.begin(mut s: HubState, i: u64, now: f64) {
     s.live[i].started = true
+    s.live[i].begun_at = now
     if s.run_at(s.live[i].turn.turn_id) is .Some(r) {
         s.runs[r].status = "running"
         s.runs[r].updated_at = now
@@ -348,6 +408,8 @@ priv fn Hub.close_turn(h: Hub, number: u64, report: hermes.core.TurnReport) -> T
         let .Some(i) = s.of_number(number) else { return (Tale {}, "", .None) }
         s.tell(i, { mut f, mut out => f.close(mut out) })
         s.live[i].finished = true
+        let begun_at = s.live[i].begun_at
+        s.today.count(report.usage, now - begun_at, now)
         for e in 0..s.echoes.len() { if s.echoes[e].of == number { s.echoes[e].finished = true } }
         let closing = s.closing
         if s.run_at(s.live[i].turn.turn_id) is .Some(r) { s.runs[r].finish(report, closing, now) }
@@ -666,6 +728,101 @@ priv fn Hub.answer_to(h: Hub, id: str, request_id: str, is_late: bool) -> Option
     }
 }
 
+/// Puts a question of the agent to whoever follows the run. `false` when nobody could answer it.
+priv fn Hub.wonder(h: Hub, id: str, request_id: str, fields: std.json.Value, now: f64) -> bool {
+    let asked = h.state.with_mutex { mut s =>
+        let .Some(i) = s.of_turn(id) else { return false }
+        let .Some(r) = s.run_at(id) else { return false }
+        if !s.runs[r].has_events { return false }
+        s.live[i].clarifies.push(Clarify { id: request_id.clone() })
+        s.runs[r].clarify = .Some(fields.clone())
+        s.runs[r].say("clarify.request", fields, now)
+        true
+    }
+    if asked { h.listener.wake() }
+    asked
+}
+
+priv enum Said { Waiting, Given(str), Gone }
+
+/// The answer to a question of the agent, once there is one.
+priv fn Hub.said(h: Hub, id: str, request_id: str, is_late: bool, now: f64) -> Said {
+    let said = h.state.with_mutex { mut s =>
+        let .Some(i) = s.of_turn(id) else { return .Gone }
+        let said: Said = if is_late || s.live[i].stopping { .Gone } else { .Waiting }
+        for q in s.live[i].clarifies { if q.id == request_id && q.answer is .Some(text) { said = .Given(text.clone()) } }
+        if said is .Waiting { return said }
+        s.live[i].clarifies.retain({ q => q.id != request_id })
+        if s.run_at(id) is .Some(r) {
+            s.runs[r].clarify = .None
+            s.runs[r].say("clarify.settled", wrap("request_id", .Str(request_id.clone())), now)
+        }
+        said
+    }
+    if !(said is .Waiting) { h.listener.wake() }
+    said
+}
+
+/// Answers a question of the agent. `false` when that question does not wait.
+pub fn Hub.tell_agent(h: Hub, id: str, request_id: str, answer: str) -> bool {
+    h.state.with_mutex { mut s =>
+        let .Some(i) = s.of_turn(id) else { return false }
+        for q in 0..s.live[i].clarifies.len() {
+            if s.live[i].clarifies[q].id == request_id && s.live[i].clarifies[q].answer is .None {
+                s.live[i].clarifies[q].answer = .Some(answer.clone())
+                return true
+            }
+        }
+        false
+    }
+}
+
+/// What a new run wants done about the turn its conversation is busy with.
+pub enum IfBusy { Queue, Steer, Interrupt }
+
+/// Acts on the running turn ahead of run `id`: a steer joins it, and the run is over; an interrupt stops it, and the
+/// run is next. Only a turn another run started can be changed. Answers where the run is.
+pub fn Hub.press(h: Hub, id: str, wish: IfBusy, text: str) -> str needs { std.sys.Clock } {
+    let now = unix_now()
+    let landed: str = h.state.with_mutex { mut s =>
+        let .Some(mine) = s.of_turn(id) else { return "started" }
+        let .Some(head) = s.ahead_of(mine) else { return "started" }
+        let other = s.live[head].turn.turn_id.clone()
+        let .Some(r) = s.run_at(other) else { return "queued" }
+        if wish is .Queue || !s.live[head].started || s.live[head].stopping { return "queued" }
+        if wish is .Interrupt {
+            s.live[head].stopping = true
+            s.runs[r].status = "stopping"
+            s.runs[r].updated_at = now
+            return "interrupted"
+        }
+        // The running turn hears the text alone, so whatever else the run brought keeps its own turn.
+        if !same_wish(s.live[head].turn, s.live[mine].turn) { return "queued" }
+        s.live[head].steers.push(text.clone())
+        s.runs[r].say("run.steered", wrap("accepted", .Bool(true)), now)
+        s.live.retain({ l => l.turn.turn_id != id })
+        if s.run_at(id) is .Some(own) { s.runs[own].joined(other, now) }
+        "steered"
+    }
+    h.listener.wake()
+    landed
+}
+
+/// The oldest turn that has to end before turn `i` may run.
+priv fn HubState.ahead_of(s: HubState, i: u64) -> Option<u64> {
+    if s.live[i].started || s.live[i].turn.history is .Some(_) { return .None }
+    for k in 0..s.live.len() {
+        let l = s.live[k]
+        if l.number < s.live[i].number && !l.finished && l.turn.history is .None && l.turn.session_id == s.live[i].turn.session_id { return .Some(k) }
+    }
+    .None
+}
+
+/// Whether two turns differ in their text only.
+priv fn same_wish(a: hermes.core.TurnRequest, b: hermes.core.TurnRequest) -> bool {
+    a.model == b.model && a.provider == b.provider && a.effort == b.effort && a.system == b.system && b.content is .None && b.history is .None
+}
+
 /// The request's connection is done with it. A turn still running for it is stopped.
 pub fn Hub.leave(h: Hub, request_id: u64) {
     h.state.with_mutex { mut s =>
@@ -711,13 +868,17 @@ pub layer HubStage(api: GatewayApi): hermes.core.Stage needs { hermes.core.Stage
         o.text("description", hermes.core.CommandGuard.redact(why))
         o.text("pattern_key", rule)
         o.text("request_id", request_id)
-        o.list("choices", [.Str("once"), .Str("session"), .Str("always"), .Str("deny")])
+        o.list("choices", if hermes.core.is_one_act(rule) { [.Str("once"), .Str("deny")] } else { [.Str("once"), .Str("session"), .Str("always"), .Str("deny")] })
         if !hub.ask(turn_id, request_id, hermes.core.Obj.done(move o), unix_now()) { return .Deny }
         let until = std.sys.Clock.now() + hermes.core.setting_uint("approvals.timeout", ASK_SECONDS) * 1_000_000_000
         loop {
             std.sys.Clock.sleep(std.time.millis(ASK_POLL_MS))
             if hub.answer_to(turn_id, request_id, std.sys.Clock.now() > until) is .Some(a) { return a }
         }
+    }
+
+    fn denial(turn_id: str, command: str) -> Option<hermes.core.Denial> {
+        if api.owns(turn_id) { .None } else { hermes.core.Stage.denial(turn_id, command) }
     }
 
     fn stopped(turn_id: str) -> bool {
@@ -740,8 +901,27 @@ pub layer HubStage(api: GatewayApi): hermes.core.Stage needs { hermes.core.Stage
         }
     }
 
+    fn followed_up(turn_id: str) -> bool { !api.owns(turn_id) && hermes.core.Stage.followed_up(turn_id) }
+
     fn clarify(turn_id: str, question: str, choices: [str]) -> Option<str> {
-        if api.owns(turn_id) { .None } else { hermes.core.Stage.clarify(turn_id, question, choices) }
+        let .Some(hub) = api.hub else { return hermes.core.Stage.clarify(turn_id, question, choices) }
+        if !hub.owns(turn_id) { return hermes.core.Stage.clarify(turn_id, question, choices) }
+        let request_id = new_id("clr_", 32)
+        let o = hermes.core.Obj.new()
+        o.text("request_id", request_id)
+        o.text("question", hermes.core.CommandGuard.redact(question))
+        o.list("choices", choices.to_vec().map({ c => std.json.Value.Str(hermes.core.CommandGuard.redact(c)) }))
+        if !hub.wonder(turn_id, request_id, hermes.core.Obj.done(move o), unix_now()) { return .None }
+        let patience = hermes.core.setting_uint("clarify.timeout", hermes.core.setting_uint("agent.clarify_timeout", CLARIFY_SECONDS))
+        let since = std.sys.Clock.now()
+        loop {
+            std.sys.Clock.sleep(std.time.millis(ASK_POLL_MS))
+            match hub.said(turn_id, request_id, patience > 0 && std.sys.Clock.now() - since > patience * 1_000_000_000, unix_now()) {
+                .Waiting => {},
+                .Given(text) => return .Some(text),
+                .Gone => return .None,
+            }
+        }
     }
 
     fn ask_form(turn_id: str, questions: [hermes.core.Question]) -> Option<hermes.core.FormReply> {

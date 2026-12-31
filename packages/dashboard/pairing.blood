@@ -1,0 +1,227 @@
+/// Who may write to the bots: open requests and approved people, from the files the gateway keeps in
+/// `platforms/pairing`. Both change them under the same lock.
+namespace hermes.dashboard
+
+priv const CODE_SECONDS: f64 = 3600.0
+priv const LOCKOUT_SECONDS: f64 = 3600.0
+priv const MAX_FAILED: u64 = 5
+
+priv struct Pairings {
+    home: str
+    dir: str
+    now: f64
+}
+
+pub fn pairing(r: Request, key: str) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let dir = std.path.join(r.home, "platforms/pairing")
+    let older = std.path.join(r.home, "pairing")
+    let p = Pairings {
+        home: r.home.clone(), dir: if !hermes.ops.exists(dir) && hermes.ops.exists(older) { older } else { dir }
+        now: std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+    }
+    if key == "GET /api/pairing" && !hermes.ops.exists(p.dir) { return p.listed() }
+    // A platform names a file: nothing but a plain word gets that far.
+    let platform = std.text.ascii_lower_str(hermes.core.text_or(r.body, "platform", "").trim())
+    let user = hermes.core.text_or(r.body, "user_id", "")
+    let by_id = hermes.core.text_or(r.body, "request_id", "").trim()
+    let code = hermes.core.text_or(r.body, "code", "").trim()
+    if key == "POST /api/pairing/approve" && (platform.is_empty() || (by_id.is_empty() && code.is_empty())) { return error(400, "platform and request_id or code are required") }
+    if key == "POST /api/pairing/revoke" && (platform.is_empty() || user.is_empty()) { return error(400, "platform and user_id are required") }
+    let absent = if key == "POST /api/pairing/revoke" { "User $user not found in approved list for $platform." } else { "Pairing request or code not found or expired for platform '$platform'." }
+    if !platform.is_empty() && !is_platform(platform) { return error(404, absent) }
+    std.sys.Fs.make_dir_all(p.dir) catch { e => return error(500, "Could not open the pairing store: $e") }
+    std.sys.Fs.with_lock("${p.dir}/.lock", .Exclusive) {
+        match key {
+            "POST /api/pairing/approve" => p.approve(platform, if by_id.is_empty() { code } else { by_id }, !by_id.is_empty() || is_request_id(code), absent)?,
+            "POST /api/pairing/revoke" => if p.revoke(platform, user)? { result(ok()) } else { error(404, absent) },
+            "POST /api/pairing/clear-pending" => p.clear()?,
+            _ => p.listed(),
+        }
+    } catch { e => error(if e.kind == .Invalid { 409 } else { 500 }, if e.kind == .Invalid { "Pairing file ${e.path} exists but could not be read; it was left as it is." } else { "Could not change the pairing store: $e" }) }
+}
+
+priv fn is_platform(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return false }
+    }
+    !name.starts_with("_")
+}
+
+priv fn is_request_id(text: str) -> bool {
+    if text.len() != 16 { return false }
+    for i in 0..16 {
+        let c = text.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    true
+}
+
+/// An object from a file; empty when there is none. `Invalid` for a file that holds something else: writing over it
+/// would lose who was approved.
+priv fn store_object(path: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return hermes.core.Obj.new().done() }
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of())
+    let found = std.json.Value.parse(if text.starts_with("\u{feff}") { text[3..].clone() } else { text }) ?? .Null
+    if !found.is_object() { fail std.sys.io(.Invalid, path) }
+    found
+}
+
+/// The one person behind the spellings of a WhatsApp address; elsewhere an id is itself.
+priv fn person(platform: str, id: str) -> str {
+    let text = id.trim()
+    if platform != "whatsapp" && platform != "whatsapp_cloud" { return text.clone() }
+    let bare = if text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    for cut in [":", "@"] { if (try bare.split_once(cut)) is .Ok(at) { bare = at.before.clone() } }
+    if bare.is_empty() { text.clone() } else { bare }
+}
+
+priv fn Pairings.path(p: Pairings, platform: str, kind: str) -> str { "${p.dir}/$platform-$kind.json" }
+
+priv fn Pairings.write(p: Pairings, name: str, v: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    hermes.llm.private_write("${p.dir}/$name", std.bytes.of_str(v.encode()).view_of())?
+}
+
+priv fn Pairings.platforms(p: Pairings, kind: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(p.dir) ?? [] {
+        if e.name.ends_with("-$kind.json") && !e.name.starts_with("_") { out.push(e.name[..e.name.len() - kind.len() - 6].clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// The requests that are still open.
+priv fn Pairings.open(p: Pairings, platform: str) -> std.json.Value needs { std.sys.Fs } {
+    let kept = hermes.core.Obj.new()
+    hermes.core.each_field(store_object(p.path(platform, "pending")) ?? .Null) { id, row =>
+        if (hermes.core.at(row, "created_at") ?? .Null).as_f64() is .Some(at) && p.now - at <= CODE_SECONDS { kept.put(id, row.clone()) }
+    }
+    kept.done()
+}
+
+priv fn Pairings.listed(p: Pairings) -> Reply needs { std.sys.Fs } {
+    let pending: Vec<std.json.Value> = []
+    let approved: Vec<std.json.Value> = []
+    for platform in p.platforms("pending") {
+        hermes.core.each_field(p.open(platform)) { id, row =>
+            let o = hermes.core.Obj.new()
+            o.text("platform", platform)
+            // Before codes were hashed a request was filed under its code, which is nobody's to see.
+            o.text("request_id", if hermes.core.text_at(row, "hash").is_some() && hermes.core.text_at(row, "salt").is_some() { id.clone() } else { "" })
+            o.text("user_id", hermes.core.text_or(row, "user_id", ""))
+            o.text("user_name", hermes.core.text_or(row, "user_name", ""))
+            let age = p.now - ((hermes.core.at(row, "created_at") ?? .Null).as_f64() ?? p.now)
+            o.uint("age_minutes", if age > 0.0 { (age / 60.0).to_u64() } else { 0 })
+            pending.push(o.done())
+        }
+    }
+    for platform in p.platforms("approved") {
+        hermes.core.each_field(store_object(p.path(platform, "approved")) ?? .Null) { id, row =>
+            let o = hermes.core.Obj.new()
+            o.text("platform", platform)
+            o.text("user_id", id)
+            hermes.core.each_field(row) { k, v => o.put(k, v.clone()) }
+            approved.push(o.done())
+        }
+    }
+    let o = hermes.core.Obj.new()
+    o.list("pending", move pending)
+    o.list("approved", move approved)
+    result(move o)
+}
+
+/// A request is approved by its id, or by the code its sender passed on. Only wrong codes count as guesses.
+priv fn Pairings.approve(p: Pairings, platform: str, asked: str, by_id: bool, absent: str) -> Reply needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let limits = store_object("${p.dir}/_rate_limits.json") ?? hermes.core.Obj.new().done()
+    let locked = "Platform '$platform' is locked out after too many failed approvals."
+    if !by_id && p.now < ((hermes.core.at(limits, "_lockout:$platform") ?? .Null).as_f64() ?? 0.0) { return error(429, locked) }
+    let code = std.text.ascii_upper_str(std.text.join(std.text.split_whitespace(asked), ""))
+    let open = p.open(platform)
+    let found = ""
+    hermes.core.each_field(open) { id, row =>
+        let salt = std.enc.hex_decode_vec(hermes.core.text_or(row, "salt", "")) ?? []
+        let hash = hermes.core.text_or(row, "hash", "")
+        let bytes = salt.clone()
+        for b in std.bytes.of_str(code) { bytes.push(b) }
+        let hit = if by_id { std.text.ascii_lower_str(id) == std.text.ascii_lower_str(asked) } else { std.crypto.ct_eq(std.enc.hex_str(std.crypto.sha256(bytes.view_of())), hash) }
+        if hit && !hash.is_empty() && !salt.is_empty() { found = id.clone() }
+    }
+    let failures = "_failures:$platform"
+    if found.is_empty() {
+        if by_id { return error(404, absent) }
+        let n = (hermes.core.uint_at(limits, failures) ?? 0) + 1
+        let next = hermes.config.with_field(limits, failures, std.json.Value.from_u64(if n >= MAX_FAILED { 0 } else { n }))
+        if n >= MAX_FAILED { next = hermes.config.with_field(next, "_lockout:$platform", std.json.Value.from_f64(p.now + LOCKOUT_SECONDS)) }
+        p.write("_rate_limits.json", next)?
+        return if n >= MAX_FAILED { error(429, locked) } else { error(404, absent) }
+    }
+    // The list of approved people is read first: were it damaged, the one-time code would be spent for nothing.
+    let approved = store_object(p.path(platform, "approved"))?
+    let row = hermes.core.at(open, found) ?? .Null
+    let user = hermes.core.text_or(row, "user_id", "")
+    let id = person(platform, user)
+    let kept = hermes.core.Obj.new()
+    hermes.core.each_field(approved) { k, v => if person(platform, k) != id { kept.put(k, v.clone()) } }
+    let grant = hermes.core.Obj.new()
+    grant.text("user_name", hermes.core.text_or(row, "user_name", ""))
+    grant.float("approved_at", p.now)
+    kept.put(id, grant.done())
+    p.write("$platform-pending.json", hermes.config.without_field(open, found))?
+    if (hermes.core.uint_at(limits, failures) ?? 0) > 0 { p.write("_rate_limits.json", hermes.config.with_field(limits, failures, std.json.Value.from_u64(0)))? }
+    p.write("$platform-approved.json", kept.done())?
+    p.mirror(platform, id, true)
+    let who = hermes.core.Obj.new()
+    who.text("user_id", user)
+    who.text("user_name", hermes.core.text_or(row, "user_name", ""))
+    let o = ok()
+    o.put("user", who.done())
+    result(move o)
+}
+
+priv fn Pairings.revoke(p: Pairings, platform: str, user: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let approved = store_object(p.path(platform, "approved")) ?? hermes.core.Obj.new().done()
+    let id = person(platform, user)
+    let kept = hermes.core.Obj.new()
+    let hits: u64 = 0
+    hermes.core.each_field(approved) { k, v => if person(platform, k) == id { hits += 1 } else { kept.put(k, v.clone()) } }
+    if hits == 0 { return false }
+    // An open code of this person would let them in again. It goes first, so that a failed write can be repeated.
+    if std.sys.Fs.exists(p.path(platform, "pending"))? {
+        let open = hermes.core.Obj.new()
+        hermes.core.each_field(p.open(platform)) { k, row => if person(platform, hermes.core.text_or(row, "user_id", "")) != id { open.put(k, row.clone()) } }
+        p.write("$platform-pending.json", open.done())?
+    }
+    p.write("$platform-approved.json", kept.done())?
+    p.mirror(platform, id, false)
+    true
+}
+
+priv fn Pairings.clear(p: Pairings) -> Reply needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for platform in p.platforms("pending") {
+        n += (store_object(p.path(platform, "pending")) ?? hermes.core.Obj.new().done()).len()
+        p.write("$platform-pending.json", hermes.core.Obj.new().done())?
+    }
+    let o = ok()
+    o.uint("cleared", n)
+    result(move o)
+}
+
+/// Keeps the list in `.env` in step when there is one. None is made: that would shut out everyone else.
+priv fn Pairings.mirror(p: Pairings, platform: str, id: str, add: bool) needs { std.sys.Fs, std.sys.Env } {
+    let name = "${std.text.ascii_upper_str(platform.replace("-", "_"))}_ALLOWED_USERS"
+    let saved = stored(p.home, name) ?? .None
+    let ids: Vec<str> = []
+    for one in (saved ?? "").split(",") { if !one.trim().is_empty() { ids.push(one.trim().clone()) } }
+    if ids.is_empty() { return }
+    let has = ids.any({ i => person(platform, i) == id })
+    if add {
+        if has || ids.contains("*") { return }
+        ids.push(id.clone())
+    } else {
+        if !has { return }
+        ids.retain({ i => i == "*" || person(platform, i) != id })
+    }
+    if ids.is_empty() { let _ = hermes.config.remove_env(p.home, name) ?? false } else { let _ = hermes.config.save_env(p.home, name, std.text.join(ids, ",")) ?? .None }
+}

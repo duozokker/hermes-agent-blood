@@ -1,0 +1,161 @@
+namespace hermes.llm
+
+/// A model server on loopback: answers each `METHOD /path` it knows and 404 to the rest.
+priv fn model_server(listener: std.os.Fd, routes: Vec<(str,str)>, log: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    stop: std.sync.Shared<std.sync.Mutex<bool>>) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token { raw:1 },std.sys.Interest.of(.Readable))?
+    for _turn in 0..3000 {
+        if std.sync.Shared.with_mutex<bool,bool>(stop,{ mut flag => flag }) { break }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poll,mut events,.Some(10000000))?
+        if events.is_empty() { continue }
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = std.bytes.Bytes.new()
+        while !(request.to_str() ?? "").contains("\r\n\r\n") {
+            if std.sys.Net.recv(peer,mut request)? == 0 { break }
+        }
+        let text = request.to_str() ?? ""
+        // A body may come in a packet of its own.
+        if text.starts_with("POST") && text.ends_with("\r\n\r\n") { let _ = std.sys.Net.recv(peer,mut request)? }
+        let .Ok(line) = try text.split_once(" HTTP/") else { continue }
+        let asked = line.before.clone()
+        let status = "404 Not Found"
+        let body = ""
+        for (route,answer) in routes { if route == asked { status = "200 OK"; body = answer.clone() } }
+        std.sync.Shared.with_mutex<Vec<str>,()>(log,{ mut seen => seen.push(asked.clone()) })
+        std.sys.Net.send(peer,"HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+    }
+}
+
+struct Seen {
+    first: u64
+    second: u64
+    requests: u64
+    later: u64
+    asked: Vec<str>
+    read: u64
+    saved: u64
+}
+
+/// Asks twice through one layer. `saved` is what an earlier run left in `context_length_cache.yaml`.
+priv fn ask_local(routes: Vec<(str,str)>, saved: u64) -> Seen
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.sys.Random, hermes.core.Settings, http.HostLookup, tls.Tls, std.sys.Env, std.sys.TlsRoots }
+    fails { std.sys.IoError }
+{
+    let d = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move d)
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let url = "http://127.0.0.1:$port/v1"
+    if saved > 0 { save_context_length(d.path(),"local-model",url,saved)? }
+    let target = ResolvedRoute { provider:"custom", model:"local-model", mode:.ChatCompletions, route: Route { base_url:url.clone() } }
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    let stop = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move stop)
+    scope {
+        let server = fork { model_server(listener,routes,log,stop) ?? () }
+        let (first,second,requests,later) = provide { http.Client.Reactor(http.ClientReactorConfig { allow_http:true, allow_private_ips:true }) } {
+            provide { LiveWindows } {
+                let first = resolved_window(d.path(),target)
+                let requests = std.sync.Shared.with_mutex<Vec<str>,u64>(log,{ mut seen => seen.len() })
+                let second = resolved_window(d.path(),target)
+                let later = std.sync.Shared.with_mutex<Vec<str>,u64>(log,{ mut seen => seen.len() })
+                (first,second,requests,later)
+            }
+        }
+        std.sync.Shared.with_mutex<bool,()>(stop,{ mut flag => flag = true })
+        server.join_ok()
+        let cache = load_context_cache(d.path())
+        Seen { first, second, requests, later,
+            asked: std.sync.Shared.with_mutex<Vec<str>,Vec<str>>(log,{ mut seen => seen.clone() }),
+            read: context_length("custom","local-model",url,cache),
+            saved: cached_window(cache,"local-model",url,false) }
+    }
+}
+
+test "the window a local endpoint lists is asked for once and read by those who do not ask" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, hermes.core.Settings.None } {
+        let got = ask_local([("GET /v1/models",r#"{"data":[{"id":"local-model","context_length":128000}]}"#)].to_vec(),0)?
+        assert got.first == 128000 && got.second == 128000 && got.read == 128000
+        assert got.requests == 1 && got.later == 1
+        // Upstream does not save what `/models` lists.
+        assert got.saved == 0
+        let other = ask_local([("GET /v1/models",r#"{"data":[{"id":"org/other","meta":{"max_model_len":"65,536"}}]}"#)].to_vec(),0)?
+        assert other.first == 65536 && other.read == 65536
+    }
+}
+
+test "Ollama is asked for num_ctx before the trained context length" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, hermes.core.Settings.None } {
+        let routes = [("GET /v1/models",r#"{"data":[{"id":"local-model"}]}"#),("GET /api/tags",r#"{"models":[]}"#),
+            ("POST /api/show",r#"{"parameters":"stop x\nnum_ctx    32768","model_info":{"qwen3.context_length":131072}}"#)].to_vec()
+        let got = ask_local(routes,0)?
+        assert got.first == 32768 && got.read == 32768
+        assert got.asked.contains("POST /api/show") && got.later == got.requests
+        // Too small to be saved for the next run.
+        assert got.saved == 0
+        let data = std.json.Value.parse(r#"{"parameters":"num_ctx 32768","model_info":{"x.context_length":131072}}"#)?
+        assert shown_window(data,false,1) == .Some(32768) && shown_window(data,true,1024) == .Some(131072)
+    }
+}
+
+test "an endpoint that says nothing leaves the fallback and is not asked again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, hermes.core.Settings.None } {
+        let got = ask_local(Vec.new<(str,str)>(),0)?
+        assert got.first == 256000 && got.second == 256000 && got.read == 256000
+        assert got.requests > 0 && got.later == got.requests
+        let target = ResolvedRoute { provider:"custom", model:"local-model", mode:.ChatCompletions, route: Route { base_url:"http://127.0.0.1:1/v1" } }
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { http.Client.Reactor(http.ClientReactorConfig { allow_http:true, allow_private_ips:true }) } {
+            provide { LiveWindows } { assert resolved_window(d.path(),target) == 256000 }
+        }
+    }
+}
+
+test "a window saved by an earlier run holds until the local server states another" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, hermes.core.Settings.None } {
+        let silent = ask_local(Vec.new<(str,str)>(),90000)?
+        assert silent.first == 90000 && silent.saved == 90000
+        let restarted = ask_local([("GET /v1/models",r#"{"data":[{"id":"local-model","context_length":100000}]}"#)].to_vec(),90000)?
+        assert restarted.first == 100000 && restarted.saved == 100000
+        let shrunk = ask_local([("GET /v1/models",r#"{"data":[{"id":"local-model","n_ctx":8192}]}"#)].to_vec(),90000)?
+        assert shrunk.first == 8192 && shrunk.saved == 0 && shrunk.read == 8192
+    }
+}
+
+test "a pin in config.yaml wins and nothing is asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, hermes.core.Settings.Of([("model.context_length",.from_u64(40000))]) } {
+        let got = ask_local([("GET /v1/models",r#"{"data":[{"id":"local-model","context_length":128000}]}"#)].to_vec(),90000)?
+        assert got.first == 40000 && got.requests == 0
+    }
+}
+
+test "known hosts are not asked and a saved value spares a remote endpoint" {
+    provide { std.sys.Host, hermes.core.Settings.None, http.Client.Stub(.empty()) } {
+        provide { LiveWindows } {
+            let d = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move d)
+            for url in ["https://api.openai.com/v1","https://openrouter.ai/api/v1","https://api.deepseek.com","http://models.test/v1","http://169.254.169.254/v1"] {
+                let target = ResolvedRoute { provider:"custom", model:"local-model", mode:.ChatCompletions, route: Route { base_url:url.clone() } }
+                let _ = resolved_window(d.path(),target)
+            }
+            assert http.ClientStubCtrl.request_count() == 0
+            save_context_length(d.path(),"local-model","https://models.test/v1",70000)?
+            let target = ResolvedRoute { provider:"custom", model:"local-model", mode:.ChatCompletions, route: Route { base_url:"https://models.test/v1" } }
+            assert resolved_window(d.path(),target) == 70000 && http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}
+
+test "local addresses are loopback, private, bare and container names" {
+    for url in ["http://127.0.0.1:1/v1","http://localhost","http://[::1]:8000","http://10.1.2.3","http://172.20.0.2","http://192.168.1.5",
+                "http://100.100.1.1","http://ollama:11434","http://box.local/v1","http://host.docker.internal:1234"] { assert local_address(url) }
+    for url in ["https://api.openai.com/v1","http://172.32.0.1","http://100.128.0.1","http://10.example.org","http://[2001:db8::1]"] { assert !local_address(url) }
+}

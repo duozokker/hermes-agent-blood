@@ -1,0 +1,232 @@
+/// Only one process runs a turn on a session. The layer goes around whoever runs turns: it takes the conversation's
+/// lease before the history is read, waits while another process holds it, renews it while the turn runs and gives it
+/// up afterwards. The journal must write under the same holder token (`Options.holder`), or the lease refuses it too.
+namespace hermes.store
+
+/// Whether the process behind a lease holder is gone for certain. Nothing here can tell, so the default waits for
+/// the row to expire; the app answers with its process check.
+pub shareable service HolderProbe default HolderProbe.Unknown {
+    fn dead(holder: str) -> bool;
+}
+
+pub layer HolderProbe.Unknown: HolderProbe {
+    fn dead(_holder: str) -> bool { false }
+}
+
+pub struct LeaseTiming {
+    pub ttl: f64 = 300.0
+    pub wait: f64 = 1800.0
+    pub poll: f64 = 1.0
+    pub notice: f64 = 15.0
+    pub refresh: f64 = 60.0
+}
+
+priv const STOPPED_BEFORE_START: str = "Stopped before this turn started. Your message was not processed."
+priv const STOPPED_WAITING: str = "Stopped waiting for another Hermes process on this session. Your message was not processed."
+priv const BUSY_TOO_LONG: str = "⏳ Another Hermes process kept this session busy too long. Your message was not processed - wait for the other process to finish, then send it again."
+priv const LOST: str = "Session turn lease lost; stopping to protect the transcript."
+priv const NOT_RENEWED: str = "Session turn lease could not be refreshed; stopping to protect the transcript."
+
+priv fn turn_owner(mut db: bsqlite.Database, id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids = lineage(mut db, id)?
+    let root = if ids.is_empty() { id.clone() } else { ids[0].clone() }
+    let rows = db.query_params("SELECT holder FROM session_turn_leases WHERE conversation_id=?", [bsqlite.OwnedVal.text(root)])?
+    if rows.is_empty() { .None } else { rows.rows[0].vals[0].as_str() }
+}
+
+priv fn pause(seconds: f64) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis((seconds * 1000.0).to_i64()))
+}
+
+/// What this process knows between turns: which sessions have a turn here, input that no turn has read, and
+/// where a session went while a turn waited for it.
+priv struct Waiting {
+    running: Set<str>
+    carried: Map<str, Vec<hermes.core.Message>>
+    moved: Map<str, str>
+}
+
+priv fn new_waiting() -> std.sync.Mutex<Waiting> {
+    std.sync.Mutex.new(Waiting { running: Set.new<str>(), carried: Map.new<str, Vec<hermes.core.Message>>(), moved: Map.new<str, str>() })
+}
+
+priv enum LeaseAdmission {
+    /// The lease is ours. `waited` when somebody else had the session on the way.
+    Ready(bool),
+    /// The report that ends the turn unrun, and whether another holder had been seen by then.
+    Refused(hermes.core.TurnReport, bool),
+}
+
+priv fn refused_busy(id: str) -> hermes.core.TurnReport {
+    hermes.core.TurnReport { ending: .Failed, text: BUSY_TOO_LONG.clone(), error: "session_turn_lease_timeout:$id", reason: "session_busy" }
+}
+
+/// One turn per session at a time, among the turns of this process as well: they share a holder token, so the
+/// row alone would let them in together.
+priv fn claim_here(waiting: std.sync.Mutex<Waiting>, id: str) -> bool {
+    waiting.with({ mut w => w.running.insert(id.clone()) })
+}
+
+priv fn leave(waiting: std.sync.Mutex<Waiting>, id: str) {
+    waiting.with({ mut w => let _ = w.running.remove(id) })
+}
+
+priv fn admit_turn(mut db: bsqlite.Database, waiting: std.sync.Mutex<Waiting>, turn: hermes.core.TurnRequest, holder: str, timing: LeaseTiming) -> LeaseAdmission
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, hermes.core.Stage, HolderProbe } {
+    let waited = std.time.Timer.start()
+    let announced: Option<f64> = .None
+    let contended = false
+    loop {
+        if hermes.core.Stage.stopped(turn.turn_id) {
+            let seen = announced.is_some()
+            return .Refused(hermes.core.TurnReport {
+                ending: .Interrupted, text: if seen { STOPPED_WAITING.clone() } else { STOPPED_BEFORE_START.clone() },
+                reason: if seen { "" } else { "stopped_before_start" }
+            }, seen)
+        }
+        let elapsed = waited.elapsed_ms().to_f64() / 1000.0
+        let held = true
+        if claim_here(waiting, turn.session_id) {
+            // A busy store is not a holder: try again without a word.
+            let taken: Result<bool, bsqlite.Error> = try {
+                let dead: Option<str> = match (turn_owner(mut db, turn.session_id)?) {
+                    .Some(owner) => if owner != holder && HolderProbe.dead(owner) { .Some(owner.clone()) } else { .None },
+                    .None => .None,
+                }
+                acquire(mut db, .Turn, turn.session_id, holder, timing.ttl, dead)?
+            }
+            match (taken) {
+                .Ok(true) => {
+                    if announced.is_some() {
+                        hermes.core.Stage.emit(turn.turn_id, .Notice { value: "Session is free; loading the latest transcript..." })
+                    }
+                    return .Ready(contended)
+                },
+                .Ok(false) => leave(waiting, turn.session_id),
+                .Err(e) => {
+                    leave(waiting, turn.session_id)
+                    if !(e is .Busy) {
+                        return .Refused(hermes.core.TurnReport { ending: .Failed, error: "Could not take the session turn lease: ${bsqlite.error_text(e)}" }, false)
+                    }
+                    held = false
+                },
+            }
+        }
+        contended = true
+        if held && elapsed - (announced ?? -timing.notice) >= timing.notice {
+            hermes.core.Stage.emit(turn.turn_id, .Notice { value: if elapsed < 1.0 {
+                "⏳ Another Hermes process is using this session; waiting for it to finish before starting your turn..."
+            } else {
+                "⏳ Still waiting for the other Hermes process on this session (${elapsed.to_u64()}s)..."
+            } })
+            announced = .Some(elapsed)
+        }
+        if elapsed >= timing.wait { return .Refused(refused_busy(turn.session_id), announced.is_some()) }
+        pause(timing.poll)
+    }
+}
+
+/// The user row of a turn that never ran, as that turn would have saved it.
+priv fn unread_row(turn: hermes.core.TurnRequest) -> Option<hermes.core.Message> {
+    if turn.text.is_empty() && turn.content.is_none() { return .None }
+    let row = hermes.core.Message { role: .User, content: turn.content.clone() ?? .Text(turn.text.clone()) }
+    if !turn.kind.is_empty() { row.carry.push(("display_kind", .Str(turn.kind.clone()))) }
+    if !turn.note.is_empty() && turn.content.is_none() { row.carry.push(("api_content", .Str("${turn.note}\n\n${turn.text}"))) }
+    .Some(row)
+}
+
+/// Rows of replaced turns, all of them or none, in a session that may have no row yet.
+priv fn write_carried(mut db: bsqlite.Database, turn: hermes.core.TurnRequest, rows: [hermes.core.Message], holder: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let _ = write_tx(mut db, .Transcript, |mut tx: bsqlite.Database| -> Vec<i64> {
+        ensure_session(mut tx, NewSession { id: turn.session_id.clone(), source: turn.platform.clone() })?
+        append_rows(mut tx, turn.session_id, rows, holder)?
+    })?
+}
+
+/// Upstream keeps the input of a waiting turn that a newer message replaced; it is written ahead of that newer
+/// one, under its lease. A plain stop before anybody else was seen leaves the message to the session at once,
+/// where a messaging host holds the conversation. A terminal's stop, or a wait cut short, drops it.
+priv fn keep_unread(mut db: bsqlite.Database, waiting: std.sync.Mutex<Waiting>, turn: hermes.core.TurnRequest, holder: str, seen: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Stage } {
+    let .Some(row) = unread_row(turn) else { return }
+    if hermes.core.Stage.followed_up(turn.turn_id) {
+        waiting.with({ mut w =>
+            let rows = w.carried.remove(turn.session_id) ?? []
+            rows.push(row.clone())
+            let _ = w.carried.insert(turn.session_id.clone(), rows)
+        })
+    } else if !seen && turn.platform != "cli" && turn.platform != "oneshot" && turn.platform != "tui" {
+        let _ = try append_turn(mut db, NewSession { id: turn.session_id.clone(), source: turn.platform.clone() }, row, .None, holder)
+    }
+}
+
+/// Runs the turn while renewing the lease. A lease that is gone, or that can no longer be renewed before it runs
+/// out, ends the turn.
+priv fn guarded(mut db: bsqlite.Database, turn: hermes.core.TurnRequest, holder: str, timing: LeaseTiming,
+    job: || -> hermes.core.TurnReport) -> hermes.core.TurnReport needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let since = std.time.Timer.start()
+    let renewed: f64 = 0.0
+    let tried: f64 = 0.0
+    // A renewal must be done before the row runs out, or a successor takes the session while this turn still runs.
+    let margin = std.f64.min(2.0, timing.ttl / 2.0)
+    hermes.core.beside(job, { =>
+        pause(std.f64.min(timing.refresh, 0.05))
+        let now_at = since.elapsed_ms().to_f64() / 1000.0
+        if now_at - tried < timing.refresh {
+            .None
+        } else {
+            tried = now_at
+            let patience = std.f64.min(20.0, renewed + timing.ttl - margin - now_at)
+            if patience <= 0.0 { return .Some(hermes.core.TurnReport { ending: .Interrupted, error: NOT_RENEWED.clone() }) }
+            match (try refresh(mut db, .Turn, turn.session_id, holder, timing.ttl, (patience * 1000.0).to_i64().to_u64())) {
+                .Ok(true) => { renewed = now_at; .None },
+                .Ok(false) => .Some(hermes.core.TurnReport { ending: .Interrupted, error: LOST.clone() }),
+                // A busy store is a missed renewal only while the next one still comes in time.
+                .Err(e) => if !(e is .Busy) || since.elapsed_ms().to_f64() / 1000.0 + timing.refresh + margin >= renewed + timing.ttl {
+                    .Some(hermes.core.TurnReport { ending: .Interrupted, error: NOT_RENEWED.clone() })
+                } else { .None },
+            }
+        }
+    })
+}
+
+pub layer TurnLeased(path: str, holder: str, timing: LeaseTiming): hermes.core.Turns
+    needs { hermes.core.Turns, hermes.core.Stage, HolderProbe, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let waiting: std.sync.Mutex<Waiting> = new_waiting()
+
+    fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        // Background subagent runs are not turns of the conversation.
+        if !turn.background.is_empty() || turn.session_id.is_empty() { return hermes.core.Turns.run(turn) }
+        let db = open(path) catch {
+            _ => return hermes.core.TurnReport { ending: .Failed, error: "Could not take the session turn lease: state.db cannot be opened" },
+        }
+        defer bsqlite.Database.close(move db)
+        let asked = turn.clone()
+        asked.session_id = waiting.with({ mut w => w.moved.get_cloned(turn.session_id) }) ?? turn.session_id.clone()
+        let request = asked.clone()
+        match (admit_turn(mut db, waiting, asked, holder, timing)) {
+            .Refused(report, seen) => {
+                if report.ending == .Interrupted { keep_unread(mut db, waiting, asked, holder, seen) }
+                return report.clone()
+            },
+            .Ready(waited) => if waited {
+                // The holder may have compressed the session away while this turn waited.
+                let target = resume_target(mut db, asked.session_id) ?? asked.session_id.clone()
+                if target != asked.session_id {
+                    waiting.with({ mut w => let _ = w.moved.insert(turn.session_id.clone(), target.clone()) })
+                    request.session_id = target
+                }
+            },
+        }
+        let carried = waiting.with({ mut w => w.carried.remove(asked.session_id) }) ?? []
+        if !carried.is_empty() && (try write_carried(mut db, request, carried, holder)) is .Err(_) {
+            waiting.with({ mut w => let _ = w.carried.insert(asked.session_id.clone(), carried.clone()) })
+        }
+        let inner = request.clone()
+        let report = guarded(mut db, asked, holder, timing, { => hermes.core.Turns.run(inner) })
+        let _ = try release(mut db, .Turn, asked.session_id, holder)
+        leave(waiting, asked.session_id)
+        report
+    }
+}

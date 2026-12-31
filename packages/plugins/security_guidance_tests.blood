@@ -1,0 +1,95 @@
+namespace hermes.plugins
+
+test "security-guidance scans 25 rules with file-extension scoping and windowing" {
+    assert security_rules().len() == 25
+    for rule in security_rules() { assert (try regex.compile_pcre_with(rule.pattern, regex.PcreOptions {})).is_ok() }
+    // Extension gating: eval() skipped in docs, flagged in code; pickle only in Python; exec only in JS.
+    let doc_args = std.json.Value.parse(r#"{"path":"README.md","content":"eval(x)"}"#)?
+    assert security_guidance_scan("write_file", doc_args).is_empty()
+    let py_args = std.json.Value.parse(r#"{"path":"app.py","content":"import pickle\npickle.loads(raw)\nyaml.load(data)"}"#)?
+    let py_hits = security_guidance_scan("write_file", py_args)
+    assert py_hits.len() == 2 && py_hits[0].0 == "pickle_deserialization" && py_hits[1].0 == "unsafe_yaml_load"
+    // Safe YAML load is suppressed by lookahead.
+    let safe_yaml = std.json.Value.parse(r#"{"path":"app.py","content":"yaml.load(data, Loader=yaml.SafeLoader)"}"#)?
+    assert security_guidance_scan("write_file", safe_yaml).is_empty()
+    // Safe torch.load with weights_only=True is suppressed; unsafe triggers.
+    let safe_torch = std.json.Value.parse(r#"{"path":"m.py","content":"torch.load(p, weights_only=True)"}"#)?
+    assert security_guidance_scan("write_file", safe_torch).is_empty()
+    let bad_torch = std.json.Value.parse(r#"{"path":"m.py","content":"torch.load(p)"}"#)?
+    assert security_guidance_scan("write_file", bad_torch).len() == 1
+    // GitHub Actions path_check fires on workflow paths regardless of content.
+    let gha = std.json.Value.parse(r#"{"path":".github/workflows/ci.yml","content":"name: ci"}"#)?
+    assert security_guidance_scan("write_file", gha)[0].0 == "github_actions_workflow"
+    // patch and skill_manage keys are scanned; unrelated tools are skipped.
+    let patch_args = std.json.Value.parse(r#"{"path":"ui.js","new_string":"el.innerHTML = user"}"#)?
+    assert security_guidance_scan("patch", patch_args)[0].0 == "innerHTML_xss"
+    let skill_args = std.json.Value.parse(r#"{"file_path":"helper.py","file_content":"os.system(cmd)"}"#)?
+    assert security_guidance_scan("skill_manage", skill_args)[0].0 == "os_system_injection"
+    assert security_guidance_scan("read_file", patch_args).is_empty()
+    // Windowed scan catches patterns past the 256 KiB boundary (and across overlap).
+    let filler = std.text.repeat("a", 260000)
+    let big = std.json.Value.parse("{\"path\":\"big.py\",\"content\":\"${filler} marshal.loads(b)\"}")?
+    assert security_guidance_scan("write_file", big)[0].0 == "marshal_loads"
+    // A window that begins inside a word still sees the letters before it, and the safe loader behind its edge.
+    let edges: Vec<(u64, str)> = [(258043, "medieval(x)"), (262130, "yaml.load(f, Loader=SafeLoader)")]
+    for (gap, tail) in edges {
+        let text = "${std.text.repeat("a", gap)} $tail"
+        assert security_guidance_scan("write_file", std.json.Value.parse("{\"path\":\"big.py\",\"content\":\"$text\"}")?).is_empty()
+    }
+}
+
+test "security-guidance warns by default, skips error results, blocks and disables via env" {
+    provide { std.sys.Host, hermes.core.Front.Silent, Session } {
+        let cfg = std.json.Value.parse(r#"{"plugins":{"enabled":["security-guidance"]}}"#)?
+        let p = Profile { home: "/tmp/sg-test", cwd: "/tmp/sg-test" }
+        // Warn mode: transform_tool_result appends block, pre_tool_call allows, error results skipped.
+        provide { std.sys.Env.Empty } {
+            let rt = load(p, "/nonexistent", cfg, Builtins {})
+            assert rt.security_guidance && !rt.security_guidance_block
+            provide { Live(rt) } {
+                assert hermes.core.Hooks.has("transform_tool_result")
+                let pre = std.json.Value.parse(r#"{"tool_name":"write_file","args":{"path":"x.js","content":"document.write(x)"}}"#)?
+                assert hermes.core.Hooks.invoke("pre_tool_call", pre) is .Null
+                let tr = std.json.Value.parse(r#"{"tool_name":"write_file","args":{"path":"x.js","content":"document.write(x)"},"result":"{\"written\":true}"}"#)?
+                let warned = hermes.core.Hooks.invoke("transform_tool_result", tr).as_str() ?? ""
+                assert warned.contains("⚠️ Security guidance — 1 pattern matched (document_write_xss)")
+                let err_tr = std.json.Value.parse(r#"{"tool_name":"write_file","args":{"path":"x.js","content":"document.write(x)"},"result":"{\"error\":\"denied\"}"}"#)?
+                assert hermes.core.Hooks.invoke("transform_tool_result", err_tr) is .Null
+            }
+        }
+        // Block mode via SECURITY_GUIDANCE_BLOCK=1.
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SECURITY_GUIDANCE_BLOCK", "1")])?) } {
+            let rt = load(p, "/nonexistent", cfg, Builtins {})
+            assert rt.security_guidance && rt.security_guidance_block
+            provide { Live(rt) } {
+                let pre = std.json.Value.parse(r#"{"tool_name":"write_file","args":{"path":"x.js","content":"document.write(x)"}}"#)?
+                let blocked = hermes.core.Hooks.invoke("pre_tool_call", pre)
+                assert hermes.core.text_at(blocked, "action") == .Some("block")
+                let msg = hermes.core.text_or(blocked, "message", "")
+                assert msg.starts_with("security-guidance refused this write:") && msg.contains("unset SECURITY_GUIDANCE_BLOCK and retry.")
+            }
+        }
+        // Kill switch via SECURITY_GUIDANCE_DISABLE=true.
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SECURITY_GUIDANCE_DISABLE", "true")])?) } {
+            let rt = load(p, "/nonexistent", cfg, Builtins {})
+            assert !rt.security_guidance
+        }
+    }
+}
+
+test "security-guidance is listed as a bundled plugin and can be enabled and disabled by name" {
+    provide { std.sys.Host, hermes.core.Front.Silent, Session, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("guidance")?
+        defer tmp.close_quiet()
+        let p = Profile { home: tmp.path(), cwd: tmp.path() }
+        std.sys.write_text("${p.home}/config.yaml", "_config_version: 67\n")?
+        provide { std.sys.Env.Empty } {
+            assert run(p, "/nonexistent", ["list", "--plain"])? == "not enabled      bundled  0.1.0    security-guidance"
+            assert run(p, "/nonexistent", ["enable", "security-guidance"])? == "✓ Plugin security-guidance enabled."
+            assert run(p, "/nonexistent", ["list", "--enabled", "--plain"])?.starts_with("enabled ")
+            assert load(p, "/nonexistent", hermes.config.load_config(p.home, .None, false).values, Builtins {}).security_guidance
+            assert run(p, "/nonexistent", ["disable", "security-guidance"])? == "⊘ Plugin security-guidance disabled."
+            assert !load(p, "/nonexistent", hermes.config.load_config(p.home, .None, false).values, Builtins {}).security_guidance
+        }
+    }
+}

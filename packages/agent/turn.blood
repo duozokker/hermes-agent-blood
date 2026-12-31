@@ -7,6 +7,8 @@ pub struct TurnOptions {
     pub content: Option<hermes.core.Content> = .None
     /// `hermes.core.TurnRequest.note`.
     pub note: str = ""
+    /// `hermes.core.TurnRequest.kind`.
+    pub kind: str = ""
     /// The provider that serves the model, for compaction.
     pub provider: str = ""
     pub session_id: str = "local"
@@ -16,10 +18,14 @@ pub struct TurnOptions {
     pub task_id: Option<str> = .None
     /// How deep in subagents this turn runs; `0` is the user's own agent.
     pub depth: u64 = 0
+    /// Requests go over `Children.route`; only subagents set it.
+    pub delegated: bool = false
     /// Names of the tools this turn may use; empty means all.
     pub enabled: Vec<str> = []
     /// The most model calls in one turn; `.None` is unlimited, as upstream defaults to.
     pub max_iterations: Option<u64> = .None
+    /// Wall-clock budget for the turn in seconds; `.None` falls back to `agent.run_budget_seconds`.
+    pub run_budget_seconds: Option<f64> = .None
     /// Tries per model call before the turn fails; the setting `agent.api_max_retries` wins.
     pub max_attempts: u64 = 3
     pub effort: Option<str> = .None
@@ -30,6 +36,13 @@ pub struct TurnOptions {
     pub spill_dir: Option<str> = .None
     /// The board task this process was started for. Such a turn must hand the task off before it ends.
     pub board_task: Option<str> = .None
+    /// Set to `false` when `HERMES_KANBAN_STOP_NUDGE=0` disables the kanban worker stop nudge.
+    pub board_stop_nudge: bool = true
+    /// `HERMES_CONCURRENT_TOOL_TIMEOUT_S`: seconds until a tool is cut off when `timeouts.tools` says nothing; zero or less never.
+    pub tool_seconds: Option<f64> = .None
+    /// `TERMINAL_TIMEOUT`, which beats the setting `terminal.timeout`, and `TERMINAL_MAX_FOREGROUND_TIMEOUT`.
+    pub terminal_seconds: Option<f64> = .None
+    pub foreground_seconds: f64 = 600.0
     /// Offers `delegate_task`, subject to the depth and tool limits.
     pub delegates: bool = false
     /// A run that is over with its answer, such as `chat -q`: it starts only a few subagents.
@@ -63,9 +76,27 @@ pub struct TurnResult {
     /// Text the user sent during the turn that no request carried. Send it as the next user turn, unless
     /// the user stopped this one.
     pub leftover_steer: Option<str> = .None
+    /// Upstream's `guardrail`: which tool went in circles, how often and by which rule, when that ended the turn.
+    pub guardrail: Option<std.json.Value> = .None
     /// Seconds until the provider serves this account again, when the turn failed on its limit and it said so.
     pub closed_for: Option<u64> = .None
 }
+
+/// Upstream's `turn_outcome`: `interrupted`, `budget_handoff` (out of iterations with an account of the work, so the next
+/// turn can go on from it), `unfinished` or `complete`. A handoff is no failure: surfaces deliver it like an answer.
+pub fn turn_outcome(result: TurnResult) -> str {
+    match result.end {
+        .Answered => "complete",
+        .Stopped => "interrupted",
+        .OutOfIterations => if result.answer.trim().is_empty() { "unfinished" } else { "budget_handoff" },
+        // The loop's own ending with its own words; what went wrong stands in the conversation.
+        .Partial if result.reason == "guardrail_halt" => "complete",
+        .Partial | .Failed => "unfinished",
+    }
+}
+
+/// A run budget beyond this is no budget; the cap keeps its milliseconds a number that can be reckoned with.
+const MAX_RUN_SECONDS: f64 = 1_000_000_000.0
 
 /// The state of one turn. Rows from `saved` on are not in the journal yet.
 priv struct Turn {
@@ -113,6 +144,10 @@ priv struct Turn {
     shrinks: u64
     shrink_tried: bool
     warned_budget: bool
+    run_budget_ms: Option<u64>
+    started_ms: u64
+    warned_run_budget: bool
+    handoff_echo_retried: bool
     /// Whether a tool ran, so that the closing row does not claim otherwise.
     acted: bool
 }
@@ -135,8 +170,20 @@ pub fn take_turn(mut history: Vec<hermes.core.Message>, user: str, options: Turn
     t.save()
     let result = t.run()
     t.save()
-    result.leftover_steer = pending_steer()
+    // A user Stop discards buffered steer so it does not launch the turn the user just stopped.
+    result.leftover_steer = if result.end == .Stopped {
+        let _ = pending_steer()
+        .None
+    } else {
+        pending_steer()
+    }
     if result.error is .Some(e) { result.closed_for = closed_for(e) }
+    // The line is for whoever reads the reply. The conversation keeps the model's own words.
+    // An answer a check held back is whole, however short.
+    let whole = match t.held { .Some(answer) => answer == result.answer, .None => false }
+    if result.end != .Stopped && !whole && hermes.core.setting_flag("display.turn_completion_explainer", true) {
+        result.answer = explained(result.answer, result.reason, options.model)
+    }
     history = t.rows.clone()
     hermes.core.Front.emit(.TurnFinished(result.usage))
     result
@@ -161,7 +208,7 @@ pub fn run_turn(mut history: Vec<hermes.core.Message>, user: str, options: TurnO
 }
 
 priv fn Turn.start(history: Vec<hermes.core.Message>, user: str, options: TurnOptions) -> Turn
-    needs { hermes.core.Tools, hermes.core.Settings, hermes.core.Children, Subagents }
+    needs { hermes.core.Tools, hermes.core.Settings, hermes.core.Children, Subagents, std.sys.Clock }
 {
     let tools: Vec<hermes.core.ToolSpec> = []
     let offered: Vec<str> = []
@@ -177,6 +224,14 @@ priv fn Turn.start(history: Vec<hermes.core.Message>, user: str, options: TurnOp
     if options.delegates && may_delegate(options.depth) && (options.enabled.is_empty() || has(options.enabled, DELEGATE)) {
         add_delegate(mut tools, mut offered, detaches(options))
     }
+    let raw_budget: Option<f64> = match options.run_budget_seconds {
+        .Some(s) => .Some(s),
+        .None => seconds_at("agent.run_budget_seconds"),
+    }
+    let run_budget_ms: Option<u64> = match raw_budget {
+        .Some(s) if std.f64.is_finite(s) && s > 0.0 => .Some((std.num.min(s, MAX_RUN_SECONDS) * 1_000.0).to_u64()),
+        _ => .None,
+    }
     Turn {
         options: options.clone(), user: user.clone(), rows: history.clone(), first_row: history.len(), saved: history.len()
         fresh_usage: .None, tools, offered, guard: Guard.new(guard_config(options.platform)), usage: .{}
@@ -184,7 +239,8 @@ priv fn Turn.start(history: Vec<hermes.core.Message>, user: str, options: TurnOp
         think_off: false, bad_names: 0, bad_json: 0, bad_json_rounds: 0, stalls: 0, dropped: 0, board_nudges: 0
         edited: [], end_checks: 0, held: .None
         empties: 0, blank_twice: false, thinking_nudges: 0, nudged_after_tools: false, line: .None
-        shrinks: 0, shrink_tried: false, warned_budget: false, acted: false
+        shrinks: 0, shrink_tried: false, warned_budget: false
+        run_budget_ms, started_ms: std.sys.Clock.now() / 1_000_000, warned_run_budget: false, handoff_echo_retried: false, acted: false
     }
 }
 
@@ -218,7 +274,7 @@ priv fn Turn.run(mut t: Turn) -> TurnResult
         t.shrink_if_due()
         let req = t.request()
         t.hint = .None
-        let ended: Option<TurnResult> = match ask(req, attempts, t.options.platform) {
+        let ended: Option<TurnResult> = match ask(req, attempts, t.options.platform, t.options.finite) {
             .Stopped { shown, waited_ms } => {
                 let tenths = waited_ms / 100
                 if shown.trim().len() == 0 {
@@ -255,6 +311,16 @@ priv fn Turn.request(t: Turn) -> hermes.core.ModelRequest {
     hermes.core.ModelRequest {
         model: t.options.model.clone(), messages, tools: t.tools.clone(), max_tokens: raised
         effort: if t.think_off { .Some("none") } else { t.options.effort.clone() }
+        delegated: t.options.delegated
+        platform: t.options.platform.clone()
+        finite: t.options.finite
+    }
+}
+
+priv fn both(a: hermes.core.Usage, b: hermes.core.Usage) -> hermes.core.Usage {
+    hermes.core.Usage {
+        input: a.input + b.input, output: a.output + b.output, reasoning: a.reasoning + b.reasoning
+        cache_read: a.cache_read + b.cache_read, cache_write: a.cache_write + b.cache_write
     }
 }
 
@@ -265,11 +331,7 @@ priv fn Turn.on_reply(mut t: Turn, reply: hermes.core.ModelReply, cut: bool, beg
     }
 {
     t.calls += 1
-    t.usage.input += reply.usage.input
-    t.usage.output += reply.usage.output
-    t.usage.cache_read += reply.usage.cache_read
-    t.usage.cache_write += reply.usage.cache_write
-    t.usage.reasoning += reply.usage.reasoning
+    t.usage = both(t.usage, reply.usage)
     t.prompt_tokens = reply.usage.input
     t.fresh_usage = .Some(reply.usage)
     if t.scaffold is .Some(at) {
@@ -301,7 +363,12 @@ priv fn Turn.on_calls(mut t: Turn, reply: hermes.core.ModelReply) -> Option<Turn
     fill_blank_arguments(mut calls)
     let known: u64 = 0
     let first_unknown = ""
+    let hidden: Vec<str> = if has(t.offered, "tool_call") && calls.any({ c => !has(t.offered, c.name) }) { hermes.core.Children.unlisted_tools() } else { [] }
     for i in 0..calls.len() {
+        // A tool the model knows from `tool_search` but called by its own name goes the way it should have gone.
+        if !has(t.offered, calls[i].name) && has(hidden, calls[i].name) && bridged(calls[i]) is .Some(c) {
+            calls[i] = c.clone()
+        }
         if !has(t.offered, calls[i].name) && repair_name(calls[i].name, t.offered) is .Some(name) { calls[i].name = name.clone() }
         if has(t.offered, calls[i].name) { known += 1 } else if first_unknown.len() == 0 { first_unknown = clip_chars(calls[i].name, 80) }
     }
@@ -351,13 +418,14 @@ priv fn Turn.on_calls(mut t: Turn, reply: hermes.core.ModelReply) -> Option<Turn
     t.acted = true
     let done = run_round(mut t.guard, calls, t.offered, t.options)
     if t.budget_notice() is .Some(notice) { done.texts[calls.len() - 1].push("\n\n$notice") }
+    if t.run_budget_notice() is .Some(notice) { done.texts[calls.len() - 1].push("\n\n$notice") }
     let only_code = true
     for i in 0..calls.len() {
-        let row = result_row(calls[i], done.texts[i])
-        if done.parts[i].len() > 0 { row.content = .Parts(with_text(done.texts[i], done.parts[i])) }
-        t.rows.push(row)
+        t.rows.push(round_row(done, calls, i))
         if calls[i].name != "execute_code" { only_code = false }
     }
+    store_answers(mut done, calls, calls.len(), t.options.session_id)
+    t.saved = t.rows.len()
     if only_code { t.refunded += 1 }
     for path in done.edited { if !has(t.edited, path) { t.edited.push(path.clone()) } }
     if done.ends is .Some(r) {
@@ -365,7 +433,9 @@ priv fn Turn.on_calls(mut t: Turn, reply: hermes.core.ModelReply) -> Option<Turn
         hermes.core.Front.emit(.Notice("⚠️ Tool guardrail halted ${r.tool}: ${r.code}"))
         let words = r.closing_reply()
         t.rows.push(hermes.core.Message.text(.Assistant, words))
-        return .Some(t.result(.Partial, words, "guardrail_halt"))
+        let ended = t.result(.Partial, words, "guardrail_halt")
+        ended.guardrail = .Some(r.detail())
+        return .Some(ended)
     }
     if !hermes.core.Front.stopped() && pending_steer() is .Some(words) {
         let row = hermes.core.Message.text(.User, steer_text(words))
@@ -426,14 +496,34 @@ priv fn Turn.on_bad_json(mut t: Turn, message: hermes.core.Message, calls: Vec<h
 }
 
 /// Said once, when the configured share of the iterations is used up.
-priv fn Turn.budget_notice(mut t: Turn) -> Option<str> needs { hermes.core.Settings } {
+priv fn Turn.budget_notice(mut t: Turn) -> Option<str> needs { hermes.core.Front, hermes.core.Settings } {
+    if hermes.core.Front.stopped() { return .None }
     let .Some(cap) = t.options.max_iterations else { return .None }
-    let .Some(v) = hermes.core.Settings.value("agent.budget_warning_ratio") else { return .None }
-    let ratio = v.as_f64() ?? 0.0
+    if cap <= 1 || t.warned_budget { return .None }
+    let kanban = t.options.board_task is .Some(_) && t.options.depth == 0 && has(t.offered, "kanban_complete")
+    // A ratio that makes no sense is no ratio, and a board worker then gets its own.
+    let r = match number_of(hermes.core.Settings.value("agent.budget_warning_ratio")) {
+        .Some(r) if r > 0.0 && r < 1.0 => r,
+        _ => if kanban { 0.9 } else { return .None },
+    }
     let used = t.calls - t.refunded
-    if t.warned_budget || ratio <= 0.0 || used >= cap || used.to_f64() < ratio * cap.to_f64() { return .None }
+    let threshold = std.num.min(r * cap.to_f64(), (cap - 1).to_f64())
+    if used >= cap || used.to_f64() < threshold { return .None }
     t.warned_budget = true
-    .Some("[SYSTEM NOTICE — iteration budget checkpoint] You have used $used of $cap iterations. Checkpoint durable progress now, then continue the task; do not stop solely because of this warning.")
+    let text = "[SYSTEM NOTICE — iteration budget checkpoint] You have used $used of $cap iterations. Checkpoint durable progress now, then continue the task; do not stop solely because of this warning."
+    if kanban { text.push(KANBAN_BUDGET_TAIL) }
+    .Some(text)
+}
+
+/// Said once on the newest tool result when 80% of the wall-clock run budget has elapsed.
+priv fn Turn.run_budget_notice(mut t: Turn) -> Option<str> needs { hermes.core.Front, std.sys.Clock } {
+    if hermes.core.Front.stopped() || t.warned_run_budget { return .None }
+    let .Some(budget_ms) = t.run_budget_ms else { return .None }
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    let elapsed_ms = now_ms.saturating_sub(t.started_ms)
+    if elapsed_ms * 10 < budget_ms * 8 { return .None }
+    t.warned_run_budget = true
+    .Some(RUN_BUDGET_WRAPUP_NOTICE.clone())
 }
 
 // ---- Text ----
@@ -442,6 +532,17 @@ priv fn Turn.on_text(mut t: Turn, reply: hermes.core.ModelReply) -> Option<TurnR
     needs { hermes.core.Front, hermes.core.Settings, std.sys.Random, std.tasks.Tasks }
 {
     let said = visible_text(reply.message.plain()).trim()
+    if is_handoff_echo(said) {
+        if !t.handoff_echo_retried {
+            t.handoff_echo_retried = true
+            hermes.core.Front.emit(.Status("↻ Model repeated its compaction summary — asking it to answer"))
+            t.hint = .Some(NUDGE_HANDOFF_ECHO.clone())
+            return .None
+        }
+        let blank = reply.clone()
+        blank.message.content = .Empty
+        return t.on_empty(blank)
+    }
     if said.len() == 0 { return t.on_empty(reply) }
     if t.guard.watches_stalls() && t.stalls < 2 && !t.tools.is_empty() {
         let fragment = t.worked() && is_fragment(said, t.user)
@@ -523,9 +624,10 @@ priv fn Turn.worked(t: Turn) -> bool {
 /// A board worker that ends with plain text would leave its card running, so it is asked to hand it off.
 priv fn Turn.board_nudge(t: Turn) -> Option<str> {
     let .Some(task) = t.options.board_task else { return .None }
-    if t.board_nudges >= 2 || t.options.depth > 0 { return .None }
+    if !t.options.board_stop_nudge || t.board_nudges >= 2 || t.options.depth > 0 { return .None }
     for row in t.rows {
         for c in row.tool_calls { if hands_off(c.name) { return .None } }
+        if row.role == .Tool && row.name is .Some(n) && hands_off(n) { return .None }
     }
     .Some(board_nudge_text(task))
 }
@@ -542,6 +644,13 @@ priv fn Turn.on_empty(mut t: Turn, reply: hermes.core.ModelReply) -> Option<Turn
     if t.pieces.len() > 0 {
         let kept = t.collapse("")
         return .Some(t.result(.Answered, kept, "partial_stream_recovery"))
+    }
+    // Nothing to add to a notice is an answer. After a tool the model was at work, and a call it announced is missing.
+    if !t.options.kind.is_empty() && !t.acted && reply.finish != .ToolCalls {
+        let row = hermes.core.Message.text(.Assistant, "[SILENT]")
+        row.carry.push(("display_kind", .Str("hidden")))
+        t.rows.push(row)
+        return .Some(t.result(.Answered, "", "notification_no_reply"))
     }
     if t.line is .Some(line) {
         let words = line.clone()
@@ -776,6 +885,7 @@ priv fn Turn.failed(mut t: Turn, copy: str, reason: str, error: Option<hermes.co
 
 priv fn request_row(user: str, options: TurnOptions) -> hermes.core.Message {
     let row = hermes.core.Message { role: .User, content: options.content.clone() ?? .Text(user.clone()) }
+    if !options.kind.is_empty() { row.carry.push(("display_kind", .Str(options.kind.clone()))) }
     if !options.note.is_empty() {
         // A message with files has no second wording: its note stays in front of its text.
         match row.content {
@@ -873,7 +983,7 @@ priv fn Turn.summarize(mut t: Turn, cap: u64, attempts: u64) -> TurnResult
     req.tools = []
     let words = EMPTY_SUMMARY.clone()
     for _ in 0..2 {
-        match ask(req, attempts, t.options.platform) {
+        match ask(req, attempts, t.options.platform, t.options.finite) {
             .Reply { reply, .. } => {
                 t.usage.input += reply.usage.input
                 t.usage.output += reply.usage.output

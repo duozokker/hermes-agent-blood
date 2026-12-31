@@ -1,0 +1,385 @@
+namespace hermes.cli
+
+priv const BOT_CHAT_TITLE: str = "Bot Chat"
+/// One turn of an agent can take minutes.
+priv const PEER_DM_SECONDS: u64 = 600
+
+priv fn peer_key_env(name: str) -> str {
+    "HERMES_PEER_${std.text.ascii_upper_str(name).replace("-", "_")}_KEY"
+}
+
+priv fn valid_peer_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    let first = name.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+priv fn valid_peer_profile(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    let first = name.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')) { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+priv fn load_peers(home: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cfg = hermes.config.load_config(home, .None, false)
+    let peers = hermes.core.at(cfg.values, "bot_peers") ?? .Null
+    if peers.is_object() { peers } else { hermes.core.Obj.new().done() }
+}
+
+priv fn peer_secret(home: str, name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let env_name = peer_key_env(name)
+    let value = env_value(home, env_name) ?? std.sys.Env.var(env_name) ?? ""
+    value.trim().clone()
+}
+
+priv fn strip_trailing_slash(s: str) -> str {
+    let out = s.clone()
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// A silence marker is a decision of the peer, not a message. A marker that closes a real reply goes, the reply stays.
+priv fn strip_silence(raw: str) -> str {
+    let text = raw.trim_end()
+    let cut: u64 = 0
+    while (try text[cut..].find("\n")) is .Ok(at) { cut += at + 1 }
+    if !is_marker_line(text[cut..]) { return raw.clone() }
+    text[0..cut].trim_end().clone()
+}
+
+/// `[SILENT] and why` is a reply here, so nothing readable may follow the brackets.
+priv fn is_marker_line(line: str) -> bool {
+    if !hermes.cron.is_silent(line) { return false }
+    let .Ok(end) = try line.find("]") else { return true }
+    for c in line[end..].chars() { if std.text.is_alphanumeric(c) { return false } }
+    true
+}
+
+priv enum PeerError {
+    /// The peer answered with a status outside 2xx.
+    Rejected { status: u16, body: std.json.Value, detail: str },
+    /// Nothing arrived there.
+    Down { detail: str },
+    /// The request was sent and no answer came in time.
+    Slow,
+    /// An answer that is not this API.
+    Broken { detail: str },
+}
+
+priv fn PeerError.outcome(e: PeerError, name: str) -> Outcome {
+    let text = match e {
+        .Rejected { status, detail, .. } => "Peer '$name' rejected the request (HTTP $status): $detail",
+        .Down { detail } | .Broken { detail } => "Could not reach peer '$name': $detail",
+        .Slow => "Could not reach peer '$name': timed out",
+    }
+    Outcome { code: 1, error: text }
+}
+
+priv struct Peer {
+    name: str
+    profile: Option<str>
+    base: str
+    key: str
+}
+
+priv fn Peer.report(p: Peer) -> hermes.core.Obj {
+    let out = hermes.core.Obj.new()
+    out.text("peer", p.name)
+    if p.profile is .Some(x) { out.text("profile", x) } else { out.null("profile") }
+    out
+}
+
+priv fn segment(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+/// One call of the peer's API. Without a body it is a GET. A redirect to another origin loses the key.
+priv fn Peer.ask(p: Peer, path: str, body: Option<std.json.Value> = .None, seconds: u64 = 30, idempotency: str = "")
+    -> std.json.Value needs { http.Client } fails { PeerError } {
+    let url = "${p.base}$path"
+    let ms = seconds * 1000
+    let req = match body {
+        .Some(v) => http.ClientRequest.post(url).with_json_body(v.encode()),
+        .None => http.ClientRequest.get(url),
+    }
+    req = req.with_max_response_bytes(16777216)
+        .with_timeout(http.ClientTimeout { connect_ms: 30000, headers_ms: ms, idle_ms: ms, total_ms: ms })
+    let headers = [("Authorization", "Bearer ${p.key}"), ("User-Agent", "hermes-peer-dm"), ("Idempotency-Key", idempotency.clone())]
+    for (name, value) in headers {
+        if value.is_empty() { continue }
+        req = req.with_header(name, value) catch { _ => fail .Down { detail: "$name cannot be sent as a header" } }
+    }
+    let reply = http.execute_with_redirects(req, http.RedirectConfig {}) catch {
+        http.ClientError.Request { kind: .Timeout { phase }, .. } if phase != .Connect => fail .Slow,
+        e => fail .Down { detail: clean("$e") },
+    }
+    let text = std.text.from_utf8_lossy(reply.body.view_of())
+    let json = (try std.json.Value.parse(text)).ok()
+    if reply.status < 200 || reply.status >= 300 {
+        let found = json ?? std.json.Value.Null
+        let message = hermes.core.text_or(hermes.core.at(found, "error") ?? .Null, "message", "")
+        fail .Rejected { status: reply.status, body: found, detail: clean(if message.is_empty() { hermes.core.clip(text, 200) } else { message }) }
+    }
+    let value = json ?? fail .Broken { detail: "Peer returned non-JSON response: ${clean(hermes.core.clip(text, 200))}" }
+    if !value.is_object() { fail .Broken { detail: "Peer returned a non-object JSON response" } }
+    value
+}
+
+/// Bot Mode shows a peer's default profile as `hermes`. A peer that knows no such profile may mean two things,
+/// so nothing is rerouted: the message names the address that is not ambiguous.
+priv fn Peer.refused_handle(p: Peer) -> Option<str> needs { http.Client } {
+    if p.profile != .Some("hermes") { return .None }
+    let .Err(.Rejected { status: 404, body, .. }) = try p.ask("/health") else { return .None }
+    let unknown = match hermes.core.at(body, "code") {
+        .Some(code) => code.as_str() == .Some("profile_unknown"),
+        .None => hermes.core.text_at(body, "error") == .Some("Unknown or unconfigured profile"),
+    }
+    if !unknown { return .None }
+    .Some("Peer '${p.name}' answered that it serves no 'hermes' profile. That answer is ambiguous: an up-to-date gateway gives it when it does not serve its default profile, and an older one also when it has a 'hermes' profile it does not serve. If the peer serves its default profile, address that bot as ${p.name}/default.")
+}
+
+/// The session id of the peer's Bot Chat, created when it has none.
+priv fn Peer.bot_chat(p: Peer) -> str needs { http.Client } fails { PeerError } {
+    let listing = p.ask("/api/sessions?limit=200&title=Bot+Chat&include_hidden=1")?
+    for item in hermes.core.items_at(listing, "data") {
+        if hermes.core.text_or(item, "title", "").trim() == BOT_CHAT_TITLE {
+            let id = hermes.core.text_or(item, "id", "")
+            if id.is_empty() { break }
+            return id
+        }
+    }
+    let body = hermes.core.Obj.new()
+    body.text("title", BOT_CHAT_TITLE)
+    body.text("source", "bot_peer_dm")
+    let made = p.ask("/api/sessions", .Some(body.done())) catch {
+        PeerError.Rejected { status: 400, detail, .. } if std.text.ascii_lower_str(detail).contains("title") =>
+            fail .Broken { detail: "Peer already has a '$BOT_CHAT_TITLE' session but it is hidden and the peer's gateway is too old to expose hidden sessions to this lookup (HTTP 400: $detail). Update the peer's hermes-agent, or unhide the session there: PATCH /api/sessions/<id> {\"hidden\": false}." },
+        e => fail e,
+    }
+    let row = match hermes.core.at(made, "session") {
+        .Some(s) if s.is_object() => s,
+        _ => made,
+    }
+    let id = hermes.core.text_or(row, "id", "")
+    if id.is_empty() { id = hermes.core.text_or(row, "session_id", "") }
+    if id.is_empty() { fail .Broken { detail: "Peer did not return a session id for the new Bot Chat" } }
+    id
+}
+
+/// The body of one turn. A dispatcher names the bot that writes in `HERMES_TURN_AUTHOR`.
+priv fn turn_body(key: str, message: str, session: str) -> std.json.Value needs { std.sys.Env } {
+    let body = hermes.core.Obj.new()
+    body.text(key, message)
+    if !session.is_empty() { body.text("session_id", session) }
+    if std.sys.Env.var("HERMES_TURN_AUTHOR") is .Some(raw) {
+        if (try hermes.rooms.turn_author(.Str(raw))) is .Ok(author) { body.put("author", author) }
+    }
+    body.done()
+}
+
+priv fn peer_add(home: str, args: Invocation) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let name = std.text.ascii_lower_str(args.value("name").trim())
+    if !valid_peer_name(name) {
+        return Outcome { code: 2, error: "Invalid peer name: '$name' (lowercase, digits, -, _; max 64)" }
+    }
+    let url = args.value("url").trim()
+    let lower = std.text.ascii_lower_str(url)
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Outcome { code: 2, error: "Peer --url must be an http(s) gateway base URL, e.g. http://spark.lan:8377" }
+    }
+    let entry = hermes.core.Obj.new()
+    entry.text("url", strip_trailing_slash(url))
+    let note = args.value("note").trim()
+    if !note.is_empty() { entry.text("note", note) }
+    let _ = hermes.config.change_settings(home, [("bot_peers.$name", .Some(entry.done()))]) catch {
+        hermes.config.ConfigError { message, .. } => return Outcome { code: 1, error: message },
+    }
+    let key = args.value("key").trim()
+    let env_name = peer_key_env(name)
+    if !key.is_empty() {
+        let _ = hermes.config.save_env(home, env_name, key) catch {
+            hermes.config.ConfigError { message, .. } => return Outcome { code: 1, error: message },
+        }
+        return Outcome { text: "Peer '$name' saved ($url) — key stored as $env_name in ${hermes.config.show_home(home)}/.env" }
+    }
+    Outcome { text: "Peer '$name' saved ($url). No key given — set the peer's API_SERVER_KEY with:\n  hermes peer add $name --url $url --key <key>\n  (or add $env_name=<key> to ${hermes.config.show_home(home)}/.env)" }
+}
+
+priv fn peer_remove(home: str, args: Invocation) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let name = std.text.ascii_lower_str(args.value("name").trim())
+    let peers = load_peers(home)
+    if !hermes.config.has_key(peers, name) { return Outcome { code: 1, error: "No peer named '$name'." } }
+    let _ = hermes.config.change_settings(home, [("bot_peers.$name", .None)]) catch {
+        hermes.config.ConfigError { message, .. } => return Outcome { code: 1, error: message },
+    }
+    Outcome { text: "Peer '$name' removed (its ${peer_key_env(name)} entry in .env is kept; delete it manually if unused)." }
+}
+
+priv fn peer_list(home: str) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let peers = load_peers(home)
+    let names = hermes.config.key_names(peers)
+    if names.is_empty() {
+        return Outcome { text: "No peers registered. Add one: hermes peer add <name> --url http://host:port --key <API_SERVER_KEY>" }
+    }
+    names.sort()
+    let lines: Vec<str> = []
+    for name in names {
+        let entry = hermes.core.at(peers, name) ?? .Null
+        let url = hermes.core.text_or(entry, "url", "?")
+        let key_state = if !peer_secret(home, name).is_empty() { "key set" } else { "NO KEY (${peer_key_env(name)} unset)" }
+        let note = hermes.core.text_or(entry, "note", "")
+        let suffix = if note.is_empty() { "" } else { " — $note" }
+        lines.push("$name\t$url\t[$key_state]$suffix")
+    }
+    Outcome { text: std.text.join(lines, "\n") }
+}
+
+priv fn parse_peer_target(raw: str) -> (str, Option<str>) fails { UsageError } {
+    let text = raw.trim()
+    let peer_name = text.clone()
+    let profile: Option<str> = .None
+    if (try text.split_once("/")) is .Ok(parts) {
+        peer_name = parts.before.trim().clone()
+        let p = parts.after.trim().clone()
+        if !p.is_empty() {
+            if !valid_peer_profile(p) { fail UsageError { message: "Invalid agent/profile name: '$p'" } }
+            profile = .Some(std.text.ascii_lower_str(p))
+        }
+    }
+    if peer_name.is_empty() { fail UsageError { message: "Peer name required (hermes peer dm <peer>[/<agent>] ...)" } }
+    (peer_name, profile)
+}
+
+priv fn read_peer_message(args: Invocation) -> str needs { std.sys.Stdio } {
+    let msg = args.value("message").trim()
+    if !msg.is_empty() || std.sys.Stdio.is_tty(0) { return msg }
+    let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()
+    (bytes.to_str() ?? "").trim().clone()
+}
+
+priv fn dm_failed(name: str, e: PeerError) -> Outcome {
+    match e {
+        .Broken { detail } => Outcome { code: 1, error: "Peer '$name': $detail" },
+        _ => e.outcome(name),
+    }
+}
+
+priv fn peer_dm(p: Peer, message: str, as_json: bool) -> Outcome needs { http.Client, std.sys.Env } {
+    let session = p.bot_chat() catch { e => return dm_failed(p.name, e) }
+    let result = p.ask("/api/sessions/${segment(session)}/chat", .Some(turn_body("message", message, "")), PEER_DM_SECONDS) catch {
+        // The peer has the message and works on it. Sending it again would deliver it twice.
+        PeerError.Slow => return Outcome { code: 1, error: "Peer '${p.name}' accepted the message but its turn is still running after ${PEER_DM_SECONDS}s: the message is already in its Bot Chat (session ${clean(session)}) and will be answered there. The reply cannot come back on this call. Do NOT resend." },
+        e => return dm_failed(p.name, e),
+    }
+    let id = hermes.core.text_or(result, "session_id", session)
+    let out = p.report()
+    out.text("session_id", id)
+    if hermes.core.text_at(result, "object") == .Some("hermes.session.chat.queued") {
+        out.text("status", hermes.core.text_or(result, "status", "queued"))
+        out.put("delivery_id", hermes.core.at(result, "delivery_id") ?? .Null)
+        return Outcome { text: if as_json { out.done().encode() } else {
+            clean("Peer '${p.name}' has its Bot Chat open, so the message went into that chat (session $id) and is answered there. The reply cannot come back on this call. Do NOT resend.")
+        } }
+    }
+    let reply = strip_silence(hermes.core.text_or(hermes.core.at(result, "message") ?? .Null, "content", ""))
+    out.text("reply", reply)
+    Outcome { text: if as_json { out.done().encode() } else if reply.is_empty() { "(no reply)" } else { clean(reply) } }
+}
+
+/// Whether the peer replays a run after its own restart.
+priv fn Peer.durable(p: Peer) -> bool needs { http.Client } {
+    let .Ok(all) = try p.ask("/v1/capabilities") else { return false }
+    let contract = hermes.core.at(hermes.core.at(all, "features") ?? .Null, "runs_idempotency") ?? .Null
+    hermes.core.flag_at(contract, "supported") == .Some(true) && hermes.core.flag_at(contract, "durable") == .Some(true)
+}
+
+priv fn peer_run(p: Peer, message: str, given: str, as_json: bool) -> Outcome
+    needs { http.Client, std.sys.Random, std.sys.Stdio, std.sys.Env } {
+    let idem = given.trim().clone()
+    if given.is_empty() {
+        let bytes = std.sys.Random.bytes(16) catch { _ => return failure("No random bytes for the idempotency key") }
+        idem = "peer-${std.enc.hex_str(bytes.view_of())}"
+    }
+    if idem.is_empty() || std.text.char_count(idem) > 255 || idem.contains("\r") || idem.contains("\n") || idem.contains("\x00") {
+        return Outcome { code: 2, error: "Idempotency key must be 1-255 characters without control newlines." }
+    }
+    if !p.durable() {
+        std.sys.Stdio.eprintln("Warning: this peer does not advertise restart-durable run replay; keep the run ID and avoid blind retries after a gateway restart.")
+    }
+    let session = p.bot_chat() catch { e => return e.outcome(p.name) }
+    let result = p.ask("/v1/runs", .Some(turn_body("input", message, session)), 30, idem) catch { e => return e.outcome(p.name) }
+    let run_id = hermes.core.text_or(result, "run_id", "")
+    if run_id.is_empty() { return Outcome { code: 1, error: "Peer '${p.name}' did not return a run ID." } }
+    let status = hermes.core.text_or(result, "status", "started")
+    let replayed = hermes.core.flag_at(result, "replayed") == .Some(true)
+    let out = p.report()
+    out.text("session_id", session)
+    out.text("run_id", run_id)
+    out.text("status", status)
+    out.text("idempotency_key", idem)
+    out.flag("replayed", replayed)
+    if as_json { return Outcome { text: out.done().encode() } }
+    let tag = if replayed { " (replayed)" } else { "" }
+    Outcome { text: clean("$run_id: $status$tag\nsession_id: $session\nidempotency_key: $idem") }
+}
+
+priv fn peer_control(p: Peer, run_id: str, stop: bool, as_json: bool) -> Outcome needs { http.Client } {
+    if run_id.is_empty() { return Outcome { code: 2, error: "Run ID required." } }
+    let path = "/v1/runs/${segment(run_id)}"
+    let body: Option<std.json.Value> = if stop { .Some(hermes.core.Obj.new().done()) } else { .None }
+    let result = p.ask(if stop { "$path/stop" } else { path.clone() }, body) catch { e => return e.outcome(p.name) }
+    if as_json {
+        let out = p.report()
+        hermes.core.each_field(result) { k, v => out.put(k, v.clone()) }
+        return Outcome { text: out.done().encode() }
+    }
+    let text = "$run_id: ${clean(hermes.core.text_or(result, "status", "unknown"))}"
+    if stop { return Outcome { text } }
+    let output = hermes.core.text_or(result, "output", "")
+    if !output.is_empty() { return Outcome { text: "$text\n${clean(output)}" } }
+    Outcome { text, error: clean(hermes.core.text_or(result, "error", "")) }
+}
+
+pub fn peer(home: str, args: Invocation) -> Outcome
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    match args.path {
+        "peer" | "peer list" => return peer_list(home),
+        "peer add" => return peer_add(home, args),
+        "peer remove" => return peer_remove(home, args),
+        "peer dm" | "peer run" | "peer status" | "peer stop" => (),
+        _ => return Outcome { code: 2, error: "Unknown peer action. See: hermes peer --help" },
+    }
+    let (name, profile) = parse_peer_target(args.value("target")) catch {
+        UsageError { message } => return Outcome { code: 2, error: message },
+    }
+    let url = hermes.core.text_or(hermes.core.at(load_peers(home), name) ?? .Null, "url", "")
+    if url.is_empty() { return Outcome { code: 1, error: "No peer named '$name'. Run: hermes peer list" } }
+    let key = peer_secret(home, name)
+    if key.is_empty() {
+        return Outcome { code: 1, error: "No API key for peer '$name'. Set it: hermes peer add $name --url <url> --key <key> (or add ${peer_key_env(name)}=<key> to ${hermes.config.show_home(home)}/.env)" }
+    }
+    let base = strip_trailing_slash(url)
+    if profile is .Some(x) { base.push("/p/${segment(x)}") }
+    let p = Peer { name, profile, base, key }
+    if p.refused_handle() is .Some(message) { return Outcome { code: 1, error: message } }
+    let as_json = args.has("json")
+    if args.path == "peer status" || args.path == "peer stop" {
+        return peer_control(p, args.value("run_id").trim(), args.path == "peer stop", as_json)
+    }
+    let message = read_peer_message(args)
+    if message.is_empty() { return Outcome { code: 2, error: "Message required (argument or stdin)." } }
+    if args.path == "peer run" { return peer_run(p, message, args.value("idempotency_key"), as_json) }
+    peer_dm(p, message, as_json)
+}

@@ -1,0 +1,303 @@
+namespace hermes
+
+priv linear struct KanbanChild {
+    run: i64
+    fingerprint: str
+    child: std.sys.IoChild
+}
+
+pub fn kanban_owner() -> str needs { std.sys.Fs,std.sys.Process } {
+    let host = (std.sys.Fs.read_text("/proc/sys/kernel/hostname") ?? "localhost").trim()
+    "$host:${std.sys.Process.pid()}"
+}
+
+priv fn fingerprint(pid: i64) -> str needs { std.sys.Fs } {
+    if pid <= 1 { return "unverified" }
+    let .Some(start) = hermes.gateway.start_time(pid.to_u64()) else { return "unverified" }
+    let epoch = hermes.gateway.epoch()
+    if epoch.is_empty() { "unverified" } else { "$epoch|$start" }
+}
+
+/// An absent /proc or an unreadable entry is inconclusive. A different boot
+/// or process start tick establishes that the original child is gone.
+priv fn probe_worker(pid: i64, saved: str) -> hermes.kanban.Life needs { std.sys.Fs } {
+    if pid <= 1 { return .Unknown }
+    let path = "/proc/$pid/stat"
+    let raw = std.sys.Fs.read_text(path) catch { _ => {
+        if (std.sys.Fs.exists("/proc/self/stat") ?? false) && !(std.sys.Fs.exists(path) ?? true) { return .Dead(1) }
+        return .Unknown
+    } }
+    let end = raw.rfind(")") ?? return .Unknown
+    let state = raw[end+1..raw.len()].trim()
+    if state.starts_with("Z ") || state.starts_with("X ") { return .Dead(1) }
+    if saved.is_empty() || saved == "unverified" { return .Unknown }
+    let .Some(tick) = hermes.gateway.proc_start(raw) else { return .Unknown }
+    let epoch = hermes.gateway.epoch()
+    if epoch.is_empty() { return .Unknown }
+    if saved == "$epoch|$tick" { .Alive } else { .Dead(1) }
+}
+
+priv fn worker_command(work: hermes.kanban.Work) -> std.sys.Command
+    needs { std.sys.Process,std.sys.Env,std.sys.Fs } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.cwd = work.turn.workdir.clone()
+    cmd.args = ["--profile",work.claim.profile.clone(),"chat","--quiet","--source","kanban","--query-file","-"]
+    if !work.turn.model.is_empty() { cmd.args.push("--model")
+        cmd.args.push(work.turn.model.clone()) }
+    if !work.turn.provider.is_empty() { cmd.args.push("--provider")
+        cmd.args.push(work.turn.provider.clone()) }
+    let env: Vec<str> = []
+    for key in ["HOME","PATH","USER","LANG","LC_ALL","TZ","TMPDIR","XDG_CONFIG_HOME","XDG_DATA_HOME","XDG_CACHE_HOME","HERMES_KANBAN_STOP_NUDGE"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    env.push("HERMES_HOME=${hermes.config.home_root()}")
+    env.push("HERMES_KANBAN_HOME=${work.board.root}")
+    for key in work.env.keys() { env.push("$key=${work.env.get(key) ?? ""}") }
+    cmd.env = .Some(move env)
+    move cmd
+}
+
+priv fn release_children(move registry: std.sync.Mutex<Vec<KanbanChild>>) needs { std.sys.Process } {
+    let all = std.sync.Mutex.into_inner(move registry)
+    all.drain_with(|move entry| {
+        let KanbanChild { child, .. } = move entry
+        hermes.terminal.let_go(move child)
+    })
+}
+
+priv fn owned_worker(mut all: Vec<KanbanChild>,pid: i64,saved: str) -> Option<KanbanChild> {
+    for slot in 0..all.len_linear() {
+        let entry = all.view_linear()[slot]
+        if entry.child.pid().to_i64() == pid && saved == entry.fingerprint { return all.try_remove(slot) }
+    }
+    .None
+}
+
+/// Keep one layer alive across gateway ticks. A short-lived CLI detaches its
+/// children on return. A later process can observe those workers but cannot
+/// signal them on the strength of a PID it read from a board.
+pub layer KanbanWorkers(env: std.sys.EnvMap): hermes.kanban.Workers needs { std.sys.Fs,std.sys.Clock,std.sys.Process } {
+    let registry: std.sync.Mutex<Vec<KanbanChild>> = std.sync.Mutex.new(Vec.new_linear<KanbanChild>())
+    defer release_children(move registry)
+
+    fn start(work: hermes.kanban.Work) -> hermes.kanban.Launch {
+        let cmd = provide { std.sys.Env.Fixed(env.clone()) } { worker_command(work)? } catch { _ => return .Exited(1) }
+        let id = hermes.kanban.segment(work.claim.id) catch { _ => return .Exited(1) }
+        hermes.kanban.append_log(work.board,id,[],work.log_limit,work.log_backups) catch { _ => return .Exited(1) }
+        let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+            stdin:.Pipe, stdout:.File { path:"${work.board.logs}/$id.log",append:true },stderr:.MergeStdout,
+            own_group:true,reset_sigpipe:true,detached:true
+        }) catch { _ => return .Exited(1) }
+        let pid = child.pid().to_i64()
+        let saved = fingerprint(pid)
+        child.write_all(work.turn.text) ?? ()
+        child.close_stdin()
+        registry.with { mut all =>
+            all.push_linear(KanbanChild { run:work.claim.run,fingerprint:saved.clone(),child:move child })
+        }
+        .Started { pid,fingerprint:saved.clone() }
+    }
+
+    fn probe(pid: i64, saved: str) -> hermes.kanban.Life {
+        if pid <= 1 { return .Unknown }
+        registry.with { mut all =>
+            let .Some(entry) = owned_worker(mut all,pid,saved) else { return probe_worker(pid,saved) }
+            if (try entry.child.try_wait()) is .Ok(.Some(exit)) {
+                let KanbanChild { child, .. } = move entry
+                hermes.terminal.let_go(move child)
+                return hermes.kanban.Life.Dead(hermes.terminal.exit_number(exit))
+            }
+            all.push_linear(move entry)
+            probe_worker(pid,saved)
+        }
+    }
+
+    fn stop(run: i64,pid: i64,saved: str) -> bool {
+        if run <= 0 || pid <= 1 || pid == std.sys.Process.pid().to_i64() || !(probe_worker(pid,saved) is .Alive) { return false }
+        registry.with { mut all =>
+            let .Some(entry) = owned_worker(mut all,pid,saved) else { return false }
+            if entry.run == run && hermes.kanban.stop_owned(mut entry.child,pid) {
+                let KanbanChild { child, .. } = move entry
+                hermes.terminal.let_go(move child)
+                return true
+            }
+            all.push_linear(move entry)
+            false
+        }
+    }
+
+    fn inspect(pid: i64,saved: str) -> std.json.Value {
+        if !(probe_worker(pid,saved) is .Alive) { return .Null }
+        let status = std.sys.Fs.read_text("/proc/$pid/status") ?? return .Null
+        let obj = hermes.core.Obj.new()
+        for line in status.split("\n") {
+            let fields = std.text.split_whitespace(line)
+            if fields.len() < 2 { continue }
+            let n = std.num.parse_i64(fields[1]) ?? 0
+            match fields[0] {
+                "State:" => obj.text("status",fields[1]),
+                "Threads:" => obj.int("num_threads",n),
+                "VmRSS:" => obj.int("memory_rss_bytes",n*1024),
+                "VmSize:" => obj.int("memory_vms_bytes",n*1024),
+                _ => (),
+            }
+        }
+        if (try std.sys.Fs.list("/proc/$pid/fd")) is .Ok(files) { obj.uint("num_fds",files.len()) }
+        if !(probe_worker(pid,saved) is .Alive) { return .Null }
+        hermes.core.Obj.done(move obj)
+    }
+}
+
+test "kanban worker refuses zero, init, self and foreign process identities" {
+    provide { std.sys.Host } {
+        provide { KanbanWorkers(std.sys.Env.snapshot()) } {
+        assert !hermes.kanban.Workers.stop(1,0,"unverified")
+        assert !hermes.kanban.Workers.stop(1,1,"unverified")
+        let me = std.sys.Process.pid().to_i64()
+        let birth = fingerprint(me)
+        assert !hermes.kanban.Workers.stop(1,me,birth)
+        assert hermes.kanban.Workers.probe(0,birth) is .Unknown
+        if birth != "unverified" {
+            assert hermes.kanban.Workers.probe(me,birth) is .Alive
+            assert hermes.kanban.Workers.probe(me,"old:boot|1") is .Dead(_)
+        }
+        }
+    }
+}
+
+pub fn kanban_gateway() -> hermes.kanban.Gateway needs { hermes.core.Settings,std.sys.Fs,std.sys.Env } {
+    let mem: u64 = 0
+    for line in (std.sys.Fs.read_text("/proc/meminfo") ?? "").split("\n") {
+        let parts = std.text.split_whitespace(line)
+        if parts.len() > 1 && parts[0] == "MemTotal:" { mem = (std.num.parse_u64(parts[1]) ?? 0)/1024
+            break }
+    }
+    let state = hermes.kanban.gateway(mem)
+    let home = hermes.core.hermes_home()
+    state.route.active = hermes.config.profile_of(home) ?? "default"
+    // Who a card can be split between: without this list every part goes to one profile.
+    let profiles: Vec<(str, str)> = []
+    for p in hermes.core.items_at(hermes.ops.profile_roster(home, false), "profiles") {
+        profiles.push((hermes.core.text_or(p, "name", ""), hermes.core.text_or(p, "description", "")))
+    }
+    state.route.profiles = move profiles
+    move state
+}
+
+/// The chat a session belongs to. A session of a terminal has none that could be told anything later.
+priv fn board_origin(path: str, session_id: str, profile: str) -> Option<hermes.kanban.Destination> needs { std.sys.Fs } {
+    let db = hermes.store.open_existing(path) ?? return .None
+    defer bsqlite.Database.close(move db)
+    let found = hermes.kanban.rows(mut db, "SELECT source,chat_id,chat_type,thread_id,user_id FROM sessions WHERE id=? AND coalesce(chat_id,'')<>''", [hermes.kanban.sql(session_id)]) ?? return .None
+    if found.is_empty() { return .None }
+    let row = found[0]
+    .Some(hermes.kanban.Destination {
+        id: "", platform: hermes.core.text_or(row, "source", ""), chat: hermes.core.text_or(row, "chat_id", ""),
+        thread: hermes.core.text_or(row, "thread_id", ""), profile: profile.clone(),
+        user: hermes.core.text_or(row, "user_id", ""), chat_type: hermes.core.text_or(row, "chat_type", ""),
+    })
+}
+
+priv fn board_access(profile: str,enabled: bool,origin: Option<hermes.kanban.Destination> = .None) -> Option<hermes.kanban.Access>
+    needs { std.sys.Env,std.sys.Fs,hermes.core.Settings } {
+    let task = std.sys.Env.var_non_empty("HERMES_KANBAN_TASK")
+    if task.is_none() && !enabled { return .None }
+    let b = hermes.kanban.from_env("") ?? return .None
+    let access = hermes.kanban.Access { board:b.clone(),profile:profile.clone(),enabled,origin:origin.clone(),
+        auto_subscribe:hermes.core.setting_flag("kanban.auto_subscribe_on_create",true) }
+    if task is .Some(id) {
+        let run = std.num.parse_i64(std.sys.Env.var("HERMES_KANBAN_RUN_ID") ?? "") ?? return .None
+        let lock = std.sys.Env.var_non_empty("HERMES_KANBAN_CLAIM_LOCK") ?? return .None
+        access.worker = .Some(hermes.kanban.Lease { id:id.clone(),run,lock:lock.clone(),profile:profile.clone() })
+    }
+    .Some(move access)
+}
+
+/// The turn loop polls Front between model calls. Keep the comment watermark
+/// local to this turn and give steering from the session host precedence.
+priv layer KanbanFront(access: Option<hermes.kanban.Access>, nudge: bool): hermes.core.Front
+    needs { hermes.core.Front,std.sys.Fs,std.sys.Clock } {
+    let activity: std.sync.Mutex<hermes.kanban.Activity> = std.sync.Mutex.new(hermes.kanban.Activity {})
+    fn take_steer() -> Option<str> {
+        if hermes.core.Front.take_steer() is .Some(text) { return .Some(text.clone()) }
+        let .Some(a) = access else { return .None }
+        let .Some(c) = a.worker else { return .None }
+        activity.with { mut state =>
+            let time = hermes.kanban.now()
+            if time < state.next_poll && time < state.next_heartbeat { return Option.None }
+            let db = hermes.kanban.open(a.board.db) catch { _ => return Option.None }
+            defer bsqlite.Database.close(move db)
+            hermes.kanban.activity(mut db,c,mut state) ?? .None
+        }
+    }
+    fn before_end(ending: hermes.core.Ending) -> Option<str> {
+        if hermes.core.Front.before_end(ending) is .Some(note) { return .Some(note.clone()) }
+        let .Some(a) = access else { return .None }
+        let .Some(c) = a.worker else { return .None }
+        if ending.asked >= 2 || !nudge { return .None }
+        let db = hermes.kanban.open(a.board.db) catch { _ => return .None }
+        defer bsqlite.Database.close(move db)
+        let task = hermes.kanban.task(mut db,c.id) catch { _ => return .None }
+        if !hermes.kanban.owns(c,task) { return .None }
+        .Some(hermes.kanban.stop_note(c.id))
+    }
+    ..
+}
+
+priv layer KanbanTools(access: Option<hermes.kanban.Access>): hermes.core.Tools
+    needs { hermes.core.Tools,std.sys.Fs,std.sys.Clock,std.sys.Random,http.Client,hermes.net.Targets } {
+    fn specs() -> Vec<hermes.core.ToolSpec> {
+        let result = hermes.core.Tools.specs()
+        if access is .Some(a) {
+            for s in hermes.kanban.specs(a.worker.is_some(),a.enabled) { result.push(s.clone()) }
+        }
+        result
+    }
+    fn call(name: str,args: std.json.Value,ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput {
+        if name.starts_with("kanban_") && access is .Some(a) {
+            provide { hermes.kanban.Checks.Unavailable,hermes.kanban.BoardTools(a.clone()) } {
+                return hermes.core.Tools.call(name,args,ctx)
+            }
+        }
+        hermes.core.Tools.call(name,args,ctx)
+    }
+}
+
+test "kanban dispatch dry run and child launch use the profile, current executable and an isolated environment" {
+    provide { std.sys.Host, hermes.core.Settings.None, hermes.core.SideModel.None } {
+        let tmp = std.r#test.TempDir.with_prefix("worker-launch")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let env = std.sys.EnvMap.from([("HOME",root.clone()),("HERMES_HOME",root.clone()),("HERMES_KANBAN_HOME",root.clone()),("PARENT_ONLY","test")])?
+        provide { std.sys.Clock.Test,std.sys.Env.Fixed(move env) } {
+            let b = hermes.kanban.board(root,"default")?
+            let db = hermes.kanban.open(b.db)?
+            defer bsqlite.Database.close(move db)
+            let args = std.json.Value.parse(r#"{"title":"job","assignee":"default","model":"small","provider":"custom","max_runtime_seconds":120}"#)?
+            let id = hermes.kanban.create(mut db,args)?
+            let dry = hermes.cli.parse(["kanban","dispatch","--dry-run","--json"])?
+            let answer = kanban_command(root,dry)
+            assert answer.code == 0 && answer.text.contains(id)
+            let .Some(c) = hermes.kanban.claim(mut db,id,kanban_owner())? else { assert false
+                return }
+            let work = hermes.kanban.request(mut db,b,c)?
+            let access = hermes.kanban.Access { board:b.clone(), worker:.Some(c.clone()) }
+            provide { hermes.core.Front.Silent, KanbanFront(.Some(access), hermes.kanban.attempts().nudge) } {
+                assert hermes.core.Front.take_steer().is_none()
+                let ending = hermes.core.Ending { session_id:"worker",workdir:root.clone(),platform:"kanban",answer:"done",edited:[],asked:0 }
+                assert hermes.core.Front.before_end(ending)==.Some(hermes.kanban.stop_note(id))
+                ending.asked = 2
+                assert hermes.core.Front.before_end(ending).is_none()
+                assert !hermes.kanban.value(hermes.kanban.task(mut db,id)?,"last_heartbeat_at").is_null()
+            }
+            let cmd = worker_command(work)?
+            assert cmd.program == std.sys.Process.self_path()? && cmd.cwd == work.turn.workdir
+            let parsed = hermes.cli.parse(cmd.args)?
+            assert parsed.path == "chat" && parsed.profile == "default" && parsed.value("query_file") == "-"
+            assert parsed.value("model") == "small" && parsed.value("provider") == "custom"
+            let lines = cmd.env ?? []
+            assert lines.contains("TERMINAL_TIMEOUT=90") && lines.contains("TERMINAL_MAX_FOREGROUND_TIMEOUT=90")
+            assert lines.contains("HERMES_KANBAN_TASK=$id") && !lines.contains("PARENT_ONLY=test")
+        }
+    }
+}

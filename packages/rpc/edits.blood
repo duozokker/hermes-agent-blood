@@ -1,0 +1,366 @@
+/// `session.mutate` operations that change what is stored. The host leaves them to `SessionFacts`, which
+/// knows the profile's store; also the row ids a client needs to name a message.
+namespace hermes.rpc
+
+priv const STORED_EDITS: [str; 5] = ["archive", "delete", "rewind", "branch", "compress"]
+/// The host's own question to `HostMethods`, like `host.session_facts`.
+priv const ROWS: str = "host.row_ids"
+priv const GONE_TARGET: str = "target user message is no longer in session history"
+/// The turns a rewind counts, as the store counts them.
+priv const USER_TURNS: str = """
+    SELECT id FROM messages WHERE session_id=? AND active=1 AND role='user'
+    AND display_kind IS NULL AND _compressed_summary=0 ORDER BY id
+    """
+
+/// A stored message as far as a snapshot needs it to tell which of its rows it is.
+pub struct StoredRow {
+    pub id: u64
+    pub role: str
+    pub content: str
+}
+
+pub fn is_stored_edit(params: std.json.Value) -> bool { is_listed(STORED_EDITS, hermes.core.text_or(params, "operation", "")) }
+
+/// What the host knows of a live session before an edit.
+priv struct Held {
+    /// The receipt of this request, when it was done already.
+    done: std.json.Value = .Null
+    profile: str = ""
+    title: str = ""
+    source: str = ""
+    model: str = ""
+    provider: str = ""
+    cwd: str = ""
+}
+
+/// `sidebar` edits work on a session this host has not loaded: its revision here is 0.
+priv fn held_for_edit(h: Host, params: std.json.Value, request: str, idle: bool, sidebar: bool) -> Held fails { Refusal } {
+    let id = session_id_of(params)
+    let receipt = "$id\n$request"
+    let expected = hermes.core.uint_at(params, "expected_revision")
+    let generation = hermes.core.uint_at(params, "expected_generation")
+    let found: Result<Held, Refusal> = change(h) { mut s =>
+        let .Some(i) = s.session(id) else {
+            for g in s.gone { if g.0 == receipt { return .Ok(Held { done: g.1.clone() }) } }
+            if sidebar && expected == .Some(0) { return .Ok(Held { profile: s.profile.clone() }) }
+            return .Err(refused("not_found"))
+        }
+        for d in s.sessions[i].changes { if d.0 == request { return .Ok(Held { done: d.1.clone() }) } }
+        if expected != .Some(s.sessions[i].revision) { return .Err(stale(s, i, "revision_conflict")) }
+        if generation is .Some(g) && g != s.sessions[i].generation { return .Err(stale(s, i, "stale_generation")) }
+        if idle && (s.sessions[i].running is .Some(_) || !s.sessions[i].queue.is_empty()) { return .Err(refused("session_busy")) }
+        let card = s.sessions[i].card.clone()
+        .Ok(Held { profile: s.profile.clone(), title: card.title, source: card.source, model: card.model, provider: card.provider, cwd: card.cwd })
+    }
+    found?
+}
+
+priv fn store_refusal(why: str) -> Refusal { refused_field("storage_unavailable", "", why) }
+
+/// Every payload key must be one of `known`.
+priv fn only_keys(payload: std.json.Value, known: [str]) fails { Refusal } {
+    let odd = false
+    hermes.core.each_field(payload) { k, _ => if !is_listed(known, k) { odd = true } }
+    if odd { fail refused("invalid_params") }
+}
+
+priv fn stored_edit(h: Host, home: str, params: std.json.Value) -> std.json.Value
+    needs { hermes.core.Hooks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refusal }
+{
+    let request = hermes.core.text_or(params, "request_id", "")
+    let operation = hermes.core.text_or(params, "operation", "")
+    let payload = hermes.core.at(params, "payload") ?? .Null
+    let id = session_id_of(params)
+    if request.is_empty() || id.is_empty() || !payload.is_object() { fail refused("invalid_params") }
+    // Archiving hides a conversation and leaves its turn alone.
+    let sidebar = operation == "archive" || operation == "delete"
+    let held = held_for_edit(h, params, request, operation != "archive", sidebar)?
+    if !held.done.is_null() { return held.done.clone() }
+    let db = owned_store(home, id, held.profile)?
+    defer bsqlite.Database.close(move db)
+    let out = hermes.core.Obj.new()
+    out.text("session_id", id)
+    out.text("operation", operation)
+    match operation {
+        "archive" => {
+            only_keys(payload, ["archived"])?
+            let .Some(archived) = hermes.core.flag_at(payload, "archived") else { fail refused("invalid_params") }
+            hermes.store.set_flag(mut db, id, .Archived, archived) catch { _ => fail store_refusal("cannot archive the session") }
+            out.flag("archived", archived)
+        },
+        "delete" => {
+            only_keys(payload, ["keep_pinned"])?
+            let keep = hermes.core.flag_at(payload, "keep_pinned") ?? false
+            let gone = delete_stored(h, mut db, home, id, held.profile, keep)?
+            out.list("deleted_ids", gone)
+        },
+        "rewind" => {
+            only_keys(payload, ["target_message_id", "preserve_compaction_handoff"])?
+            let .Some(target) = hermes.core.uint_at(payload, "target_message_id") else { fail refused("invalid_params") }
+            rewind_stored(mut db, id, target, mut out)?
+            // Rows that went must not be matched to ones that stayed.
+            reread_rows(h, home, id)
+        },
+        _ => {
+            only_keys(payload, ["title", "through_message_id", "mcp_servers"])?
+            if hermes.core.at(payload, "mcp_servers") is .Some(_) { fail not_ported("session.mutate branch with mcp_servers") }
+            branch_stored(mut db, id, held, payload, mut out)?
+        },
+    }
+    let left: Option<u64> = if operation == "delete" { .None } else {
+        .Some(count_active(mut db, id) catch { _ => fail store_refusal("cannot read the session store") })
+    }
+    finish_edit(h, id, request, operation, left, move out)
+}
+
+/// The profile's store, when it holds this session for this profile.
+priv fn owned_store(home: str, id: str, profile: str) -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refusal }
+{
+    let path = hermes.store.choose_path(home)
+    if !(std.sys.Fs.exists(path) ?? false) { fail refused("not_found") }
+    let db = hermes.store.open(path) catch { _ => fail store_refusal("cannot open the session store") }
+    let ours: Option<bool> = try hermes.store.owns_session(mut db, id, profile)
+    if ours != .Some(true) {
+        bsqlite.Database.close(move db)
+        fail if ours is .Some(_) { refused("not_found") } else { store_refusal("cannot read the session store") }
+    }
+    db
+}
+
+/// Publishes the change, keeps its receipt, and lets a deleted session leave memory.
+priv fn finish_edit(h: Host, id: str, request: str, operation: str, left: Option<u64>, move out: hermes.core.Obj) -> std.json.Value {
+    let base = hermes.core.Obj.done(move out)
+    change(h) { mut s =>
+        let .Some(i) = s.session(id) else {
+            let revised = hermes.config.with_field(base, "revision", std.json.Value.from_u64(0))
+            let done = hermes.config.with_field(revised, "execution_generation", std.json.Value.from_u64(0))
+            if operation == "delete" { s.remember_gone(id, request, done.clone()) }
+            return done
+        }
+        s.sessions[i].revision += 1
+        if hermes.core.flag_at(base, "archived") is .Some(archived) { s.sessions[i].card.archived = archived }
+        if operation == "rewind" || operation == "compress" {
+            s.sessions[i].generation += 1
+            s.sessions[i].context = 0
+            if left is .Some(n) { s.sessions[i].card.messages = n }
+        }
+        let revised = hermes.config.with_field(base, "revision", std.json.Value.from_u64(s.sessions[i].revision))
+        let done = hermes.config.with_field(revised, "execution_generation", std.json.Value.from_u64(s.sessions[i].generation))
+        if s.sessions[i].changes.len() >= 64 { let _ = try s.sessions[i].changes.remove(0) }
+        s.sessions[i].changes.push((request.clone(), done.clone()))
+        s.publish(i, "session.updated", done.clone(), .None)
+        if operation == "delete" {
+            s.remember_gone(id, request, done.clone())
+            let _ = try s.sessions.remove(i)
+        } else {
+            s.publish_pending(i)
+        }
+        done
+    }
+}
+
+priv fn State.remember_gone(mut s: State, id: str, request: str, done: std.json.Value) {
+    if s.gone.len() >= 64 { let _ = try s.gone.remove(0) }
+    s.gone.push(("$id\n$request", done.clone()))
+}
+
+priv fn delete_stored(h: Host, mut db: bsqlite.Database, home: str, id: str, profile: str, keep_pinned: bool) -> Vec<std.json.Value>
+    needs { std.sys.Fs, std.sys.Clock, hermes.core.Hooks } fails { Refusal }
+{
+    // Every part of the conversation goes, so none of them may be working here.
+    let parts = hermes.store.lineage(mut db, id) catch { _ => fail store_refusal("cannot read the session store") }
+    let busy = change(h) { mut s =>
+        let found = false
+        for x in s.sessions { if parts.contains(x.card.id) && (x.running is .Some(_) || !x.queue.is_empty()) { found = true } }
+        found
+    }
+    if busy { fail refused("session_busy") }
+    // The epoch stays the gateway's, as for `hermes sessions delete`.
+    let epoch: i64 = current_epoch(mut db) catch { _ => fail store_refusal("cannot read the session store") }
+    let files = std.path.join(home, "sessions")
+    let deleted = hermes.store.delete_sessions_notify(mut db, epoch, profile, [id.clone()], keep_pinned, false, files) catch {
+        hermes.store.Error.Invalid(why) => fail refused(why),
+        _ => fail store_refusal("cannot delete the session"),
+    }
+    let out: Vec<std.json.Value> = []
+    for gone in deleted { out.push(.Str(gone.clone())) }
+    out
+}
+
+priv fn current_epoch(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("INSERT OR IGNORE INTO runtime_epoch(singleton,epoch,instance_id) VALUES(1,1,'rpc-maintenance')")?
+    db.query("SELECT epoch FROM runtime_epoch WHERE singleton=1")?.rows[0].vals[0].as_i64() ?? 1
+}
+
+priv fn count_active(mut db: bsqlite.Database, id: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT count(*) FROM messages WHERE session_id=? AND active=1", [bsqlite.OwnedVal.text(id)])?
+    (rows.rows[0].vals[0].as_i64() ?? 0).to_u64()
+}
+
+priv fn stored_rows(mut db: bsqlite.Database, id: str) -> Vec<StoredRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT id,role,content FROM messages WHERE session_id=? AND active=1 ORDER BY id", [bsqlite.OwnedVal.text(id)])?
+    let out: Vec<StoredRow> = []
+    for row in rows.rows {
+        out.push(StoredRow {
+            id: (row.vals[0].as_i64() ?? 0).to_u64(), role: row.vals[1].as_str() ?? "", content: row.vals[2].as_str() ?? ""
+        })
+    }
+    out
+}
+
+/// Takes the named user turn and everything after it out of the conversation. The rows stay stored.
+priv fn rewind_stored(mut db: bsqlite.Database, id: str, target: u64, mut out: hermes.core.Obj)
+    needs { std.sys.Fs, std.sys.Clock } fails { Refusal }
+{
+    let rows = stored_rows(mut db, id) catch { _ => fail store_refusal("cannot read the session store") }
+    let ordinal = user_turn(mut db, id, target) catch { _ => fail store_refusal("cannot read the session store") }
+    let .Some(at) = ordinal else { fail refused_field("invalid_params", "target_message_id", GONE_TARGET) }
+    hermes.store.rewind(mut db, id, at.to_i64()) catch {
+        hermes.store.Error.Invalid(_) => fail refused_field("invalid_params", "target_message_id", GONE_TARGET),
+        bsqlite.Error.Busy => fail refused("session_busy"),
+        _ => fail store_refusal("cannot rewind the session"),
+    }
+    let removed: u64 = 0
+    let head: Option<u64> = .None
+    let said = ""
+    for row in rows {
+        if row.id >= target { removed += 1 } else { head = .Some(row.id) }
+        if row.id == target { said = row.content.clone() }
+    }
+    let message = hermes.core.Obj.new()
+    message.text("role", "user")
+    message.text("content", said)
+    message.uint("row_id", target)
+    out.uint("rewound_count", removed)
+    out.put("target_message", hermes.core.Obj.done(move message))
+    match head { .Some(n) => out.uint("new_head_id", n), .None => out.null("new_head_id") }
+    out.null("replacement_message_id")
+}
+
+/// Which user turn `target` is, counted from the oldest.
+priv fn user_turn(mut db: bsqlite.Database, id: str, target: u64) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let turns = db.query_params(USER_TURNS, [bsqlite.OwnedVal.text(id)])?
+    let found: Option<u64> = .None
+    for i in 0..turns.len() { if turns.rows[i].vals[0].as_i64() == .Some(target.to_i64()) { found = .Some(i) } }
+    found
+}
+
+/// A copy of the conversation, whole or up to one row, that goes its own way.
+priv fn branch_stored(mut db: bsqlite.Database, id: str, held: Held, payload: std.json.Value, mut out: hermes.core.Obj)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal }
+{
+    let through = hermes.core.uint_at(payload, "through_message_id")
+    if hermes.core.at(payload, "through_message_id") is .Some(_) && (through is .None || through == .Some(0)) {
+        fail refused("invalid_params")
+    }
+    let named = match hermes.core.at(payload, "title") {
+        .None => "",
+        .Some(v) => v.as_str() ?? fail refused("invalid_params"),
+    }
+    let rows = stored_rows(mut db, id) catch { _ => fail store_refusal("cannot read the session store") }
+    let keep = rows.len()
+    if through is .Some(last) {
+        keep = 0
+        for i in 0..rows.len() { if rows[i].id == last { keep = i + 1 } }
+        if keep == 0 { fail refused_field("invalid_params", "through_message_id", "no such message in this session") }
+    }
+    let messages = hermes.store.transcript(mut db, id, .Active, 0) catch { _ => fail store_refusal("cannot read the session store") }
+    if messages.len() != rows.len() { fail store_refusal("the session changed while it was being copied") }
+    let child = fresh_id() catch { _ => fail store_refusal("no random bytes") }
+    let mark = hermes.core.Obj.new()
+    mark.text("_branched_from", id)
+    let session = hermes.store.NewSession {
+        id: child.clone(), source: held.source.clone(), profile: held.profile.clone(), parent: .Some(id.clone())
+        model: if held.model.is_empty() { .None } else { .Some(held.model.clone()) }
+        cwd: if held.cwd.is_empty() { .None } else { .Some(held.cwd.clone()) }
+        model_config: .Some(hermes.core.Obj.encode(move mark))
+    }
+    hermes.store.create(mut db, session) catch { _ => fail store_refusal("cannot create the branch") }
+    let kept = messages.slice(0, keep)
+    let _ = hermes.store.append_batch(mut db, child, kept) catch { _ => fail store_refusal("cannot copy the conversation") }
+    let title = if named.trim().is_empty() {
+        let base = if held.title.is_empty() { "branch" } else { held.title }
+        hermes.store.next_title(mut db, base) catch { _ => fail store_refusal("cannot title the branch") }
+    } else { named }
+    let _ = hermes.store.set_title(mut db, child, title, .User) catch {
+        hermes.store.Error.Invalid(why) => fail refused_field("invalid_params", "title", why),
+        _ => fail store_refusal("cannot title the branch"),
+    }
+    out.text("branched_session_id", child)
+    out.uint("copied_messages", keep)
+}
+
+/// `host.row_ids`: the live rows of a stored session with the ids a client names them by.
+priv fn row_ids(home: str, id: str) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<std.json.Value> = []
+    let path = hermes.store.choose_path(home)
+    if std.sys.Fs.exists(path) ?? false {
+        if (try hermes.store.open_existing(path)) is .Ok(db) {
+            defer bsqlite.Database.close(move db)
+            if (try stored_rows(mut db, id)) is .Ok(rows) {
+                for row in rows {
+                    let o = hermes.core.Obj.new()
+                    o.uint("row_id", row.id)
+                    o.text("role", row.role)
+                    o.text("content", row.content)
+                    out.push(hermes.core.Obj.done(move o))
+                }
+            }
+        }
+    }
+    one("rows", hermes.core.list(out))
+}
+
+/// Asks for the session's row ids and keeps them for its snapshots.
+priv fn number_rows(h: Host, id: str) needs { hermes.core.HostMethods } {
+    let ask = hermes.core.Obj.new()
+    ask.text("session_id", id)
+    let .Done { result } = hermes.core.HostMethods.call(ROWS, hermes.core.Obj.done(move ask)) else { return }
+    keep_rows(h, id, result)
+}
+
+/// `number_rows` for the layer that has the store itself.
+priv fn reread_rows(h: Host, home: str, id: str) needs { std.sys.Fs, std.sys.Stdio } { keep_rows(h, id, row_ids(home, id)) }
+
+priv fn keep_rows(h: Host, id: str, result: std.json.Value) {
+    let rows: Vec<StoredRow> = []
+    for row in hermes.core.items_at(result, "rows") {
+        rows.push(StoredRow {
+            id: hermes.core.uint_at(row, "row_id") ?? 0, role: hermes.core.text_or(row, "role", "")
+            content: hermes.core.text_or(row, "content", "")
+        })
+    }
+    change(h) { mut s => if s.session(id) is .Some(i) { s.sessions[i].rows = rows.clone() } }
+}
+
+priv fn known_rows(h: Host, id: str) -> Vec<StoredRow> {
+    change(h) { mut s => match s.session(id) { .Some(i) => s.sessions[i].rows.clone(), .None => [] } }
+}
+
+/// `messages` with `row_id` where a stored row has the same role and text, matched from the newest back.
+priv fn numbered(messages: Vec<std.json.Value>, rows: [StoredRow]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let ids: Vec<u64> = Vec.filled(messages.len(), 0)
+    let next = rows.len()
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let role = hermes.core.text_or(messages[i], "role", "")
+        let content = hermes.core.text_or(messages[i], "content", "")
+        let j = next
+        while j > 0 {
+            j -= 1
+            if rows[j].role == role && rows[j].content == content {
+                ids[i] = rows[j].id
+                next = j
+                break
+            }
+        }
+    }
+    for n in 0..messages.len() {
+        if ids[n] == 0 { out.push(messages[n].clone()) }
+        else { out.push(hermes.config.with_field(messages[n], "row_id", std.json.Value.from_u64(ids[n]))) }
+    }
+    out
+}

@@ -33,6 +33,15 @@ pub struct Runtime {
     pub engine: Option<u64> = .None
     pub references: Map<str,u64> = Map.new()
     pub transports: Map<str,u64> = Map.new()
+    pub security_guidance: bool = false
+    pub security_guidance_block: bool = false
+    pub spill: Spill = Spill {}
+    /// The configured model, for hook payloads of turns that name none.
+    pub model: str = ""
+    /// The values of the variables the manifests declare, read once.
+    pub env: Vec<(str, str)> = []
+    /// Plugins that asked with `hold_stream` that replies reach the user only as they rewrote them.
+    pub holders: Vec<u64> = []
 }
 
 priv fn normalize(name: str) -> str { std.text.ascii_lower_str(name).replace("_", "-") }
@@ -84,6 +93,17 @@ pub fn Runtime.run_command(rt: Runtime, name: str, raw_args: str) -> std.json.Va
         set_config(rt.profile,m,key,value)?
         return field(result,"reply")
     }
+    if hermes.core.at(result,"set_secret") is .Some(change) {
+        let value = hermes.core.text_at(change,"value") ?? fail PluginError { message:"set_secret requires a value" }
+        rt.write_secret(c.owner, hermes.core.text_or(change,"name",""), .Some(value.clone()))?
+        let reply = field(result,"reply")
+        // The answer must not repeat what was just put away.
+        return if reply is .Str(text) && value.len() >= 8 { .Str(text.replace(value, "***")) } else { reply }
+    }
+    if hermes.core.at(result,"delete_secret") is .Some(change) {
+        rt.write_secret(c.owner, hermes.core.text_or(change,"name",""), .None)?
+        return field(result,"reply")
+    }
     result
 }
 
@@ -101,6 +121,9 @@ priv fn Runtime.register(mut rt: Runtime, i: u64, reply: std.json.Value, entry: 
             valid.sort()
             std.sys.Stdio.eprintln("Plugin '$key' registered unknown middleware '$kind' (valid: ${std.text.join(valid,", ")})")
         }
+        if ["tool_execution","llm_request","llm_execution"].to_vec().contains(kind) {
+            std.sys.Stdio.eprintln("Plugin '$key' registered $kind middleware, which is not ported yet: it does not run")
+        }
         rt.middleware.push((kind.clone(),i))
     }
     for event in strings(reply, "hooks") {
@@ -110,11 +133,15 @@ priv fn Runtime.register(mut rt: Runtime, i: u64, reply: std.json.Value, entry: 
             let names = std.text.join(valid, ", ")
             std.sys.Stdio.eprintln("Plugin '$key' registered unknown hook '$event' (valid: $names)")
         }
+        if unfired(event) { std.sys.Stdio.eprintln("Plugin '$key' registered hook '$event', which this port does not fire yet") }
         let fields = field(reply,"hook_fields")
         if field(fields,event) is .List {
             let _ = rt.hook_fields.insert("$i/$event",strings(fields,event))
         }
         rt.hooks.push((event.clone(), i))
+    }
+    if (hermes.core.flag_at(reply, "hold_stream") ?? false) && strings(reply, "hooks").contains("transform_llm_output") {
+        rt.holders.push(i)
     }
     for tool in hermes.core.items_at(reply, "tools") {
         let name = hermes.core.text_or(tool, "name", "")
@@ -145,12 +172,17 @@ priv fn Runtime.register(mut rt: Runtime, i: u64, reply: std.json.Value, entry: 
     }
 }
 
-pub fn registration(p: Profile, m: Manifest, config: std.json.Value) -> std.json.Value {
+/// `values` are the variables a plugin may be handed; it gets the ones its own manifest declares.
+pub fn registration(p: Profile, m: Manifest, config: std.json.Value, values: Vec<(str, str)> = []) -> std.json.Value {
     let init = hermes.core.Obj.new()
     init.text("name", m.key)
     init.text("data_dir", state_dir(p, m.key))
     init.text("profile_name", p.name)
     init.put("settings", context_settings(m, config))
+    let declared = declared_env(m.data)
+    let env = hermes.core.Obj.new()
+    for (name, value) in values { if declared.any({ s => s.name == name }) { env.text(name, value) } }
+    init.put("env", hermes.core.Obj.done(move env))
     hermes.core.Obj.done(move init)
 }
 
@@ -159,17 +191,31 @@ pub fn load(profile: Profile, repo: str, config: std.json.Value, builtins: Built
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Processes, std.sys.Clock, hermes.core.Front } {
     let p = profile.clone()
     p.search_path = std.sys.Env.var("PATH") ?? p.search_path.clone()
+    p.basics = basic_env()
+    for secret in profile_secrets(p.home) { p.redactions.push(secret.clone()) }
     let options = field(config, "plugins")
     let timeout = hook_seconds(options)
     let rt = Runtime {
         profile: p.clone(), plugins: discover(p, repo, config), shell: approved_hooks(p, config), webhooks: targets(p, config)
         payload_limit: api_limit(std.sys.Env.var("HERMES_PLUGIN_PAYLOAD_MAX_CHARS") ?? ""),
         hook_timeout: timeout, section_budget: hermes.core.uint_at(options,"system_prompt_sections_max_chars") ?? 0
+        spill: spill_config(config, std.sys.Env.var("HOME") ?? "")
+        model: field(config,"model").as_str() ?? hermes.core.text_or(field(config,"model"),"default","")
     }
+    let names: Vec<str> = []
+    for m in rt.plugins {
+        for spec in declared_env(m.data) { if !names.contains(spec.name) { names.push(spec.name.clone()) } }
+    }
+    rt.env = env_values(p.home, names)
     for i in 0..rt.plugins.len() {
         let m = rt.plugins[i].clone()
         if !m.error.is_empty() {
             if m.error.contains("docs/plugins.md") { std.sys.Stdio.eprintln(m.error) }
+            continue
+        }
+        if m.native {
+            rt.security_guidance = !truthy(std.sys.Env.var("SECURITY_GUIDANCE_DISABLE") ?? "")
+            rt.security_guidance_block = truthy(std.sys.Env.var("SECURITY_GUIDANCE_BLOCK") ?? "")
             continue
         }
         if m.portable { rt.portable.push(portable_package(p, m)); continue }
@@ -186,7 +232,7 @@ priv fn Runtime.start_plugin(mut rt: Runtime, i: u64, config: std.json.Value, bu
     let startup = std.num.clamp(hermes.core.uint_at(options, "load_timeout_seconds") ?? 10, 1, 600)
     let entry = field(field(options, "entries"), m.key)
     for warning in settings_warnings(m.key, field(m.data, "config_schema"), field(entry, "settings")) { std.sys.Stdio.eprintln(warning) }
-    match (try Processes.request(p, m, "register", registration(p, m, config), startup)) {
+    match (try Processes.request(p, m, "register", registration(p, m, config, rt.env), startup)) {
         .Ok(reply) if object(reply) => {
             rt.register(i, reply, entry, builtins)
             register_slack_actions(mut rt, i, reply)

@@ -1,0 +1,643 @@
+/// The `mcp.*` methods: the servers of the profile, their keys, their sign-in and a test connection.
+namespace hermes.rpc
+
+/// A sign-in between `oauth.start` and its end.
+pub struct McpLogin {
+    pub id: str
+    pub config: hermes.mcp.ServerConfig
+    pub pending: hermes.mcp.PendingLogin
+    pub started_ms: u64
+    pub limit_ms: u64
+    pub is_ours: bool
+    /// A callback came in and is being traded for tokens.
+    pub is_taken: bool = false
+    /// `pending`, `approved` or `error`, as clients know them.
+    pub status: str = "pending"
+    pub error: Option<str> = .None
+    pub tools: Vec<std.json.Value> = []
+}
+
+/// A configured server: its entry as the program sees it, and the plugin that brings it.
+priv struct McpEntry {
+    name: str
+    entry: std.json.Value
+    plugin: Option<str> = .None
+    about: str = ""
+}
+
+priv const LOGIN_KEPT_MS: u64 = 900_000
+priv const LOGINS_MAX: u64 = 12
+priv const CONFIG_IGNORED: str = "config.yaml is ignored in this run (--ignore-user-config, --safe-mode): start Hermes without it to change settings"
+
+priv fn mcp_method(s: GroupSite, memory: GroupMemory, method: str, params: std.json.Value) -> hermes.core.MethodReply
+    needs {
+        hermes.core.Front, hermes.mcp.Servers, http.Client, std.tasks.Tasks
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net
+    }
+{
+    // The bundled catalog is gone; older clients still ask for it.
+    if method == "mcp.catalog" { return .Done { result: one("servers", hermes.core.list([])) } }
+    let name = text_param(params, "name")
+    let required: Vec<str> = match method {
+        "mcp.servers.list" | "mcp.servers.status" => [],
+        "mcp.servers.set_api_key" => ["name", "value"],
+        "mcp.servers.oauth.poll" | "mcp.servers.oauth.cancel" | "mcp.servers.oauth.callback" => ["name", "session_id"],
+        _ => ["name"],
+    }
+    for key in required { if text_param(params, key).is_empty() { return refuse(4063, "`$key` required") } }
+    match method {
+        "mcp.servers.list" => list_mcp(s),
+        "mcp.servers.status" => mcp_status(s),
+        "mcp.servers.add" => add_mcp(s, name, params),
+        "mcp.servers.set_api_key" => set_mcp_key(s, name, params),
+        "mcp.servers.test" => test_mcp(s, name, flag_param(params, "refresh")),
+        "mcp.servers.remove" => remove_mcp(s, name),
+        "mcp.servers.oauth.start" => start_login(s, memory, name, text_param(params, "client_redirect_uri")),
+        "mcp.servers.oauth.poll" => poll_login(s, memory, name, text_param(params, "session_id")),
+        "mcp.servers.oauth.cancel" => cancel_login(memory, name, text_param(params, "session_id")),
+        "mcp.servers.oauth.callback" => relay_callback(s, memory, name, params),
+        _ => .NotMine,
+    }
+}
+
+// ---- the configured servers
+
+/// The profile's own servers, then those of its enabled portable plugins. An own entry wins over a plugin's.
+priv fn mcp_entries(s: GroupSite, values: std.json.Value) -> Vec<McpEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let out: Vec<McpEntry> = []
+    hermes.core.each_field(hermes.plugins.field(values, "mcp_servers")) { name, entry =>
+        if entry.is_object() { out.push(McpEntry { name: name.clone(), entry: entry.clone() }) }
+    }
+    let p = plugin_profile(s)
+    for m in hermes.plugins.discover(p, s.repo, values) {
+        if !m.portable || !m.error.is_empty() { continue }
+        hermes.core.each_field(hermes.plugins.portable_package(p, m).servers) { name, entry =>
+            if !out.any({ e => e.name == name }) {
+                out.push(McpEntry { name: name.clone(), entry: entry.clone(), plugin: .Some(m.key.clone()), about: hermes.core.text_or(m.data, "description", "") })
+            }
+        }
+    }
+    out.sort_by({ a, b => a.name.cmp(b.name) })
+    out
+}
+
+priv fn mcp_entry(all: Vec<McpEntry>, name: str) -> Option<McpEntry> {
+    for e in all { if e.name == name { return .Some(e.clone()) } }
+    .None
+}
+
+priv fn unknown_server(name: str) -> hermes.core.MethodReply { refuse(4064, "server '$name' not found") }
+
+/// Why an entry cannot be changed: a plugin brings it, or this run ignores the file.
+priv fn locked_server(e: Option<McpEntry>) -> Option<hermes.core.MethodReply> needs { std.sys.Env } {
+    if e is .Some(x) && x.plugin is .Some(owner) {
+        return .Some(refuse(4090, "server '${x.name}' is provided by plugin '$owner' and cannot be modified"))
+    }
+    if hermes.config.is_config_ignored() { .Some(refuse(4001, CONFIG_IGNORED)) } else { .None }
+}
+
+priv fn auth_of(entry: std.json.Value) -> Option<str> {
+    let auth = hermes.core.text_or(entry, "auth", "")
+    if auth.len() > 0 { return .Some(auth) }
+    for k in hermes.config.key_names(hermes.plugins.field(entry, "headers")) { if std.text.ascii_lower_str(k) == "authorization" { return .Some("header") } }
+    .None
+}
+
+priv fn has_tokens(home: str, name: str, url: str) -> bool needs { std.sys.Fs } {
+    (hermes.mcp.TokenStore.of(home, name, url).grant() ?? .None) is .Some(_)
+}
+
+/// One row for a client. It names the variables of `env` and never shows a value or a header.
+priv fn mcp_summary(home: str, e: McpEntry) -> std.json.Value needs { std.sys.Fs } {
+    let o = hermes.core.Obj.new()
+    let url = hermes.core.text_or(e.entry, "url", "")
+    let command = hermes.core.text_or(e.entry, "command", "")
+    let auth = auth_of(e.entry)
+    o.text("name", e.name)
+    o.text("transport", if url.len() > 0 { "http" } else if command.len() > 0 { "stdio" } else { "unknown" })
+    o.text_opt("url", if url.len() > 0 { .Some(url.clone()) } else { .None })
+    o.text_opt("command", if command.len() > 0 { .Some(command) } else { .None })
+    let args: Vec<str> = []
+    for a in hermes.core.items_at(e.entry, "args") { args.push(a.as_str() ?? a.encode()) }
+    o.put("args", words(args))
+    let env = hermes.config.key_names(hermes.plugins.field(e.entry, "env"))
+    env.sort()
+    o.put("env", words(env))
+    if auth == .Some("oauth") { o.flag("oauth_tokens_present", has_tokens(home, e.name, url)) } else { o.null("oauth_tokens_present") }
+    o.text_opt("auth", auth)
+    o.flag("enabled", hermes.mcp.is_enabled(e.entry))
+    o.put("tools", hermes.plugins.field(e.entry, "tools"))
+    o.text("source", if e.plugin is .Some(_) { "plugin" } else { "config" })
+    o.text_opt("plugin", e.plugin)
+    if e.about.len() > 0 { o.text("description", e.about) }
+    hermes.core.Obj.done(move o)
+}
+
+priv fn list_mcp(s: GroupSite) -> hermes.core.MethodReply needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let rows: Vec<std.json.Value> = []
+    // From the file as written: an address or argument may hold a key.
+    for e in mcp_entries(s, config_of(s.home).file) { rows.push(mcp_summary(s.home, e)) }
+    .Done { result: one("servers", hermes.core.list(move rows)) }
+}
+
+/// What the running program knows. It connects to nothing.
+priv fn mcp_status(s: GroupSite) -> hermes.core.MethodReply needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, hermes.mcp.Servers } {
+    let live = hermes.mcp.Servers.status()
+    let rows: Vec<std.json.Value> = []
+    for e in mcp_entries(s, config_of(s.home).values) {
+        let o = hermes.core.Obj.new()
+        let is_on = hermes.mcp.is_enabled(e.entry)
+        let status = if is_on { "configured" } else { "disabled" }
+        let tools: u64 = 0
+        let error = ""
+        for l in live {
+            if l.name != e.name { continue }
+            status = match l.state {
+                .Ready => "connected",
+                // Its tools are offered; the next call starts it.
+                .Resting => "lazy",
+                .Waiting => "connecting",
+                .Down | .Parked | .Refused => "failed",
+            }
+            tools = l.tools
+            error = l.error.clone()
+        }
+        if !is_on { status = "disabled" }
+        o.text("name", e.name)
+        o.text("transport", if hermes.core.text_or(e.entry, "url", "").len() > 0 { hermes.core.text_or(e.entry, "transport", "http") } else { "stdio" })
+        o.uint("tools", if status == "connected" || status == "lazy" { tools } else { 0 })
+        o.flag("connected", status == "connected")
+        o.flag("disabled", !is_on)
+        o.text("status", status)
+        o.flag("needs_auth", status == "failed" && error.contains("authentication required"))
+        o.text("source", if e.plugin is .Some(_) { "plugin" } else { "config" })
+        o.text_opt("plugin", e.plugin)
+        rows.push(hermes.core.Obj.done(move o))
+    }
+    let o = hermes.core.Obj.new()
+    o.list("servers", move rows)
+    o.uint("checked_at", wall_ms())
+    .Done { result: hermes.core.Obj.done(move o) }
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+// ---- changes
+
+/// `MCP_<NAME>_API_KEY`
+priv fn key_variable(name: str) -> str {
+    let out = ""
+    for c in std.text.upper(name).chars() {
+        if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' { out.push_char(std.text.Char(c)) } else { out.push("_") }
+    }
+    while out.starts_with("_") { out = out[1..out.len()].clone() }
+    while out.ends_with("_") { out = out[0..out.len() - 1].clone() }
+    "MCP_${out}_API_KEY"
+}
+
+/// A pasted token may bring its own `Bearer `. Empty when nothing usable is left.
+priv fn bare_token(raw: str) -> str {
+    let token = raw.trim().clone()
+    if std.text.ascii_lower_str(token).starts_with("bearer ") { token = token[7..token.len()].trim().clone() }
+    if std.text.ascii_lower_str(token) == "bearer" { "" } else { token }
+}
+
+priv fn bearer_header(variable: str) -> std.json.Value { one("Authorization", .Str("Bearer $${$variable}")) }
+
+priv fn save_secret(home: str, name: str, value: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match (try hermes.config.save_env(home, name, value)) { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
+}
+
+/// Puts one server into the file, or takes it out.
+priv fn store_server(s: GroupSite, name: str, entry: Option<std.json.Value>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let servers = hermes.plugins.field(config_of(s.home).file, "mcp_servers")
+    let next = match entry { .Some(e) => hermes.config.with_field(servers, name, e), .None => hermes.config.without_field(servers, name) }
+    store_settings(s.home, [("mcp_servers", if next.len() == 0 { .None } else { .Some(next) })])
+}
+
+priv fn names_address(entry: std.json.Value) -> bool {
+    hermes.core.text_or(entry, "url", "").len() > 0 || hermes.core.text_or(entry, "command", "").len() > 0
+}
+
+priv fn add_mcp(s: GroupSite, name: str, params: std.json.Value) -> hermes.core.MethodReply needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let known = mcp_entry(mcp_entries(s, config_of(s.home).file), name)
+    if locked_server(known) is .Some(no) { return no }
+    if known is .Some(_) { return refuse(4090, "server '$name' already exists") }
+    let given = hermes.plugins.field(params, "config")
+    let entry = if given.is_object() { given } else { hermes.core.Obj.done(hermes.core.Obj.new()) }
+    let preset = text_param(params, "preset")
+    // An address wins, so a former catalog id next to one does no harm.
+    if preset.len() > 0 && !names_address(entry) {
+        if preset != "codex" { return refuse(4063, "Unknown MCP preset: $preset; pass config.url or config.command") }
+        entry = hermes.config.with_field(hermes.config.with_field(entry, "command", .Str("codex")), "args", words(["mcp-server"]))
+    }
+    if !names_address(entry) { return refuse(4063, "config must specify a 'url' (http) or 'command' (stdio), or a valid 'preset'") }
+    let env: Vec<(str, str)> = []
+    hermes.core.each_field(hermes.plugins.field(entry, "env")) { k, v => env.push((k.clone(), v.as_str() ?? v.encode())) }
+    if !hermes.mcp.entry_issues(name, hermes.core.text_or(entry, "command", ""), hermes.plugins.strings(entry, "args"), env).is_empty() {
+        return refuse(4001, "server '$name' rejected: suspicious command/args configuration")
+    }
+    let pasted = hermes.core.text_or(params, "bearer_token", "")
+    if pasted.len() > 0 {
+        let token = bare_token(pasted)
+        if token.is_empty() { return refuse(5024, "Bearer token is required") }
+        if save_secret(s.home, key_variable(name), token) is .Some(why) { return refuse(5024, why) }
+        entry = hermes.config.with_field(entry, "headers", bearer_header(key_variable(name)))
+    }
+    if store_server(s, name, .Some(entry.clone())) is .Some(why) { return refuse(5024, why) }
+    let o = hermes.core.Obj.new()
+    o.flag("ok", true)
+    o.text("name", name)
+    o.put("server", mcp_summary(s.home, McpEntry { name: name.clone(), entry }))
+    .Done { result: hermes.core.Obj.done(move o) }
+}
+
+/// The value goes to `.env`; config.yaml only gets a reference to it.
+priv fn set_mcp_key(s: GroupSite, name: str, params: std.json.Value) -> hermes.core.MethodReply needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let .Some(e) = mcp_entry(mcp_entries(s, config_of(s.home).file), name) else { return unknown_server(name) }
+    if locked_server(.Some(e.clone())) is .Some(no) { return no }
+    let given = text_param(params, "env_var")
+    let variable = if given.len() > 0 { given } else { key_variable(name) }
+    let is_http = hermes.core.text_or(e.entry, "url", "").len() > 0
+    let value = if is_http { bare_token(text_param(params, "value")) } else { text_param(params, "value") }
+    if value.is_empty() { return refuse(4063, "value is not a valid credential") }
+    if save_secret(s.home, variable, value) is .Some(why) { return refuse(5024, why) }
+    let entry = if is_http { hermes.config.with_field(e.entry, "headers", bearer_header(variable)) } else {
+        hermes.config.with_field(e.entry, "env", hermes.config.with_field(hermes.plugins.field(e.entry, "env"), variable, .Str("$${$variable}")))
+    }
+    if store_server(s, name, .Some(entry.clone())) is .Some(why) { return refuse(5024, why) }
+    let o = hermes.core.Obj.new()
+    o.flag("ok", true)
+    o.text("name", name)
+    o.text("env_var", variable)
+    o.put("server", mcp_summary(s.home, McpEntry { name: name.clone(), entry }))
+    .Done { result: hermes.core.Obj.done(move o) }
+}
+
+priv fn remove_mcp(s: GroupSite, name: str) -> hermes.core.MethodReply needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let known = mcp_entry(mcp_entries(s, config_of(s.home).file), name)
+    if locked_server(known) is .Some(no) { return no }
+    if known is .None { return unknown_server(name) }
+    if store_server(s, name, .None) is .Some(why) { return refuse(5024, why) }
+    let o = hermes.core.Obj.new()
+    o.flag("ok", true)
+    o.flag("removed", true)
+    .Done { result: hermes.core.Obj.done(move o) }
+}
+
+// ---- a test connection
+
+/// The server as a connection needs it, with the variables of the profile's `.env`. A switched-off one counts too.
+priv fn ready_config(s: GroupSite, name: str, entry: std.json.Value) -> hermes.mcp.ServerConfig needs { std.sys.Fs, std.sys.Env } fails { hermes.mcp.Fault } {
+    let on = hermes.config.with_field(hermes.config.without_field(entry, "disabled"), "enabled", .Bool(true))
+    let env = std.sys.Env.snapshot()
+    if (try hermes.config.load_env(s.home)) is .Ok(layer) { env = env.apply(layer.patch()) }
+    let found = provide { std.sys.Env.Fixed(move env), hermes.config.LoadedSettings(one("mcp_servers", one(name, on))) } { hermes.mcp.load_servers(s.cwd) }
+    if found.is_empty() { fail hermes.mcp.Fault { kind: .Unsent, message: "MCP servers are switched off in safe mode", is_final: true } }
+    found[0].clone()
+}
+
+/// Opens a server on its own, reads its tools and counts its prompts and resources, and closes it again.
+priv fn probe_server(s: GroupSite, c: hermes.mcp.ServerConfig) -> (Vec<std.json.Value>, u64, u64)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, hermes.core.Front } fails { hermes.mcp.Fault }
+{
+    if c.refusal is .Some(why) { fail hermes.mcp.Fault { kind: .Unsent, message: why.clone(), is_final: true } }
+    let around = hermes.mcp.Surroundings { home: s.home.clone(), workdir: s.cwd.clone(), version: s.version.clone() }
+    let pool = hermes.mcp.PoolRef.of(hermes.mcp.PoolOptions { servers: [c.clone()], around: around.clone() })
+    defer hermes.mcp.PoolRef.release(move pool)
+    let .Some(held) = move pool.hold(1) else { fail hermes.mcp.Fault { kind: .Unsent, message: "Connection closed" } }
+    let (open, fault) = pool.open(move held, around)
+    let limits = hermes.mcp.Limits { timeout_ms: c.connect_timeout_ms }
+    let rows: Vec<std.json.Value> = []
+    let can: (bool, bool) = (false, false)
+    pool.note(1, { mut slot =>
+        can = (slot.has_prompts, slot.has_resources)
+        for t in slot.tools {
+            let o = hermes.core.Obj.new()
+            o.text("name", t.name)
+            o.text("description", t.spec.description)
+            o.uint("schema_chars", t.spec.parameters.encode().len())
+            if t.read_only { o.put("annotations", one("readOnlyHint", .Bool(true))) }
+            rows.push(hermes.core.Obj.done(move o))
+        }
+    })
+    let prompts: u64 = 0
+    let resources: u64 = 0
+    match move std.mem.replace<Option<hermes.mcp.Conn>>(mut open.conn, .None) {
+        .Some(conn) => {
+            if can.0 { prompts = (hermes.mcp.list_all(mut conn, "prompts/list", "prompts", limits, { m, p => hermes.mcp.no_answers(m, p) }) ?? []).len() }
+            if can.1 { resources = (hermes.mcp.list_all(mut conn, "resources/list", "resources", limits, { m, p => hermes.mcp.no_answers(m, p) }) ?? []).len() }
+            hermes.mcp.Conn.close(move conn, 0)
+        },
+        .None => {},
+    }
+    pool.give_back(move open, { mut _s => {} })
+    if fault is .Some(f) { fail f.clone() }
+    (rows, prompts, resources)
+}
+
+priv fn test_mcp(s: GroupSite, name: str, refresh: bool) -> hermes.core.MethodReply
+    needs { hermes.mcp.Servers, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client, std.tasks.Tasks, hermes.core.Front }
+{
+    let .Some(e) = mcp_entry(mcp_entries(s, config_of(s.home).values), name) else { return unknown_server(name) }
+    let is_oauth = auth_of(e.entry) == .Some("oauth")
+    let is_signed_in = !is_oauth || has_tokens(s.home, name, hermes.core.text_or(e.entry, "url", ""))
+    let o = hermes.core.Obj.new()
+    let tools: Vec<std.json.Value> = []
+    let error = if is_signed_in { "" } else { "OAuth authentication required — no token found." }
+    let is_live = hermes.mcp.Servers.status().any({ l => l.name == name && l.state is .Ready })
+    if error.is_empty() && is_live && !refresh {
+        for (owner, spec) in hermes.mcp.Servers.listed() {
+            if owner != name { continue }
+            let row = hermes.core.Obj.new()
+            let front = hermes.mcp.tool_name(name, "")
+            row.text("name", if spec.name.starts_with(front) { spec.name[front.len()..spec.name.len()].clone() } else { spec.name.clone() })
+            row.text("description", spec.description)
+            tools.push(hermes.core.Obj.done(move row))
+        }
+    } else if error.is_empty() {
+        match (try { probe_server(s, ready_config(s, name, e.entry)?)? }) {
+            .Ok(found) => {
+                tools = found.0.clone()
+                o.uint("prompts", found.1)
+                o.uint("resources", found.2)
+            },
+            .Err(f) => error = f.message.clone(),
+        }
+    }
+    o.flag("ok", error.is_empty())
+    o.list("tools", move tools)
+    if error.len() > 0 { o.text("error", error) }
+    o.flag("oauth_needed", is_oauth)
+    if is_oauth { o.flag("oauth_tokens_present", is_signed_in) } else { o.null("oauth_tokens_present") }
+    .Done { result: hermes.core.Obj.done(move o) }
+}
+
+// ---- signing in
+
+priv fn close_door(move door: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move door { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => {} }
+}
+
+/// A client's own callback address: plain HTTP on its machine (RFC 8252).
+priv fn own_callback(raw: str) -> Option<str> {
+    let .Ok(u) = try std.url.parse(raw) else { return .None }
+    let host = std.text.ascii_lower_str(u.host)
+    let port = u.port ?? 0
+    if u.scheme != "http" || !["127.0.0.1", "localhost", "::1", "[::1]"].to_vec().contains(host) || port == 0 || raw.contains("@") { return .None }
+    let shown = if host.contains(":") && !host.starts_with("[") { "[$host]" } else { host }
+    .Some("http://$shown:$port${if u.path.is_empty() || u.path == "/" { "/callback" } else { u.path }}")
+}
+
+priv fn start_login(s: GroupSite, memory: GroupMemory, name: str, client_uri: str) -> hermes.core.MethodReply
+    needs { http.Client, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+{
+    let .Some(e) = mcp_entry(mcp_entries(s, config_of(s.home).values), name) else { return unknown_server(name) }
+    if e.plugin is .None && hermes.config.is_config_ignored() { return refuse(4001, CONFIG_IGNORED) }
+    if hermes.core.text_or(e.entry, "url", "").is_empty() { return refuse(4001, "stdio servers authenticate via env keys, not OAuth") }
+    let is_oauth = hermes.core.text_or(e.entry, "auth", "") == "oauth"
+    if hermes.plugins.field(e.entry, "headers").len() > 0 && !is_oauth { return refuse(4001, "this server uses header/API-key auth, not OAuth") }
+    let redirect = ""
+    if client_uri.len() > 0 {
+        let .Some(uri) = own_callback(client_uri) else { return refuse(4001, "client_redirect_uri must be a loopback http URL like http://127.0.0.1:<port>/callback") }
+        redirect = uri
+    }
+    if forget_logins(memory, name) is .Some(why) { return refuse(5024, why) }
+    match (try open_login(s, memory, e, redirect)) {
+        .Err(f) => refuse(5024, f.message),
+        .Ok(made) => {
+            let o = hermes.core.Obj.new()
+            o.flag("ok", true)
+            o.text("session_id", made.0)
+            o.text("auth_url", made.1)
+            o.text("flow", "pkce")
+            .Done { result: hermes.core.Obj.done(move o) }
+        },
+    }
+}
+
+/// Drops old sign-ins. The text says why no new one may start.
+priv fn forget_logins(memory: GroupMemory, name: str) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000
+    std.sync.Shared.with_mutex(memory.notes) { mut n =>
+        let logins = std.mem.replace<Vec<McpLogin>>(mut n.logins, [])
+        let doors = std.mem.replace<Vec<Option<std.os.Fd>>>(mut n.doors, Vec.new_linear<Option<std.os.Fd>>())
+        let active: u64 = 0
+        let is_busy = false
+        let i: u64 = 0
+        for door in move doors {
+            let l = logins[i].clone()
+            i += 1
+            if now - l.started_ms > LOGIN_KEPT_MS { close_door(move door); continue }
+            if l.status == "pending" && now - l.started_ms <= l.limit_ms {
+                active += 1
+                if l.config.name == name { is_busy = true }
+            }
+            n.logins.push(l)
+            n.doors.push_linear(move door)
+        }
+        if active >= LOGINS_MAX { .Some("Too many MCP OAuth flows are already in progress") }
+        else if is_busy { .Some("MCP OAuth for '$name' is already in progress") }
+        else { .None }
+    }
+}
+
+priv fn open_login(s: GroupSite, memory: GroupMemory, e: McpEntry, client_uri: str) -> (str, str)
+    needs { http.Client, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { hermes.mcp.Fault }
+{
+    let c = ready_config(s, e.name, hermes.config.with_field(e.entry, "auth", .Str("oauth")))?
+    let oauth = c.oauth ?? .Null
+    let redirect = client_uri.clone()
+    let door: Option<std.os.Fd> = if redirect.is_empty() {
+        let wanted = std.num.min(hermes.core.uint_at(oauth, "redirect_port") ?? 0, 65_535).to_u16()
+        let fd = match move (try hermes.mcp.listen_at(wanted)) {
+            .Ok(fd) => fd,
+            .Err(err) => fail hermes.mcp.Fault { kind: .Unsent, message: "OAuth callback port $wanted is already in use (${err.kind.message()}). Close any other in-progress login, or set a free `oauth.redirect_port` in the server config, then retry.", is_final: true },
+        }
+        let port = std.sys.Net.local_port(fd) ?? wanted
+        redirect = hermes.core.text_or(oauth, "redirect_uri", "")
+        if redirect.is_empty() { redirect = "http://${hermes.core.text_or(oauth, "redirect_host", "127.0.0.1")}:$port/callback" }
+        Option.Some(move fd)
+    } else { Option.None }
+    let pending = match (try hermes.mcp.begin_login(c, s.home, redirect)) {
+        .Ok(p) => p,
+        .Err(f) => { close_door(move door); fail f },
+    }
+    let .Ok(id) = try fresh_id() else { close_door(move door); fail hermes.mcp.Fault { kind: .Unsent, message: "This machine gives no random numbers" } }
+    let login = McpLogin {
+        id: id.clone(), config: c, pending: pending.clone(), started_ms: std.sys.Clock.now() / 1_000_000
+        limit_ms: (hermes.core.uint_at(oauth, "timeout") ?? 300) * 1_000, is_ours: e.plugin is .None
+    }
+    std.sync.Shared.with_mutex(memory.notes) { mut n =>
+        n.logins.push(login)
+        n.doors.push_linear(move door)
+    }
+    (id, pending.url.clone())
+}
+
+/// The sign-in with this id, or why it is not the caller's.
+priv fn login_of(memory: GroupMemory, name: str, id: str) -> McpLogin fails { hermes.plugins.PluginError } {
+    let found = std.sync.Shared.with_mutex(memory.notes) { mut n =>
+        let out: Option<McpLogin> = .None
+        for l in n.logins { if l.id == id { out = .Some(l.clone()) } }
+        out
+    }
+    let .Some(l) = found else { fail hermes.plugins.PluginError { message: "OAuth session not found or expired" } }
+    if l.config.name != name { fail hermes.plugins.PluginError { message: "server name mismatch for session" } }
+    l
+}
+
+/// Ends a sign-in that still waits. False when it already ended.
+priv fn end_login(memory: GroupMemory, id: str, status: str, error: Option<str>, tools: Vec<std.json.Value>) -> bool needs { std.sys.Net } {
+    std.sync.Shared.with_mutex(memory.notes) { mut n =>
+        let ended = false
+        for i in 0..n.logins.len() {
+            if n.logins[i].id != id || n.logins[i].status != "pending" { continue }
+            n.logins[i].status = status.clone()
+            n.logins[i].error = error.clone()
+            n.logins[i].tools = tools.clone()
+            close_door(std.mem.replace<Option<std.os.Fd>>(mut n.doors[i], .None))
+            ended = true
+        }
+        ended
+    }
+}
+
+/// Marks the one callback a sign-in takes. False when there was one before.
+priv fn take_callback(memory: GroupMemory, id: str) -> bool {
+    std.sync.Shared.with_mutex(memory.notes) { mut n =>
+        let is_first = false
+        for i in 0..n.logins.len() {
+            if n.logins[i].id == id && n.logins[i].status == "pending" && !n.logins[i].is_taken {
+                n.logins[i].is_taken = true
+                is_first = true
+            }
+        }
+        is_first
+    }
+}
+
+/// What the browser brought to the open port since the last look.
+priv fn knock(memory: GroupMemory, l: McpLogin) -> Option<hermes.mcp.Callback> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let door = std.sync.Shared.with_mutex(memory.notes) { mut n =>
+        let out: Option<std.os.Fd> = .None
+        for i in 0..n.logins.len() {
+            if n.logins[i].id == l.id { close_door(std.mem.replace<Option<std.os.Fd>>(mut out, std.mem.replace<Option<std.os.Fd>>(mut n.doors[i], .None))) }
+        }
+        move out
+    }
+    let .Some(listener) = move door else { return .None }
+    let found: Option<hermes.mcp.Callback> = .None
+    // Browsers also open connections for icons and ones they never use.
+    for _ in 0..8 {
+        if found is .Some(_) { break }
+        match move (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(fd) => {
+                found = hermes.mcp.answer_browser(fd, l.pending.state)
+                std.sys.Net.close_quiet(move fd)
+            },
+            .Err(_) => break,
+        }
+    }
+    let left = std.sync.Shared.with_mutex(memory.notes) { mut n =>
+        let rest: Option<std.os.Fd> = .Some(move listener)
+        for i in 0..n.logins.len() {
+            if n.logins[i].id == l.id && n.logins[i].status == "pending" && found is .None {
+                close_door(std.mem.replace<Option<std.os.Fd>>(mut n.doors[i], std.mem.replace<Option<std.os.Fd>>(mut rest, .None)))
+            }
+        }
+        move rest
+    }
+    close_door(move left)
+    found
+}
+
+/// Trades the callback for tokens, keeps them and looks at the server's tools.
+priv fn complete_login(s: GroupSite, memory: GroupMemory, l: McpLogin, back: hermes.mcp.Callback)
+    needs { http.Client, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, hermes.core.Front }
+{
+    if (try hermes.mcp.finish_login(l.config, s.home, l.pending, back)) is .Err(f) {
+        let _ = end_login(memory, l.id, "error", .Some(f.message.clone()), [])
+        return
+    }
+    if l.is_ours {
+        let entry = hermes.plugins.field(hermes.plugins.field(config_of(s.home).file, "mcp_servers"), l.config.name)
+        if entry.is_object() && hermes.core.text_or(entry, "auth", "") != "oauth" {
+            if store_server(s, l.config.name, .Some(hermes.config.with_field(entry, "auth", .Str("oauth")))) is .Some(why) {
+                let _ = end_login(memory, l.id, "error", .Some(why), [])
+                return
+            }
+        }
+    }
+    let _ = match (try probe_server(s, l.config)) {
+        .Ok(found) => end_login(memory, l.id, "approved", .None, found.0),
+        .Err(f) => end_login(memory, l.id, "error", .Some("Could not connect to '${l.config.name}' (${f.message}). Check its URL and that this machine can reach it."), []),
+    }
+}
+
+priv fn failed_login(why: str) -> hermes.core.MethodReply {
+    let o = hermes.core.Obj.new()
+    o.flag("ok", false)
+    o.text("error_message", why)
+    .Done { result: hermes.core.Obj.done(move o) }
+}
+
+priv fn poll_login(s: GroupSite, memory: GroupMemory, name: str, id: str) -> hermes.core.MethodReply
+    needs { http.Client, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, hermes.core.Front }
+{
+    let o = hermes.core.Obj.new()
+    o.flag("ok", true)
+    let l = match (try login_of(memory, name, id)) {
+        .Ok(l) => l,
+        .Err(e) => {
+            o.text("status", "error")
+            o.text("error_message", e.message)
+            return .Done { result: hermes.core.Obj.done(move o) }
+        },
+    }
+    if l.status == "pending" && !l.is_taken {
+        if knock(memory, l) is .Some(back) {
+            if take_callback(memory, id) { complete_login(s, memory, l, back) }
+        } else if std.sys.Clock.now() / 1_000_000 - l.started_ms > l.limit_ms {
+            let _ = end_login(memory, id, "error", .Some("Timed out waiting for MCP OAuth callback"), [])
+        }
+    }
+    let now = login_of(memory, name, id) ?? l
+    o.text("session_id", id)
+    o.text("status", now.status)
+    o.text_opt("error_message", now.error)
+    o.text("auth_url", now.pending.url)
+    if now.status == "approved" { o.list("tools", now.tools) }
+    .Done { result: hermes.core.Obj.done(move o) }
+}
+
+priv fn cancel_login(memory: GroupMemory, name: str, id: str) -> hermes.core.MethodReply needs { std.sys.Net } {
+    if (try login_of(memory, name, id)) is .Err(e) { return failed_login(e.message) }
+    let _ = end_login(memory, id, "error", .Some("OAuth cancelled by user"), [])
+    let o = hermes.core.Obj.new()
+    o.flag("ok", true)
+    o.text("status", match (try login_of(memory, name, id)) { .Ok(l) => l.status, .Err(_) => "error" })
+    .Done { result: hermes.core.Obj.done(move o) }
+}
+
+/// The client's own callback address got the browser's answer and hands it over.
+priv fn relay_callback(s: GroupSite, memory: GroupMemory, name: str, params: std.json.Value) -> hermes.core.MethodReply
+    needs { http.Client, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, hermes.core.Front }
+{
+    let id = text_param(params, "session_id")
+    let l = match (try login_of(memory, name, id)) { .Ok(l) => l, .Err(e) => return failed_login(e.message) }
+    if l.is_taken || l.status != "pending" { return failed_login("OAuth callback already received") }
+    if hermes.core.text_or(params, "state", "") != l.pending.state { return failed_login("OAuth callback state mismatch") }
+    let issuer = hermes.core.text_or(params, "iss", "")
+    let back = hermes.mcp.Callback {
+        code: hermes.core.text_or(params, "code", ""), state: l.pending.state.clone(), error: hermes.core.text_or(params, "error", "")
+        issuer: if issuer.len() > 0 { .Some(issuer) } else { .None }
+    }
+    if back.code.is_empty() && back.error.is_empty() { back.error = "OAuth callback did not include code or error" }
+    if !take_callback(memory, id) { return failed_login("OAuth callback already received") }
+    complete_login(s, memory, l, back)
+    let o = hermes.core.Obj.new()
+    o.flag("ok", true)
+    o.text("session_id", id)
+    .Done { result: hermes.core.Obj.done(move o) }
+}

@@ -30,6 +30,36 @@ pub struct Route {
     pub login: wire.BedrockLogin = wire.BedrockLogin {}
     /// Side requests, such as the summary of a long conversation, leave the effort to the provider.
     pub is_side: bool = false
+    /// The size from which the server is asked to compact the conversation itself; 0 sends no such request.
+    pub compact_at: u64 = 0
+    /// Known context window for clamping `max_tokens`; 0 leaves the model's output ceiling unclamped.
+    pub context_length: u64 = 0
+    /// Configured read timeout in milliseconds; 0 uses the wire's own default.
+    pub request_timeout_ms: u64 = 0
+    /// The provider's `stale_timeout_seconds`, then `HERMES_STREAM_STALE_TIMEOUT`, `HERMES_API_TIMEOUT`
+    /// and `HERMES_STREAM_READ_TIMEOUT`, all in milliseconds; 0 when unset.
+    pub stale_timeout_ms: u64 = 0
+    pub env_stale_ms: u64 = 0
+    /// `agent.local_stream_stale_timeout` or `HERMES_LOCAL_STREAM_STALE_TIMEOUT`, for a local server.
+    pub local_stale_ms: u64 = 0
+    /// Attempts in a row that a provider may leave unanswered before calls fail at once
+    /// (`HERMES_STREAM_STALE_GIVEUP`; 0 turns this off).
+    pub stale_giveup: u64 = 5
+    /// `options.num_ctx` of a request to a local server: `model.ollama_num_ctx`, else what Ollama says.
+    pub ollama_num_ctx: u64 = 0
+    /// The server is local and may be Ollama: ask it for the window.
+    pub asks_ollama: bool = false
+    /// `model.context_length`, which caps a detected window.
+    pub window_cap: u64 = 0
+    pub api_timeout_ms: u64 = 0
+    pub stream_read_ms: u64 = 0
+    /// `reasoning_echo`: a gateway in front of a model that wants its thoughts back, which the host rules miss.
+    pub reasoning_echo: bool = false
+    /// `model.streaming: false`, for backends whose streaming is broken.
+    pub whole_answers: bool = false
+    /// Milliseconds without a byte from the server after which the request is given up; `0` keeps
+    /// the wire's own limits.
+    pub idle_ms: u64 = 0
 }
 
 /// Whether the host is this machine or a private network, where plain HTTP is normal.
@@ -56,9 +86,19 @@ pub layer ChatModel(route: Route): hermes.core.Model needs { http.Client, std.sy
 pub struct Habits {
     /// The endpoint, the model and the matter, with the second it was learned.
     priv notes: Vec<(str, u64)> = []
+    /// The endpoint and model, with the window its server was asked about.
+    priv windows: Vec<(str, u64)> = []
 }
 
 pub fn Habits.new() -> Habits { Habits {} }
+
+pub fn Habits.window(h: Habits, key: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for w in h.windows { if w.0 == key { found = .Some(w.1) } }
+    found
+}
+
+pub fn Habits.keep_window(mut h: Habits, key: str, window: u64) { h.windows.push((key.clone(), window)) }
 
 pub fn learned(habits: std.sync.Mutex<Habits>, route: Route, model: str, what: str) -> Option<u64> {
     let key = "${route.base_url}|$model|$what"
@@ -94,12 +134,14 @@ pub fn send_chat(route: Route, habits: std.sync.Mutex<Habits>, wanted: hermes.co
         req.extra = [("metadata", qwen_metadata(route.session, std.sys.Clock.wall()))]
         for x in wanted.extra { req.extra.push(x.clone()) }
     }
+    let route = route.clone()
+    if route.asks_ollama && route.ollama_num_ctx == 0 { route.ollama_num_ctx = ollama_window(route, habits, req.model) }
     // A request to llama-server that does not stream cannot be cancelled.
     let must_stream = route.provider == "llamacpp"
     let notices: Vec<str> = []
     loop {
         let has_usage = !knows(habits, route, req.model, "usage")
-        let is_stream = must_stream || !knows(habits, route, req.model, "stream")
+        let is_stream = must_stream || !(route.whole_answers || knows(habits, route, req.model, "stream"))
         let has_shown = false
         let e: hermes.core.ModelError = match (try chat_once(route, habits, req, has_usage, is_stream, { d =>
             has_shown = true
@@ -148,18 +190,23 @@ pub fn refuses_stream(e: hermes.core.ModelError) -> bool {
 }
 
 /// The request with the headers every wire shares.
-pub fn wire_request(route: Route, url: str, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+pub fn wire_request(route: Route, url: str, body: str, model: str = "", is_stream: bool = true) -> http.ClientRequest fails { http.InvalidHeader } {
+    let limits = socket_timeouts(route, model, body.len(), is_stream)
+    if route.idle_ms > 0 {
+        limits.headers_ms = route.idle_ms
+        limits.idle_ms = route.idle_ms
+    }
     let r = http.ClientRequest.post(url)
         .with_header("Accept", "text/event-stream")?
         .with_json_body(body)
-        .with_timeout(http.ClientTimeout { connect_ms: 30_000, headers_ms: 1_800_000, total_ms: 0, idle_ms: 120_000 })
+        .with_timeout(limits)
     for h in route.headers { r = r.with_header(h.0, h.1)? }
     r
 }
 
 /// The same with a wire's own headers. One from the config wins over ours.
-pub fn wire_request_with(route: Route, url: str, body: str, headers: Vec<(str, str)>) -> http.ClientRequest fails { hermes.core.ModelError } {
-    let built = match (try wire_request(route, url, body)) { .Ok(r) => r, .Err(_) => fail bad_header() }
+pub fn wire_request_with(route: Route, url: str, body: str, headers: Vec<(str, str)>, model: str = "") -> http.ClientRequest fails { hermes.core.ModelError } {
+    let built = match (try wire_request(route, url, body, model)) { .Ok(r) => r, .Err(_) => fail bad_header() }
     for h in headers {
         let is_set = false
         for own in route.headers { if std.text.ascii_lower_str(own.0) == std.text.ascii_lower_str(h.0) { is_set = true } }
@@ -176,7 +223,12 @@ pub fn bad_header() -> hermes.core.ModelError {
 priv fn chat_request(route: Route, req: hermes.core.ModelRequest, has_usage: bool, is_stream: bool) -> http.ClientRequest fails { hermes.core.ModelError } {
     let o = chat_object(route, req, has_usage && is_stream)
     if !is_stream { o.flag("stream", false) }
-    let built = match (try wire_request(route, "${route.base_url}/chat/completions", hermes.core.Obj.encode(move o))) {
+    if route.ollama_num_ctx > 0 {
+        let options = hermes.core.Obj.new()
+        options.uint("num_ctx", route.ollama_num_ctx)
+        o.put("options", hermes.core.Obj.done(move options))
+    }
+    let built = match (try wire_request(route, "${route.base_url}/chat/completions", hermes.core.Obj.encode(move o), req.model, is_stream)) {
         .Ok(r) => r,
         .Err(_) => fail bad_header(),
     }
@@ -193,7 +245,7 @@ priv fn chat_once(route: Route, habits: std.sync.Mutex<Habits>, req: hermes.core
     needs { http.Client, std.sys.Clock }
     fails { hermes.core.ModelError }
 {
-    let stream = EventStream.open(chat_request(route, req, has_usage, is_stream)?)?
+    let stream = EventStream.open_watched(chat_request(route, req, has_usage, is_stream)?, route, req.model, req.run_left_ms, is_stream)?
     defer EventStream.close(move stream)
     // A server that answers a streaming request in one piece always will.
     if is_stream && stream.is_document() { learn(habits, route, req.model, "stream") }

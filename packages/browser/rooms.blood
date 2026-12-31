@@ -1,0 +1,173 @@
+namespace hermes.browser
+
+priv struct Room {
+    id: str
+    browsers: Browsers
+}
+
+pub enum Borrowed {
+    Free { browsers: Browsers },
+    /// Another call of the same conversation works with them.
+    Busy,
+    Empty,
+}
+
+/// The open browsers of every conversation. A call borrows the browsers of its own conversation for as long as it works,
+/// so a script that runs for minutes or waits for a yes holds up nobody else.
+pub shareable service Rooms default Rooms.None {
+    /// `Free` and `Empty` keep the conversation reserved until `put` or `leave`.
+    fn take(id: str) -> Borrowed;
+    fn put(id: str, move browsers: Browsers);
+    fn leave(id: str);
+    fn ids() -> Vec<str>;
+}
+
+pub layer Rooms.None: Rooms needs { http.Client, hermes.socket.Sockets, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    fn take(_id: str) -> Borrowed { .Empty }
+    fn put(_id: str, move browsers: Browsers) { browsers.close() }
+    fn leave(_id: str) {}
+    fn ids() -> Vec<str> { [] }
+}
+
+pub layer Rooms.Live: Rooms needs { http.Client, hermes.socket.Sockets, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let rooms: std.sync.Mutex<Vec<Room>> = std.sync.Mutex.new(Vec.new_linear<Room>())
+    defer close_rooms(move rooms)
+    let reserved: std.sync.Mutex<Map<str, bool>> = std.sync.Mutex.new(Map.new<str, bool>())
+
+    fn take(id: str) -> Borrowed {
+        if !reserved.with({ mut r => if r.contains(id) { false } else { r.insert(id.clone(), true); true } }) { return .Busy }
+        rooms.with { mut all =>
+            for slot in 0..all.len_linear() {
+                if all.view_linear()[slot].id != id { continue }
+                let .Some(room) = all.try_remove(slot) else { break }
+                let Room { browsers, .. } = move room
+                return .Free { browsers: move browsers }
+            }
+            .Empty
+        }
+    }
+    fn put(id: str, move browsers: Browsers) {
+        rooms.with { mut all => all.push_linear(Room { id: id.clone(), browsers: move browsers }) }
+        reserved.with { mut r => let _ = r.remove(id) }
+    }
+    fn leave(id: str) { reserved.with { mut r => let _ = r.remove(id) } }
+    fn ids() -> Vec<str> {
+        rooms.with { mut all =>
+            let out = Vec.new<str>()
+            for slot in 0..all.len_linear() { out.push(all.view_linear()[slot].id.clone()) }
+            out
+        }
+    }
+}
+
+priv fn close_rooms(move rooms: std.sync.Mutex<Vec<Room>>)
+    needs { http.Client, hermes.socket.Sockets, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    std.sync.Mutex.into_inner(move rooms).drain_with { move room =>
+        let Room { browsers, .. } = move room
+        browsers.close()
+    }
+}
+
+/// The browser tools of a turn, none when no browser can be used here.
+pub fn room_specs(id: str, vision: bool) -> Vec<hermes.core.ToolSpec>
+    needs { Rooms, LiveBrowser, http.Client, hermes.socket.Sockets, hermes.core.Settings, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let offered = specs(!endpoint(LiveBrowser.url()).is_empty(), false)
+    match move Rooms.take(id) {
+        .Busy => offered.push(browser_exec_spec(vision)),
+        .Free { browsers } => {
+            offered.push(browsers.spec())
+            Rooms.put(id, move browsers)
+        },
+        .Empty => {
+            let state = Browsers.configured(true, vision)
+            let .Some(browsers) = move state else {
+                Rooms.leave(id)
+                return []
+            }
+            offered.push(browsers.spec())
+            Rooms.put(id, move browsers)
+        },
+    }
+    offered
+}
+
+/// One call of a browser tool. A second call of the same conversation waits for the first.
+pub fn room_call(id: str, tool: str, args: std.json.Value) -> hermes.core.ToolOutput
+    needs { Rooms, LiveBrowser, http.Client, std.sys.Unix, std.sys.Net, hermes.socket.Sockets, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs,
+        Guard, hermes.core.Front, hermes.core.CommandGuard, hermes.core.Settings } {
+    loop {
+        match move Rooms.take(id) {
+            .Free { browsers } => {
+                let reply = browsers.dispatch(tool, args)
+                Rooms.put(id, move browsers)
+                return reply
+            },
+            .Empty => {
+                Rooms.leave(id)
+                return hermes.core.ToolOutput.error("No browser in this session")
+            },
+            .Busy => {
+                if hermes.core.Front.stopped() { return hermes.core.ToolOutput.error("$tool did not run: a stop was requested before it started.") }
+                std.sys.Clock.sleep(std.time.millis(50))
+            },
+        }
+    }
+}
+
+/// Closes the browsers nobody used for `browser.inactivity_timeout` seconds.
+pub fn sweep_rooms() needs { Rooms, http.Client, hermes.socket.Sockets, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    for id in Rooms.ids() {
+        match move Rooms.take(id) {
+            .Free { browsers } => {
+                browsers.sweep(std.sys.Clock.now())
+                Rooms.put(id, move browsers)
+            },
+            .Empty => Rooms.leave(id),
+            .Busy => {},
+        }
+    }
+}
+
+priv fn janitor(ended: std.sync.Shared<std.sync.Mutex<bool>>)
+    needs { Rooms, http.Client, hermes.socket.Sockets, std.sys.Clock, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let due = std.sys.Clock.now() + SWEEP_NS
+    while !std.sync.Shared.with_mutex(ended, { mut e => e }) {
+        std.tasks.sleep(std.time.millis(200)) ?? return
+        if std.sys.Clock.now() < due { continue }
+        sweep_rooms()
+        due = std.sys.Clock.now() + SWEEP_NS
+    }
+}
+
+priv const SWEEP_NS: u64 = 30_000_000_000
+
+/// Runs `body` and closes forgotten browsers every 30 seconds until it returns.
+pub fn tidied<T>(body: || -> T from { body } fails E) -> T
+    needs { Rooms, http.Client, hermes.socket.Sockets, std.sys.Clock, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails E {
+    let ended: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move ended)
+    scope {
+        let tidy = fork { janitor(ended) }
+        defer tidy.join_ok()
+        defer std.sync.Shared.with_mutex(ended) { mut e => e = true }
+        body()?
+    }
+}
+
+test "a conversation at work with its browser blocks neither another one nor the sweep" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.LiteralLookup, hermes.socket.Sockets.Live, http.Client.Stub(http.ClientStubConfig.empty()), Rooms.Live } {
+        for id in ["a", "b"] {
+            assert match move Rooms.take(id) { .Empty => true, .Busy => false, .Free { browsers } => { browsers.close(); false } }
+            Rooms.put(id, Browsers { launch_config: Launch { executable_path: "unused" }, python: "" })
+        }
+        let .Free { browsers } = move Rooms.take("a") else { fail NotFound {} }
+        assert match move Rooms.take("a") { .Busy => true, .Empty => false, .Free { browsers: other } => { other.close(); false } }
+        let other = match move Rooms.take("b") { .Free { browsers: mine } => { Rooms.put("b", move mine); true }, .Busy | .Empty => false }
+        sweep_rooms()
+        Rooms.put("a", move browsers)
+        assert other
+        assert Rooms.ids().len() == 2
+        assert match move Rooms.take("a") { .Free { browsers: again } => { Rooms.put("a", move again); true }, .Busy | .Empty => false }
+        assert tidied(|| -> u64 { 7 }) == 7
+    }
+}

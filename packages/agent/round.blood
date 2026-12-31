@@ -5,7 +5,7 @@ const MAX_PARALLEL: u64 = 8
 
 /// Runs one call. The tool should notice a stop itself; if it does not, or it passes the deadline, it is
 /// cancelled and the model is told that its effects are unknown.
-priv fn run_call(call: hermes.core.ToolCall, options: TurnOptions, offered: Vec<str>, deadline_ms: u64, grace_ms: u64) -> hermes.core.ToolOutput
+priv fn run_call(call: hermes.core.ToolCall, options: TurnOptions, offered: Vec<str>, deadline_ms: u64, grace_ms: u64) -> (hermes.core.ToolOutput, bool)
     needs {
         hermes.core.Model, hermes.core.Tools, hermes.core.Front, hermes.core.Settings, hermes.core.Journal, hermes.core.Children,
         hermes.core.CommandGuard, Subagents, hermes.core.Compactor, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks,
@@ -15,6 +15,10 @@ priv fn run_call(call: hermes.core.ToolCall, options: TurnOptions, offered: Vec<
     let args = (try std.json.Value.parse(call.arguments)).ok() ?? .Null
     let stopped_at: Option<u64> = .None
     let nap: i64 = 1
+    let cut_off = false
+    // An open question ends by itself after `approvals.timeout`; one that stays longer holds nothing up.
+    let longest_wait = ((std.num.clamp(seconds_at("approvals.timeout") ?? 300.0, 0.0, 31_536_000.0) + 60.0) * 1_000.0).to_u64()
+    let waited_before = hermes.core.Front.waited_ms(longest_wait)
     let output = hermes.core.beside({ =>
         if call.name == DELEGATE { delegate(args, options) } else { hermes.core.Tools.call(call.name, args, context_for(call, options, offered)) }
     }, { =>
@@ -22,9 +26,13 @@ priv fn run_call(call: hermes.core.ToolCall, options: TurnOptions, offered: Vec<
         if stopped_at is .None && hermes.core.Front.stopped() { stopped_at = .Some(now) }
         // Children see the stop themselves and hand back what they have.
         if call.name != DELEGATE && stopped_at is .Some(at) && now >= at + grace_ms {
+            cut_off = true
             return .Some(hermes.core.ToolOutput { text: interrupted_text(call.name), is_error: true })
         }
-        if deadline_ms > 0 && now >= deadline_ms && !waits_on_people(call.name) {
+        // The time a person takes to answer is not the tool's.
+        if deadline_ms > 0 && now >= deadline_ms && !waits_on_people(call.name)
+            && now >= deadline_ms + hermes.core.Front.waited_ms(longest_wait).saturating_sub(waited_before) {
+            cut_off = true
             let tenths = deadline_ms / 100
             return .Some(hermes.core.ToolOutput { text: "Error executing tool '${call.name}': timed out after ${tenths / 10}.${tenths % 10}s", is_error: true })
         }
@@ -36,7 +44,7 @@ priv fn run_call(call: hermes.core.ToolCall, options: TurnOptions, offered: Vec<
         call_id: call.id.clone(), name: call.name.clone(), output: output.text.clone()
         is_error: output.is_error, ms: timer.elapsed_ms()
     })
-    output
+    (output, cut_off)
 }
 
 priv fn waits_on_people(tool: str) -> bool { tool == DELEGATE || tool == "manage_connections" || tool == "clarify" }
@@ -51,9 +59,47 @@ priv fn skipped_text(tool: str) -> str { "[Tool execution cancelled — $tool wa
 priv struct RoundOutcome {
     texts: Vec<str>
     parts: Vec<Vec<std.json.Value>>
+    /// `none` for a call that never ran, `unknown` for one that was cut off and may have acted, else empty.
+    effects: Vec<str>
     /// Files that `write_file` and `patch` changed.
     edited: Vec<str>
     ends: Option<Ruling>
+    /// What the journal has of each call's answer so far.
+    stored: Vec<Option<str>>
+}
+
+/// One call that ran, as its row was saved.
+priv struct Finished {
+    output: hermes.core.ToolOutput
+    effect: str
+    /// The output, or its beginning when the rest went into `spilled`.
+    short: str
+    spilled: Option<str>
+    text: str
+}
+
+/// What the conversation keeps of a call's answer.
+priv fn round_row(o: RoundOutcome, calls: Vec<hermes.core.ToolCall>, i: u64) -> hermes.core.Message {
+    answer_row(calls[i], o.texts[i], o.parts[i], o.effects[i])
+}
+
+priv fn answer_row(call: hermes.core.ToolCall, text: str, parts: Vec<std.json.Value>, effect: str) -> hermes.core.Message {
+    let row = result_row(call, text)
+    if parts.len() > 0 { row.content = .Parts(with_text(text, parts)) }
+    if effect.len() > 0 { row.carry.push(("effect_disposition", .Str(effect.clone()))) }
+    row
+}
+
+/// Brings the journal up to what the round holds of the first `count` calls.
+priv fn store_answers(mut o: RoundOutcome, calls: Vec<hermes.core.ToolCall>, count: u64, session_id: str) needs { hermes.core.Journal } {
+    for i in 0..count {
+        match o.stored[i] {
+            .Some(text) if text == o.texts[i] => continue,
+            .Some(_) => hermes.core.Journal.amend(session_id, round_row(o, calls, i)),
+            .None => hermes.core.Journal.append(session_id, round_row(o, calls, i), .None),
+        }
+        o.stored[i] = .Some(o.texts[i].clone())
+    }
 }
 
 /// `offered` holds the tool names the model may call; anything else is answered with an error.
@@ -66,12 +112,23 @@ priv fn run_round(
     }
 {
     let limits = budget_for(options.context_window)
-    let out = RoundOutcome { texts: [], parts: [], edited: [], ends: .None }
+    let out = RoundOutcome { texts: [], parts: [], effects: [], edited: [], ends: .None, stored: [] }
     for _ in calls {
         out.texts.push("")
         out.parts.push([])
+        out.effects.push("none")
+        out.stored.push(.None)
+    }
+    let names: Vec<str> = []
+    let ids: Vec<str> = []
+    for c in calls {
+        names.push(c.name.clone())
+        ids.push(c.id.clone())
     }
     for run in plan_batch(calls, options.workdir) {
+        // What is done is on record before the next step begins: were the program to end in it, a resumed
+        // conversation would otherwise do the finished steps again.
+        store_answers(mut out, calls, run[0], options.session_id)
         let going: Vec<u64> = []
         for i in run {
             let call = calls[i]
@@ -94,6 +151,10 @@ priv fn run_round(
                 out.texts[i] = hermes.core.ToolOutput.error("'$name' is not available in this execution context. Don't retry it — state the assumption and proceed with the work.").text
                 continue
             }
+            if pruned_arguments_error(call.name, args) is .Some(blocked) {
+                out.texts[i] = blocked
+                continue
+            }
             if guard.before(call.name, args) is .Some(r) {
                 out.texts[i] = r.as_result()
                 if r.ends_turn() { out.ends = .Some(r.clone()) }
@@ -109,33 +170,86 @@ priv fn run_round(
         if going.is_empty() { continue }
         // How long stopped tools may take to come back by themselves.
         let grace: u64 = if going.len() == 1 { 1_000 } else { 3_000 }
-        let kind = if going.len() == 1 { "sequential_call" } else { "concurrent_batch" }
-        let deadline = hermes.core.setting_uint("timeouts.tools.$kind", 420) * 1_000
+        let deadline = above_floors(tool_deadline_ms(going.len() > 1, options.tool_seconds), calls, going, options)
         let outputs = std.tasks.for_n_bounded(going.len(), side_by_side(calls, going), { k =>
             let call = calls[going[k]]
-            run_call(call, options, offered, deadline, grace)
+            let (output, cut_off) = run_call(call, options, offered, deadline, grace)
+            let (short, spilled) = fit_result(output.text, call.name, call.id, limits, options.spill_dir)
+            let effect = if cut_off { "unknown" } else { "" }
+            let text = mark_foreign(call.name, short)
+            // On record at once, also while a slower sibling still runs. The store puts them in call order again.
+            hermes.core.Journal.append(options.session_id, answer_row(call, text, output.parts, effect), .None)
+            Finished { output, effect, short, spilled, text }
         })
         for k in 0..going.len() {
             let i = going[k]
             let call = calls[i]
             let args = (try std.json.Value.parse(call.arguments)).ok() ?? .Null
-            let seen = guard.after(call.id, call.name, args, outputs[k])
-            let (short, path) = fit_result(outputs[k].text, call.name, call.id, limits, options.spill_dir)
-            if path is .Some(p) { guard.note_spill(call.id, p) }
-            out.texts[i] = mark_foreign(call.name, seen.text(short))
-            out.parts[i] = outputs[k].parts.clone()
-            for path in edited_by(call, outputs[k].text, options.workdir) { out.edited.push(path.clone()) }
+            let done = outputs[k].clone()
+            out.effects[i] = done.effect.clone()
+            out.stored[i] = .Some(done.text.clone())
+            let seen = guard.after(call.id, call.name, args, done.output)
+            if done.spilled is .Some(p) { guard.note_spill(call.id, p) }
+            out.texts[i] = mark_foreign(call.name, seen.text(done.short))
+            out.parts[i] = done.output.parts.clone()
+            for path in edited_by(call, done.output.text, options.workdir) { out.edited.push(path.clone()) }
             if seen.ends is .Some(r) { out.ends = .Some(r.clone()) }
         }
     }
-    let names: Vec<str> = []
-    let ids: Vec<str> = []
-    for c in calls {
-        names.push(c.name.clone())
-        ids.push(c.id.clone())
-    }
     fit_round(mut out.texts, names, ids, limits, options.spill_dir)
     out
+}
+
+/// `timeouts.tools.sequential_call` and `timeouts.tools.concurrent_batch` in ms; a call alone falls back to the limit of
+/// a batch, that one to `from_env`. Zero and less mean no limit, and what is no number is ignored.
+priv fn tool_deadline_ms(batch: bool, from_env: Option<f64> = .None) -> u64 needs { hermes.core.Settings } {
+    let own: Option<f64> = if batch { .None } else { seconds_at("timeouts.tools.sequential_call") }
+    let s = own ?? (seconds_at("timeouts.tools.concurrent_batch") ?? (from_env ?? 420.0))
+    if s <= 0.0 { 0 } else { (std.num.min(s, 1_000_000_000.0) * 1_000.0).to_u64() }
+}
+
+/// A call that may block longer than the general limit raises it: the tool's own limit then ends the call, and that one
+/// hands back the output so far, where the general one throws it away.
+priv fn above_floors(general_ms: u64, calls: Vec<hermes.core.ToolCall>, going: Vec<u64>, options: TurnOptions) -> u64
+    needs { hermes.core.Settings }
+{
+    if general_ms == 0 { return 0 }
+    let out = general_ms
+    for i in going {
+        let args = (try std.json.Value.parse(calls[i].arguments)).ok() ?? .Null
+        if own_limit(calls[i].name, args, options) is .Some(s) { out = std.num.max(out, ((s + 5.0) * 1_000.0).to_u64()) }
+    }
+    out
+}
+
+/// For how many seconds a call says it may block; `.None` when it says nothing or answers at once.
+priv fn own_limit(tool: str, args: std.json.Value, options: TurnOptions) -> Option<f64> needs { hermes.core.Settings } {
+    let usual = options.terminal_seconds ?? (seconds_at("terminal.timeout") ?? 180.0)
+    let asked = number_of(hermes.core.at(args, "timeout"))
+    let s = match tool {
+        "terminal" => {
+            if hermes.core.flag_at(args, "background") ?? false { return .None }
+            let wanted = asked ?? 0.0
+            // Beyond the cap the command goes on in the background and the call returns.
+            if wanted > options.foreground_seconds { return .None }
+            if wanted >= 1.0 { wanted } else { usual }
+        },
+        "process_manage" if hermes.core.text_or(args, "action", "") == "wait" => std.num.min(asked ?? usual, usual),
+        _ => return .None,
+    }
+    if s > 0.0 { .Some(std.num.min(s, 1_000_000_000.0)) } else { .None }
+}
+
+/// The setting as a finite number, also when it is written as text.
+priv fn seconds_at(path: str) -> Option<f64> needs { hermes.core.Settings } { number_of(hermes.core.Settings.value(path)) }
+
+priv fn number_of(v: Option<std.json.Value>) -> Option<f64> {
+    let n: Option<f64> = match v {
+        .Some(.Str(s)) => (try std.num.parse_f64(s.trim())).ok(),
+        .Some(other) => other.as_f64(),
+        .None => .None,
+    }
+    if n is .Some(x) && std.f64.is_finite(x) { n } else { .None }
 }
 
 /// The tool a subagent must not have but names in a `tool_call`, which reaches tools its own list leaves out.
@@ -156,8 +270,10 @@ priv fn barred_target(tool: str, args: std.json.Value) -> Option<str> {
 }
 
 priv fn side_by_side(calls: Vec<hermes.core.ToolCall>, going: Vec<u64>) -> u64 needs { hermes.core.Settings } {
-    for i in going { if calls[i].name != "image_generate" { return MAX_PARALLEL } }
-    between(hermes.core.setting_uint("image_gen.max_parallel_requests", 4), 1, MAX_PARALLEL)
+    for i in going {
+        if calls[i].name == "image_generate" { return between(hermes.core.setting_uint("image_gen.max_parallel_requests", 4), 1, MAX_PARALLEL) }
+    }
+    MAX_PARALLEL
 }
 
 priv fn context_for(call: hermes.core.ToolCall, options: TurnOptions, offered: Vec<str>) -> hermes.core.ToolContext {

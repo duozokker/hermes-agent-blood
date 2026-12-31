@@ -1,0 +1,510 @@
+/// Scheduled jobs: listing, making and changing them, their runs, and where a run may be sent.
+namespace hermes.dashboard
+
+priv const CRON_FIELDS: [str; 27] = ["name", "prompt", "schedule", "deliver", "failure_deliver", "skills", "skill", "repeat", "enabled", "model",
+    "provider", "base_url", "reasoning_effort", "pinned", "script", "monitor_script", "monitor_url", "interpreter", "context_from",
+    "enabled_toolsets", "attach_to_session", "workdir", "no_agent", "timezone", "grace_minutes", "catch_up", "wrap_response"]
+priv const CRON_NEW: [str; 20] = ["paused", "paused_reason", "prompt", "schedule", "name", "deliver", "repeat", "skills", "model", "provider",
+    "base_url", "script", "context_from", "enabled_toolsets", "workdir", "no_agent", "timezone", "grace_minutes", "catch_up", "wrap_response"]
+/// A ticker stamps every minute; three missed ones and a little mean it is gone.
+priv const TICKER_FRESH: f64 = 200.0
+priv const DOC_SECONDS: f64 = 300.0
+/// The channels a job can be sent to, in the order the page shows them, with the variable of their home channel.
+priv const HOME_CHANNELS: [(str, str); 18] = [
+    ("matrix", "MATRIX_HOME_ROOM"), ("telegram", "TELEGRAM_HOME_CHANNEL"), ("discord", "DISCORD_HOME_CHANNEL"), ("slack", "SLACK_HOME_CHANNEL"),
+    ("signal", "SIGNAL_HOME_CHANNEL"), ("mattermost", "MATTERMOST_HOME_CHANNEL"), ("email", "EMAIL_HOME_ADDRESS"),
+    ("bluebubbles", "BLUEBUBBLES_HOME_CHANNEL"), ("whatsapp", "WHATSAPP_HOME_CHANNEL"), ("whatsapp_cloud", "WHATSAPP_CLOUD_HOME_CHANNEL"),
+    ("a2a", "A2A_HOME_CHANNEL"), ("buzz", "BUZZ_HOME_CHANNEL"), ("google_chat", "GOOGLE_CHAT_HOME_CHANNEL"), ("irc", "IRC_HOME_CHANNEL"),
+    ("line", "LINE_HOME_CHANNEL"), ("ntfy", "NTFY_HOME_CHANNEL"), ("photon", "PHOTON_HOME_CHANNEL"), ("teams", "TEAMS_HOME_CHANNEL"),
+]
+
+priv fn bad(why: str) -> hermes.cron.Refused { hermes.cron.Refused { why: why.clone() } }
+
+/// Seconds since the profile's ticker last came round.
+priv fn ticker_age(place: hermes.cron.Place) -> Option<f64> needs { std.sys.Fs, std.sys.Clock } {
+    let stamp = hermes.config.read_regular(place.cron("ticker_heartbeat")) ?? return .None
+    let at = std.num.parse_f64((stamp.trim().split_once(" ") ?? std.text.Pair { before: stamp.trim(), after: "" }).before) ?? return .None
+    .Some(std.num.max(0.0, hermes.store.now() - at))
+}
+
+priv fn job_row(place: hermes.cron.Place, name: str, job: hermes.cron.Record) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+    let row = hermes.cron.complete(job)
+    row.text("profile", name)
+    row.text("profile_name", name)
+    row.text("hermes_home", place.home)
+    row.flag("is_default_profile", name == "default")
+    row.put("scheduler_heartbeat_age_s", match ticker_age(place) { .Some(age) => std.json.Value.from_f64(age), .None => .Null })
+    row.flag("external_scheduler", false)
+    row.value()
+}
+
+/// A profile's place, or why there is none.
+priv fn cron_place(root: str, name: str) -> Result<hermes.cron.Place, Reply> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !hermes.config.is_profile_id(name) { return .Err(error(400, "Invalid profile name '$name'.")) }
+    let place = hermes.cron.Place.here()
+    place.home = hermes.ops.profile_dir(root, name)
+    if !hermes.ops.directory(place.home) || hermes.config.is_deleted_profile(place.home) { return .Err(error(404, "Profile '$name' does not exist.")) }
+    if hermes.ops.exists(place.cron("")) && !hermes.ops.directory("${place.home}/cron") { return .Err(error(400, "Invalid cron directory")) }
+    .Ok(place)
+}
+
+priv fn holds(place: hermes.cron.Place, id: str, by_name: bool) -> bool
+    needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } fails { hermes.cron.Refused } {
+    for job in hermes.cron.list_jobs(place, true)? {
+        if job.text_or("id", "") == id || (by_name && job.text_or("name", "") == id) { return true }
+    }
+    false
+}
+
+/// The profile whose store holds the job. The page lists jobs of every profile but names the current one in its
+/// calls, so `profile` is only the first guess, unless `exact_profile` says that store alone answers.
+priv fn job_owner(r: Request, root: str, id: str) -> Result<(str, hermes.cron.Place), Reply>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, hermes.core.Settings } fails { hermes.cron.Refused } {
+    let asked = r.param("profile").trim()
+    let exact = r.flag("exact_profile") && !asked.is_empty()
+    if !asked.is_empty() {
+        let place = match cron_place(root, asked) { .Ok(p) => p, .Err(e) => return .Err(e) }
+        if holds(place, id, !exact)? { return .Ok((asked, place)) }
+    }
+    if !exact {
+        for name in hermes.ops.names(root) {
+            let place = match cron_place(root, name) { .Ok(p) => p, .Err(_) => continue }
+            if holds(place, id, true)? { return .Ok((name.clone(), place)) }
+        }
+    }
+    .Err(error(404, "Job not found"))
+}
+
+/// The items of a list field, also of one typed with commas or line breaks.
+priv fn form_list(v: std.json.Value) -> Vec<str> {
+    let items: Vec<str> = []
+    match v {
+        .Str(s) => for part in s.replace("\n", ",").split(",") { items.push(part.trim()) },
+        .List(_) => for i in 0..v.len() {
+            let x = v.at(i) ?? continue
+            items.push((x.as_str() ?? x.encode()).trim())
+        },
+        _ => {},
+    }
+    items.filter({ s => !s.is_empty() })
+}
+
+/// The script as it is stored: relative to the profile's `scripts`, which it may not leave.
+priv fn form_script(place: hermes.cron.Place, v: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { hermes.cron.Refused } {
+    let text = (v.as_str() ?? "").trim()
+    if text.is_empty() { return .Null }
+    let dir = settled(hermes.cron.scripts_dir(place))
+    let asked = place.expand(text)
+    let path = settled(if asked.starts_with("/") { asked } else { std.path.join(dir, asked) })
+    if text.contains("\0") || !path.starts_with("$dir/") { fail bad("script must be inside $dir") }
+    if !hermes.ops.exists(path) { fail bad("script does not exist: $path") }
+    if !hermes.cron.is_file(path) { fail bad("script is not a file: $path") }
+    .Str(path[dir.len() + 1..].clone())
+}
+
+/// What the page sent, in the shape jobs are stored in.
+priv fn form_fields(place: hermes.cron.Place, name: str, sent: hermes.cron.Record) -> hermes.cron.Record
+    needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } fails { hermes.cron.Refused } {
+    let out = hermes.cron.Record.new()
+    for (key, value) in sent.fields {
+        match key {
+            "script" | "monitor_script" => out.put(key, form_script(place, value)?),
+            "deliver" => {
+                let to = std.text.join(form_list(value), ",")
+                out.text(key, if to.is_empty() { "local" } else { to })
+            },
+            "context_from" | "enabled_toolsets" | "skills" => {
+                if !(value is .Null | .Str(_) | .List(_)) { fail bad("$key must be a list, a delimited string, or null") }
+                let items = form_list(value)
+                // An empty list of toolsets means no tool at all, not no limit.
+                let empty = items.is_empty() && !(key == "enabled_toolsets" && !(value is .Null))
+                if key == "context_from" {
+                    for ref in items {
+                        if std.text.ascii_lower_str(ref) != "self" && hermes.cron.find_job(place, ref)?.is_none() { fail bad("context_from job '$ref' not found in profile '$name'") }
+                    }
+                }
+                out.put(key, if empty { .Null } else { hermes.cron.text_list(items) })
+            },
+            _ => out.put(key, value.clone()),
+        }
+    }
+    out
+}
+
+/// The checks a job from the model passes too: it needs something to run, and a prompt that does not attack.
+priv fn check_job(whole: hermes.cron.Record, sent: hermes.cron.Record) fails { hermes.cron.Refused } {
+    if ["prompt", "skill", "skills", "script", "no_agent"].any({ k => sent.has(k) }) {
+        let script = whole.filled("script").is_some()
+        if whole.flag_or("no_agent", false) {
+            if !script { fail bad("no_agent=True requires a script") }
+        } else if !script && whole.filled("prompt").is_none() && hermes.cron.skills_of(whole).is_empty() {
+            fail bad("agent cron jobs require a prompt, skill, or script")
+        }
+    }
+    if sent.filled("prompt") is .Some(prompt) && hermes.cron.prompt_refusal(prompt) is .Some(why) { fail bad(why) }
+}
+
+/// A job that names its own address would send the stored key of its provider there. So the address has to be one the
+/// provider already has, or for `custom` one that is configured.
+priv fn check_address(home: str, job: hermes.cron.Record) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { hermes.cron.Refused } {
+    let url = job.filled("base_url") ?? return
+    let name = job.filled("provider") ?? fail bad("base_url override requires an explicit provider. Set provider to a configured custom provider to use a custom endpoint.")
+    let cfg = hermes.config.load_config(home, .None, false).values
+    let known: Vec<str> = []
+    let low = std.text.ascii_lower_str(name)
+    let own = false
+    for list in ["providers", "custom_providers"] {
+        let block = hermes.core.at(cfg, list) ?? .Null
+        for key in hermes.config.key_names(block) {
+            let entry = hermes.core.at(block, key) ?? .Null
+            if low == "custom" || std.text.ascii_lower_str(key) == low || std.text.ascii_lower_str(field(entry, "name")) == low {
+                own = own || low != "custom"
+                known.push(endpoint_url(entry))
+            }
+        }
+        for entry in hermes.core.items_at(cfg, list) {
+            let id = std.text.ascii_lower_str(field(entry, "name"))
+            if low == "custom" || id == low || "custom:$id" == low {
+                own = own || low != "custom"
+                known.push(endpoint_url(entry))
+            }
+        }
+    }
+    if low == "custom" { known.push(field(hermes.core.at(cfg, "model") ?? .Null, "base_url")) }
+    else if !own && hermes.llm.provider(name) is .Some(p) { known.push(p.base_url) }
+    if known.any({ k => !k.is_empty() && hermes.mcp.is_same_origin(k, url) }) { return }
+    fail bad("base_url '$url' is not allowed for provider '$name'. A stored credential may only be sent to a configured endpoint (same scheme, host and port); configure the endpoint as a custom provider to use it.")
+}
+
+priv fn endpoint_url(entry: std.json.Value) -> str { hermes.core.text_at(entry, "base_url") ?? hermes.core.text_at(entry, "url") ?? hermes.core.text_or(entry, "api", "") }
+
+priv fn new_job(r: Request, place: hermes.cron.Place, name: str, draft: str = "") -> Reply
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } fails { hermes.cron.Refused } {
+    let body = hermes.cron.Record.from(r.body) ?? return error(422, "body must be an object")
+    if body.text_at("schedule").is_none() { return error(422, "schedule is required") }
+    for key in ["paused", "catch_up", "wrap_response"] {
+        if body.has(key) && !(body.get(key) is .Bool(_)) && !(key != "paused" && body.get(key) is .Null) { return error(422, "$key must be a boolean") }
+    }
+    // Unknown fields are ignored, as a form of an older or newer page may hold them.
+    let known = hermes.cron.Record.new()
+    for (key, value) in body.fields { if CRON_NEW.any({ k => k == key }) { known.put(key, value.clone()) } }
+    if known.get("repeat").as_i64() is .Some(n) && n < 1 { fail bad("repeat must be a positive integer") }
+    let ask = form_fields(place, name, known)?
+    let whole = ask.clone()
+    if !whole.has("prompt") { whole.text("prompt", "") }
+    check_job(whole, whole)?
+    check_address(place.home, whole)?
+    if !draft.is_empty() { return save_draft(place, name, draft, ask)? }
+    Reply { body: job_row(place, name, hermes.cron.create_job(place, ask)?) }
+}
+
+priv fn change_job(r: Request, place: hermes.cron.Place, name: str, id: str) -> Reply
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, hermes.core.Settings } fails { hermes.cron.Refused } {
+    let sent = hermes.cron.Record.from(hermes.core.at(r.body, "updates") ?? .Null) ?? return error(422, "updates is required")
+    let old = hermes.cron.find_job(place, id)? ?? return error(404, "Job not found")
+    let inner: Vec<str> = []
+    for (key, _) in sent.fields { if !CRON_FIELDS.any({ k => k == key }) { inner.push(key.clone()) } }
+    inner.sort()
+    if !inner.is_empty() { return error(400, "Cron job field(s) cannot be updated: ${std.text.join(inner, ", ")}") }
+    let updates = form_fields(place, name, sent)?
+    // The picker shows "no tool" and "no limit" alike and saves the second: that must not hand the job every tool.
+    if updates.has("enabled_toolsets") && updates.get("enabled_toolsets") is .Null && old.get("enabled_toolsets").encode() == "[]" { updates.drop("enabled_toolsets") }
+    let whole = old.clone()
+    if updates.has("skills") && !updates.has("skill") { whole.null("skill") }
+    if updates.has("skill") && !updates.has("skills") { whole.drop("skills") }
+    for (key, value) in updates.fields { whole.put(key, value.clone()) }
+    check_job(whole, updates)?
+    // Also when only the name changed: an unsafe pair must not stay on the schedule.
+    check_address(place.home, whole)?
+    let job = hermes.cron.update_job(place, old.text_or("id", id), updates)? ?? return error(404, "Job not found")
+    Reply { body: job_row(place, name, job) }
+}
+
+/// Makes the job due now. The gateway's ticker runs it, so without one this must not claim that it runs.
+priv fn run_now(place: hermes.cron.Place, name: str, id: str) -> Reply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings } fails { hermes.cron.Refused } {
+    let job = hermes.cron.find_job(place, id)? ?? return error(404, "Job not found")
+    let own = job.text_or("id", id)
+    if hermes.ops.exists(place.cron("executions.db")) && hermes.cron.live_run(place, own)?.is_some() {
+        return error(409, "Job is already running or was claimed by another scheduler")
+    }
+    if !((ticker_age(place) ?? TICKER_FRESH + 1.0) <= TICKER_FRESH) {
+        let flag = if name == "default" { "" } else { "-p $name " }
+        return error(409, "Nothing runs this profile's jobs right now: its gateway is not running. Start it with `hermes ${flag}gateway start`, then run the job again.")
+    }
+    let due = hermes.cron.trigger_job(place, own, .None)? ?? return error(404, "Job not found")
+    Reply { body: job_row(place, name, due) }
+}
+
+priv fn delivery_targets(r: Request) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { hermes.config.ConfigError } {
+    let ask = Request { method: "GET", path: "/api/messaging/platforms", ..r.clone() }
+    let cards = hermes.core.items_at(messaging(ask, "GET /api/messaging/platforms")?.body, "platforms")
+    let vars = profile_vars(r.home)?
+    let rows: Vec<std.json.Value> = []
+    let local = hermes.core.Obj.new()
+    local.text("id", "local")
+    local.text("name", "Local (save only)")
+    local.flag("home_target_set", true)
+    local.null("home_env_var")
+    rows.push(local.done())
+    for (id, variable) in HOME_CHANNELS {
+        for card in cards {
+            if field(card, "id") != id || hermes.core.flag_at(card, "enabled") != .Some(true) || hermes.core.flag_at(card, "configured") != .Some(true) { continue }
+            let words: Vec<str> = []
+            for w in id.split("_") {
+                let (head, tail) = (w[0..1].clone(), w[1..].clone())
+                words.push("${std.text.ascii_upper_str(head)}$tail")
+            }
+            let row = hermes.core.Obj.new()
+            row.text("id", id)
+            row.text("name", std.text.join(words, " "))
+            row.flag("home_target_set", !(vars.get(variable) ?? "").trim().is_empty() || !field(hermes.core.at(card, "home_channel") ?? .Null, "chat_id").is_empty())
+            row.text("home_env_var", variable)
+            rows.push(row.done())
+        }
+    }
+    let o = hermes.core.Obj.new()
+    o.list("targets", move rows)
+    result(move o)
+}
+
+pub fn cron_routes(r: Request, key: str) -> Reply
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { hermes.config.ConfigError } {
+    if key == "GET /api/cron/delivery-targets" { return delivery_targets(r)? }
+    if key == "GET /api/cron/blueprints" { return blueprint_catalog(r)? }
+    if key == "POST /api/cron/fire" { return pending() }
+    let cfg = hermes.config.load_config(r.home, .None, false)
+    provide { hermes.config.LoadedSettings(cfg.values) } {
+        // A finished job refuses to be paused or run: its state says no, not the request.
+        cron_jobs(r, key) catch { e => error(if key.ends_with("/pause") || key.ends_with("/trigger") { 409 } else { 400 }, e.why) }
+    }
+}
+
+priv fn cron_jobs(r: Request, key: str) -> Reply
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, hermes.core.Settings } fails { hermes.cron.Refused } {
+    let root = hermes.config.layout_root(r.home)
+    if hermes.ops.exists("$root/profiles") && !hermes.ops.directory("$root/profiles") { return error(400, "Invalid profiles directory") }
+    if key == "GET /api/cron/jobs" { return all_jobs(r, root)? }
+    if key == "POST /api/cron/blueprints/instantiate" { return from_blueprint(r, root)? }
+    if key.contains("/paused/") { return paused_draft(r, root)? }
+    if key == "POST /api/cron/jobs" {
+        let name = r.profile()
+        let place = match cron_place(root, name) { .Ok(p) => p, .Err(e) => return e }
+        return new_job(r, place, name)?
+    }
+    let id = r.path.split("/")[4].clone()
+    let (name, place) = match job_owner(r, root, id)? {
+        .Ok(found) => found,
+        // A job that is gone has a history of nothing, not an error.
+        .Err(e) => return if key.ends_with("/runs") && e.status == 404 { runs_reply([], run_limit(r)) } else { e },
+    }
+    match key {
+        "GET /api/cron/jobs/{job_id}/runs" => return job_runs(r, place, name, id)?,
+        "PUT /api/cron/jobs/{job_id}" => return change_job(r, place, name, id)?,
+        "POST /api/cron/jobs/{job_id}/trigger" => return run_now(place, name, id)?,
+        "POST /api/cron/jobs/{job_id}/cancel" => {
+            let job = hermes.cron.find_job(place, id)? ?? return error(404, "Job not found")
+            let own = job.text_or("id", id)
+            let o = hermes.core.Obj.new()
+            o.flag("cancelled", hermes.ops.exists(place.cron("executions.db")) && hermes.cron.cancel_run(place, own, .Some("cancelled on request (Stop)"))? is .Some(_))
+            o.text("job_id", own)
+            return result(move o)
+        },
+        "DELETE /api/cron/jobs/{job_id}" => {
+            // The note that tells the chat about an Undo has no reader in this port yet.
+            if !r.param("undo_session").is_empty() { return pending() }
+            if hermes.cron.find_job(place, id)? is .Some(job) { retire_draft(place, job)? }
+            return if hermes.cron.remove_job(place, id)?.is_some() { result(ok()) } else { error(404, "Job not found") }
+        },
+        _ => {},
+    }
+    let job = match key {
+        "POST /api/cron/jobs/{job_id}/pause" => hermes.cron.pause_job(place, id, .None)?,
+        "POST /api/cron/jobs/{job_id}/resume" => hermes.cron.resume_job(place, id)?,
+        _ => hermes.cron.find_job(place, id)?,
+    }
+    Reply { body: job_row(place, name, job ?? return error(404, "Job not found")) }
+}
+
+priv fn all_jobs(r: Request, root: str) -> Reply
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, hermes.core.Settings } fails { hermes.cron.Refused } {
+    let asked = r.param("profile", "all").trim()
+    let all = asked.is_empty() || std.text.ascii_lower_str(asked) == "all"
+    // With `include_errors` the page names the profile in each call, so a copied job is a row per profile.
+    let verbose = all && r.flag("include_errors")
+    let rows: Vec<std.json.Value> = []
+    let errors: Vec<std.json.Value> = []
+    let seen = Set.new<str>()
+    for name in if all { hermes.ops.names(root) } else { [asked].to_vec() } {
+        let place = match cron_place(root, name) {
+            .Ok(p) => p,
+            .Err(e) => { if all && e.status == 404 { continue } else { return e } },
+        }
+        let jobs = hermes.cron.list_jobs(place, true) catch { e => {
+            if !all { return error(500, e.why) }
+            let item = hermes.core.Obj.new()
+            item.text("profile", name)
+            item.text("error", e.why)
+            errors.push(item.done())
+            continue
+        } }
+        let ledger = hermes.ops.exists(place.cron("executions.db"))
+        for item in jobs {
+            let id = item.text_or("id", "unknown")
+            if !verbose && id != "unknown" && !seen.insert(id.clone()) { continue }
+            let job = item.clone()
+            for k in ["latest_execution", "live_execution"] { if !job.has(k) { job.null(k) } }
+            if ledger {
+                let latest = hermes.cron.list_runs(place, .Some(id.clone()), 1)?
+                if !latest.is_empty() { job.put("latest_execution", latest[0].value()) }
+                if hermes.cron.live_run(place, id)? is .Some(live) { job.put("live_execution", live.value()) }
+            }
+            rows.push(job_row(place, name, job))
+        }
+    }
+    if !verbose { return Reply { body: hermes.core.list(move rows) } }
+    let o = hermes.core.Obj.new()
+    o.list("jobs", move rows)
+    o.list("errors", move errors)
+    result(move o)
+}
+
+priv fn run_limit(r: Request) -> u64 { std.num.clamp(std.num.parse_u64(r.param("limit")) ?? 20, 1, 100) }
+
+priv fn runs_reply(move runs: Vec<std.json.Value>, limit: u64) -> Reply {
+    let o = hermes.core.Obj.new()
+    o.list("runs", move runs)
+    o.uint("limit", limit)
+    result(move o)
+}
+
+/// An attempt that ended, from the ledger.
+priv struct Attempt {
+    claimed: f64
+    finished: Option<f64>
+    status: str
+    error: str
+    taken: bool = false
+}
+
+/// When a session ran, and its row.
+priv struct RunRow {
+    from: f64
+    to: f64
+    row: std.json.Value
+}
+
+priv fn seconds_of(text: str, zone: hermes.cron.Zone) -> Option<f64> {
+    match hermes.cron.read_at(text, zone) { .Some(at) => .Some(at.us.to_f64() / 1_000_000.0), .None => .None }
+}
+
+priv fn doc_row(id: str, at: f64, title: str, preview: str) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("id", id)
+    o.text("title", title)
+    optional(mut o, "preview", preview)
+    o.text("source", "cron_output")
+    for k in ["started_at", "last_active", "ended_at"] { o.float(k, at) }
+    for k in ["input_tokens", "output_tokens", "message_count", "tool_call_count"] { o.uint(k, 0) }
+    o.null("model")
+    o.null("cwd")
+    o.flag("archived", false)
+    o.flag("is_active", false)
+    o.done()
+}
+
+priv fn outcome_title(status: str, error: str, fallback: str) -> str {
+    let label = std.text.ascii_upper_str(status.replace("_", " "))
+    if label.is_empty() || label == "UNKNOWN" { return fallback.clone() }
+    let reason = !error.is_empty() && ["FAILED", "CANCELLED", "MISSED"].any({ l => l == label })
+    "$label · ${if reason { error } else { fallback }}"
+}
+
+/// The runs of a job, newest first: its chats, and for runs without one the document or the ledger row they left.
+priv fn job_runs(r: Request, place: hermes.cron.Place, name: str, wanted: str) -> Reply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings } fails { hermes.cron.Refused } {
+    let limit = run_limit(r)
+    let job = hermes.cron.find_job(place, wanted)? ?? hermes.cron.Record.new()
+    let id = job.text_or("id", wanted)
+    let zone = hermes.cron.moment(place).zone
+    let ledger = hermes.ops.exists(place.cron("executions.db"))
+
+    let live: Option<f64> = .None
+    if ledger && hermes.cron.live_run(place, id)? is .Some(run) { live = seconds_of(run.text_or("claimed_at", ""), zone) }
+    let found: Vec<RunRow> = []
+    let ask = Request { method: "GET", path: "/api/sessions", home: place.home.clone(), state_path: if place.home == r.home { r.state_path.clone() } else { "" }, gate_passed: true }
+    for (k, v) in [("sources", "cron"), ("archived", "include"), ("limit", "500")] { ask.query.insert(k.clone(), v.clone()) }
+    ask.query.insert("search", "cron_${id}_")
+    ask.query.insert("profile", name.clone())
+    for s in hermes.core.items_at(sessions(ask, "GET /api/sessions").body, "sessions") {
+        if !field(s, "id").starts_with("cron_${id}_") { continue }
+        let from = (hermes.core.at(s, "started_at") ?? .Null).as_f64() ?? 0.0
+        let ended = (hermes.core.at(s, "ended_at") ?? .Null).as_f64()
+        let row = hermes.core.Obj.new()
+        hermes.core.each_field(s) { k, v => row.put(k, v.clone()) }
+        // A long tool call looks as quiet as a dead run; only the scheduler knows that it still owns it.
+        row.flag("scheduler_owned", ended.is_none() && live is .Some(claimed) && from >= claimed - 5.0)
+        found.push(RunRow { from, to: ended ?? (hermes.core.at(s, "last_active") ?? .Null).as_f64() ?? from, row: row.done() })
+    }
+
+    let attempts: Vec<Attempt> = []
+    if ledger {
+        for run in hermes.cron.list_runs(place, .Some(id.clone()), 100)? {
+            let status = run.text_or("status", "")
+            if !["completed", "failed", "cancelled", "missed"].any({ s => s == status }) { continue }
+            attempts.push(Attempt {
+                claimed: seconds_of(run.text_or("claimed_at", ""), zone) ?? 0.0, finished: seconds_of(run.text_or("finished_at", ""), zone),
+                status, error: run.text_or("error", "").trim(),
+            })
+        }
+    }
+
+    let out: Vec<RunRow> = []
+    let dir = hermes.cron.output_dir(place, id)?
+    let docs = hermes.cron.saved_outputs(dir)
+    for i in 0..std.num.min(docs.len(), limit) {
+        let stem = docs[i][0..docs[i].len() - 3].clone()
+        let path = std.path.join(dir, docs[i])
+        let words = stem.split("_")
+        let at = if words.len() == 2 { seconds_of("${words[0]}T${words[1].replace("-", ":")}", zone) } else { Option<f64>.None }
+        let when = at ?? (if (try std.sys.Fs.lstat(path)) is .Ok(st) { st.modified.ns.to_f64() / 1_000_000_000.0 } else { 0.0 })
+        let shown = std.text.join(hermes.cron.words(hermes.config.read_regular(path) ?? ""), " ")
+        if std.text.char_count(shown) > 180 { shown = "${std.text.trim_end(hermes.cron.first_chars(shown, 179))}…" }
+        let title = if shown.is_empty() { "Script-only run" } else { shown.clone() }
+        // Who wrote it: an attempt still open at that second rather than one that had ended, then the newest.
+        let writer: Option<u64> = .None
+        for pass in 0..2 {
+            for j in 0..attempts.len() {
+                let a = attempts[j].clone()
+                let end = a.finished ?? when
+                if writer.is_none() && !a.taken && when + 0.001 >= std.f64.floor(a.claimed) && when <= end + (if pass == 0 { 0.0 } else { DOC_SECONDS }) { writer = .Some(j) }
+            }
+        }
+        if writer is .Some(j) {
+            attempts[j].taken = true
+            title = outcome_title(attempts[j].status, attempts[j].error, title)
+        }
+        // The chat of the same run says more than its document.
+        if found.any({ s => s.from - DOC_SECONDS <= when && when <= s.to + DOC_SECONDS }) { continue }
+        out.push(RunRow { from: when, to: when, row: doc_row("cron_output:$id:$stem", when, title, shown) })
+    }
+    for j in 0..attempts.len() {
+        let a = attempts[j].clone()
+        let when = a.finished ?? a.claimed
+        if a.taken || found.any({ s => s.from - DOC_SECONDS <= when && when <= s.to + DOC_SECONDS }) { continue }
+        out.push(RunRow { from: when, to: when, row: doc_row("cron_output:$id:exec:$j", when, outcome_title(a.status, a.error, "Script-only run"), a.error) })
+    }
+    if docs.is_empty() && attempts.is_empty() && found.is_empty() && seconds_of(job.text_or("last_run_at", ""), zone) is .Some(when) {
+        // Nothing is left of the runs, but the job remembers its last one.
+        let error = job.text_or("last_error", "").trim()
+        let status = std.text.ascii_upper_str(job.text_or("last_status", "").trim().replace("_", " "))
+        let title = if status.is_empty() { "Script-only run" } else { status }
+        if !error.is_empty() { title = "$title · $error" }
+        out.push(RunRow { from: when, to: when, row: doc_row("cron_output:$id:latest", when, title, error) })
+    }
+    for s in found { out.push(s.clone()) }
+    out.sort_by({ a, b => b.from.cmp(a.from) })
+    let rows: Vec<std.json.Value> = []
+    for i in 0..std.num.min(out.len(), limit) { rows.push(out[i].row.clone()) }
+    runs_reply(move rows, limit)
+}

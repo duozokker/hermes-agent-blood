@@ -1,0 +1,223 @@
+/// Pictures the host fetches itself for the next message: the one in its clipboard, and the pages of a PDF.
+namespace hermes.rpc
+
+pub const PICTURE_METHODS: [str; 2] = ["clipboard.paste", "pdf.attach"]
+priv const PDF_LIMIT: u64 = 52_428_800
+/// How many pages one call attaches.
+priv const PDF_PAGES: i64 = 25
+
+/// The programs that read a PDF.
+priv struct PdfPrograms {
+    pub draw: str = "pdftoppm"
+    pub count: str = "pdfinfo"
+}
+
+/// A PDF to draw: where it is, and the name the user knows it by.
+priv struct PdfFile {
+    pub path: str
+    pub name: str
+}
+
+/// `width`, `height` and what a model roughly pays for the picture: 85 tokens for each tile of 512 pixels.
+priv fn add_picture_size(mut o: hermes.core.Obj, path: str) needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? return ()
+    let info = image.probe(bytes.view_of(), image.Caps.default()) ?? return ()
+    let (w, h) = (info.w.to_u64(), info.h.to_u64())
+    o.uint("width", w)
+    o.uint("height", h)
+    o.uint("token_estimate", (w + 511) / 512 * ((h + 511) / 512) * 85)
+}
+
+/// The folder relative paths of a session begin in, if there is such a session.
+priv fn session_base(h: Host, session: str, cwd: str) -> Option<str> {
+    change(h) { mut s =>
+        let i = s.session(session) ?? return .None
+        .Some(if s.sessions[i].card.cwd.is_empty() { cwd.clone() } else { s.sessions[i].card.cwd.clone() })
+    }
+}
+
+/// Adds a picture to what waits for the next message, however many wait already.
+priv fn queue_picture(h: Host, session: str, path: str) -> u64 {
+    change(h) { mut s =>
+        let i = s.session(session) ?? return 0u64
+        s.sessions[i].staged.push(Staged { path: path.clone(), mime: "image/png" })
+        s.sessions[i].staged.len()
+    }
+}
+
+/// `clipboard.paste` and `pdf.attach`.
+priv fn picture_call(h: Host, home: str, cwd: str, user_home: str, method: str, params: std.json.Value) -> hermes.core.MethodReply
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    let session = hermes.core.text_or(params, "session_id", "")
+    let .Some(base) = session_base(h, session, cwd) else { return refused_call(4001, "session not found") }
+    match method {
+        "clipboard.paste" => paste_picture(h, home, session, hermes.tui.host_image_programs()),
+        "pdf.attach" => attach_pdf(h, home, base, user_home, session, params, PdfPrograms {}),
+        _ => .NotMine,
+    }
+}
+
+/// Takes the picture out of the clipboard of the machine the host runs on.
+priv fn paste_picture(h: Host, home: str, session: str, programs: Vec<(hermes.tui.Given, Vec<str>)>) -> hermes.core.MethodReply
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    let o = hermes.core.Obj.new()
+    match hermes.tui.image_in_clipboard(programs, std.path.join(home, "images")) {
+        .Image { image, .. } => {
+            let count: u64 = change(h) { mut s =>
+                let i = s.session(session) ?? return 0u64
+                s.sessions[i].staged.push(Staged { path: image.path.clone(), mime: image.mime.clone() })
+                s.sessions[i].staged.len()
+            }
+            o.flag("attached", true)
+            o.text("path", image.path)
+            o.uint("count", count)
+            o.text("name", name_of(image.path))
+            add_picture_size(mut o, image.path)
+        },
+        _ => {
+            o.flag("attached", false)
+            o.text("message", "No image found in clipboard")
+        },
+    }
+    .Done { result: hermes.core.Obj.done(move o) }
+}
+
+/// A page number. A client may send it as text. `fallback` stands for one that was not sent.
+priv fn page_number(params: std.json.Value, key: str, fallback: i64) -> Option<i64> {
+    let v = hermes.core.at(params, key) ?? return .Some(fallback)
+    if v.is_null() { return .Some(fallback) }
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    (try std.num.parse_i64((v.as_str() ?? "").trim())).ok()
+}
+
+/// The page numbers asked for, at most `PDF_PAGES` of them.
+priv fn page_range(params: std.json.Value) -> Result<(i64, i64), (i64, str)> {
+    let whole = "first_page/last_page must be integers"
+    let .Some(first) = page_number(params, "first_page", 1) else { return .Err((4015, whole)) }
+    if first == 0 { first = 1 }
+    if first < 1 { return .Err((4015, "first_page must be >= 1")) }
+    if first > 1_000_000_000 { return .Err((4015, whole)) }
+    let .Some(last) = page_number(params, "last_page", first + PDF_PAGES - 1) else { return .Err((4015, whole)) }
+    if last < first { return .Err((4015, "last_page must be >= first_page")) }
+    if last - first >= PDF_PAGES { return .Err((4019, "page range exceeds cap of $PDF_PAGES pages per attach call")) }
+    .Ok((first, last))
+}
+
+/// The PDF a client names or sends. One that was sent is written into `work`.
+priv fn pdf_source(params: std.json.Value, base: str, user_home: str, work: str) -> Result<PdfFile, (i64, str)> needs { std.sys.Fs } {
+    let sent = hermes.core.text_or(params, "content_base64", "").trim().clone()
+    if sent.is_empty() { sent = hermes.core.text_or(params, "data", "").trim().clone() }
+    let too_large = "PDF too large; cap is ${PDF_LIMIT / 1_048_576} MB"
+    if !sent.is_empty() {
+        let .Some(bytes) = decoded(sent, "application/pdf") else { return .Err((4017, "data is not valid base64")) }
+        if bytes.is_empty() { return .Err((4017, "decoded PDF is empty")) }
+        if bytes.len() > PDF_LIMIT { return .Err((4018, too_large)) }
+        if !std.bytes.starts_with(bytes, b"%PDF-") { return .Err((4017, "payload is not a PDF (missing %PDF- magic bytes)")) }
+        let path = std.path.join(work, "input.pdf")
+        if (try write_new(path, bytes.view_of(), 0o600u32)) is .Err(_) { return .Err((5028, "cannot store the PDF")) }
+        let name = hermes.core.text_or(params, "filename", "")
+        return .Ok(PdfFile { path, name: if name.is_empty() { "uploaded.pdf" } else { name } })
+    }
+    let raw = hermes.core.text_or(params, "path", "").trim().clone()
+    let .Some(path) = attachment_path(raw, base, user_home) else { return .Err((4016, "PDF not found: $raw")) }
+    if std.text.ascii_lower_str(std.path.extension(path) ?? "") != "pdf" { return .Err((4016, "not a PDF: ${name_of(path)}")) }
+    let size = match (try std.sys.Fs.stat(path)) { .Ok(s) => s.len, .Err(_) => 0u64 }
+    if size > PDF_LIMIT { return .Err((4018, too_large)) }
+    .Ok(PdfFile { path: path.clone(), name: name_of(path) })
+}
+
+/// How many pages the PDF has, when the program for it is there and says so.
+priv fn page_count(program: str, path: str) -> Option<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let command = std.sys.command(std.sys.which(program, .AllowScripts)?)
+    command.args = [path.clone()]
+    command.stderr = .Null
+    command.timeout_ns = 20_000_000_000
+    let out = (try std.sys.run_bytes(command, 262_144)).ok()?
+    for line in std.text.from_utf8_lossy(out.stdout).lines() {
+        if line.starts_with("Pages:") { return (try std.num.parse_u64(line[6..line.len()].trim())).ok() }
+    }
+    .None
+}
+
+/// Draws the pages of a PDF and queues them as pictures. The program `pdftoppm` of Poppler does the drawing.
+priv fn attach_pdf(h: Host, home: str, base: str, user_home: str, session: str, params: std.json.Value, programs: PdfPrograms) -> hermes.core.MethodReply
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    let .Some(draw) = std.sys.which(programs.draw, .AllowScripts) else {
+        return refused_call(5028, "pdftoppm not installed (poppler-utils package required)")
+    }
+    if ["path", "content_base64", "data"].all({ k => hermes.core.text_or(params, k, "").trim().is_empty() }) {
+        return refused_call(4015, "path or content_base64 required")
+    }
+    let id = (try fresh_id()).ok() ?? return refusal(refused("storage_unavailable"))
+    let images = std.path.join(home, "images")
+    let work = std.path.join(images, ".pdf_attach_$id")
+    if (try { std.sys.Fs.make_dir_all(images)?; std.sys.Fs.create_dir_mode(work, 0o700u32)? }) is .Err(_) { return refused_call(5028, "cannot store the pages") }
+    defer { let _ = try std.sys.Fs.remove_tree(work) }
+    let pdf = match pdf_source(params, base, user_home, work) { .Ok(p) => p, .Err(e) => return refused_call(e.0, e.1) }
+    let (first, last) = match page_range(params) { .Ok(p) => p, .Err(e) => return refused_call(e.0, e.1) }
+
+    let command = std.sys.command(draw)
+    command.args = ["-png", "-r", "150", "-f", "$first", "-l", "$last", pdf.path.clone(), std.path.join(work, "page")]
+    command.stderr = .Capture
+    command.timeout_ns = 120_000_000_000
+    let .Ok(ran) = (try std.sys.run_bytes(command, 262_144)) else { return refused_call(5028, "pdftoppm failed: cannot start") }
+    if ran.timed_out { return refused_call(5028, "pdftoppm timed out (>120s)") }
+    if !(ran.status is .Code(0)) {
+        let said = std.text.from_utf8_lossy(if ran.stderr.is_empty() { ran.stdout } else { ran.stderr })
+        let lines: Vec<str> = []
+        for l in said.trim().lines() { lines.push(l.clone()) }
+        let tail: Vec<str> = []
+        for i in std.u64.saturating_sub(lines.len(), 3)..lines.len() { tail.push(lines[i].clone()) }
+        return refused_call(5028, "pdftoppm failed: ${std.text.join(tail, " | ")}")
+    }
+    let drawn: Vec<str> = []
+    for entry in std.sys.Fs.list(work) ?? [] { if entry.name.starts_with("page-") && entry.name.ends_with(".png") { drawn.push(entry.name.clone()) } }
+    drawn.sort()
+    if drawn.is_empty() { return refused_call(5028, "pdftoppm produced no pages (corrupt PDF?)") }
+
+    let pages: Vec<std.json.Value> = []
+    let numbers: Vec<i64> = []
+    let count: u64 = 0
+    for file in drawn {
+        let label = file[5..file.len() - 4].clone()
+        let number = std.num.parse_i64(label) ?? first + pages.len().to_i64()
+        let path = std.path.join(images, "pdf_p${label}_$id.png")
+        if (try std.sys.Fs.rename(std.path.join(work, file), path)) is .Err(_) { return refused_call(5028, "cannot store the pages") }
+        count = queue_picture(h, session, path)
+        let page = hermes.core.Obj.new()
+        page.text("path", path)
+        page.int("page", number)
+        page.text("name", name_of(path))
+        add_picture_size(mut page, path)
+        pages.push(hermes.core.Obj.done(move page))
+        numbers.push(number)
+    }
+    let note = "${pages.len()} page(s)"
+    if page_count(programs.count, pdf.path) is .Some(total) && total > pages.len() {
+        note = "pages ${numbers[0]}-${numbers[numbers.len() - 1]} of $total attached as images"
+        if keep_pdf(home, id, pdf.path) is .Some(kept) { note = "$note; read_file the full PDF at $kept" }
+    }
+    let o = hermes.core.Obj.new()
+    o.flag("attached", true)
+    o.text("filename", pdf.name)
+    o.uint("pages_attached", pages.len())
+    o.list("pages", pages)
+    o.uint("count", count)
+    o.text("text", "[User attached PDF: ${pdf.name} ($note)]")
+    .Done { result: hermes.core.Obj.done(move o) }
+}
+
+/// Copies the whole PDF to where the agent can read the pages that were left out.
+priv fn keep_pdf(home: str, id: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let folder = std.path.join(home, "attachments")
+    let kept = std.path.join(folder, "pdf_$id.pdf")
+    let done = try {
+        std.sys.Fs.make_dir_all(folder)?
+        let bytes = std.sys.Fs.read(path)?
+        write_new(kept, bytes.view_of(), 0o600u32)?
+    }
+    if done is .Err(_) { .None } else { .Some(kept) }
+}

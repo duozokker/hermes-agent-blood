@@ -61,9 +61,37 @@ priv fn connect(path: str, access: Access) -> bsqlite.Database needs { std.sys.F
     if access==.Reader { bsqlite.Database.open(path)? } else { bsqlite.Database.open_rw(path)? }
 }
 
+priv fn check_writable_path(p: str, is_dir: bool) needs { std.sys.Fs } fails { Error } {
+    let .Ok(st) = try std.sys.Fs.stat(p) else { return }
+    if is_dir && !(st.kind is .Dir) { return }
+    if !is_dir && !(st.kind is .File) { return }
+    let blocked = (st.mode.to_u32() & 0o222u32) == 0u32
+    if !blocked && !is_dir {
+        match (try std.sys.Fs.open(p, .ReadWrite)) {
+            .Ok(fd) => std.sys.Fs.close_quiet(move fd),
+            .Err(e) => if e.kind is .Denied || e.kind is .NotPermitted { blocked = true },
+        }
+    }
+    if !blocked { return }
+    let kind = if is_dir { "directory" } else { "file" }
+    let x = if is_dir { "x" } else { "" }
+    let wal_note = if !is_dir && p.ends_with("-wal") {
+        " Do NOT delete the -wal file — it contains committed data that will be merged into the database once it is writable."
+    } else { "" }
+    fail Error.Invalid("state.db is not writable: $kind $p is read-only for this user. Hermes needs read-write access to open the database. Fix with: chmod u+rw$x '$p' (files owned by another user may need sudo/chown).$wal_note")
+}
+
+/// Fail fast with actionable copy before SQLite tries to write a read-only file or sidecar.
+pub fn preflight_writability(path: str) needs { std.sys.Fs } fails { Error } {
+    let parent = std.path.parent(path) ?? "."
+    check_writable_path(parent, true)?
+    for p in [path.clone(), "$path-wal", "$path-shm"] { check_writable_path(p, false)? }
+}
+
 /// Admin probes use Reader for read-only access. Only Writer may create or initialize.
 pub fn open(path: str, access: Access = .Writer, database: std.json.Value = .Null) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Error } {
     if access==.Reader { return open_image(path,access,database)? }
+    preflight_writability(path)?
     if (try std.sys.Fs.stat(path)) is .Ok(file) {
         if !(file.kind is .File) { fail bsqlite.Error.InvalidHeader }
         if file.len>0 {
@@ -102,12 +130,32 @@ priv fn quarantine_zeroed(path: str) needs { std.sys.Fs,std.sys.Random } fails {
     }
 }
 
+/// state.db, its WAL and its shared memory are their owner's alone, whatever umask made them. A link in the place of
+/// one is left as it is: opening the database refuses it. bsqlite locks open file descriptions, so closing this
+/// descriptor releases no lock of a connection.
+priv fn secure_files(path: str) needs { std.sys.Fs } fails { Error } {
+    for p in [path.clone(), "$path-wal", "$path-shm"] {
+        let .Ok(st) = try std.sys.Fs.lstat(p) else { continue }
+        // A mode of zero is a file layer without permission bits.
+        if !(st.kind is .File) || st.mode == 0u16 || (st.mode.to_u32() & 0o777u32) == 0o600u32 { continue }
+        let tightened: Result<(), std.sys.IoError> = try {
+            let fd = std.sys.Fs.open(p, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 0o600u32)?
+        }
+        if tightened is .Err(e) && !(e.kind is .NotFound) {
+            fail Error.Invalid("Cannot restrict $p to its owner (chmod 600): $e")
+        }
+    }
+}
+
 priv fn open_image(path: str, access: Access, database: std.json.Value) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Error } {
     if access==.Writer {
         match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)) {
             .Ok(fd) => std.sys.Fs.close(move fd) catch { _ => fail bsqlite.Error.Io },
             .Err(e) => if !(e.kind is .Exists) { fail bsqlite.Error.Io },
         }
+        secure_files(path)?
     }
     let timer = std.time.Timer.start()
     let patience = if access==.Reader { 500u64 } else { 20000u64 }
@@ -136,7 +184,7 @@ priv fn open_image(path: str, access: Access, database: std.json.Value) -> bsqli
     configure_journal(mut db,path,database)?
     apply_pragmas(mut db,database)?
     if fresh {
-        db.transaction_immediate(|mut tx: bsqlite.Database| {
+        write_now(mut db,|mut tx: bsqlite.Database| {
             if uninitialized(mut tx)? {
                 let _ = tx.exec(SCHEMA)?
                 let _ = tx.exec("INSERT INTO schema_version VALUES (35)")?
@@ -146,7 +194,10 @@ priv fn open_image(path: str, access: Access, database: std.json.Value) -> bsqli
             }
         })?
     }
-    if !fresh { repair_titles(mut db)? }
+    if !fresh {
+        let _ = reconcile_columns(mut db)?
+        repair_titles(mut db)?
+    }
     stamp_generation(mut db)?
     move db
 }

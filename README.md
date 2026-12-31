@@ -7,9 +7,12 @@ A rewrite of [Hermes Agent](https://github.com/NousResearch/hermes-agent) in
 > affiliated with this project. For the real thing, with support, apps and docs, go to
 > [hermesagent.com](https://hermesagent.com/).
 
-**Status: work in progress.** 3,126 of 7,874 upstream behaviours are proven by a test or a recorded run
+**Status: work in progress.** 4,419 of 7,874 upstream behaviours are proven by a test or a recorded run
 against the original. What is missing says "not ported yet" instead of pretending. The lists are in
 [docs/port](docs/port).
+
+`main` moves with the work: every commit there compiles, but only the builds under
+[Releases](https://github.com/duozokker/hermes-agent-blood/releases) went through the whole test round.
 
 ## What works
 
@@ -73,7 +76,7 @@ those lists is ticked only when a test or a run proves it.
 
 ## Numbers
 
-Measured on one machine (Ryzen 9 7950X3D, 125 GB RAM, Linux), the original and the port in the same state. How: [docs/numbers.md](docs/numbers.md).
+Measured on one machine (Ryzen 9 7950X3D, 125 GB RAM, Linux), the original and v0.1.0 of the port in the same state. How: [docs/numbers.md](docs/numbers.md).
 
 | | Original | Port |
 |---|---:|---:|

@@ -54,7 +54,7 @@ priv fn shutdown(move pool: std.sync.Mutex<Pool>) needs { std.sys.Process } {
 
 priv fn streak(w: Watch) -> str { "${w.session}\0${w.hook.event}\0${w.hook.command}" }
 
-pub layer Session: Processes needs { std.sys.Process, std.sys.Clock } {
+pub layer Session: Processes needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let pool: std.sync.Mutex<Pool> = std.sync.Mutex.new(Pool { slots: Vec.new_linear<Slot>() })
     defer shutdown(move pool)
 
@@ -143,7 +143,7 @@ priv fn Worker.attach(mut w: Worker, move child: std.sys.IoChild) needs { std.sy
 }
 
 priv fn Worker.request(mut w: Worker, p: Profile, m: Manifest, method: str, params: std.json.Value, deadline: u64) -> std.json.Value
-    needs { std.sys.Process, std.sys.Clock } fails { PluginError } {
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { PluginError } {
     let hook = if method == "hook" { hermes.core.text_or(params, "name", "") } else { "" }
     if !hook.is_empty() && (w.suppressed.get(hook) ?? 0) > std.sys.Clock.now() { fail timeout() }
     if w.child.is_none() {
@@ -151,7 +151,6 @@ priv fn Worker.request(mut w: Worker, p: Profile, m: Manifest, method: str, para
         let cmd = child_command(p, "./plugin", 0)
         cmd.cwd = m.dir.clone()
         let options = std.sys.SpawnOptions.piped()
-        options.stderr = .Inherit
         w.starts += 1
         match (try std.sys.spawn_io(cmd, options)) {
             .Ok(c) => w.attach(move c),
@@ -159,7 +158,7 @@ priv fn Worker.request(mut w: Worker, p: Profile, m: Manifest, method: str, para
         }
         if method != "register" && object(w.init) {
             let init = w.init.clone()
-            let reply = w.exchange("register", init, deadline) ?? .Null
+            let reply = w.exchange("register", init, deadline, loud(p, m, init)) ?? .Null
             if !object(reply) {
                 let idle = w.child.take()
                 if move idle is .Some(c) { c.abort() }
@@ -168,16 +167,47 @@ priv fn Worker.request(mut w: Worker, p: Profile, m: Manifest, method: str, para
         }
     }
     if method == "register" { w.init = params.clone() }
-    w.exchange(method, params, deadline) catch { e => {
+    let secrets = handed_secrets(m.data, w.init)
+    let reply = w.exchange(method, params, deadline, loud(p, m, w.init)) catch { e => {
         if !hook.is_empty() && e.message == timeout().message {
             let _ = w.suppressed.insert(hook.clone(), std.sys.Clock.now() + 60_000_000_000)
         }
-        fail e
+        fail PluginError { message: mask_text(e.message, secrets) }
     } }
+    mask_values(reply, secrets, 0)
 }
 
-priv fn Worker.exchange(mut w: Worker, method: str, params: std.json.Value, deadline: u64) -> std.json.Value
-    needs { std.sys.Process, std.sys.Clock } fails { PluginError } {
+/// What must not show in the plugin's own error output.
+priv fn loud(p: Profile, m: Manifest, init: std.json.Value) -> Vec<str> {
+    let out = p.redactions.clone()
+    for secret in handed_secrets(m.data, init) { out.push(secret.clone()) }
+    out
+}
+
+priv const STDERR_CAP: u64 = 262144
+
+/// Takes what the plugin has written to stderr so far. Past the cap it is read and dropped.
+priv fn drain(mut child: std.sys.IoChild, mut into: std.bytes.Bytes) {
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        match (try child.read_stderr_within(mut chunk, 0)) { .Ok(n) if n > 0 => {}, _ => return }
+        if into.len() <= STDERR_CAP { into.push_bytes(chunk.view_of()) }
+    }
+}
+
+/// Shows it masked, whole lines only when it was cut, so that no half of a secret gets through.
+priv fn show_stderr(err: std.bytes.Bytes, secrets: Vec<str>) needs { std.sys.Stdio } {
+    if err.len() == 0 { return }
+    let text = err.to_str() ?? "(plugin wrote bytes to stderr that are not UTF-8)"
+    if err.len() > STDERR_CAP {
+        let whole = text.rfind("\n") ?? 0
+        text = "${text[0..whole]}\n(plugin stderr cut)"
+    }
+    std.sys.Stdio.eprintln(scrubbed(secrets, std.text.strip_suffix(text, "\n") ?? text.clone()))
+}
+
+priv fn Worker.exchange(mut w: Worker, method: str, params: std.json.Value, deadline: u64, secrets: Vec<str>) -> std.json.Value
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { PluginError } {
     let .Some(child) = move w.child.take() else { fail PluginError { message: "plugin is offline" } }
     w.id += 1
     let req = hermes.core.Obj.new()
@@ -186,7 +216,11 @@ priv fn Worker.exchange(mut w: Worker, method: str, params: std.json.Value, dead
     req.text("method", method)
     req.put("params", params.clone())
     let input = hermes.core.Obj.encode(move req)
-    let reply = match (try transact(mut child, "$input\n", method, deadline)) {
+    let err_out = std.bytes.Bytes.new()
+    let answered = try transact(mut child, "$input\n", method, deadline, mut err_out)
+    drain(mut child, mut err_out)
+    show_stderr(err_out, secrets)
+    let reply = match answered {
         .Ok(v) => v,
         .Err(err) => { child.abort(); fail err },
     }
@@ -202,7 +236,7 @@ priv fn Worker.exchange(mut w: Worker, method: str, params: std.json.Value, dead
     value.clone()
 }
 
-priv fn transact(mut child: std.sys.IoChild, input: [u8], method: str, deadline: u64) -> std.json.Value
+priv fn transact(mut child: std.sys.IoChild, input: [u8], method: str, deadline: u64, mut err_out: std.bytes.Bytes) -> std.json.Value
     needs { std.sys.Clock } fails { PluginError } {
     let sent: u64 = 0
     while sent < input.len {
@@ -214,14 +248,25 @@ priv fn transact(mut child: std.sys.IoChild, input: [u8], method: str, deadline:
         }
     }
     let output = std.bytes.Bytes.new()
+    // The waits are added up too: the limit holds however the clock behaves.
+    let budget = deadline - std.num.min(deadline, std.sys.Clock.now())
+    let waited: u64 = 0
     loop {
         let now = std.sys.Clock.now()
         if now >= deadline { fail timeout() }
         let start = output.len()
-        match (try child.read_stdout_within(mut output, deadline - now)) {
+        // Short waits, so that what the plugin prints meanwhile does not pile up.
+        let slice = std.num.min(deadline - now, 50_000_000)
+        let read = try child.read_stdout_within(mut output, slice)
+        drain(mut child, mut err_out)
+        match read {
             .Ok(0) => fail PluginError { message: "exited during $method" },
             .Ok(_) => {},
-            .Err(err) if err.kind is .TimedOut => fail timeout(),
+            .Err(err) if err.kind is .TimedOut => {
+                waited += slice
+                if waited >= budget { fail timeout() }
+                continue
+            },
             .Err(err) => fail PluginError { message: "exited during $method (${err.kind.message()})" },
         }
         if output.len() > 8388608 { fail PluginError { message: "response exceeds 8 MiB" } }

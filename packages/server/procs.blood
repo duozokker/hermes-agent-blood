@@ -1,0 +1,563 @@
+/// `hermes dashboard --status` and `--stop` (and the same flags on `hermes serve`).
+///
+/// Scans running process command lines for canonical `hermes dashboard` / `hermes serve`
+/// invocations, verifies live listeners for `--status`, and scopes `--stop` to processes
+/// whose exec-time environment resolves to the caller's Hermes home.
+namespace hermes.server
+
+priv const DEFAULT_DASHBOARD_PORT: u16 = 9119
+priv const TERM_GRACE_MS: u64 = 10_000
+/// For a child that outlived its server, and for the kernel to clear away a killed process.
+priv const LEFTOVER_GRACE_MS: u64 = 2_000
+priv const POLL_STEP_MS: u64 = 50
+
+/// Flags that take a following argument before the top-level subcommand.
+priv const TOP_VALUE_FLAGS: [str; 8] = [
+    "--profile", "-p", "--config", "-m", "--model", "--provider", "--toolsets", "-t",
+]
+
+/// Executables that only wrap another command line; a caller ancestor headed by one
+/// (e.g. `bash -c 'hermes dashboard --stop'`) is never a dashboard server.
+priv const WRAPPER_HEADS: [str; 19] = [
+    "ash", "bash", "csh", "dash", "fish", "ksh", "sh", "tcsh", "zsh",
+    "env", "nohup", "nice", "stdbuf", "timeout", "watch", "xargs",
+    "screen", "tmux", "sudo",
+]
+
+pub struct DashboardProc {
+    pub pid: u64
+    pub mode: str
+    pub host: str
+    pub port: u16
+    pub command: str
+    pub argv: Vec<str>
+    pub start_ticks: u64
+}
+
+pub struct StopReport {
+    pub matched: Vec<u64>
+    pub killed: Vec<u64>
+    pub failed: Vec<(u64, str)>
+}
+
+/// Entry point for `hermes dashboard --status` / `--stop` and `hermes serve --status` / `--stop`.
+/// `action` is `"status"` or `"stop"`.
+pub fn run_dashboard_control(action: str, home: str, host: str = "127.0.0.1", port: u16 = DEFAULT_DASHBOARD_PORT, token_file: str = "") -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+{
+    if !token_file.is_empty() && (action == "status" || action == "stop") {
+        std.sys.Stdio.eprintln("--ssh-session-token-file cannot be used with --status or --stop")
+        return 1
+    }
+    if action == "status" { return dashboard_status(host, port) }
+    if action == "stop" { return dashboard_stop(home) }
+    std.sys.Stdio.eprintln("Unknown dashboard control action: $action")
+    1
+}
+
+/// Lists live listening `hermes dashboard` / `hermes serve` processes and exits 0.
+pub fn dashboard_status(_host: str = "127.0.0.1", _port: u16 = DEFAULT_DASHBOARD_PORT) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+{
+    let live: Vec<DashboardProc> = []
+    let ancestors = caller_ancestors()
+    for p in scan_dashboard_processes(Set.new<u64>()) {
+        if !pid_alive(p.pid, p.start_ticks) { continue }
+        // `--port 0` lets the system choose. What it chose is only to be seen at the process.
+        if p.port == 0 {
+            if !listening_ports(p.pid).any({ port => dashboard_listening(p.host, port) }) { continue }
+            live.push(p.clone())
+            continue
+        }
+        // The launcher of this very command has the same words. It counts only when it holds the port itself.
+        if ancestors.contains(p.pid) && !listening_ports(p.pid).contains(p.port) { continue }
+        if !dashboard_listening(p.host, p.port) { continue }
+        live.push(p.clone())
+    }
+    if live.is_empty() {
+        say_out("No hermes dashboard or serve processes running.\n")
+        return 0
+    }
+    say_out("${live.len()} hermes dashboard/serve process(es) running:\n")
+    for p in live {
+        say_out("    PID ${p.pid} [${p.mode}]: ${p.command}\n")
+    }
+    0
+}
+
+/// Stops running `hermes dashboard` / `hermes serve` processes owned by `home`.
+/// Returns 0 when all matched processes exited (or none were running), 1 if any could not be stopped.
+pub fn dashboard_stop(home: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+{
+    let report = stop_dashboard_processes(home, TERM_GRACE_MS)
+    if report.matched.is_empty() {
+        say_out("No hermes dashboard processes running for this profile.\n")
+        return 0
+    }
+    if report.failed.is_empty() { 0 } else { 1 }
+}
+
+/// Stops matched dashboard/serve processes for `home` with a configurable SIGTERM grace window.
+pub fn stop_dashboard_processes(home: str, grace_ms: u64) -> StopReport
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+{
+    let excluded = excluded_desktop_pids()
+    let ancestors = caller_ancestors()
+    let target_home = canonical_home(home)
+    let targets: Vec<DashboardProc> = []
+    for p in scan_dashboard_processes(excluded) {
+        if is_wrapper_ancestor(p.pid, p.argv, ancestors) { continue }
+        let env = read_pid_environ(p.pid) ?? continue
+        let proc_home = resolve_pid_home(p.argv, env, passwd_home(p.pid)) ?? continue
+        if canonical_home(proc_home) != target_home { continue }
+        targets.push(p.clone())
+    }
+    if targets.is_empty() {
+        return StopReport { matched: [], killed: [], failed: [] }
+    }
+    say_out("\n⟲ Stopping ${targets.len()} dashboard process(es) (requested via --stop)\n")
+    let matched: Vec<u64> = []
+    let killed: Vec<u64> = []
+    let failed: Vec<(u64, str)> = []
+    let pending: Vec<(u64, u64)> = []
+    let roots: Vec<u64> = []
+    for p in targets { if safe_signal_pid(p.pid) { roots.push(p.pid) } }
+    // Before the first signal: a child of a server that is gone belongs to nobody.
+    let children = owned_children(roots)
+    for p in targets {
+        matched.push(p.pid)
+        if ancestors.contains(p.pid) {
+            failed.push((p.pid, "this command runs inside it; stop it from another terminal"))
+            continue
+        }
+        match send_guarded_signal(p.pid, p.start_ticks, std.os.SIGTERM) {
+            .Ok(already_gone) => {
+                if already_gone { killed.push(p.pid) } else { pending.push((p.pid, p.start_ticks)) }
+            },
+            .Err(why) => failed.push((p.pid, why)),
+        }
+    }
+    let stubborn = still_alive(pending, grace_ms)
+    for p in pending { if !stubborn.any({ s => s.0 == p.0 }) { killed.push(p.0) } }
+    let last: Vec<(u64, u64)> = []
+    for (pid, started) in stubborn {
+        match send_guarded_signal(pid, started, std.sys.SIGKILL) {
+            .Ok(_) => last.push((pid, started)),
+            .Err(why) => failed.push((pid, why)),
+        }
+    }
+    let stuck = still_alive(last, LEFTOVER_GRACE_MS)
+    for p in last { if stuck.any({ s => s.0 == p.0 }) { failed.push((p.0, "still alive after SIGKILL")) } else { killed.push(p.0) } }
+    // Children that outlived their server hold its files open and stop the next one from starting.
+    let left: Vec<(u64, u64)> = []
+    for c in children { if killed.contains(c.root) && pid_alive(c.pid, c.start_ticks) { left.push((c.pid, c.start_ticks)) } }
+    for sig in [std.os.SIGTERM, std.sys.SIGKILL] {
+        for (pid, started) in left { let _ = send_guarded_signal(pid, started, sig) }
+        left = still_alive(left, LEFTOVER_GRACE_MS)
+    }
+    for (pid, _) in left { failed.push((pid, "descendant of the stopped backend still alive after SIGKILL")) }
+    for pid in killed { say_out("    ✓ stopped PID $pid\n") }
+    for (pid, why) in failed { say_out("    ✗ failed to stop PID $pid: $why\n") }
+    if !killed.is_empty() {
+        say_out("  Restart the dashboard when you're ready:\n    hermes dashboard --port <port>\n")
+    }
+    StopReport { matched, killed, failed }
+}
+
+/// Those of `procs` (id and start time) that are still there after at most `grace_ms`.
+priv fn still_alive(procs: Vec<(u64, u64)>, grace_ms: u64) -> Vec<(u64, u64)> needs { std.sys.Fs, std.sys.Clock } {
+    let left = procs.clone()
+    let waited: u64 = 0
+    loop {
+        let next: Vec<(u64, u64)> = []
+        for (pid, started) in left { if pid_alive(pid, started) { next.push((pid, started)) } }
+        left = next
+        if left.is_empty() || waited >= grace_ms { return left }
+        std.sys.Clock.sleep(std.time.millis(POLL_STEP_MS.to_i64()))
+        waited += POLL_STEP_MS
+    }
+}
+
+struct Child {
+    pid: u64
+    root: u64
+    start_ticks: u64
+}
+
+/// Every process below `roots` that is part of them. One that leads its own session without a terminal was started
+/// to outlive the server (a gateway, a profile's action) and stays with all it started; so does this command, and
+/// the chain of processes that leads to it.
+priv fn owned_children(roots: Vec<u64>) -> Vec<Child> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<Child> = []
+    if roots.is_empty() { return out }
+    let me = std.sys.Process.pid().to_u64()
+    let ancestors = caller_ancestors()
+    // Process, parent, start time, and whether it was let go.
+    let table: Vec<(u64, u64, u64, bool)> = []
+    for e in std.sys.Fs.list("/proc") ?? [] {
+        let pid = std.num.parse_u64(e.name) ?? continue
+        let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? continue
+        let end = stat.rfind(")") ?? continue
+        let fields = std.text.split_whitespace(stat[end + 1..])
+        if pid <= 1 || fields.len() < 20 { continue }
+        table.push((pid, std.num.parse_u64(fields[1]) ?? continue, std.num.parse_u64(fields[19]) ?? continue, fields[3] == e.name && fields[4] == "0"))
+    }
+    let seen = Set.new<u64>()
+    for r in roots { let _ = seen.insert(r) }
+    let waiting: Vec<(u64, u64)> = []
+    for r in roots { waiting.push((r, r)) }
+    while !waiting.is_empty() {
+        let (root, parent) = waiting.pop() ?? break
+        for (pid, above, start_ticks, let_go) in table {
+            if above != parent || pid == me || let_go || !seen.insert(pid) { continue }
+            if !ancestors.contains(pid) { out.push(Child { pid, root, start_ticks }) }
+            waiting.push((root, pid))
+        }
+    }
+    out
+}
+
+priv fn hex_value(c: u8) -> u8 { if c <= '9' { c - '0' } else { c - 'A' + 10 } }
+
+/// The ports the process itself listens on.
+priv fn listening_ports(pid: u64) -> Vec<u16> needs { std.sys.Fs } {
+    let ports: Map<str, u16> = Map.new()
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        for line in (std.sys.Fs.read_text(table) ?? "").lines() {
+            let cells = std.text.split_whitespace(line)
+            // Local address as `HEX:PORT`, state `0A` for listening, and the socket's number.
+            if cells.len() < 10 || cells[3] != "0A" { continue }
+            let at = cells[1].rfind(":") ?? continue
+            let port: u16 = 0
+            for i in at + 1..cells[1].len() { port = (port << 4) | hex_value(cells[1].byte(i)).to_u16() }
+            ports.insert("socket:[${cells[9]}]", port)
+        }
+    }
+    let out: Vec<u16> = []
+    for e in std.sys.Fs.list("/proc/$pid/fd") ?? [] {
+        if (try std.sys.Fs.read_link("/proc/$pid/fd/${e.name}")) is .Ok(to) && (try ports.get(to)) is .Ok(port) { out.push(port) }
+    }
+    out
+}
+
+/// The login home of the user a process runs as. A service with an emptied environment has no `HOME`, and the home
+/// of whoever asks is somebody else's.
+priv fn passwd_home(pid: u64) -> str needs { std.sys.Fs } {
+    let uid = ""
+    for line in (std.sys.Fs.read_text("/proc/$pid/status") ?? "").lines() {
+        if line.starts_with("Uid:") {
+            let ids = std.text.split_whitespace(line[4..].clone())
+            if ids.len() > 0 { uid = ids[0].clone() }
+        }
+    }
+    if uid.is_empty() { return "" }
+    for line in (std.sys.Fs.read_text("/etc/passwd") ?? "").lines() {
+        let cells = line.split(":")
+        if cells.len() >= 6 && cells[2] == uid { return cells[5].clone() }
+    }
+    ""
+}
+
+/// Refuses PID 0, PID 1, out-of-range PIDs, this process, and every ancestor of this process.
+pub fn safe_signal_pid(pid: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if pid <= 1 || pid > std.sys.PID_MAX { return false }
+    let self_pid = std.sys.Process.pid().to_u64()
+    if pid == self_pid { return false }
+    let current = self_pid
+    let seen = Set.new<u64>()
+    while current > 1 {
+        if current == pid || !seen.insert(current) { return false }
+        let stat = std.sys.Fs.read_text("/proc/$current/stat") ?? return false
+        let end = stat.rfind(")") ?? return false
+        let fields = std.text.split_whitespace(stat[end + 1..])
+        if fields.len() < 2 { return false }
+        current = std.num.parse_u64(fields[1]) ?? return false
+    }
+    true
+}
+
+/// Sends `sig` only after verifying `pid` is safe and still belongs to the same process start time.
+/// Returns `.Ok(true)` if the process was already gone (`ESRCH`), `.Ok(false)` if signaled.
+pub fn send_guarded_signal(pid: u64, expected_start: u64, sig: i32) -> Result<bool, str>
+    needs { std.sys.Process, std.sys.Fs }
+{
+    if pid <= 1 || !safe_signal_pid(pid) { return .Err("refused unsafe process id $pid") }
+    if expected_start == 0 { return .Err("missing process start identity for PID $pid") }
+    let current_start = proc_start_ticks(pid) ?? return .Ok(true)
+    if current_start != expected_start { return .Ok(true) }
+    try {
+        std.sys.Process.kill(pid, sig)?
+        .Ok(false)
+    } catch {
+        std.os.Errno { code } => if code == std.os.ESRCH { .Ok(true) } else { .Err("errno $code") },
+    }
+}
+
+/// Canonical subcommand matcher (token-based, never substring).
+/// Returns `.Some("dashboard")` or `.Some("serve")` only for actual server invocations;
+/// ignores `dashboard password`, `dashboard register`, and `--status` / `--stop` callers.
+pub fn holder_subcommand(tokens: [str]) -> Option<str> {
+    let entry: Option<u64> = .None
+    for i in 0..tokens.len() {
+        let low = std.text.ascii_lower_str(strip_quotes(tokens[i])).replace("\\", "/")
+        let base = basename_of(low)
+        let is_main_mod = low.ends_with("hermes_cli.main") && i > 0 && strip_quotes(tokens[i - 1]) == "-m"
+        let is_entry = is_main_mod || base == "hermes" || base == "hermes.exe" || low.ends_with("hermes_cli/main.py")
+        if is_entry {
+            entry = .Some(i)
+            break
+        }
+    }
+    let .Some(start) = entry else { return .None }
+    let i = start + 1
+    while i < tokens.len() {
+        let tok = strip_quotes(tokens[i])
+        let flag = match (try tok.split_once("=")) { .Ok(p) => p.before.clone(), .Err(_) => tok.clone() }
+        if is_one_of(flag, TOP_VALUE_FLAGS) {
+            i += if tok.contains("=") { 1 } else { 2 }
+        } else if tok.starts_with("-") {
+            i += 1
+        } else {
+            let sub = std.text.ascii_lower_str(tok)
+            if sub == "dashboard" && i + 1 < tokens.len() {
+                let next = std.text.ascii_lower_str(strip_quotes(tokens[i + 1]))
+                if next == "password" { return .Some("dashboard-password") }
+                if next == "register" { return .Some("dashboard-register") }
+            }
+            if sub == "dashboard" || sub == "serve" {
+                for j in (i + 1)..tokens.len() {
+                    let arg = strip_quotes(tokens[j])
+                    if arg == "--status" || arg == "--stop" || arg == "-h" || arg == "--help" { return .None }
+                }
+            }
+            return .Some(sub)
+        }
+    }
+    .None
+}
+
+/// Extracts `(mode, host, port)` from a `dashboard`/`serve` argv; `.None` on non-server or bad port.
+pub fn parse_dashboard_runtime(tokens: [str]) -> Option<(str, str, u16)> {
+    let mode = holder_subcommand(tokens) ?? return .None
+    if mode != "dashboard" && mode != "serve" { return .None }
+    let host = "127.0.0.1"
+    let port: u16 = DEFAULT_DASHBOARD_PORT
+    let i: u64 = 0
+    while i < tokens.len() {
+        let raw = strip_quotes(tokens[i])
+        let (flag, inline): (str, Option<str>) = match (try raw.split_once("=")) {
+            .Ok(p) => (p.before.clone(), .Some(strip_quotes(p.after))),
+            .Err(_) => (raw.clone(), .None),
+        }
+        if flag == "--port" {
+            let val = match inline {
+                .Some(v) => { i += 1; v },
+                .None => {
+                    if i + 1 >= tokens.len() { return .None }
+                    let v = strip_quotes(tokens[i + 1])
+                    i += 2
+                    v
+                },
+            }
+            let parsed = std.num.parse_u64(val) ?? return .None
+            if parsed > 65535 { return .None }
+            port = parsed.to_u16()
+        } else if flag == "--host" {
+            let val = match inline {
+                .Some(v) => { i += 1; v },
+                .None => {
+                    if i + 1 >= tokens.len() { break }
+                    let v = strip_quotes(tokens[i + 1])
+                    i += 2
+                    v
+                },
+            }
+            host = if val.is_empty() { "127.0.0.1" } else { val }
+        } else {
+            i += 1
+        }
+    }
+    .Some((mode, host, port))
+}
+
+/// Resolves the Hermes home directory a process owns from its argv and exec-time env map.
+/// `login_home` stands in for a missing `HOME`.
+pub fn resolve_pid_home(argv: [str], env: Map<str, str>, login_home: str = "") -> Option<str> needs { std.sys.Fs } {
+    let env_home = (env.get("HERMES_HOME") ?? "").trim()
+    let profile = profile_flag_value(argv)
+    if profile is .None && !env_home.is_empty() && (hermes.config.layout_root(env_home) != env_home || (env.get("HERMES_UPDATE_POST_SWAP") ?? "") == "1") {
+        return .Some(env_home)
+    }
+    let user_home = (env.get("HOME") ?? "").trim()
+    if user_home.is_empty() { user_home = login_home.clone() }
+    // A supervised child was told who it is: the profile chosen since then is not its own.
+    let fixed = argv.any({ a => a == "--ssh-session-token-file" }) ||
+        ["HERMES_SUPERVISED_CHILD", "HERMES_S6_SUPERVISED_CHILD", "HERMES_GATEWAY_EXTERNAL_SUPERVISOR", "HERMES_GATEWAY_PROFILE_PIN"].any({ k => !(env.get(k) ?? "").is_empty() })
+    let root = if !env_home.is_empty() {
+        hermes.config.layout_root(env_home)
+    } else if !user_home.is_empty() {
+        std.path.join(user_home, ".hermes")
+    } else {
+        return .None
+    }
+    let chosen = match profile {
+        .Some(p) => p,
+        .None => if fixed { "default" } else { hermes.config.active_profile(root) },
+    }
+    let canon = std.text.ascii_lower_str(chosen.trim())
+    if canon.is_empty() || canon == "default" { .Some(root) } else { .Some(std.path.join(root, "profiles/$canon")) }
+}
+
+priv fn profile_flag_value(argv: [str]) -> Option<str> {
+    let i: u64 = 0
+    while i < argv.len() {
+        let tok = strip_quotes(argv[i])
+        if (tok == "--profile" || tok == "-p") && i + 1 < argv.len() {
+            return .Some(strip_quotes(argv[i + 1]))
+        }
+        if tok.starts_with("--profile=") {
+            return .Some(strip_quotes(tok[10..]))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn scan_dashboard_processes(exclude: Set<u64>) -> Vec<DashboardProc> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<DashboardProc> = []
+    let self_pid = std.sys.Process.pid().to_u64()
+    let entries = std.sys.Fs.list("/proc") ?? return out
+    for e in entries {
+        if e.kind != .Dir { continue }
+        let pid = std.num.parse_u64(e.name) ?? continue
+        if pid <= 1 || pid == self_pid || exclude.contains(pid) { continue }
+        let argv = read_pid_argv(pid) ?? continue
+        let (mode, host, port) = parse_dashboard_runtime(argv.view_of()) ?? continue
+        let start_ticks = proc_start_ticks(pid) ?? continue
+        let command = std.text.join(argv, " ")
+        out.push(DashboardProc { pid, mode, host, port, command, argv, start_ticks })
+    }
+    out.sort_by({ a, b => a.pid.cmp(b.pid) })
+    out
+}
+
+priv fn read_pid_argv(pid: u64) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("/proc/$pid/cmdline") ?? return .None
+    if raw.is_empty() { return .None }
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] == 0u8 {
+            if i > start { parts.push(std.text.from_utf8_lossy(raw.view_of()[start..i])) }
+            start = i + 1
+        }
+    }
+    if start < raw.len() { parts.push(std.text.from_utf8_lossy(raw.view_of()[start..raw.len()])) }
+    if parts.is_empty() { .None } else { .Some(parts) }
+}
+
+priv fn read_pid_environ(pid: u64) -> Option<Map<str, str>> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("/proc/$pid/environ") ?? return .None
+    let out = Map.new<str, str>()
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] == 0u8 {
+            insert_env_entry(mut out, raw.view_of()[start..i])
+            start = i + 1
+        }
+    }
+    if start < raw.len() { insert_env_entry(mut out, raw.view_of()[start..raw.len()]) }
+    .Some(out)
+}
+
+priv fn insert_env_entry(mut out: Map<str, str>, bytes: [u8]) {
+    if bytes.is_empty() { return }
+    let line = std.text.from_utf8_lossy(bytes)
+    if (try line.split_once("=")) is .Ok(pair) && !pair.before.is_empty() {
+        out.insert(pair.before.clone(), pair.after.clone())
+    }
+}
+
+/// Process start time in clock ticks (field 22 of `/proc/<pid>/stat`, index 19 after `)`).
+pub fn proc_start_ticks(pid: u64) -> Option<u64> needs { std.sys.Fs } {
+    if pid <= 1 { return .None }
+    let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? return .None
+    let end = stat.rfind(")") ?? return .None
+    let fields = std.text.split_whitespace(stat[end + 1..])
+    if fields.len() < 20 { return .None }
+    (try std.num.parse_u64(fields[19])).ok()
+}
+
+/// True while `pid` still exists, is not a zombie, and matches its discovered start ticks.
+priv fn pid_alive(pid: u64, expected_start: u64) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? return false
+    let end = stat.rfind(")") ?? return false
+    let rest = stat[end + 1..]
+    let fields = std.text.split_whitespace(rest)
+    if fields.len() < 20 { return false }
+    if fields[0] == "Z" { return false }
+    (try std.num.parse_u64(fields[19])).ok() == .Some(expected_start)
+}
+
+priv fn caller_ancestors() -> Set<u64> needs { std.sys.Process, std.sys.Fs } {
+    let out = Set.new<u64>()
+    let cur = std.sys.Process.pid().to_u64()
+    for _ in 0..2048 {
+        let stat = std.sys.Fs.read_text("/proc/$cur/stat") ?? return out
+        let end = stat.rfind(")") ?? return out
+        let fields = std.text.split_whitespace(stat[end + 1..])
+        if fields.len() < 2 { return out }
+        let ppid = std.num.parse_u64(fields[1]) ?? return out
+        if ppid <= 1 || !out.insert(ppid) { return out }
+        cur = ppid
+    }
+    out
+}
+
+priv fn is_wrapper_ancestor(pid: u64, argv: [str], ancestors: Set<u64>) -> bool {
+    if !ancestors.contains(pid) || argv.is_empty() { return false }
+    is_one_of(basename_of(strip_quotes(argv[0])), WRAPPER_HEADS)
+}
+
+priv fn excluded_desktop_pids() -> Set<u64> needs { std.sys.Env } {
+    let out = Set.new<u64>()
+    let raw = std.sys.Env.var("HERMES_DESKTOP_CHILD_PID") ?? ""
+    for part in raw.split(",") {
+        let parsed: Option<u64> = try std.num.parse_u64(part.trim())
+        if parsed is .Some(pid) && pid > 1 { let _ = out.insert(pid) }
+    }
+    out
+}
+
+priv fn dashboard_listening(host: str, port: u16) -> bool needs { std.sys.Net } {
+    let probe = match host.trim().replace("[", "").replace("]", "") {
+        "" | "localhost" | "0.0.0.0" | "::" | "::1" | "*" => "127.0.0.1",
+        other => other,
+    }
+    let ip = ipv4(probe) catch { _ => return false }
+    match (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port), .Some(std.os.Timespec { sec: 1, nsec: 500_000_000 }))) {
+        .Ok(fd) => { std.sys.Net.close_quiet(move fd); true },
+        .Err(_) => false,
+    }
+}
+
+priv fn canonical_home(home: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(home) ?? std.path.normalize(home)
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let out = s.trim().clone()
+    while out.len() >= 2 && ((out.starts_with("\"") && out.ends_with("\"")) || (out.starts_with("'") && out.ends_with("'"))) {
+        out = out[1..out.len() - 1].clone()
+    }
+    out
+}
+
+priv fn basename_of(path: str) -> str {
+    match (try path.rsplit_once("/")) { .Ok(p) => p.after.clone(), .Err(_) => path.clone() }
+}
+
+priv fn say_out(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text))
+}

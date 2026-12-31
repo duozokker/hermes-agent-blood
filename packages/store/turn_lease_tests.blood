@@ -1,0 +1,280 @@
+namespace hermes.store
+
+/// The turn writes into the session under the holder the lease was taken with, as the journal does.
+priv layer Writes(path: str, holder: str, work_ms: i64): hermes.core.Turns needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        let _ = try std.tasks.sleep(std.time.millis(work_ms))
+        match (save_under_lease(path, turn.session_id, holder)) {
+            .None => hermes.core.TurnReport { ending: .Answered, text: "ran" },
+            .Some(why) => hermes.core.TurnReport { ending: .Failed, error: why.clone() },
+        }
+    }
+}
+
+priv fn save_under_lease(path: str, id: str, holder: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = open(path) catch { _ => return .Some("open") }
+    defer bsqlite.Database.close(move db)
+    // Another writer is refused while the turn runs.
+    let other: Option<i64> = try append_turn(mut db, NewSession { id: id.clone() }, hermes.core.Message.text(.User, "intruder"), .None, "other")
+    if other.is_some() { return .Some("another writer got in") }
+    let own: Option<i64> = try append_turn(mut db, NewSession { id: id.clone() }, hermes.core.Message.text(.User, "mine"), .None, holder)
+    if own.is_none() { .Some("the holder was refused") } else { .None }
+}
+
+priv layer Watching(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>, stop: bool): hermes.core.Stage {
+    fn emit(_turn_id: str, event: hermes.core.Event) {
+        if event is .Notice { value } { std.sync.Shared.with_mutex(seen) { mut lines => lines.push(value.clone()) } }
+    }
+    fn approve(_turn_id: str, _command: str, _rule: str, _why: str) -> hermes.core.Approval { .Deny }
+    fn stopped(_turn_id: str) -> bool { stop }
+    fn take_steer(_turn_id: str) -> Option<str> { .None }
+    fn clarify(_turn_id: str, _question: str, _choices: [str]) -> Option<str> { .None }
+    fn ask_secret(_turn_id: str, _prompt: str) -> Option<str> { .None }
+}
+
+priv layer Gone(who: str): HolderProbe {
+    fn dead(holder: str) -> bool { holder == who }
+}
+
+priv fn request() -> hermes.core.TurnRequest { hermes.core.TurnRequest { turn_id: "t", session_id: "s", text: "hi" } }
+
+test "a turn holds the conversation's lease while it runs, renews it and gives it up" {
+    let seen = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-lease")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "state.db")
+        let db = open(path)?
+        defer bsqlite.Database.close(move db)
+        create(mut db, NewSession { id: "s" })?
+        // The turn lasts longer than the lease: only renewal keeps its write allowed and the other writer out.
+        let timing = LeaseTiming { ttl: 0.4, poll: 0.02, refresh: 0.05 }
+        provide { Writes(path, "me", 1000), Watching(seen, false), HolderProbe.Unknown } {
+            provide { TurnLeased(path, "me", timing) } {
+                let report = hermes.core.Turns.run(request())
+                assert report.ending == .Answered && report.text == "ran"
+            }
+        }
+        assert db.query("SELECT holder FROM session_turn_leases")?.is_empty()
+        assert db.query("SELECT id FROM messages")?.len() == 1
+    }
+}
+
+test "a turn waits for another process, says so, and gives up unrun" {
+    let seen = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-busy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "state.db")
+        let db = open(path)?
+        defer bsqlite.Database.close(move db)
+        create(mut db, NewSession { id: "s" })?
+        assert acquire(mut db, .Turn, "s", "them")?
+        let timing = LeaseTiming { wait: 0.15, poll: 0.02 }
+        provide { Writes(path, "me", 0), Watching(seen, false), HolderProbe.Unknown } {
+            provide { TurnLeased(path, "me", timing) } {
+                let report = hermes.core.Turns.run(request())
+                assert report.ending == .Failed && report.reason == "session_busy"
+                assert report.text.starts_with("⏳ Another Hermes process kept this session busy too long.")
+            }
+        }
+        assert std.sync.Shared.with_mutex(seen) { mut lines => lines.len() == 1 && lines[0].starts_with("⏳ Another Hermes process is using this session;") }
+        assert db.query("SELECT id FROM messages")?.is_empty()
+        // The other holder's row is left alone.
+        assert db.query("SELECT holder FROM session_turn_leases")?.rows[0].vals[0].as_str() == .Some("them")
+        provide { Writes(path, "me", 0), Watching(seen, true), HolderProbe.Unknown } {
+            provide { TurnLeased(path, "me", timing) } {
+                let report = hermes.core.Turns.run(request())
+                assert report.ending == .Interrupted && report.reason == "stopped_before_start"
+                assert report.text == "Stopped before this turn started. Your message was not processed."
+            }
+        }
+        // A holder whose process is gone is taken over at once.
+        provide { Writes(path, "me", 0), Watching(seen, false), Gone("them") } {
+            provide { TurnLeased(path, "me", timing) } {
+                assert hermes.core.Turns.run(request()).ending == .Answered
+            }
+        }
+    }
+}
+
+priv layer Steals(path: str): hermes.core.Turns needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn run(_turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        let _: Option<i64> = try {
+            let db = open(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE session_turn_leases SET holder='them'")?
+            0
+        }
+        let _ = try std.tasks.sleep(std.time.seconds(20))
+        hermes.core.TurnReport { ending: .Answered }
+    }
+}
+
+test "a lost lease ends the running turn" {
+    let seen = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-lost")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "state.db")
+        open_and_close(path)?
+        provide { Steals(path), Watching(seen, false), HolderProbe.Unknown } {
+            provide { TurnLeased(path, "me", LeaseTiming { poll: 0.02, refresh: 0.05 }) } {
+                let report = hermes.core.Turns.run(request())
+                assert report.ending == .Interrupted
+                assert report.error == "Session turn lease lost; stopping to protect the transcript."
+            }
+        }
+    }
+}
+
+/// Notes which session each turn ran on and what it could read before its own message.
+priv layer Records(path: str, log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, work_ms: i64): hermes.core.Turns
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        std.sync.Shared.with_mutex(log) { mut lines => lines.push("start ${turn.session_id}: ${stored(path, turn.session_id)}") }
+        let _ = try std.tasks.sleep(std.time.millis(work_ms))
+        std.sync.Shared.with_mutex(log) { mut lines => lines.push("end ${turn.session_id}") }
+        hermes.core.TurnReport { ending: .Answered }
+    }
+}
+
+priv fn stored(path: str, id: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = open(path) catch { _ => return "?" }
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT content FROM messages WHERE session_id=? ORDER BY id", [bsqlite.OwnedVal.text(id)]) catch { _ => return "?" }
+    let out: Vec<str> = []
+    for row in rows.rows { out.push(row.vals[0].as_str() ?? "") }
+    std.text.join(out, "|")
+}
+
+/// The first turn is replaced by a newer message before it starts; later ones run.
+priv layer Replaced(stop: std.sync.Shared<std.sync.Mutex<bool>>, newer: bool): hermes.core.Stage {
+    fn emit(_turn_id: str, _event: hermes.core.Event) {}
+    fn approve(_turn_id: str, _command: str, _rule: str, _why: str) -> hermes.core.Approval { .Deny }
+    fn stopped(_turn_id: str) -> bool { std.sync.Shared.with_mutex(stop) { mut s => s.clone() } }
+    fn followed_up(_turn_id: str) -> bool { newer }
+    fn take_steer(_turn_id: str) -> Option<str> { .None }
+    fn clarify(_turn_id: str, _question: str, _choices: [str]) -> Option<str> { .None }
+    fn ask_secret(_turn_id: str, _prompt: str) -> Option<str> { .None }
+}
+
+test "the message of a replaced turn is written ahead of the one that replaced it, a stopped one only in a chat" {
+    let log = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move log)
+    let stop = std.sync.Shared.new_mutex(true)
+    defer std.sync.Shared.release_mutex(move stop)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-carry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "state.db")
+        open_and_close(path)?
+        provide { Records(path, log, 0), Replaced(stop, true), HolderProbe.Unknown } {
+            provide { TurnLeased(path, "me", LeaseTiming {}) } {
+                let first = hermes.core.Turns.run(hermes.core.TurnRequest { turn_id: "a", session_id: "s", text: "one" })
+                assert first.ending == .Interrupted && stored(path, "s") == ""
+                std.sync.Shared.with_mutex(stop) { mut s => s = false }
+                assert hermes.core.Turns.run(hermes.core.TurnRequest { turn_id: "b", session_id: "s", text: "two" }).ending == .Answered
+            }
+        }
+        assert std.sync.Shared.with_mutex(log) { mut lines => lines[0] == "start s: one" }
+        std.sync.Shared.with_mutex(stop) { mut s => s = true }
+        provide { Records(path, log, 0), Replaced(stop, false), HolderProbe.Unknown } {
+            provide { TurnLeased(path, "me", LeaseTiming {}) } {
+                let _ = hermes.core.Turns.run(hermes.core.TurnRequest { turn_id: "c", session_id: "terminal", text: "typed", platform: "cli" })
+                let _ = hermes.core.Turns.run(hermes.core.TurnRequest { turn_id: "d", session_id: "chat", text: "sent", platform: "telegram" })
+            }
+        }
+        assert stored(path, "terminal") == "" && stored(path, "chat") == "sent"
+    }
+}
+
+test "a turn that waited goes on where the conversation was compressed to" {
+    let log = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move log)
+    let seen = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-moved")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "state.db")
+        let db = open(path)?
+        defer bsqlite.Database.close(move db)
+        create(mut db, NewSession { id: "s" })?
+        compress_into(mut db, "s", "next")?
+        let _ = append_batch(mut db, "next", [hermes.core.Message.text(.User, "summary")])?
+        assert resume_target(mut db, "s")? == "next"
+        assert acquire(mut db, .Turn, "s", "them", 0.2)?
+        provide { Records(path, log, 0), Watching(seen, false), HolderProbe.Unknown } {
+            provide { TurnLeased(path, "me", LeaseTiming { poll: 0.02 }) } {
+                assert hermes.core.Turns.run(request()).ending == .Answered
+                // Later turns on the old id follow, waiting or not.
+                assert hermes.core.Turns.run(request()).ending == .Answered
+            }
+        }
+        assert std.sync.Shared.with_mutex(log) { mut lines => lines.len() == 4 && lines[0] == "start next: summary" && lines[2] == "start next: summary" }
+        assert std.sync.Shared.with_mutex(seen) { mut lines => lines.len() == 2 && lines[1] == "Session is free; loading the latest transcript..." }
+        assert db.query("SELECT holder FROM session_turn_leases")?.is_empty()
+    }
+}
+
+test "two turns of one process on one session run one after the other" {
+    let log = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move log)
+    let seen = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-pair")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "state.db")
+        open_and_close(path)?
+        provide { Records(path, log, 150), Watching(seen, false), HolderProbe.Unknown } {
+            provide { TurnLeased(path, "me", LeaseTiming { poll: 0.02 }) } {
+                scope {
+                    let other = fork { hermes.core.Turns.run(request()) }
+                    let here = hermes.core.Turns.run(request())
+                    assert other.join_ok().ending == .Answered && here.ending == .Answered
+                }
+            }
+        }
+        assert std.sync.Shared.with_mutex(log) { mut lines => lines.len() == 4 && lines[0].starts_with("start") && lines[1] == "end s" && lines[2].starts_with("start") }
+    }
+}
+
+/// Another connection holds the store's write lock for `held_ms` while the turn runs.
+priv layer Locks(path: str, held_ms: i64): hermes.core.Turns needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn run(_turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        let db = open(path) catch { _ => return hermes.core.TurnReport { ending: .Failed } }
+        defer bsqlite.Database.close(move db)
+        let _ = try db.exec("BEGIN IMMEDIATE")
+        let _ = try std.tasks.sleep(std.time.millis(held_ms))
+        let _ = try db.exec("ROLLBACK")
+        let _ = try std.tasks.sleep(std.time.millis(200))
+        hermes.core.TurnReport { ending: .Answered }
+    }
+}
+
+test "a busy store is ridden out while the lease has time left, and ends the turn when it has none" {
+    let seen = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("turn-busy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "state.db")
+        open_and_close(path)?
+        provide { Locks(path, 1500), Watching(seen, false), HolderProbe.Unknown } {
+            provide { TurnLeased(path, "me", LeaseTiming { ttl: 60.0, refresh: 0.05 }) } {
+                assert hermes.core.Turns.run(request()).ending == .Answered
+            }
+        }
+        provide { Locks(path, 8000), Watching(seen, false), HolderProbe.Unknown } {
+            provide { TurnLeased(path, "me", LeaseTiming { ttl: 4.0, refresh: 0.05 }) } {
+                let report = hermes.core.Turns.run(request())
+                assert report.ending == .Interrupted && report.error == NOT_RENEWED
+            }
+        }
+    }
+}

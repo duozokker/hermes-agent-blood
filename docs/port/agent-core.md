@@ -173,17 +173,17 @@ Also excluded by brief: `agent/transports/`, `agent/compaction/`, `agent/credent
 - [ ] AGT-010 `model.streaming` (default true) `false|0|no|off` disables streaming; other junk logs a warning and streams (agent/agent_init.py:1075)
 - [ ] AGT-011 `model.lmstudio_load_mode` is `explicit` (default) or `jit` (agent/agent_init.py:1066)
 - [ ] AGT-012 `display.show_commentary` (default true) routes Codex commentary to the interim-message path or the reasoning channel (agent/agent_init.py:1058)
-- [ ] AGT-013 `agent.api_max_retries` default 3, minimum 1 (agent/agent_init.py:1227)
-- [ ] AGT-014 `agent.auto_recovery_cycles` default 5, 0 disables the post-exhaustion ladder (agent/agent_init.py:1234)
-- [ ] AGT-015 `agent.run_budget_seconds` applies only when the constructor gave none (agent/agent_init.py:1189)
-- [ ] AGT-016 `agent.budget_warning_ratio` accepts only a finite value strictly between 0 and 1, else off (agent/iteration_budget.py:15)
+- [x] AGT-013 `agent.api_max_retries` default 3, minimum 1 (agent/agent_init.py:1227) <!-- hermes.agent · default of 18 requests and the floor of one asserted -->
+- [x] AGT-014 `agent.auto_recovery_cycles` default 5, 0 disables the post-exhaustion ladder (agent/agent_init.py:1234) <!-- hermes.agent · five cycles by default, 0 ends after the first try -->
+- [x] AGT-015 `agent.run_budget_seconds` applies only when the constructor gave none (agent/agent_init.py:1189) <!-- hermes.agent · an option beats the setting -->
+- [x] AGT-016 `agent.budget_warning_ratio` accepts only a finite value strictly between 0 and 1, else off (agent/iteration_budget.py:15) <!-- hermes.agent · 0, 1, 1.5 and words are off; a number written as text counts -->
 - [ ] AGT-017 `agent.text_verbosity` accepts `low|medium|high`; anything else warns and is not sent (agent/agent_init.py:1201)
 - [x] AGT-018 Default-true toggles `agent.stall_guards`, `task_completion_guidance`, `parallel_tool_call_guidance`, `environment_probe`, `bot_mode_protocol` (agent/agent_init.py:1208) <!-- hermes.agent · Guard config. hermes.prompt · profile settings use upstream keys and defaults, bot opt-out restores the date -->
 - [x] AGT-019 `agent.tool_use_enforcement` and `agent.execution_guidance` accept `auto|true|false|[model substrings]`, independent (agent/agent_init.py:1185) <!-- hermes.prompt · model gates opt in independently and unattended guidance -->
 - [ ] AGT-020 `agent.intent_ack_continuation` accepts `auto` (Codex responses only) / true (all modes) / false / model substrings (agent/agent_init.py:1199)
 - [x] AGT-021 `skills.creation_nudge_interval` default 10 (agent/agent_init.py:1174) <!-- hermes.learn · combined review after ten tool iterations and ten user turns on a9e7b2c -->
 - [ ] AGT-022 `tool_loop_guardrails` section configures guardrails per platform; a bad section is ignored with a warning (agent/agent_init.py:1086)
-- [ ] AGT-023 Compression settings are read at construction: `compression.threshold` 0.50, `target_ratio` 0.20, `protect_last_n` 20, `protect_first_n` 3, `max_attempts` 3 (compaction area owns the behaviour) (agent/agent_init.py:1254-1371)
+- [x] AGT-023 Compression settings are read at construction: `compression.threshold` 0.50, `target_ratio` 0.20, `protect_last_n` 20, `protect_first_n` 3, `max_attempts` 3 (compaction area owns the behaviour) (agent/agent_init.py:1254-1371) <!-- hermes.compact · compression defaults and the opening rows -->
 - [ ] AGT-024 Missing required model/provider configuration fails construction with a user-facing error; a failed primary login walks `fallback_model`/fallback chain at init (agent/agent_init_fallback.py:1)
 - [ ] AGT-025 Ollama servers: `num_ctx` is detected at init and the compressor clamped to it (agent/agent_init_ollama.py:1)
 - [ ] AGT-026 `release_clients()` keeps session state and frees clients; `close()` also tears down terminal/browser/process resources, closes child agents and finalizes the owned session row (run_agent.py:1004-1135)
@@ -193,13 +193,13 @@ Also excluded by brief: `agent/transports/`, `agent/compaction/`, `agent/credent
 
 ### Turn lifecycle and prologue
 
-- [ ] AGT-030 Only one process runs a turn on a session: a durable lease (TTL 300 s, periodically refreshed) is taken before history load; waiters see `⏳ Another Hermes process is using this session; waiting for it to finish before starting your turn...` then `⏳ Still waiting for the other Hermes process on this session (<n>s)...` (agent/turn_facade_lease.py:30, agent/turn_facade_lease.py:475)
-- [ ] AGT-031 Lease wait gives up after 1800 s with `⏳ Another Hermes process kept this session busy too long. Your message was not processed - wait for the other process to finish, then send it again.`; the unprocessed input is carried into returned history (agent/turn_facade_lease.py:31, agent/turn_facade_lease.py:587, agent/turn_facade_lease.py:656)
-- [ ] AGT-032 Lost or unrefreshable lease interrupts the turn (`Session turn lease lost; stopping to protect the transcript.`); SQLite lock contention is tolerated until the row could expire (agent/turn_facade_lease.py:234-300)
+- [x] AGT-030 Only one process runs a turn on a session: a durable lease (TTL 300 s, periodically refreshed) is taken before history load; waiters see `⏳ Another Hermes process is using this session; waiting for it to finish before starting your turn...` then `⏳ Still waiting for the other Hermes process on this session (<n>s)...` (agent/turn_facade_lease.py:30, agent/turn_facade_lease.py:475)
+- [x] AGT-031 Lease wait gives up after 1800 s with `⏳ Another Hermes process kept this session busy too long. Your message was not processed - wait for the other process to finish, then send it again.`; the unprocessed input is carried into returned history (agent/turn_facade_lease.py:31, agent/turn_facade_lease.py:587, agent/turn_facade_lease.py:656) (as upstream's code does it, the input is carried only when a newer message interrupts the wait; after a timeout the sender is told to send it again)
+- [x] AGT-032 Lost or unrefreshable lease interrupts the turn (`Session turn lease lost; stopping to protect the transcript.`); SQLite lock contention is tolerated until the row could expire (agent/turn_facade_lease.py:234-300)
 - [x] AGT-033 Interrupt before start returns `Stopped before this turn started. Your message was not processed.` with `turn_exit_reason=stopped_before_start` (agent/turn_facade_lease.py:32)
 - [ ] AGT-034 A stalled turn (no activity for `agent.turn_liveness.timeout_s`, default 600; polled every `poll_s`, default 15) is force-aborted (agent/turn_liveness.py:23-80)
 - [ ] AGT-035 Per turn, edits to `~/.hermes/.env` credentials/base URL are adopted before the call (agent/conversation_loop.py:1644)
-- [ ] AGT-036 Per turn, retry counters, guardrails, iteration budget and run budget reset; nothing leaks to the next turn of a cached agent (agent/turn_context.py:797)
+- [x] AGT-036 Per turn, retry counters, guardrails, iteration budget and run budget reset; nothing leaks to the next turn of a cached agent (agent/turn_context.py:797) <!-- hermes.agent · three turns on one history, each with its own iterations and no repetition carried over -->
 - [ ] AGT-037 Stale provider connections are swept before the turn: `🔌 Detected stale connections from a previous provider issue — cleaned up automatically. Proceeding with fresh connection.` (agent/turn_context.py:817)
 - [ ] AGT-038 On the first resumed turn, todo store and memory/skill nudge counters are hydrated from history (agent/turn_context.py:943)
 - [ ] AGT-039 MCP servers that connected since the last turn are added to this turn's tools without reordering existing ones (agent/turn_context.py:715)
@@ -223,8 +223,8 @@ Also excluded by brief: `agent/transports/`, `agent/compaction/`, `agent/credent
 - [ ] AGT-054 Iteration order: apply redirect, checkpoint dedup reset, interrupt/review-budget/iteration-budget exits, deliver steer, assemble request, preflight gate, announce, API retry loop, restart flags, normalize response, tool round or final text (agent/conversation_loop.py:1710-1748)
 - [x] AGT-055 `execute_code`-only iterations are refunded to the budget (agent/iteration_budget.py:39)
 - [ ] AGT-056 Restarts that produced no assistant item refund the budget, bounded per turn (`redirect_restart_limit_exceeded`, `rebuilt_restart_limit_exceeded`) (agent/turn_iteration_prep.py:499)
-- [ ] AGT-057 With `budget_warning_ratio` set, one `[SYSTEM NOTICE — iteration budget checkpoint] You have used N of M iterations…` is appended to the newest tool result; kanban workers get the board-tool wording (agent/turn_iteration_prep.py:51-110)
-- [ ] AGT-058 Budget exhaustion shows `⚠️ Iteration budget exhausted (n/m) — asking model to summarise` and makes one toolless summary call under the normal middleware/policies (agent/turn_finalizer.py:141-226, agent/iteration_summary/provider_call.py:1) (audit: exhaustion notice text not asserted in tests)
+- [x] AGT-057 With `budget_warning_ratio` set, one `[SYSTEM NOTICE — iteration budget checkpoint] You have used N of M iterations…` is appended to the newest tool result; kanban workers get the board-tool wording (agent/turn_iteration_prep.py:51-110) <!-- hermes.agent · once, on the newest result, with the board wording for workers -->
+- [x] AGT-058 Budget exhaustion shows `⚠️ Iteration budget exhausted (n/m) — asking model to summarise` and makes one toolless summary call under the normal middleware/policies (agent/turn_finalizer.py:141-226, agent/iteration_summary/provider_call.py:1) (audit: exhaustion notice text not asserted in tests) <!-- hermes.agent · notice text and the toolless request asserted -->
 - [x] AGT-059 Corrupted tool-call arguments in history are replaced by the marker `[hermes-agent: tool call arguments were corrupted in this session and have been dropped to keep the conversation alive. See issue #15236.]` (run_agent.py:221, agent/turn_iteration_prep.py:247)
 - [x] AGT-060 Before each request history is repaired to strict role alternation; orphan tool results dropped, missing results stubbed (agent/turn_iteration_prep.py:183-300, agent/agent_runtime_helpers.py:1)
 - [ ] AGT-061 Request assembly order is fixed: whitespace normalisation, orphan sweep, thinking-only drop and user merge, surrogate scrub, then cache breakpoints (agent/turn_request_assembly.py:234)
@@ -243,19 +243,19 @@ Also excluded by brief: `agent/transports/`, `agent/compaction/`, `agent/credent
 - [x] AGT-074 In a mixed batch only the unknown calls are errored; valid ones run (agent/turn_tool_validation.py:379)
 - [x] AGT-075 Invalid JSON arguments: retried silently 3 times, then answered with `Error: Invalid JSON arguments. … use an empty object: {}`; read-only siblings still run; bounded recovery rounds then stop (agent/turn_tool_validation.py:214-320)
 - [x] AGT-076 Truncated tool-call arguments are never executed (agent/turn_tool_validation.py:233)
-- [ ] AGT-077 A call to a deferred tool by its real name is rewritten into the `tool_call` bridge (agent/turn_tool_validation.py:75)
+- [x] AGT-077 A call to a deferred tool by its real name is rewritten into the `tool_call` bridge (agent/turn_tool_validation.py:75) <!-- hermes.agent · by its exact name, before a misspelt name is repaired -->
 
 ### Final answer, recovery ladders and stop gates
 
 - [x] AGT-078 A turn ends on a response with no tool calls unless a guard below asks for more; exit reason `text_response(finish_reason=…)` (agent/turn_final_response.py:180)
 - [x] AGT-079 Think/reasoning blocks are stripped from the visible answer (agent/turn_final_response.py:330)
 - [ ] AGT-080 Reasoning-only clean stop is promoted to the answer only on trusted routes (agent/turn_final_response.py:101, agent/reasoning_promotion.py:1)
-- [ ] AGT-081 A model echoing the compaction handoff is re-asked once with `[System: Your previous reply repeated the context-compaction handoff…]`, then discarded (agent/turn_final_response.py:37, agent/turn_final_response.py:141)
+- [x] AGT-081 A model echoing the compaction handoff is re-asked once with `[System: Your previous reply repeated the context-compaction handoff…]`, then discarded (agent/turn_final_response.py:37, agent/turn_final_response.py:141) <!-- hermes.agent · asked again once, a second echo becomes an empty reply, neither is streamed -->
 - [x] AGT-082 Stall guard: a short reply ending on an announced next action, or a fragment after tool work, is re-prompted at most twice per turn (agent/turn_final_response.py:250-300)
 - [x] AGT-083 `finish_reason=tool_calls` with no calls re-prompts up to 3 consecutive times; `↻ Model signaled a tool call but sent none — re-prompting (n/3)`; the pair is never persisted (agent/turn_final_response.py:376-400)
 - [ ] AGT-084 Empty-response ladder: budgeted retry (3, reduced for large requests, `⚠️ Empty response from model — retrying (n/budget) in Ns`), thinking-only prefill (2), post-tool nudge, reuse of housekeeping-round text, partial stream text, fallback provider, then `(empty)` sentinel (agent/turn_empty_response.py:114-418)
 - [x] AGT-085 Deterministic empties (same signature, zero output) stop burning retries: `⚠️ Model is repeatedly returning empty content — skipping further retries to avoid repeat charges` (agent/empty_response_guard.py:5, agent/turn_empty_response.py:391)
-- [ ] AGT-086 Machinery turns (background completion notifications) may end quietly with an empty reply (agent/turn_empty_response.py:254)
+- [ ] AGT-086 Machinery turns (background completion notifications) may end quietly with an empty reply (agent/turn_empty_response.py:254) <!-- open: hermes.agent ends such a turn without a try or a line, asserted; no host marks its notices with `TurnRequest.kind` yet and the program does not pass it on -->
 - [x] AGT-087 `finish_reason=length` text: up to 4 continuation nudges, stitched, else partial with `Response remained truncated after 4 continuation attempts` (agent/turn_truncation.py:331-410)
 - [x] AGT-088 Truncated tool call: re-run up to 4 times with output cap `base·2ⁿ` (≤ max(32768, 2×cap), ≤ model limit), else refuse to execute (agent/turn_truncation.py:426-490)
 - [x] AGT-089 Thinking exhausted the budget: no continuation, `⚠️ **Thinking Budget Exhausted**` guidance (`/reasoning low`, `/model`) (agent/turn_truncation.py:276, agent/turn_truncation.py:124)
@@ -266,11 +266,11 @@ Also excluded by brief: `agent/transports/`, `agent/compaction/`, `agent/credent
 - [ ] AGT-094 Stop gates run in order: late LSP diagnostics, finite-run background completions, verify-on-stop, `pre_verify` hook, kanban guard; each appends a user row after the assistant row (agent/turn_stop_gates.py:135-241)
 - [ ] AGT-095 Verify-on-stop is opt-in (`HERMES_VERIFY_ON_STOP` > `agent.verify_on_stop` true/false/`auto`, default off; `auto` = off on messaging surfaces), max 2 nudges, ignores docs-only edits, lists ≤8 paths (agent/verification_stop.py:16-200) (audit: verify-on-stop helper not wired into agent turn loop)
 - [ ] AGT-096 `pre_verify` hook nudges are capped by `agent.max_verify_nudges` (default 3) (agent/verify_hooks.py:16)
-- [ ] AGT-097 Kanban workers (`HERMES_KANBAN_TASK`) ending without a terminal board call are nudged at most twice; `HERMES_KANBAN_STOP_NUDGE=0` disables (agent/kanban_stop.py:30-101)
+- [ ] AGT-097 Kanban workers (`HERMES_KANBAN_TASK`) ending without a terminal board call are nudged at most twice; `HERMES_KANBAN_STOP_NUDGE=0` disables (agent/kanban_stop.py:30-101) <!-- open: hermes.agent asks twice at most, asserted; the program does not set `TurnOptions.board_task` and `board_stop_nudge` yet -->
 - [ ] AGT-098 Intermediate-ack continuation re-prompts when the model only says it will act (agent/turn_final_response.py:255, agent/intent_ack_wording.py:1)
 - [ ] AGT-099 `transform_llm_output` plugins rewrite the reply before it is persisted; a failing held transform yields `This reply was withheld: the plugin that rewrites replies in this session failed.` (agent/turn_finalizer.py:461-590, agent/turn_finalizer.py:555)
 - [x] AGT-100 `<memory-context>` spans echoed by the model are removed from the reply (agent/turn_finalizer.py:590) <!-- hermes.prompt · recall is removed at every streamed split and inline mentions survive. hermes · gateway controls apply to new requests -->
-- [ ] AGT-101 Abnormal exits with no usable reply show one explanation per exit reason: empty_response_exhausted, all_retries_exhausted_no_response, partial_stream_recovery, fallback_prior_turn_content, redirect/rebuilt_restart_limit_exceeded, budget_exhausted, ollama_runtime_context_too_small, pending_tool_result, interrupted_during_api_call, max_iterations_reached, error_near_max_iterations, repeated_outer_errors (agent/turn_explainers.py:30-45, agent/turn_finalizer.py:411)
+- [ ] AGT-101 Abnormal exits with no usable reply show one explanation per exit reason: empty_response_exhausted, all_retries_exhausted_no_response, partial_stream_recovery, fallback_prior_turn_content, redirect/rebuilt_restart_limit_exceeded, budget_exhausted, ollama_runtime_context_too_small, pending_tool_result, interrupted_during_api_call, max_iterations_reached, error_near_max_iterations, repeated_outer_errors (agent/turn_explainers.py:30-45, agent/turn_finalizer.py:411) <!-- open: the reasons this loop can end with are worded and asserted; the others have no counterpart yet -->
 - [ ] AGT-102 When files were meant to be written but the writes failed, the reply gets a file-mutation footer listing them (agent/turn_explainers.py:1, agent/turn_finalizer.py:396-440)
 - [ ] AGT-103 Every turn end logs `Turn ended: reason=… model=… api_calls=…` (agent/turn_finalizer.py:340)
 - [ ] AGT-104 After the turn: external memory sync + next prefetch, then background review; a leftover `/steer` is handed back in the result (agent/turn_finalizer.py:614-668)
@@ -305,7 +305,7 @@ Also excluded by brief: `agent/transports/`, `agent/compaction/`, `agent/credent
 - [x] AGT-130 With `compression.enabled: false` overflow ends the turn with `❌ The conversation is too long for the model and automatic shrinking is off …` (agent/turn_overflow.py:910-925)
 - [ ] AGT-131 Anthropic long-context tier 429 caps context at 200000 and compresses (agent/turn_overflow.py:876-910)
 - [ ] AGT-132 Failed results carry `error_surface {layer: provider|endpoint|streaming|auth|billing|gateway|disk, code, retryable, provider, model, provider_label, auth_kind}` for UI error cards (agent/error_surface.py:26-130, agent/error_surface.py:280-378)
-- [ ] AGT-133 `turn_outcome` is `interrupted`, `budget_handoff`, `unfinished` or `complete` (agent/turn_failure_copy.py:222)
+- [x] AGT-133 `turn_outcome` is `interrupted`, `budget_handoff`, `unfinished` or `complete` (agent/turn_failure_copy.py:222) <!-- hermes.agent · turn_outcome, all four asserted -->
 - [ ] AGT-134 Failure chat copy names the exact re-login command (`hermes [-p profile] auth add <slug>`) for rejected OAuth grants (agent/turn_failure_copy.py:598-730)
 
 ### System prompt assembly and context files
@@ -358,17 +358,17 @@ Also excluded by brief: `agent/transports/`, `agent/compaction/`, `agent/credent
 - [x] AGT-177 Every `tool_call` gets exactly one `tool` result in call order, including blocked, cancelled, timed-out and unparsable calls (agent/tool_executor.py:325, agent/tool_executor.py:1588)
 - [x] AGT-178 Non-object arguments are not repaired: `Tool arguments must be a valid JSON object; tool was not executed.` (agent/tool_executor.py:187-200)
 - [x] AGT-179 A batch is split into ordered parallel/sequential segments; `clarify, manage_connections, manage_catalog, setup_beat, set_theme` are barriers (agent/tool_dispatch_helpers.py:44, agent/tool_dispatch_helpers.py:393)
-- [ ] AGT-180 Parallel-safe tools: connectors__execute, image_generate, read_file, search_files, session_search, skill_view, skills_list, vision_analyze, web_extract, web_search, tool_search, tool_describe; file tools join by non-overlapping canonical paths; MCP servers opt in (agent/tool_dispatch_helpers.py:47-66, agent/tool_dispatch_helpers.py:266)
-- [ ] AGT-181 At most 8 concurrent workers; image_generate batches capped by `image_gen.max_parallel_requests` (default 4) (agent/tool_executor.py:147-148, agent/tool_executor.py:243-272)
+- [ ] AGT-180 Parallel-safe tools: connectors__execute, image_generate, read_file, search_files, session_search, skill_view, skills_list, vision_analyze, web_extract, web_search, tool_search, tool_describe; file tools join by non-overlapping canonical paths; MCP servers opt in (agent/tool_dispatch_helpers.py:47-66, agent/tool_dispatch_helpers.py:266) <!-- open: order, paths and the tool behind `tool_call` are asserted; an MCP server cannot opt in yet -->
+- [x] AGT-181 At most 8 concurrent workers; image_generate batches capped by `image_gen.max_parallel_requests` (default 4) (agent/tool_executor.py:147-148, agent/tool_executor.py:243-272) <!-- hermes.agent · eight, and the picture limit as soon as one picture is in the batch -->
 - [ ] AGT-182 Concurrent calls start in submit order so prompts appear in call order (agent/tool_executor.py:1314-1369)
-- [ ] AGT-183 Batch deadline `timeouts.tools.concurrent_batch` (env `HERMES_CONCURRENT_TOOL_TIMEOUT_S`) default 420 s, sequential `timeouts.tools.sequential_call`; ≤0 disables; `delegate_task` and `manage_connections` exempt; tool-declared floors raise it (+5 s) (agent/tool_executor.py:150, agent/tool_executor.py:201, agent/tool_executor.py:865-883, agent/tool_executor_deadline.py:8)
-- [ ] AGT-184 Human approval wait time is excluded from deadlines; approval prompts are serialised with a bounded lock (360 s) (agent/tool_executor.py:154, agent/tool_executor.py:476)
+- [ ] AGT-183 Batch deadline `timeouts.tools.concurrent_batch` (env `HERMES_CONCURRENT_TOOL_TIMEOUT_S`) default 420 s, sequential `timeouts.tools.sequential_call`; ≤0 disables; `delegate_task` and `manage_connections` exempt; tool-declared floors raise it (+5 s) (agent/tool_executor.py:150, agent/tool_executor.py:201, agent/tool_executor.py:865-883, agent/tool_executor_deadline.py:8) <!-- open: settings, exemptions and the longer limits of `terminal` and `process_manage` are asserted; the program does not pass the environment on yet -->
+- [ ] AGT-184 Human approval wait time is excluded from deadlines; approval prompts are serialised with a bounded lock (360 s) (agent/tool_executor.py:154, agent/tool_executor.py:476) <!-- open: the wait for a person counts towards the limit, because the approval happens below the agent -->
 - [x] AGT-185 Timeout result: `Error executing tool '<name>': timed out after …`; interrupted-while-running result says effects are unknown (agent/tool_executor.py:1005, agent/tool_executor.py:1594-1610)
 - [x] AGT-186 An interrupt cancels unstarted calls with `[Tool execution cancelled — <name> was skipped. …]`; `/stop` lands within ~1 s on sequential tools (agent/tool_executor.py:862, agent/tool_executor.py:1630)
 - [ ] AGT-187 A running tool stamps activity every 30 s (agent/tool_executor.py:582)
-- [ ] AGT-188 Each finished result is persisted immediately; the transcript still lists call order (agent/tool_batch_publication.py:1, agent/tool_executor.py:213, agent/tool_executor.py:1617)
+- [ ] AGT-188 Each finished result is persisted immediately; the transcript still lists call order (agent/tool_batch_publication.py:1, agent/tool_executor.py:213, agent/tool_executor.py:1617) <!-- open: the finished steps of a round are stored before the next step begins, asserted; calls that run side by side are stored together -->
 - [ ] AGT-189 Policy order per call: toolset scope → `pre_tool_call` hooks (may block or modify) → pruned-argument check → guardrails → dispatch once (agent/tool_executor.py:633-755)
-- [ ] AGT-190 Arguments containing a compaction artifact are refused with `suspected_pruned_tool_arguments` (agent/tool_dispatch_helpers.py:83-125)
+- [x] AGT-190 Arguments containing a compaction artifact are refused with `suspected_pruned_tool_arguments` (agent/tool_dispatch_helpers.py:83-125) <!-- hermes.agent · the call never runs and the field is named -->
 - [ ] AGT-191 Before `write_file`/`patch` and destructive terminal commands a checkpoint is taken (agent/tool_executor.py:109, agent/tool_executor.py:1043, agent/tool_dispatch_helpers.py:67-82)
 - [x] AGT-192 Oversized results spill to a file with a preview; a per-turn aggregate budget scales with the context window; `/steer` text is injected after budget enforcement (agent/tool_executor.py:131, agent/tool_executor.py:1205-1281)
 - [x] AGT-193 Results from web_extract, web_search, `browser_*`, `mcp_*` (≥32 chars) are wrapped in `<untrusted_tool_result source="…">` with a data-not-instructions preamble; embedded delimiter tokens are neutralised (agent/tool_dispatch_helpers.py:640-790)
@@ -379,7 +379,7 @@ Also excluded by brief: `agent/transports/`, `agent/compaction/`, `agent/credent
 - [x] AGT-198 Guardrails (`tool_loop_guardrails`): `warnings_enabled` true, `hard_stop_enabled` false, `non_interactive_hard_stop_enabled` true; `warn_after`/`hard_stop_after` for exact_failure 2/5, same_tool_failure 3/8, no_progress 2/5; `loop_caps` (agent/tool_guardrails.py:105-166)
 - [x] AGT-199 Warn/steer/halt texts are model-visible and exact; byte-identical repeated results ≥512 chars become a reference stub; cycles up to period 4 are detected; 3rd identical call draws a notice (agent/tool_guardrails.py:40-80, agent/tool_guardrails.py:270-300, agent/tool_guardrails.py:443-520)
 - [x] AGT-200 Failure-tolerant tools (terminal, execute_code, process_manage, process, browser_navigate, web_extract) never halt on differing args; successful mutating tools reset failure counts (agent/tool_guardrails.py:61-75)
-- [ ] AGT-201 A guardrail halt ends the turn with a controlled reply and `guardrail` metadata; status `⚠️ Tool guardrail halted <tool>: <code>` (agent/turn_tool_round.py:221, run_agent.py:1340-1396)
+- [x] AGT-201 A guardrail halt ends the turn with a controlled reply and `guardrail` metadata; status `⚠️ Tool guardrail halted <tool>: <code>` (agent/turn_tool_round.py:221, run_agent.py:1340-1396) <!-- hermes.agent · TurnResult.guardrail, the notice and the closing reply asserted -->
 - [ ] AGT-202 Inline tools handled by the agent, not the registry: todo_list, message_agent, session_search, memory, clarify, read_terminal, desktop_preview, browser_vault, drive_preview, annotate_preview, read_window_below, gui_tour, set_theme, setup_beat, manage_connections, manage_catalog, setup_mcp, delegate_task, video_read, plus context-engine and memory-provider tools (agent/inline_tool_executors.py:386-525)
 - [ ] AGT-203 `todo_list` schema `{todos:[{id,content,status: pending|in_progress|completed|cancelled,parent?}], merge=false}`; no args reads; always returns the full list; ≤256 items, content ≤4000 chars, result ≤512000 chars; legacy aliases accepted (tools/todo_tool.py:13-17, tools/todo_tool.py:268-330)
 - [x] AGT-204 `memory` schema `{target: memory|user, operations:[{action: add|patch|remove, content?, old_text?}]}` applied atomically against the final char budget; top-level single-op and `new_text` alias accepted (tools/memory_tool.py:403-470) <!-- hermes.tools · memory checks the final batch size and preserves existing entries on rejection. Interactive new_text and a fresh chat verified on a9e7b2c -->
@@ -418,9 +418,9 @@ Also excluded by brief: `agent/transports/`, `agent/compaction/`, `agent/credent
 - [x] AGT-231 Each child writes an append-only live transcript under `<hermes_home>/cache/delegation/live/<delegation_id>/task-<n>` named in the dispatch result (agent/subagents/live_log.py:1-60)
 - [x] AGT-232 `list/steer/stop` act only on the caller's own spawn tree, with exact error/ack texts (agent/subagents/registry.py:393-465)
 - [x] AGT-233 Steer is delivered as a user message after current tool calls; a steer that misses is reported back (agent/subagents/registry.py:463, agent/subagents/steer_notice.py:13)
-- [ ] AGT-234 `child_timeout_seconds` bounds inactivity, not total runtime; heartbeats keep the parent active; stalls are force-finalised with a message (agent/subagents/child_run.py:369, agent/subagents/child_run.py:1153, agent/subagents/progress.py:507)
+- [x] AGT-234 `child_timeout_seconds` bounds inactivity, not total runtime; heartbeats keep the parent active; stalls are force-finalised with a message (agent/subagents/child_run.py:369, agent/subagents/child_run.py:1153, agent/subagents/progress.py:507) <!-- hermes.agent · silence is warned about at 80 percent and given up at the limit; a frozen child does not hold its parent -->
 - [x] AGT-235 Parent interrupt propagates to attached children; queued ones report `Parent agent interrupted before this task started` (agent/subagents/child_run.py:166-200, agent/subagents/batch.py:196-249)
-- [ ] AGT-236 Result entry carries status, exit_reason, truncated, tool trace, tokens, cost; summaries over `max_summary_chars` spill; output is redacted before truncation (agent/subagents/child_run.py:847, agent/subagents/results.py:369, agent/subagents/redaction.py:51)
+- [x] AGT-236 Result entry carries status, exit_reason, truncated, tool trace, tokens, cost; summaries over `max_summary_chars` spill; output is redacted before truncation (agent/subagents/child_run.py:847, agent/subagents/results.py:369, agent/subagents/redaction.py:51) <!-- hermes.agent · secrets go before the cut; the cost stands in the subagent.complete event, as upstream keeps it from the model -->
 - [x] AGT-237 `checks` receipts report commands actually run and their outcomes from tool results (agent/subagents/receipts.py:1, agent/subagents/child_run.py:771)
 - [x] AGT-238 `output_schema`: told to the child, validated with one correction retry, result gains `schema_valid`/`schema_errors`, raw text never discarded (agent/subagents/output_schema.py:73, agent/subagents/child_run.py:648-770)
 - [ ] AGT-239 Spawn is exactly-once per caller request id (agent/subagents/dispatch_receipts.py:1)
@@ -429,7 +429,7 @@ Also excluded by brief: `agent/transports/`, `agent/compaction/`, `agent/credent
 - [ ] AGT-242 `auto_resume`: gateway resumes crashed/limited children, ≤2 attempts, 360 min deadline, with `waiting to resume at HH:MM (attempt n of 2)` (agent/subagents/auto_resume.py:40-60, agent/subagents/auto_resume.py:127)
 - [ ] AGT-243 A resumed child cannot silently repeat a mutating call whose result was never recorded (agent/subagents/effect_fence.py:3, agent/subagents/effect_occurrences.py:3)
 - [ ] AGT-244 `delegation.worktree_isolation`: `<repo>/.worktrees/subagent-<id>`, branch `hermes-subagent/<id>`, 30 s git timeout, dirty trees archived to `refs/hermes/archive/…`, never auto-deletes commits (agent/subagents/worktree.py:1-112, agent/subagents/worktree.py:240-360)
-- [ ] AGT-245 `prefix_stagger_seconds` holds siblings until the first child streams (agent/subagents/prefix_gate.py:1)
+- [x] AGT-245 `prefix_stagger_seconds` holds siblings until the first child streams (agent/subagents/prefix_gate.py:1) <!-- hermes.agent · siblings of one call share prompt, tools and route; waits on every route, because the agent does not know which ones cache -->
 - [ ] AGT-246 Delegation backends are selectable (`delegation.backend`, `/delegation`) and pluggable per task (agent/delegation_backends.py:34, agent/subagents/routes.py:1)
 - [ ] AGT-247 Child processes carry the delegated-child env marker valued as the fenced Kanban board root (agent/delegation_context.py:100-198)
 - [ ] AGT-248 Child cost rolls up into the parent; `subagent_start`/`subagent_stop` hooks fire (agent/subagents/results.py:443)
@@ -495,7 +495,7 @@ Also excluded by brief: `agent/transports/`, `agent/compaction/`, `agent/credent
 - [ ] AGT-296 Exit reasons `interrupted_during_api_call[(issuer)]`, `interrupted_by_system(issuer)` (agent/interrupt_control.py:122-131)
 - [x] AGT-297 `/steer` adds no interrupt: after the current tool batch the text becomes its own `role:user` row with `display_kind: steer`, wrapped in the out-of-band marker; several steers join with newlines (agent/interrupt_control.py:702, agent/prompt_builder.py:510-535)
 - [ ] AGT-298 The system prompt tells the model to trust only that exact marker (agent/prompt_builder.py:536-552)
-- [ ] AGT-299 A steer not yet sent when the turn ends becomes the next user turn, unless the turn ended by user Stop (agent/interrupt_control.py:66, agent/interrupt_control.py:839)
+- [ ] AGT-299 A steer not yet sent when the turn ends becomes the next user turn, unless the turn ended by user Stop (agent/interrupt_control.py:66, agent/interrupt_control.py:839) <!-- open: hermes.agent hands the text back in `TurnResult.leftover_steer` and drops it after a stop, both asserted; the program does not pass it on yet -->
 - [ ] AGT-300 Steer tickets report pending|consumed|needs_confirmation and can be withdrawn (agent/interrupt_control.py:260, agent/interrupt_control.py:853-886)
 - [ ] AGT-301 Redirect during a model request cancels only that request, keeps completed messages and partial reasoning, appends the correction; during tools it degrades to steer and asks the terminal to yield (agent/interrupt_control.py:718-800)
 - [ ] AGT-302 Redirected assistant text is marked `[This response was interrupted by a user correction.]` (agent/conversation_loop.py:91)
@@ -504,7 +504,7 @@ Also excluded by brief: `agent/transports/`, `agent/compaction/`, `agent/credent
 - [ ] AGT-305 Plugin side requests reuse the finished turn's frozen request and refuse providers with server-side or own tools (agent/side_question_request.py:44-190)
 - [ ] AGT-306 Next-prompt suggestion is generated after a turn when enabled (agent/prompt_suggestion.py:1)
 - [ ] AGT-307 `/bg` runs a prompt in a separate background session (hermes_cli/commands.py:144)
-- [ ] AGT-308 Run-time budget near exhaustion injects `[SYSTEM NOTICE — run time budget nearly exhausted] …` (agent/conversation_loop.py:96)
+- [x] AGT-308 Run-time budget near exhaustion injects `[SYSTEM NOTICE — run time budget nearly exhausted] …` (agent/conversation_loop.py:96) <!-- hermes.agent · once past 80 percent -->
 
 ### Checkpoints and rollback
 
@@ -673,8 +673,8 @@ Also excluded by brief: `agent/transports/`, `agent/compaction/`, `agent/credent
 - [ ] AGT-438 Tool results without an id are dropped from outgoing requests and stored calls are projected per route (agent/request_tool_rows.py:1, agent/wire_projection.py:1)
 - [ ] AGT-439 Local bridge tool batches are normalised into individual calls before persistence and execution (agent/tool_call_batches.py:1)
 - [ ] AGT-440 HTTP error bodies are read with a size bound (agent/bounded_response.py:1)
-- [ ] AGT-441 One file's retained checkpoint versions can be listed, read and restored individually (agent/checkpoints/file_versions.py:212)
-- [ ] AGT-442 A renamed profile keeps its checkpoints (agent/checkpoints/manager_profile_rename.py:3)
+- [ ] AGT-441 One file's retained checkpoint versions can be listed, read and restored individually (agent/checkpoints/file_versions.py:212) <!-- open: hermes.checkpoint lists, reads and restores versions, asserted; no surface calls it yet -->
+- [ ] AGT-442 A renamed profile keeps its checkpoints (agent/checkpoints/manager_profile_rename.py:3) <!-- open: hermes.checkpoint.migrate_profile_projects, asserted; the profile rename does not call it yet -->
 - [ ] AGT-443 A turn waiting on an unreachable network route leaves durable evidence that drain logic reads (agent/turn_wait_evidence.py:1)
 - [ ] AGT-444 Recovery episodes keep a per-turn receipt until their final outcome (agent/turn_retry_receipt.py:1)
 

@@ -12,12 +12,34 @@ pub struct Gateway {
     pub next_tick: i64 = 0
     pub next_checkpoint: i64 = 0
     pub next_gc: i64 = 0
+    /// `HERMES_KANBAN_DB` and its two companions: every board of this machine is then that one file.
+    pub pinned_db: str = ""
+    pub pinned_workspaces: str = ""
+    pub pinned_attachments: str = ""
+    /// Subscriptions without a profile belong to the gateway that dispatches. The others leave them alone.
+    pub unowned: bool = true
     pub failed: Map<str,u64> = Map.new<str,u64>()
 }
 
 priv fn env_seconds(key: str,fallback: i64) -> i64 needs { std.sys.Env } {
     let n=std.num.parse_i64(std.sys.Env.var(key) ?? "") ?? fallback
     if n<0 { fallback } else { n }
+}
+
+priv fn slot_set(key: str) -> bool needs { hermes.core.Settings } {
+    let provider=std.text.ascii_lower_str(hermes.core.setting_text("auxiliary.$key.provider","").trim())
+    if !provider.is_empty() && provider!="auto" { return true }
+    ["model","base_url","api_key"].any({ k => !hermes.core.setting_text("auxiliary.$key.$k","").trim().is_empty() })
+}
+
+priv fn triage_models() -> TriageModels needs { hermes.core.Settings } {
+    let named=["default","model","name"].any({ k => !hermes.core.setting_text("model.$k","").trim().is_empty() })
+    let plain=match hermes.core.Settings.value("model") { .Some(.Str(s)) => !s.trim().is_empty(),_ => false }
+    TriageModels {
+        auto_decompose:hermes.core.setting_flag("kanban.auto_decompose",true),
+        decomposer:slot_set("kanban_decomposer"),specifier:slot_set("triage_specifier"),
+        main:plain || named && !hermes.core.setting_text("model.provider","").trim().is_empty(),
+    }
 }
 
 pub fn gateway(memory_mb: u64) -> Gateway needs { hermes.core.Settings,std.sys.Env } {
@@ -42,6 +64,8 @@ pub fn gateway(memory_mb: u64) -> Gateway needs { hermes.core.Settings,std.sys.E
         "0" | "false" | "no" | "off" => false,
         _ => hermes.core.setting_flag("kanban.dispatch_in_gateway",true),
     }
+    // Zero is no cap a person can mean here; `max_spawn: 0` is the one that pauses.
+    let running=hermes.core.setting_uint("kanban.max_in_progress",cap)
     let limits=Limits {
         ttl:std.num.max(1,env_seconds("HERMES_KANBAN_CLAIM_TTL_SECONDS",900)),
         grace:env_seconds("HERMES_KANBAN_CRASH_GRACE_SECONDS",30),
@@ -50,7 +74,7 @@ pub fn gateway(memory_mb: u64) -> Gateway needs { hermes.core.Settings,std.sys.E
         log_backups: hermes.core.setting_uint("kanban.worker_log_backup_count",1),
         stale_timeout: hermes.core.setting_uint("kanban.dispatch_stale_timeout_seconds",14400).to_i64(),
         failures:std.num.max(1,hermes.core.setting_uint("kanban.failure_limit",2).to_i64()),
-        max_in_progress:hermes.core.setting_uint("kanban.max_in_progress",cap),
+        max_in_progress:if running==0 { cap } else { running },
         per_profile:hermes.core.setting_uint("kanban.max_in_progress_per_profile",0),
         max_spawn:hermes.core.setting_uint("kanban.max_spawn",8),profiles,restricted,
         review:hermes.core.setting_flag("kanban.review_dispatch",true),
@@ -60,18 +84,22 @@ pub fn gateway(memory_mb: u64) -> Gateway needs { hermes.core.Settings,std.sys.E
     let fallback = limits.default_assignee
     let orchestrator = hermes.core.setting_text("kanban.orchestrator_profile","")
     let route=Routing {
-        orchestrator: if orchestrator.is_empty() { "default" } else { orchestrator.clone() },
-        fallback: if fallback.is_empty() { "default" } else { fallback.clone() },
+        orchestrator:orchestrator.clone(),fallback:fallback.clone(),models:triage_models(),
         auto_promote: hermes.core.setting_flag("kanban.auto_promote_children",true),
         specify_tokens:std.num.max(1500,env_seconds("HERMES_KANBAN_SPECIFY_MAX_TOKENS",6000)).to_u64() }
     let auto_limit=if hermes.core.setting_flag("kanban.auto_decompose",true) { hermes.core.setting_uint("kanban.auto_decompose_per_tick",3) } else { 0 }
     Gateway { limits,route,auto_limit,auto_subscribe:hermes.core.setting_flag("kanban.auto_subscribe_on_create",true),dispatch_in_gateway:enabled,notify_in_gateway:hermes.core.setting_flag("kanban.notify_in_gateway",true),
         interval:std.num.max(1,hermes.core.setting_uint("kanban.dispatch_interval_seconds",60).to_i64()),
-        retention:hermes.core.setting_uint("kanban.done_sub_retention_days",30).to_i64() }
+        retention:hermes.core.setting_uint("kanban.done_sub_retention_days",30).to_i64(),
+        pinned_db: (std.sys.Env.var("HERMES_KANBAN_DB") ?? "").trim()
+        pinned_workspaces: (std.sys.Env.var("HERMES_KANBAN_WORKSPACES_ROOT") ?? "").trim()
+        pinned_attachments: (std.sys.Env.var("HERMES_KANBAN_ATTACHMENTS_ROOT") ?? "").trim() }
 }
 
 /// A gateway maps the subscription's delivery_mode to its adapter send, wake, or both.
 pub service Delivery {
+    /// Whether the destination can be reached now. Its events wait while it cannot, and nothing counts as failed.
+    fn ready(_d: Destination) -> bool { true }
     fn deliver(b: Board,batch: Notices) -> bool;
 }
 
@@ -79,33 +107,64 @@ pub fn deliver_pending(mut db: bsqlite.Database,b: Board,mut state: Gateway)
     needs { std.sys.Fs,std.sys.Clock,Delivery } fails { bsqlite.Error,Refused } {
     for sub in rows(mut db,"SELECT * FROM kanban_notify_subs",[])? {
         let d=Destination { id:field(sub,"task_id"),platform:field(sub,"platform"),chat:field(sub,"chat_id"),thread:field(sub,"thread_id"),profile:field(sub,"notifier_profile") }
+        if (d.profile.is_empty() && !state.unowned) || !Delivery.ready(d) { continue }
         let .Some(batch)=notices(mut db,d)? else { continue }
         let key=std.json.encode([b.db.clone(),d.id.clone(),d.platform.clone(),d.chat.clone(),d.thread.clone()].to_vec())
         let failed=state.failed.remove(key) ?? 0
-        if Delivery.deliver(b,batch) { continue }
+        if Delivery.deliver(b,batch) {
+            let found: Option<std.json.Value> = try task(mut db,d.id)
+            if found is .Some(t) && field(t,"status") == "archived" {
+                let _ = subscribe(mut db,d,"",true) ?? false
+            }
+            continue
+        }
         if failed>=11 { let _ = subscribe(mut db,d,"",true)? }
         else if rewind(mut db,batch)? { state.failed.insert(key,failed+1) }
     }
 }
 
-pub fn tick(mut state: Gateway,root: str,owner: str)
+priv fn tick_board(mut state: Gateway,b: Board,owner: str,due: bool,checkpoint: bool,gc: bool)
     needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Random,Auxiliary,Workers,Delivery } fails { bsqlite.Error,Refused,std.sys.IoError } {
+    if !(std.sys.Fs.exists(b.db)?) { return }
+    if due { let _ = dispatch(b,owner,state.limits,state.route,state.auto_limit)? }
+    if gc || checkpoint || state.notify_in_gateway {
+        let db=open(b.db,state.limits.busy_ms)?
+        defer bsqlite.Database.close(move db)
+        if checkpoint { let _ = try db.query("PRAGMA wal_checkpoint(PASSIVE)") }
+        if gc { purge_subscriptions(mut db,state.retention)? }
+        if state.notify_in_gateway { deliver_pending(mut db,b,mut state)? }
+    }
+}
+
+/// The cause in words, `""` when the board was served. One broken board must not hold up the others.
+priv fn try_board(mut state: Gateway,b: Board,owner: str,due: bool,checkpoint: bool,gc: bool) -> str
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Random,Auxiliary,Workers,Delivery } {
+    tick_board(mut state,b,owner,due,checkpoint,gc) catch {
+        Refused { message,.. } => return "${b.slug}: $message",
+        std.sys.IoError { path,kind } => return "${b.slug}: $path: $kind",
+        e => return "${b.slug}: ${bsqlite.error_text(e)}",
+    }
+    ""
+}
+
+/// One round over all boards. Answers what went wrong, one line for each board.
+pub fn tick(mut state: Gateway,root: str,owner: str) -> str
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Random,Auxiliary,Workers,Delivery } {
     let due=state.dispatch_in_gateway && now()>=state.next_tick
     let checkpoint = now() >= state.next_checkpoint
     if checkpoint { state.next_checkpoint = now()+300 }
     let gc=now()>=state.next_gc
     if due { state.next_tick=now()+state.interval }
     if gc { state.next_gc=now()+3600 }
-    for slug in board_list(root,false) {
-        let b=require_board(root,slug)?
-        if !(std.sys.Fs.exists(b.db)?) { continue }
-        if due { let _ = dispatch(b,owner,state.limits,state.route,state.auto_limit)? }
-        if gc || checkpoint || state.notify_in_gateway {
-            let db=open(b.db,state.limits.busy_ms)?
-            defer bsqlite.Database.close(move db)
-            if checkpoint { let _ = try db.query("PRAGMA wal_checkpoint(PASSIVE)") }
-            if gc { purge_subscriptions(mut db,state.retention)? }
-            if state.notify_in_gateway { deliver_pending(mut db,b,mut state)? }
-        }
+    let slugs: Vec<str> = if state.pinned_db.is_empty() { board_list(root,false) } else { ["default"].to_vec() }
+    let problems: Vec<str> = []
+    for slug in slugs {
+        let .Ok(b)=try board(root,slug) else { continue }
+        if !state.pinned_db.is_empty() { b.db=state.pinned_db.clone() }
+        if !state.pinned_workspaces.is_empty() { b.workspaces=state.pinned_workspaces.clone() }
+        if !state.pinned_attachments.is_empty() { b.attachments=state.pinned_attachments.clone() }
+        let problem=try_board(mut state,b,owner,due,checkpoint,gc)
+        if !problem.is_empty() { problems.push(problem) }
     }
+    std.text.join(problems,"\n")
 }

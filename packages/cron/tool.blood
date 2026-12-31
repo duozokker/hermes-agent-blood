@@ -1,0 +1,499 @@
+/// The actions on jobs behind the `cronjob_manage` tool and `hermes cron`, with upstream's results.
+namespace hermes.cron
+
+/// Whether a job may be saved, and what the caller hears about it.
+pub struct Consent {
+    /// The finished answer when it may not.
+    pub refused: Option<Record> = .None
+    /// Saved without asking: what the user should be told in one line.
+    pub notice: str = ""
+    /// Fields to write into a new job before it is saved.
+    pub set: Option<Record> = .None
+    /// The user saw and allowed a card: the save keeps the run time it named.
+    pub shown: bool = false
+    /// A proposed job that waits for the card at the end of the turn.
+    pub held: Option<Record> = .None
+}
+
+pub fn Consent.given() -> Consent { Consent {} }
+
+/// What a call may set. The model never gets `model` and `provider`: those are the user's choice.
+priv const MODEL_MAY_SET: [str; 24] = [
+    "job_id", "prompt", "schedule", "name", "repeat", "deliver", "failure_deliver", "skill", "skills", "reason", "script", "context_from",
+    "continuity", "enabled_toolsets", "workdir", "no_agent", "attach_to_session", "paused_reason", "pinned", "timezone", "grace_minutes",
+    "jitter_seconds", "catch_up", "wrap_response",
+]
+/// Copied into the job as they are, once the checks are through.
+priv const SETTABLE: [str; 23] = [
+    "prompt", "name", "deliver", "failure_deliver", "skills", "script", "monitor_script", "monitor_url", "context_from", "enabled_toolsets",
+    "workdir", "no_agent", "attach_to_session", "pinned", "timezone", "grace_minutes", "jitter_seconds", "catch_up", "wrap_response",
+    "model", "provider", "reasoning_effort", "interpreter",
+]
+/// What the user agreed to when a card for a change was shown. When one of these moved since, the change is off.
+priv const AGREED: [str; 26] = [
+    "enabled", "state", "schedule", "repeat", "prompt", "name", "deliver", "failure_deliver", "skills", "script", "monitor_script", "monitor_url",
+    "context_from", "enabled_toolsets", "workdir", "no_agent", "attach_to_session", "timezone", "grace_minutes", "jitter_seconds", "catch_up",
+    "wrap_response", "model", "provider", "interpreter", "reasoning_effort",
+]
+
+priv fn tool_refusal(why: str) -> Record {
+    let out = Record.new()
+    out.text("error", why)
+    out.flag("success", false)
+    out
+}
+
+priv fn success() -> Record {
+    let out = Record.new()
+    out.flag("success", true)
+    out
+}
+
+/// A value was passed, even an empty one.
+priv fn given(args: Record, key: str) -> bool { !(args.get(key) is .Null) }
+
+priv fn repeat_words(job: Record) -> str {
+    let r = job.record_at("repeat") ?? Record.new()
+    let done = r.uint_at("completed") ?? 0
+    let .Some(times) = r.uint_at("times") else { return "forever" }
+    if times == 1 { return if done == 0 { "once" } else { "1/1" } }
+    if done > 0 { "$done/$times" } else { "$times times" }
+}
+
+/// The job as the tool shows it.
+priv fn job_view(job: Record) -> Record needs { hermes.core.CommandGuard } {
+    let out = Record.new()
+    let prompt = job.text_or("prompt", "")
+    let skills = skills_of(job)
+    let id = job.filled("id") ?? "unknown"
+    out.text("job_id", id)
+    out.text("name", job.filled("name") ?? (if !prompt.is_empty() { first_chars(prompt, 50) } else { skills.get(0) ?? id }))
+    out.text_or_null("skill", skills.get_cloned(0))
+    out.put("skills", text_list(skills))
+    let short = first_chars(prompt, 100)
+    out.text("prompt_preview", if short.len() < prompt.len() { "$short..." } else { prompt })
+    for key in ["model", "provider"] { out.put(key, job.get(key)) }
+    out.flag("pinned", job.filled("model").is_some())
+    out.put("base_url", job.get("base_url"))
+    out.text("schedule", job.filled("schedule_display") ?? "?")
+    out.text("repeat", repeat_words(job))
+    out.put("deliver", if job.has("deliver") { job.get("deliver") } else { .Str("local") })
+    for key in ["next_run_at", "last_run_at", "last_status", "last_delivery_error", "last_delivery_unverified", "last_fire_error"] { out.put(key, job.get(key)) }
+    out.text_or_null("last_error", match job.filled("last_error") { .Some(e) => .Some(hermes.core.CommandGuard.redact(e)), .None => .None })
+    out.flag("enabled", job.flag_or("enabled", true))
+    out.text("state", state_of(job))
+    for key in ["paused_at", "paused_reason"] { out.put(key, job.get(key)) }
+    for key in ["script", "reasoning_effort", "monitor_script", "monitor_url"] { if job.filled(key) is .Some(v) { out.text(key, v) } }
+    if job.record_at("monitor_state") is .Some(s) && !s.fields.is_empty() { out.record("monitor_state", s) }
+    if job.flag_or("no_agent", false) { out.flag("no_agent", true) }
+    if !job.texts_at("enabled_toolsets").is_empty() { out.put("enabled_toolsets", job.get("enabled_toolsets")) }
+    for key in ["workdir", "interpreter", "timezone"] { if job.filled(key) is .Some(v) { out.text(key, v) } }
+    let others: Vec<str> = []
+    for r in job.texts_at("context_from") {
+        if is_self(r) || r == id { out.flag("continuity", true) } else { others.push(r.clone()) }
+    }
+    if !others.is_empty() { out.put("context_from", text_list(others)) }
+    if job.get("attach_to_session") is .Bool(b) { out.flag("attach_to_session", b) }
+    out
+}
+
+priv fn is_self(ref: str) -> bool { std.text.ascii_lower_str(ref.trim()) == "self" }
+
+/// Whether some process ticks for this profile right now.
+pub fn is_ticking(place: Place) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let .Some(age) = mark_age(place, "ticker_heartbeat") else { return false }
+    let raw = std.sys.Fs.read_regular_bounded(place.cron("ticker_heartbeat"), 200) ?? return false
+    let pid = std.num.parse_u64((raw.to_str() ?? "").trim().split(" ").get(1) ?? "") ?? 0
+    is_fresh(age) && pid > 0 && alive(pid)
+}
+
+/// Seconds since a ticker wrote this file, `.None` when it never did.
+pub fn mark_age(place: Place, name: str) -> Option<f64> needs { std.sys.Fs, std.sys.Clock } {
+    let raw = std.sys.Fs.read_regular_bounded(place.cron(name), 4096) ?? return .None
+    let at = std.num.parse_f64((raw.to_str() ?? "").trim().split(" ")[0]) ?? return .None
+    .Some(std.num.max(std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0 - at, 0.0))
+}
+
+/// Three missed minutes and some slack.
+pub fn is_fresh(age: f64) -> bool { age <= 200.0 }
+
+priv fn put_liveness(mut out: Record, place: Place, plural: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let ticking = is_ticking(place)
+    out.flag("gateway_running", ticking)
+    if !ticking {
+        let what = if plural { "these jobs are saved" } else { "this job is saved" }
+        out.text("warning", "The Hermes gateway is not running — $what but will NOT fire until the gateway is started (hermes gateway install / hermes gateway start). Tell the user the task is scheduled but not active yet.")
+    }
+}
+
+priv fn mode_notes(job: Record, deliver: str) -> Vec<str> {
+    let notes: Vec<str> = []
+    if has_monitor(job) {
+        notes.push("Monitor mode: the source runs first each tick and its output is hashed as exact bytes — unchanged output suppresses the agent run (silent no_change tick), changed output injects a MONITOR CHANGE DETECTED diff into the prompt. The first tick always runs as baseline. The source must emit STABLE output (no timestamps, no random ordering) or every tick will look changed.")
+    }
+    if job.flag_or("no_agent", false) {
+        notes.push("no_agent mode: stdout is delivered verbatim; EMPTY stdout sends nothing at all (watchdog pattern — script should stay quiet when there is nothing to report). Non-zero exit or timeout sends an error alert. prompt/skills are ignored.")
+    }
+    let to = std.text.ascii_lower_str(deliver.trim())
+    if to.is_empty() { return notes }
+    let parts = to.split(",")
+    if parts.contains("all") {
+        notes.push("deliver='all' resolves at fire time and never includes bot-chat targets — channels connected later are picked up automatically.")
+    }
+    for part in parts {
+        let bits = part.trim().split(":")
+        if bits.len() == 2 && !one_of(bits[0], ["bot-chat", "room", "sms"]) && !bits[1].is_empty() && !bits[1].starts_with("#") {
+            notes.push("deliver target '${part.trim()}' has no :thread_id segment — on thread/topic platforms the delivery lands in the main chat, not a topic.")
+            break
+        }
+    }
+    notes
+}
+
+priv fn put_notes(mut out: Record, job: Record, deliver: str) {
+    let notes = mode_notes(job, deliver)
+    if !notes.is_empty() { out.put("guidance", text_list(notes)) }
+}
+
+/// The delivery fields as one text, whether they came as a list or not.
+priv fn deliver_text(args: Record, key: str) -> str { std.text.join(args.texts_at(key), ",") }
+
+/// Bot chats, rooms and the inbox belong to surfaces this port does not deliver to yet: say so when
+/// the job is made, not when it has run.
+priv fn check_deliver(text: str) fails { Refused } {
+    for part in text.split(",") {
+        let kind = std.text.ascii_lower_str(part.trim().split(":")[0].split("@")[0])
+        if one_of(kind, ["bot-chat", "room", "inbox"]) { fail Refused { why: "Delivery to '${part.trim()}' is not ported yet." } }
+    }
+}
+
+priv fn check_script_name(place: Place, script: str) needs { std.sys.Fs } fails { Refused } {
+    let raw = script.trim()
+    if raw.is_empty() { return }
+    let dir = scripts_dir(place)
+    if raw.starts_with("/") || raw.starts_with("~") || (raw.len() >= 2 && raw.byte(1) == ':') {
+        fail Refused { why: "Script path must be relative to $dir/. Got absolute or home-relative path: '$raw'. Place scripts in $dir/ and use just the filename." }
+    }
+    ensure_dir(place, dir)?
+    let path = std.path.normalize(std.path.join(dir, raw))
+    let root = std.sys.Fs.resolve(dir) ?? dir.clone()
+    if !path.starts_with("$dir/") || !(std.sys.Fs.resolve(path) ?? path.replace(dir, root)).starts_with("$root/") {
+        fail Refused { why: "Script path escapes the scripts directory via traversal: '$raw'" }
+    }
+    if !is_file(path) { fail Refused { why: "Script file not found: $path. Create it in $dir/ first." } }
+}
+
+/// The checked fields of a call, ready for `draft_job` or `changed_job`.
+priv fn wanted_fields(place: Place, args: Record, before: Record) -> Record
+    needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } fails { Refused } {
+    let out = Record.new()
+    if args.filled("prompt") is .Some(p) && prompt_refusal(p) is .Some(why) { fail Refused { why } }
+    for key in ["script", "monitor_script"] { check_script_name(place, args.text_or(key, ""))? }
+    for key in SETTABLE { if given(args, key) { out.put(key, args.get(key)) } }
+    if out.has("name") && args.filled("name").is_none() { out.drop("name") }
+    for key in ["deliver", "failure_deliver"] {
+        if !given(args, key) { continue }
+        let to = deliver_text(args, key)
+        check_deliver(to)?
+        out.text(key, to)
+    }
+    if given(args, "skill") && !given(args, "skills") { out.put("skills", text_list(args.texts_at("skill"))) }
+    if args.text_at("wrap_response") is .Some(mode) {
+        match std.text.ascii_lower_str(mode.trim()) { "on" => out.flag("wrap_response", true), "off" => out.flag("wrap_response", false), "inherit" => out.null("wrap_response"), _ => () }
+    }
+    if given(args, "context_from") || given(args, "continuity") {
+        let refs = if given(args, "context_from") { args.texts_at("context_from") } else { before.texts_at("context_from") }
+        if given(args, "continuity") {
+            refs.retain(|r: str| -> bool { !is_self(r) })
+            if args.flag_or("continuity", false) { refs.push("self") }
+        }
+        for r in refs {
+            if !is_self(r) && find_job(place, r)?.is_none() { fail Refused { why: "context_from job '$r' not found. Use cronjob(action='list') to see available jobs." } }
+        }
+        out.put("context_from", if refs.is_empty() { .Null } else { text_list(refs) })
+    }
+    out
+}
+
+priv fn create(place: Place, args: Record, origin: Option<Record>, allow: |Record, Option<Record>| -> Consent from { allow }) -> Record
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings, hermes.core.CommandGuard, hermes.core.Courier }
+    fails { Refused }
+{
+    if args.filled("schedule").is_none() { fail Refused { why: "schedule is required for create" } }
+    if args.flag_or("no_agent", false) {
+        if args.filled("script").is_none() {
+            fail Refused { why: "create with no_agent=True requires a script — the script is the job. In no_agent mode the LLM is skipped entirely: prompt and skills are ignored, non-empty stdout is delivered verbatim, empty stdout sends nothing (watchdog pattern), and a non-zero exit or timeout sends an error alert." }
+        }
+    } else if args.text_or("prompt", "").is_empty() && skills_of(args).is_empty() { fail Refused { why: "create requires either prompt or at least one skill" } }
+    let ask = wanted_fields(place, args, Record.new())?
+    for key in ["schedule", "repeat", "paused", "paused_reason"] { if given(args, key) { ask.put(key, args.get(key)) } }
+    if origin is .Some(o) { ask.record("origin", o) }
+    let job = draft_job(place, ask)?
+    let consent = allow(job, .None)
+    if consent.refused is .Some(why) { return why.clone() }
+    if consent.set is .Some(set) { for (key, value) in set.fields { job.put(key, value.clone()) } }
+    add_job(place, job)?
+
+    let deliver = deliver_text(args, "deliver")
+    let message = "Cron job '${job.text_or("name", "")}' created."
+    if !job.flag_or("enabled", true) { message.push(" Created PAUSED — resume to schedule, or explicitly run now.") }
+    if std.text.ascii_lower_str(deliver.trim()) != "local" && targets(job, false).0.is_empty() {
+        message.push(" This is a local-only cron job: its output is saved (view it with cronjob(action='list')) but will NOT be delivered back into this session — CLI/TUI and stateless HTTP API sessions have no live-delivery channel. To be notified when it runs, recreate or update the job with deliver set to a gateway-connected platform, e.g. deliver='telegram' or deliver='all'.")
+    }
+    let out = success()
+    let id = job.text_or("id", "")
+    out.text("job_id", id)
+    for key in ["name", "skill", "skills"] { out.put(key, job.get(key)) }
+    out.text("schedule", job.text_or("schedule_display", "?"))
+    out.text("repeat", repeat_words(job))
+    for key in ["deliver", "next_run_at"] { out.put(key, job.get(key)) }
+    out.record("job", job_view(job))
+    if !consent.notice.is_empty() { message.push(" Saved without a card. Tell the user in one line: ${consent.notice}") }
+    out.text("message", message)
+    put_liveness(mut out, place, false)
+    if !consent.notice.is_empty() {
+        out.text("tell_user", consent.notice)
+        let saved = Record.new()
+        saved.text("job_id", id)
+        out.record("saved_without_card", saved)
+    }
+    put_notes(mut out, job, deliver)
+    out
+}
+
+/// A run finished or was queued since `seen` was read.
+priv fn ran_since(seen: Record, now: Record) -> bool {
+    for key in ["last_run_at", "next_run_at", "manual_run_at"] { if now.get(key).encode() != seen.get(key).encode() { return true } }
+    (now.record_at("repeat") ?? Record.new()).uint_at("completed") != (seen.record_at("repeat") ?? Record.new()).uint_at("completed")
+}
+
+/// The first run a card about `job` named, for the save to keep.
+priv fn first_run_shown(consent: Consent, job: Record) -> Option<str> {
+    if consent.shown && state_of(job) != "paused" { job.filled("next_run_at") } else { .None }
+}
+
+/// Saves `changes` unless the job is no longer the one the user was asked about. `next` is the first run the card
+/// named: it stands unless it has passed or the job ran meanwhile.
+priv fn save_agreed(place: Place, seen: Record, changes: Record, next: Option<str>) -> Record
+    needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } fails { Refused } {
+    let id = seen.text_or("id", "")
+    edit(place, |mut book: Book| -> Record {
+        let .Some(i) = book.find(id) else { fail Refused { why: "That job was removed before this change was saved; nothing was saved." } }
+        let current = complete(book.jobs[i])
+        for key in AGREED {
+            if current.get(key).encode() != seen.get(key).encode() {
+                fail Refused { why: "That job was changed while this card waited (paused, resumed or edited elsewhere); nothing was saved. Look at the job again before offering the change." }
+            }
+        }
+        let at = moment(place)
+        let out = changed_job(place, book.jobs[i], changes, at)?
+        if next is .Some(when) && !ran_since(seen, current) && (match read_at(when, at.zone) { .Some(t) => t.us > at.now.us, .None => false }) {
+            out.text("next_run_at", when)
+        }
+        book.jobs[i] = out.clone()
+        book.touch()
+        complete(out)
+    })?
+}
+
+priv fn update(place: Place, job: Record, args: Record, allow: |Record, Option<Record>| -> Consent from { allow }) -> Record
+    needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings, hermes.core.CommandGuard } fails { Refused } {
+    let changes = wanted_fields(place, args, job)?
+    let deliver = deliver_text(args, "deliver")
+    if given(args, "repeat") { changes.put("repeat", args.get("repeat")) }
+    if given(args, "no_agent") && args.flag_or("no_agent", false) && (if changes.has("script") { changes.filled("script") } else { job.filled("script") }).is_none() {
+        fail Refused { why: "Cannot set no_agent=True on a job without a script. Set `script` in the same update, or on the job first." }
+    }
+    if args.text_at("grace_minutes") is .Some(g) && g.trim().is_empty() { changes.null("grace_minutes") }
+    if args.filled("schedule") is .Some(text) {
+        let zone = if changes.has("timezone") { zone_named(changes.text_or("timezone", "")) } else { zone_of(job) }
+        let next = parse_schedule(text, moment(place), zone)?
+        if !same_schedule(next, schedule_of(job)) {
+            changes.record("schedule", next)
+            changes.text("schedule_display", next.text_or("display", text))
+            if job.text_or("state", "") != "paused" {
+                changes.text("state", "scheduled")
+                changes.flag("enabled", true)
+            }
+        }
+    }
+    let out = success()
+    if changes.fields.is_empty() {
+        if args.filled("schedule").is_none() { fail Refused { why: "No updates provided." } }
+        out.record("job", job_view(job))
+        out.text("message", "The job already has this schedule; nothing changed and its next run stays.")
+        put_notes(mut out, job, deliver)
+        return out
+    }
+    let preview = changed_job(place, job, changes, moment(place))?
+    let consent = allow(preview, .Some(job.clone()))
+    if consent.refused is .Some(why) { return why.clone() }
+    // What the card showed is saved, not what a main model or a link changed meanwhile would make of it.
+    if changes.has("pinned") && !changes.has("model") { for key in ["model", "provider"] { changes.put(key, preview.get(key)) } }
+    if changes.has("workdir") { changes.put("workdir", preview.get("workdir")) }
+    let saved = save_agreed(place, job, changes, first_run_shown(consent, preview))?
+    out.record("job", job_view(saved))
+    put_notes(mut out, saved, deliver)
+    out
+}
+
+/// The same rule and, for a single run, the same instant.
+priv fn same_schedule(a: Record, b: Record) -> bool {
+    for key in ["kind", "minutes", "expr"] { if a.get(key).encode() != b.get(key).encode() { return false } }
+    instant_text(a.text_or("run_at", "")) == instant_text(b.text_or("run_at", ""))
+}
+
+/// Does what `action` says and gives back what upstream's tool returns. `allow` hears of every job
+/// before it is saved: a new one, or a changed one with how it was before.
+pub fn manage(place: Place, action: str, args: Record, origin: Option<Record>, allow: |Record, Option<Record>| -> Consent from { allow }) -> Record
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings, hermes.core.CommandGuard, hermes.core.Courier }
+{
+    match (try act(place, action, args, origin, allow)) { .Ok(out) => out, .Err(e) => tool_refusal(e.why) }
+}
+
+priv fn act(place: Place, action: str, args: Record, origin: Option<Record>, allow: |Record, Option<Record>| -> Consent from { allow }) -> Record
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings, hermes.core.CommandGuard, hermes.core.Courier }
+    fails { Refused }
+{
+    let verb = std.text.ascii_lower_str(action.trim())
+    if verb == "create" { return create(place, args, origin, allow)? }
+    if verb == "list" {
+        let rows: Vec<std.json.Value> = []
+        for job in list_jobs(place, true)? {
+            if args.flag_or("include_disabled", true) || job.flag_or("enabled", true) || state_of(job) == "paused" { rows.push(job_view(job).value()) }
+        }
+        let out = success()
+        out.uint("count", rows.len())
+        let some = !rows.is_empty()
+        out.put("jobs", hermes.core.list(move rows))
+        if some { put_liveness(mut out, place, true) }
+        return out
+    }
+    let wanted = args.text_or("job_id", "")
+    if wanted.is_empty() { fail Refused { why: "job_id is required for action '$verb'" } }
+    let job = match (try find_job(place, wanted)) {
+        .Ok(.Some(found)) => found.clone(),
+        .Ok(.None) => fail Refused { why: "Job with ID or name '$wanted' not found. Use cronjob(action='list') to inspect jobs." },
+        .Err(e) => {
+            let out = success()
+            out.flag("success", false)
+            out.text("error", e.why)
+            let matches: Vec<std.json.Value> = []
+            for twin in list_jobs(place, true)? {
+                if std.text.ascii_lower_str(twin.text_or("name", "")) != std.text.ascii_lower_str(wanted) { continue }
+                let m = Record.new()
+                for (key, from) in [("id", "id"), ("name", "name"), ("schedule", "schedule_display"), ("next_run_at", "next_run_at")] { m.put(key, twin.get(from)) }
+                matches.push(m.value())
+            }
+            if !matches.is_empty() { out.put("matches", hermes.core.list(move matches)) }
+            return out
+        },
+    }
+    let id = job.text_or("id", "")
+    let changed: Option<Record> = match verb {
+        "update" => return update(place, job, args, allow)?,
+        "pause" => pause_job(place, id, args.filled("reason"))?,
+        "resume" => {
+            let changes = resume_changes(place, job)?
+            let next: Option<str> = .None
+            if state_of(job) == "paused" {
+                let preview = changed_job(place, job, changes, moment(place))?
+                let consent = allow(preview, .Some(job.clone()))
+                if consent.refused is .Some(why) { return why.clone() }
+                next = first_run_shown(consent, preview)
+            }
+            .Some(save_agreed(place, job, changes, next)?)
+        },
+        "remove" => {
+            if remove_job(place, id)?.is_none() { fail Refused { why: "Failed to remove job '$id'" } }
+            let out = success()
+            out.text("message", "Cron job '${job.text_or("name", "")}' removed.")
+            let gone = Record.new()
+            gone.text("id", id)
+            gone.put("name", job.get("name"))
+            gone.put("schedule", job.get("schedule_display"))
+            out.record("removed_job", gone)
+            return out
+        },
+        "cancel" => {
+            let out = Record.new()
+            out.record("job", job_view(job))
+            out.flag("success", true)
+            match cancel_run(place, id, args.filled("reason"))? {
+                .Some(row) => {
+                    out.flag("cancelled", true)
+                    out.put("execution_id", row.get("id"))
+                    for key in ["status", "pid"] { out.put(key, row.get(key)) }
+                    out.text("detail", "Cancel requested; the run stops at its next cancel check.")
+                },
+                .None => {
+                    out.flag("cancelled", false)
+                    out.null("execution_id")
+                    out.text("detail", "No run of this job is in flight — nothing to cancel.")
+                },
+            }
+            return out
+        },
+        "run" | "run_now" | "trigger" => {
+            let extra = args.filled("prompt")
+            if extra is .Some(p) && prompt_refusal(p) is .Some(why) { fail Refused { why } }
+            if live_run(place, id)?.is_some() {
+                let view = job_view(job)
+                view.flag("executed", false)
+                view.flag("execution_success", false)
+                view.text("execution_skipped", "Job is already running (a scheduler tick or another manual run is executing it); not started again.")
+                let out = success()
+                out.record("job", view)
+                return out
+            }
+            let .Some(queued) = trigger_job(place, id, extra)? else { fail Refused { why: "Job '$id' not found." } }
+            let out = success()
+            out.record("job", job_view(queued))
+            out.text("note", "It was queued for the gateway's next scheduler tick, which runs and delivers it. Do not wait or poll — just continue.")
+            put_liveness(mut out, place, false)
+            return out
+        },
+        _ => fail Refused { why: "Unknown cron action '$action'" },
+    }
+    let .Some(now) = changed else { fail Refused { why: "Job '$id' not found." } }
+    let out = success()
+    out.record("job", job_view(now))
+    out
+}
+
+/// The model's tool. `origin` is the chat it works in: jobs without a target report there. `who` says who a consent
+/// card would be for. Where the turn's toolsets leave out `cronjob`, `offered` is false and it offers nothing.
+pub layer JobTool(place: Place, origin: Option<Record>, who: hermes.rules.Asker, offered: bool): hermes.core.Tools
+    needs {
+        hermes.core.Tools, hermes.core.Front, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings,
+        hermes.core.CommandGuard, hermes.core.Courier, hermes.core.SideModel, hermes.safety.Approvals, Proposals,
+    }
+{
+    fn specs() -> Vec<hermes.core.ToolSpec> {
+        let out = hermes.core.Tools.specs()
+        if offered { out.push(tool_spec()) }
+        out
+    }
+    fn call(name: str, args: std.json.Value, ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput {
+        if !offered || (name != "cronjob_manage" && name != "cronjob") { return hermes.core.Tools.call(name, args, ctx) }
+        let all = Record.from(args) ?? Record.new()
+        let mine = Record.new()
+        for key in MODEL_MAY_SET { if given(all, key) { mine.put(key, all.get(key)) } }
+        for key in ["paused", "include_disabled"] { if given(all, key) { mine.put(key, all.get(key)) } }
+        if all.text_at("monitor") is .Some(source) {
+            let m = source.trim()
+            let lower = std.text.ascii_lower_str(m)
+            let is_url = lower.starts_with("http://") || lower.starts_with("https://")
+            mine.text("monitor_url", if is_url { m } else { "" })
+            mine.text("monitor_script", if is_url { "" } else { m })
+        }
+        let out = manage(place, all.text_or("action", ""), mine, origin, |job: Record, before: Option<Record>| -> Consent {
+            let answer = consent(place, job, before, who, ctx, Proposals.collects())
+            if answer.held is .Some(held) { Proposals.hold(held) }
+            answer
+        })
+        let failed = out.has("error")
+        // A declined job is an answer, not a failing tool.
+        hermes.core.ToolOutput { text: if failed { hermes.core.python_json(out.value()) } else { pretty(out.value()) }, is_error: failed && !out.flag_or("declined", false) }
+    }
+}

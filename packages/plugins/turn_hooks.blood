@@ -1,0 +1,374 @@
+/// The hooks around a turn, a tool call and a model request. The agent knows nothing of plugins:
+/// these layers stand around its services and fire what upstream's loop fires.
+namespace hermes.plugins
+
+const WITHHELD_PROMPT: str = "[Message withheld: a pre_llm_call policy hook blocked it.]"
+
+/// Nothing a plugin printed goes on to the model or the session store as it came.
+fn hidden(secrets: Vec<str>, text: str) -> str needs { hermes.core.CommandGuard } {
+    let masked = text.clone()
+    for secret in secrets { if !secret.is_empty() { masked = masked.replace(secret, "***") } }
+    hermes.core.CommandGuard.redact(masked)
+}
+
+fn messages_json(messages: Vec<hermes.core.Message>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for m in messages { out.push(m.to_json()) }
+    hermes.core.list(move out)
+}
+
+priv fn turn_payload(turn: hermes.core.TurnRequest, model: str) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    o.text("session_id", turn.session_id)
+    o.text("task_id", turn.session_id)
+    o.text("turn_id", turn.turn_id)
+    o.text("model", if turn.model.is_empty() { model } else { turn.model })
+    o.text("platform", turn.platform)
+    o
+}
+
+priv struct Prepared {
+    request: hermes.core.TurnRequest
+    history: Vec<hermes.core.Message>
+    veto: str = ""
+}
+
+priv fn before_turn(rt: Runtime, turn: hermes.core.TurnRequest) -> Prepared
+    needs { hermes.core.Hooks, hermes.core.Journal, hermes.core.CommandGuard } {
+    let history = turn.history.clone() ?? (hermes.core.Journal.load(turn.session_id) ?? [])
+    let prepared = Prepared { request: turn.clone(), history: history.clone() }
+    if history.is_empty() && hermes.core.Hooks.has("on_session_start") {
+        let _ = hermes.core.Hooks.invoke("on_session_start", turn_payload(turn, rt.model).done())
+    }
+    if !hermes.core.Hooks.has("pre_llm_call") { return prepared }
+    let payload = turn_payload(turn, rt.model)
+    payload.text("user_message", turn.text)
+    let messages = history.clone()
+    messages.push(hermes.core.Message.text(.User, turn.text))
+    payload.put("conversation_history", messages_json(messages))
+    payload.flag("is_first_turn", history.is_empty())
+    payload.text("parent_session_id", "")
+    payload.text("sender_id", "")
+    let reply = hermes.core.Hooks.invoke("pre_llm_call", payload.done())
+    if hermes.core.text_or(reply, "action", "") == "block" {
+        prepared.veto = hidden(rt.profile.redactions, hermes.core.text_or(reply, "message", "")).trim().clone()
+    }
+    let context = hermes.core.text_or(reply, "context", "")
+    if !context.is_empty() {
+        // Kept with the message, so that later requests repeat the same words and the cache stays valid.
+        prepared.request.note = "${turn.note}\n\n${hidden(rt.profile.redactions, context)}".trim().clone()
+    }
+    prepared
+}
+
+/// The agent has stored its answer already; the rewritten one takes its place.
+priv fn replace_answer(session: str, before: str, after: str) needs { hermes.core.Journal } {
+    let rows = hermes.core.Journal.load(session) ?? []
+    let n = rows.len()
+    if n == 0 || rows[n-1].role != .Assistant || rows[n-1].plain().trim() != before.trim() { return }
+    let row = rows[n-1].clone()
+    row.content = .Text(after.clone())
+    hermes.core.Journal.hide_last(session, 1)
+    hermes.core.Journal.append(session, row, .None)
+}
+
+priv fn exit_reason(report: hermes.core.TurnReport) -> str {
+    if !report.reason.is_empty() { return report.reason.clone() }
+    match report.ending {
+        .Answered => "text_response",
+        .Interrupted => "interrupted",
+        .Failed => "error",
+    }
+}
+
+priv fn after_turn(rt: Runtime, turn: hermes.core.TurnRequest, history: Vec<hermes.core.Message>, vetoed: bool,
+    move done: hermes.core.TurnReport) -> hermes.core.TurnReport
+    needs { hermes.core.Hooks, hermes.core.Journal, hermes.core.CommandGuard } {
+    let report = move done
+    let answered = !vetoed && report.ending != .Interrupted && !report.text.is_empty()
+    if answered && hermes.core.Hooks.has("transform_llm_output") {
+        let payload = turn_payload(turn, rt.model)
+        payload.text("response_text", report.text)
+        if hermes.core.Hooks.invoke("transform_llm_output", payload.done()) is .Str(text) && !text.is_empty() {
+            let changed = hidden(rt.profile.redactions, text)
+            if turn.history.is_none() { replace_answer(turn.session_id, report.text, changed) }
+            report.text = changed
+        }
+    }
+    if answered && report.ending == .Answered && hermes.core.Hooks.has("post_llm_call") {
+        let payload = turn_payload(turn, rt.model)
+        payload.text("user_message", turn.text)
+        payload.text("assistant_response", report.text)
+        let messages = history.clone()
+        messages.push(hermes.core.Message.text(.User, turn.text))
+        messages.push(hermes.core.Message.text(.Assistant, report.text))
+        payload.put("conversation_history", messages_json(messages))
+        let _ = hermes.core.Hooks.invoke("post_llm_call", payload.done())
+    }
+    if hermes.core.Hooks.has("on_session_end") {
+        let payload = turn_payload(turn, rt.model)
+        payload.flag("completed", report.ending == .Answered && !vetoed)
+        payload.flag("failed", report.ending == .Failed)
+        payload.flag("interrupted", report.ending == .Interrupted)
+        payload.text("turn_exit_reason", if vetoed { "blocked_by_plugin_pre_llm_call" } else { exit_reason(report) })
+        payload.text("conversation_id", turn.session_id)
+        let _ = hermes.core.Hooks.invoke("on_session_end", payload.done())
+    }
+    report
+}
+
+/// Fires `on_session_start`, `pre_llm_call`, `transform_llm_output`, `post_llm_call` and `on_session_end`.
+/// Put it right over the agent. Approvals inside the turn stay the agent's own.
+pub layer TurnHooks(rt: Runtime): hermes.core.Turns
+    needs { hermes.core.Turns, hermes.core.Journal, hermes.core.CommandGuard, Processes, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        let idle = rt.hooks.is_empty() && rt.shell.is_empty() && rt.webhooks.is_empty()
+        // Background work is no turn of the conversation.
+        if idle || !turn.background.is_empty() { return hermes.core.Turns.run(turn) }
+        let prepared = provide { hermes.core.Front.Silent } { provide { Live(rt) } { before_turn(rt, turn) } }
+        let vetoed = !prepared.veto.is_empty()
+        let report = if vetoed {
+            if turn.history.is_none() {
+                hermes.core.Journal.append(turn.session_id, hermes.core.Message.text(.User, WITHHELD_PROMPT), .None)
+                hermes.core.Journal.append(turn.session_id, hermes.core.Message.text(.Assistant, prepared.veto), .None)
+            }
+            hermes.core.TurnReport { ending: .Answered, text: prepared.veto.clone() }
+        } else { hermes.core.Turns.run(prepared.request) }
+        provide { hermes.core.Front.Silent } { provide { Live(rt) } {
+            after_turn(rt, turn, prepared.history, vetoed, move report)
+        } }
+    }
+}
+
+/// The registry answers a blocked call itself, so nothing under it runs. This stands over the hooks and tells
+/// `post_tool_call` about the block, as upstream does.
+pub layer BlockedCalls: hermes.core.Hooks needs { hermes.core.Hooks } {
+    fn has(event: str) -> bool { hermes.core.Hooks.has(event) }
+
+    fn invoke(event: str, data: std.json.Value) -> std.json.Value {
+        let result = hermes.core.Hooks.invoke(event, data)
+        if event == "pre_tool_call" && hermes.core.text_or(result, "action", "") == "block" && hermes.core.Hooks.has("post_tool_call") {
+            let message = hermes.core.text_or(result, "message", "Blocked by plugin.")
+            let body = hermes.core.Obj.new()
+            body.text("error", message)
+            body.flag("executed", false)
+            let p = hermes.config.with_field(data, "result", .Str(body.done().encode()))
+            p = hermes.config.with_field(p, "duration_ms", std.json.Value.from_u64(0))
+            p = hermes.config.with_field(p, "status", .Str("blocked"))
+            p = hermes.config.with_field(p, "error_type", .Str("plugin_block"))
+            p = hermes.config.with_field(p, "error_message", .Str(message.clone()))
+            let _ = hermes.core.Hooks.invoke("post_tool_call", p)
+        }
+        result
+    }
+}
+
+priv fn call_payload(name: str, args: std.json.Value, ctx: hermes.core.ToolContext) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    o.text("tool_name", name)
+    o.put("args", args.clone())
+    o.text("task_id", ctx.task_id ?? "")
+    o.text("session_id", ctx.session_id)
+    o.text("tool_call_id", ctx.call_id)
+    o.text("turn_id", "")
+    o.text("api_request_id", "")
+    o.text("conversation_id", "")
+    o.list("middleware_trace", [])
+    o
+}
+
+priv fn finished_payload(name: str, args: std.json.Value, ctx: hermes.core.ToolContext, result: str, failed: bool,
+    millis: u64) -> std.json.Value {
+    let o = call_payload(name, args, ctx)
+    o.text("result", result)
+    o.uint("duration_ms", millis)
+    if failed {
+        o.text("status", "error")
+        o.text("error_type", "tool_error")
+        let body = std.json.Value.parse(result) ?? .Null
+        o.text("error_message", hermes.core.text_or(body, "error", result))
+    } else {
+        o.text("status", "ok")
+        o.null("error_type")
+        o.null("error_message")
+    }
+    o.done()
+}
+
+/// `transform_terminal_output` rewrites what the command printed, inside the tool's own answer.
+priv fn terminal_output(args: std.json.Value, ctx: hermes.core.ToolContext, text: str) -> str
+    needs { hermes.core.Hooks, hermes.core.CommandGuard, hermes.core.Settings } {
+    let body = std.json.Value.parse(text) ?? .Null
+    let .Some(output) = hermes.core.text_at(body, "output") else { return text.clone() }
+    let o = hermes.core.Obj.new()
+    o.text("command", hermes.core.text_or(args, "command", ""))
+    o.text("output", output)
+    o.put("returncode", field(body, "exit_code"))
+    o.text("env_type", hermes.core.setting_text("terminal.backend", "local"))
+    o.text("task_id", ctx.task_id ?? "")
+    o.text("tool_call_id", ctx.call_id)
+    let .Str(changed) = hermes.core.Hooks.invoke("transform_terminal_output", o.done()) else { return text.clone() }
+    hermes.config.with_field(body, "output", .Str(hermes.core.CommandGuard.redact(changed))).encode()
+}
+
+/// Fires `on_tool_start`, `post_tool_call`, `transform_terminal_output` and `transform_tool_result`.
+/// Put it under the tool registry, which fires `pre_tool_call`, and under the guard that hides secrets.
+pub layer ToolHooks: hermes.core.Tools
+    needs { hermes.core.Tools, hermes.core.Hooks, hermes.core.CommandGuard, hermes.core.Settings, std.sys.Clock } {
+    fn specs() -> Vec<hermes.core.ToolSpec> { hermes.core.Tools.specs() }
+
+    fn call(name: str, args: std.json.Value, ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput {
+        if hermes.core.Hooks.has("on_tool_start") {
+            let _ = hermes.core.Hooks.invoke("on_tool_start", call_payload(name, args, ctx).done())
+        }
+        let began = std.sys.Clock.now()
+        let out = hermes.core.Tools.call(name, args, ctx)
+        let millis = (std.sys.Clock.now() - began) / 1_000_000
+        if name == "terminal" && hermes.core.Hooks.has("transform_terminal_output") {
+            out.text = terminal_output(args, ctx, out.text)
+        }
+        let watched = hermes.core.Hooks.has("post_tool_call")
+        let changes = hermes.core.Hooks.has("transform_tool_result")
+        if !watched && !changes { return out }
+        let seen = hermes.core.CommandGuard.redact(out.text)
+        let payload = finished_payload(name, args, ctx, seen, out.is_error, millis)
+        if watched { let _ = hermes.core.Hooks.invoke("post_tool_call", payload) }
+        if changes && hermes.core.Hooks.invoke("transform_tool_result", payload) is .Str(text) {
+            out.text = hermes.core.CommandGuard.redact(text)
+        }
+        out
+    }
+}
+
+priv fn error_reason(e: hermes.core.ModelError) -> str {
+    if !e.reason.is_empty() { return e.reason.clone() }
+    match e.kind {
+        .Auth => "auth", .Billing => "billing", .RateLimit => "rate_limit", .Overloaded => "overloaded",
+        .ServerError => "server_error", .Timeout => "timeout", .Network => "timeout",
+        .ContextOverflow => "context_overflow", .PayloadTooLarge => "payload_too_large",
+        .ModelNotFound => "model_not_found", .BadRequest => "format_error", .ContentPolicy => "content_policy_blocked",
+        .Cancelled => "unknown", .Malformed => "incomplete_response", .UnsupportedVideo => "format_error",
+    }
+}
+
+priv fn finish_name(f: hermes.core.Finish) -> str {
+    match f {
+        .Stop => "stop", .ToolCalls => "tool_calls", .Length => "length", .ContentFilter => "content_filter",
+        .ReasoningDeadlineExceeded => "length",
+    }
+}
+
+/// Fires `pre_api_request`, `post_api_request` and `api_request_error` around the model requests of one
+/// turn. Retries inside the model service count as one request.
+pub layer ApiHooks(session_id: str, turn_id: str, platform: str, provider: str): hermes.core.Model
+    needs { hermes.core.Model, hermes.core.Hooks, std.sys.Clock } {
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
+    fn send(req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        let before = hermes.core.Hooks.has("pre_api_request")
+        let after = hermes.core.Hooks.has("post_api_request")
+        let failed = hermes.core.Hooks.has("api_request_error")
+        if !before && !after && !failed { return hermes.core.Model.send(req, on)? }
+        let n = calls.with { mut count =>
+            count += 1
+            count
+        }
+        let base = hermes.core.Obj.new()
+        base.text("session_id", session_id)
+        base.text("task_id", session_id)
+        base.text("turn_id", turn_id)
+        base.text("model", req.model)
+        base.text("platform", platform)
+        base.text("provider", provider)
+        base.text("api_request_id", "$turn_id:$n")
+        base.uint("api_call_count", n)
+        let shared = base.done()
+        let began = std.sys.Clock.now()
+        if before {
+            let p = hermes.config.with_field(shared, "message_count", std.json.Value.from_u64(req.messages.len()))
+            p = hermes.config.with_field(p, "tool_count", std.json.Value.from_u64(req.tools.len()))
+            if req.max_tokens is .Some(max) { p = hermes.config.with_field(p, "max_tokens", std.json.Value.from_u64(max)) }
+            p = hermes.config.with_field(p, "request_messages", messages_json(req.messages))
+            let _ = hermes.core.Hooks.invoke("pre_api_request", p)
+        }
+        let result = try hermes.core.Model.send(req, on)
+        let duration = std.sys.Clock.now() - began
+        let seconds = std.json.Value.from_f64(duration.to_f64() / 1000000000.0)
+        let p = hermes.config.with_field(shared, "api_duration", seconds)
+        match result {
+            .Ok(reply) => {
+                if after {
+                    let served = req.model.clone()
+                    if reply.served_model is .Some(name) { served = name.clone() }
+                    p = hermes.config.with_field(p, "finish_reason", .Str(finish_name(reply.finish)))
+                    p = hermes.config.with_field(p, "response_model", .Str(served.clone()))
+                    p = hermes.config.with_field(p, "assistant_message", reply.message.to_json())
+                    p = hermes.config.with_field(p, "assistant_content_chars", std.json.Value.from_u64(std.text.char_count(reply.message.plain())))
+                    p = hermes.config.with_field(p, "assistant_tool_call_count", std.json.Value.from_u64(reply.message.tool_calls.len()))
+                    let usage = hermes.core.Obj.new()
+                    usage.uint("input_tokens", reply.usage.input)
+                    usage.uint("output_tokens", reply.usage.output)
+                    usage.uint("cache_read_tokens", reply.usage.cache_read)
+                    usage.uint("cache_write_tokens", reply.usage.cache_write)
+                    usage.uint("reasoning_tokens", reply.usage.reasoning)
+                    p = hermes.config.with_field(p, "usage", usage.done())
+                    let _ = hermes.core.Hooks.invoke("post_api_request", p)
+                }
+                reply.clone()
+            },
+            .Err(e) => {
+                if failed {
+                    p = hermes.config.with_field(p, "status_code", std.json.Value.from_u64(e.status.to_u64()))
+                    p = hermes.config.with_field(p, "retryable", .Bool(!e.retry_forbidden))
+                    p = hermes.config.with_field(p, "reason", .Str(error_reason(e)))
+                    p = hermes.config.with_field(p, "error", .Str(hermes.core.clip(e.message, 500)))
+                    let _ = hermes.core.Hooks.invoke("api_request_error", p)
+                }
+                fail e.clone()
+            },
+        }
+    }
+}
+
+/// Upstream's coding posture: the switch `agent.coding_context`, else a chat surface inside a code workspace.
+priv fn coding_posture(inputs: hermes.prompt.Inputs, platform: str, workdir: str) -> bool needs { hermes.core.Settings, std.sys.Fs } {
+    // YAML reads a bare `off` as false.
+    let set = match hermes.core.Settings.value("agent.coding_context") {
+        .Some(.Bool(on)) => if on { "on" } else { "off" },
+        _ => hermes.core.setting_text("agent.coding_context", "auto"),
+    }
+    let mode = std.text.ascii_lower_str(set.trim())
+    if ["off", "false", "no", "0", "never"].to_vec().contains(mode) { return false }
+    if ["on", "true", "yes", "1", "always"].to_vec().contains(mode) { return true }
+    // `focus` asks the prompt's own workspace test without forcing it.
+    let probe = inputs.clone()
+    probe.cwd = workdir.clone()
+    probe.platform = platform.clone()
+    probe.workspace.mode = "focus"
+    hermes.prompt.focus(probe, []).is_some()
+}
+
+/// Fires `pre_verify` when a turn that changed files is about to end: a plugin's message sends the model back
+/// to work, at most `agent.max_verify_nudges` times. The agent's own checks come first.
+pub layer VerifyHooks(rt: Runtime, inputs: hermes.prompt.Inputs): hermes.core.Front
+    needs { hermes.core.Front, hermes.core.Hooks, hermes.core.Settings, hermes.core.CommandGuard, std.sys.Fs } {
+    fn before_end(ending: hermes.core.Ending) -> Option<str> {
+        if hermes.core.Front.before_end(ending) is .Some(note) { return .Some(note.clone()) }
+        if ending.edited.is_empty() || !hermes.core.Hooks.has("pre_verify")
+            || ending.asked >= hermes.core.setting_uint("agent.max_verify_nudges", 3) { return .None }
+        let paths: Vec<std.json.Value> = []
+        for path in ending.edited { paths.push(.Str(path.clone())) }
+        let o = hermes.core.Obj.new()
+        o.text("session_id", ending.session_id)
+        o.text("platform", ending.platform)
+        o.text("model", inputs.model)
+        o.flag("coding", coding_posture(inputs, ending.platform, ending.workdir))
+        o.uint("attempt", ending.asked)
+        o.text("final_response", ending.answer)
+        o.list("changed_paths", move paths)
+        let reply = hermes.core.Hooks.invoke("pre_verify", o.done())
+        let message = hidden(rt.profile.redactions, hermes.core.text_or(reply, "message", "")).trim().clone()
+        if message.is_empty() { .None } else { .Some(message) }
+    }
+    ..
+}

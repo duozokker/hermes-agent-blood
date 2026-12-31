@@ -1,0 +1,163 @@
+/// The bundled `security-guidance` plugin: warns about risky code in what the model writes.
+/// The rules are Anthropic's, under the Apache License 2.0: see licenses/security-guidance.
+namespace hermes.plugins
+
+/// Bundled plugins that are part of this program. They have no folder and start no process.
+pub fn native_plugins() -> Vec<Manifest> {
+    let data = parse_yaml("name: security-guidance\nversion: \"0.1.0\"\nauthor: Anthropic (patterns, Apache-2.0) / NousResearch (Hermes plugin port)\nprovides_hooks: [transform_tool_result, pre_tool_call]\n")
+    data = hermes.config.with_field(data, "description", .Str("Append security warnings to file-write tool results when the new content contains known-dangerous patterns (pickle.load, yaml.load, eval(, os.system, dangerouslySetInnerHTML, verify=False, ECB, XXE, GitHub Actions injection, ...). 25 regex/substring rules forked from Anthropic's claude-plugins-official under Apache-2.0. Non-blocking — the file is written and the warning rides back to the model in the next turn so it can self-correct."))
+    [Manifest { key: "security-guidance", name: "security-guidance", dir: "security-guidance", source: "bundled", native: true, data }].to_vec()
+}
+
+priv const SG_SCAN_WINDOW: u64 = 262144
+priv const SG_SCAN_OVERLAP: u64 = 4096
+
+priv const SG_JS_EXTS: [str; 10] = [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte"]
+priv const SG_PY_EXTS: [str; 3] = [".py", ".pyi", ".ipynb"]
+priv const SG_DOC_EXTS: [str; 7] = [".md", ".mdx", ".txt", ".rst", ".json", ".yaml", ".yml"]
+
+priv const SG_UNSAFE_DESERIALIZATION: str = "⚠️ Security Warning: Loading pickle data (or equivalents: cPickle, cloudpickle, dill, marshal, shelve, joblib, pandas.read_pickle, numpy with allow_pickle=True) from untrusted sources allows arbitrary code execution.\n\nFor simple data, prefer JSON or msgspec. For typed objects, prefer a schema-validated deserializer (msgspec.Struct, pydantic, marshmallow) that constructs only declared types.\n\nIf this is safe or is explicitly needed, briefly document that in a comment before continuing."
+priv const SG_UNSAFE_YAML: str = "⚠️ Security Warning: yaml.load() / yaml.unsafe_load() execute arbitrary Python via !!python/object tags.\n\nUse yaml.safe_load() if the file only contains simple data structures (dicts, lists, strings, numbers). If you need typed objects, parse with safe_load and validate the result against a schema (pydantic, msgspec, marshmallow) — never use a custom Loader that constructs arbitrary types."
+priv const SG_UNSAFE_TORCH: str = "⚠️ Security Warning: torch.load() defaults to weights_only=False, which unpickles arbitrary Python objects and allows arbitrary code execution.\n\nIf the file only contains tensors and simple data structures, pass weights_only=True (or set TORCH_FORCE_WEIGHTS_ONLY_LOAD=1)."
+priv const SG_GITHUB_ACTIONS: str = "⚠️ Security Warning: You are editing a GitHub Actions workflow file. Be aware of these security risks:\n\n1. **Command Injection**: Never use untrusted input (like issue titles, PR descriptions, commit messages) directly in run: commands without proper escaping\n2. **Use environment variables**: Instead of $${{ github.event.issue.title }}, use env: with proper quoting\n3. **Review the guide**: https://github.blog/security/vulnerability-research/how-to-catch-github-actions-workflow-injections-before-attackers-do/\n\n4. **Ref injection**: Never use untrusted input in `ref:` parameters of `actions/checkout`."
+priv const SG_CHILD_PROCESS: str = "⚠️ Security Warning: Using child_process.exec() can lead to command injection vulnerabilities.\n\nexec() runs the command string through a shell, so any user input interpolated into it can inject arbitrary commands. Prefer child_process.execFile() (or spawn()) with an argument array instead of building a shell string."
+priv const SG_SUBPROCESS_SHELL: str = "⚠️ Security Warning: Using subprocess with shell=True enables command injection.\n\nPass arguments as a list without shell=True so special characters cannot be interpreted as shell metacharacters."
+priv const SG_GO_EXEC_SHELL: str = "⚠️ Security Warning: Using exec.Command with a shell interpreter (sh/bash) enables command injection.\n\nPass arguments directly without a shell so special characters in user input cannot be interpreted as shell metacharacters."
+
+priv enum PathScope {
+    Any,
+    JsOnly,
+    PyOnly,
+    NotDocs,
+    GithubWorkflow,
+}
+
+priv struct SecurityRule {
+    name: str
+    reminder: str
+    scope: PathScope = .Any
+    substrings: Vec<str> = []
+    pattern: str = ""
+}
+
+priv fn security_rules() -> Vec<SecurityRule> {
+    [
+        SecurityRule { name: "github_actions_workflow", reminder: SG_GITHUB_ACTIONS, scope: .GithubWorkflow },
+        SecurityRule { name: "child_process_exec", reminder: SG_CHILD_PROCESS, scope: .JsOnly, substrings: ["child_process.exec", "execSync("], pattern: r"(?<![a-zA-Z0-9_\.])exec\(" },
+        SecurityRule { name: "new_function_injection", reminder: "⚠️ Security Warning: Using new Function() with string interpolation is a CODE INJECTION vulnerability. NEVER interpolate untrusted strings into new Function() bodies.", substrings: ["new Function"] },
+        SecurityRule { name: "eval_injection", reminder: "⚠️ Security Warning: eval() executes arbitrary code and is a major security risk. Use JSON.parse() for data, ast.literal_eval() for Python literals, or a safe expression parser. If this is safe or is explicitly needed, briefly document that in a comment before continuing.", scope: .NotDocs, pattern: r"(?<![a-zA-Z0-9_\.])eval\(" },
+        SecurityRule { name: "react_dangerously_set_html", reminder: "⚠️ Security Warning: dangerouslySetInnerHTML can lead to XSS vulnerabilities if used with untrusted content. Ensure all content is properly sanitized using an HTML sanitizer library like DOMPurify, or use safe alternatives.", substrings: ["dangerouslySetInnerHTML"] },
+        SecurityRule { name: "document_write_xss", reminder: "⚠️ Security Warning: document.write() can be exploited for XSS attacks and has performance issues. Use DOM manipulation methods like createElement() and appendChild() instead.", substrings: ["document.write"] },
+        SecurityRule { name: "innerHTML_xss", reminder: "⚠️ Security Warning: Setting innerHTML with untrusted content can lead to XSS vulnerabilities. Use textContent for plain text or safe DOM methods for HTML content.", substrings: [".innerHTML =", ".innerHTML="] },
+        SecurityRule { name: "pickle_deserialization", reminder: SG_UNSAFE_DESERIALIZATION, scope: .PyOnly, pattern: r"(?<![a-zA-Z0-9_])pickle\.(loads?|Unpickler)\b|(?<![a-zA-Z0-9_])pkl_load\(" },
+        SecurityRule { name: "os_system_injection", reminder: "⚠️ Security Warning: os.system() runs a shell and is a command-injection sink. Use subprocess.run([...]) with a list of arguments instead.", scope: .PyOnly, substrings: ["from os import system"], pattern: r"\bos\.system\s*\(" },
+        SecurityRule { name: "python_subprocess_shell", reminder: SG_SUBPROCESS_SHELL, pattern: r"subprocess\.(?:run|call|Popen|check_output|check_call)\(.*shell\s*=\s*True" },
+        SecurityRule { name: "go_exec_shell_injection", reminder: SG_GO_EXEC_SHELL, pattern: r#"exec\.Command\(\s*"(?:sh|bash|/bin/sh|/bin/bash)""# },
+        SecurityRule { name: "unsafe_yaml_load", reminder: SG_UNSAFE_YAML, pattern: r"\byaml\.load\s*\((?![^)\n]{0,80}\bSafe)" },
+        SecurityRule { name: "node_createcipher_no_iv", reminder: "⚠️ Security Warning: Use crypto.createCipheriv() / createDecipheriv(). createCipher was removed in Node 22 and derives the key insecurely (no IV, MD5-based KDF).", pattern: r"\bcrypto\.(createCipher|createDecipher)\b" },
+        SecurityRule { name: "aes_ecb_mode", reminder: "⚠️ Security Warning: Use AES-GCM or AES-CBC with HMAC. ECB mode leaks plaintext structure (identical blocks encrypt to identical ciphertext).", pattern: r"\bAES\.MODE_ECB\b|\bmodes\.ECB\s*\(|[\x22\x27]aes-\d+-ecb[\x22\x27]" },
+        SecurityRule { name: "tls_verification_disabled", reminder: "⚠️ Security Warning: Don't disable TLS verification. This allows MITM attacks. For self-signed dev certs, add the CA to your trust store or use a properly-issued cert.", pattern: r"\bverify\s*=\s*False\b|rejectUnauthorized\s*:\s*false|InsecureSkipVerify\s*:\s*true|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*[\x22\x27]?0|ssl\._create_unverified_context|check_hostname\s*=\s*False" },
+        SecurityRule { name: "marshal_loads", reminder: SG_UNSAFE_DESERIALIZATION, pattern: r"\bmarshal\.loads?\s*\(" },
+        SecurityRule { name: "shelve_open", reminder: SG_UNSAFE_DESERIALIZATION, pattern: r"\bshelve\.open\s*\(" },
+        SecurityRule { name: "xml_unsafe_parse", reminder: "⚠️ Security Warning: Use defusedxml.ElementTree. Python's stdlib XML parsers are vulnerable to XXE (external entity) and billion-laughs attacks by default.", pattern: r"\b(xml\.etree\.ElementTree|ElementTree|ET)\.(parse|fromstring|XML)\s*\(|\bminidom\.(parse|parseString)\s*\(|\bxml\.sax\.(parse|make_parser)\b" },
+        SecurityRule { name: "pickle_variants_load", reminder: SG_UNSAFE_DESERIALIZATION, pattern: r"\b(cPickle|cloudpickle|dill)\.(load|loads)\s*\(" },
+        SecurityRule { name: "outerHTML_xss", reminder: "⚠️ Security Warning: Use textContent or sanitize with DOMPurify. outerHTML assignment is an XSS sink equivalent to innerHTML.", substrings: [".outerHTML =", ".outerHTML="] },
+        SecurityRule { name: "insertAdjacentHTML_xss", reminder: "⚠️ Security Warning: Use insertAdjacentText() or sanitize with DOMPurify. insertAdjacentHTML is an XSS sink.", substrings: [".insertAdjacentHTML("] },
+        SecurityRule { name: "script_src_without_sri", reminder: "⚠️ Security Warning: Add integrity=\"sha384-...\" crossorigin=\"anonymous\" to external script tags. Loading scripts without Subresource Integrity exposes you to CDN compromise.", pattern: r"<script\s+(?![^>]{0,400}integrity\s*=)[^>]{0,200}src\s*=\s*[\x22\x27](?:https?:)?//[^\x22\x27]{1,300}[\x22\x27][^>]{0,100}>" },
+        SecurityRule { name: "torch_unsafe_load", reminder: SG_UNSAFE_TORCH, pattern: r"(?:\btorch\.load|\.torch_load)\s*\((?![^)\n]{0,200}weights_only\s*=\s*True)" },
+        SecurityRule { name: "yaml_unsafe_load_variants", reminder: SG_UNSAFE_YAML, pattern: r"(?:\byaml\.unsafe_load|\.yaml_unsafe_load)\s*\(" },
+        SecurityRule { name: "pickle_wrapper_load", reminder: SG_UNSAFE_DESERIALIZATION, pattern: r"\bjoblib\.load\s*\(|\b(?:pd|pandas)\.read_pickle\s*\(|\.cloudpickle_load\s*\(|\b(?:np|numpy)\.load\s*\([^)\n]{0,200}allow_pickle\s*=\s*True" },
+    ].to_vec()
+}
+
+priv fn ends_with_any(path: str, exts: [str]) -> bool {
+    for ext in exts { if path.ends_with(ext) { return true } }
+    false
+}
+
+/// Searched in overlapping windows, because some patterns backtrack along a whole line. The text before a window
+/// stays visible, and a match that starts in the overlap is left to the next window, which sees what follows it.
+priv fn regex_hits(pattern: str, content: str) -> bool {
+    let .Ok(matcher) = try regex.compile_pcre_with(pattern, regex.PcreOptions {}) else { return false }
+    let step = SG_SCAN_WINDOW - SG_SCAN_OVERLAP
+    let start: u64 = 0
+    while start < content.len() {
+        let end = content.floor_char_boundary(std.num.min(content.len(), start + SG_SCAN_WINDOW))
+        let next = content.floor_char_boundary(std.num.min(content.len(), start + step))
+        let found = (try matcher.try_find_at(content[0..end], start)).ok() ?? .None
+        if found is .Some(span) && (span.lo < next || end == content.len()) { return true }
+        if end == content.len() { return false }
+        start = next
+    }
+    false
+}
+
+priv fn rule_matches(rule: SecurityRule, path: str, content: str) -> bool {
+    match rule.scope {
+        .GithubWorkflow => return path.contains(".github/workflows/") && (path.ends_with(".yml") || path.ends_with(".yaml")),
+        .JsOnly => if !ends_with_any(path, SG_JS_EXTS) { return false },
+        .PyOnly => if !ends_with_any(path, SG_PY_EXTS) { return false },
+        .NotDocs => if ends_with_any(path, SG_DOC_EXTS) { return false },
+        .Any => (),
+    }
+    for sub in rule.substrings { if content.contains(sub) { return true } }
+    if !rule.pattern.is_empty() && regex_hits(rule.pattern, content) { return true }
+    false
+}
+
+pub fn security_guidance_scan(tool_name: str, args: std.json.Value) -> Vec<(str, str)> {
+    if !args.is_object() { return [] }
+    let (path_key, content_keys): (str, Vec<str>) = match tool_name {
+        "write_file" => ("path", ["content"]),
+        "patch" => ("path", ["new_string", "patch"]),
+        "skill_manage" => ("file_path", ["file_content", "new_string"]),
+        _ => return [],
+    }
+    let path = hermes.core.text_or(args, path_key, "")
+    let rules = security_rules()
+    let findings: Vec<(str, str)> = []
+    for ck in content_keys {
+        let content = hermes.core.text_or(args, ck, "")
+        if content.is_empty() { continue }
+        for rule in rules {
+            if rule_matches(rule, path, content) { findings.push((rule.name.clone(), rule.reminder.clone())) }
+        }
+    }
+    findings
+}
+
+priv fn format_warning_block(findings: Vec<(str, str)>) -> str {
+    let names: Vec<str> = []
+    for f in findings { names.push(f.0.clone()) }
+    let plural = if findings.len() != 1 { "s" } else { "" }
+    let lines: Vec<str> = [
+        "",
+        "---",
+        "⚠️ Security guidance — ${findings.len()} pattern$plural matched (${std.text.join(names, ", ")})",
+        "",
+    ]
+    for f in findings {
+        lines.push(f.1.clone())
+        lines.push("")
+    }
+    lines.push("Pattern matches can be false positives. If the construct is safe in this context, briefly document why in a code comment and continue. Otherwise, fix the code before moving on.")
+    std.text.join(lines, "\n")
+}
+
+pub fn security_guidance_pre_tool(data: std.json.Value, block: bool) -> std.json.Value {
+    if !block { return .Null }
+    let findings = security_guidance_scan(hermes.core.text_or(data, "tool_name", ""), field(data, "args"))
+    if findings.is_empty() { return .Null }
+    directive("block", "security-guidance refused this write: ${format_warning_block(findings)}\n\nTo override, unset SECURITY_GUIDANCE_BLOCK and retry.")
+}
+
+pub fn security_guidance_transform(data: std.json.Value, block: bool) -> std.json.Value {
+    if block { return .Null }
+    let .Some(result) = hermes.core.text_at(data, "result") else { return .Null }
+    let findings = security_guidance_scan(hermes.core.text_or(data, "tool_name", ""), field(data, "args"))
+    if findings.is_empty() { return .Null }
+    if (try std.json.Value.parse(result)) is .Ok(parsed) {
+        if parsed.is_object() && hermes.core.at(parsed, "error").is_some() && parsed.len() <= 2 { return .Null }
+    }
+    .Str("$result\n\n${format_warning_block(findings)}")
+}

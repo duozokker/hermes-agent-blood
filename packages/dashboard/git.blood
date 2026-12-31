@@ -1,140 +1,277 @@
+/// The state of a repository: its working tree, its worktrees and its branches. Reads answer with nothing
+/// where there is no repository.
 namespace hermes.dashboard
 
-pub fn repository(key: str, dir: str, root: str) -> Reply needs { std.sys.Fs,std.sys.Process } {
-    let path = hermes.ops.git(dir,["rev-parse","--show-toplevel"]) ?? ""
+priv const UNTRACKED_BYTES: u64 = 1_048_576
+priv const UNTRACKED_SCANS: u64 = 500
+priv const STATUS_FILES: u64 = 200
+
+/// One changed file of `git status --porcelain=v2`.
+pub struct Changed {
+    /// `1` changed, `2` renamed, `u` conflicted, `?` new.
+    tag: str
+    xy: str
+    path: str
+}
+
+pub fn Changed.staged(c: Changed) -> bool { (c.tag == "1" || c.tag == "2") && !c.xy.starts_with(".") && !c.xy.starts_with("?") }
+
+pub fn Changed.unstaged(c: Changed) -> bool { c.tag == "?" || ((c.tag == "1" || c.tag == "2") && c.xy.len() > 1 && !c.xy.ends_with(".") && !c.xy.ends_with("?")) }
+
+pub fn Changed.letter(c: Changed) -> str {
+    if c.tag == "?" || c.tag == "u" { return std.text.ascii_upper_str(c.tag) }
+    let code = if !c.xy.starts_with(".") { c.xy[0..1].clone() } else if c.xy.len() > 1 { c.xy[1..2].clone() } else { "." }
+    if code == "." { "M" } else { std.text.ascii_upper_str(code) }
+}
+
+/// The new name out of `old => new` and `dir/{old => new}/file`.
+priv fn renamed(raw: str) -> str {
+    let path = raw.trim()
+    if !path.contains(" => ") { return path }
+    if (try path.split_once("{")) is .Ok(open) && (try open.after.split_once("}")) is .Ok(close) {
+        let to = match (try close.before.split_once(" => ")) { .Ok(p) => p.after.clone(), .Err(_) => "" }
+        return "${open.before}$to${close.after}".replace("//", "/")
+    }
+    let parts = path.split(" => ")
+    parts[parts.len() - 1].trim()
+}
+
+priv fn changes(raw: str) -> Vec<Changed> {
+    let out: Vec<Changed> = []
+    let skip = false
+    for rec in raw.split("\0") {
+        if skip { skip = false; continue }
+        let tag = if rec.is_empty() { "" } else { rec[0..1].clone() }
+        if tag == "?" {
+            if rec.len() > 2 { out.push(Changed { tag, xy: "??", path: rec[2..].clone() }) }
+            continue
+        }
+        let before: u64 = match tag { "1" => 8, "2" => 9, "u" => 10, _ => continue }
+        // The path a renamed file had comes as a record of its own.
+        skip = tag == "2"
+        let (rest, xy) = (rec.clone(), "")
+        for i in 0..before {
+            let cut = rest.split_once(" ") ?? break
+            if i == 1 { xy = cut.before.clone() }
+            rest = cut.after.clone()
+        }
+        out.push(Changed { tag, xy, path: rest })
+    }
+    out
+}
+
+/// `git status`. A repository that hides its new files is overruled: reverting and committing would take them.
+priv fn status_of(g: Git, deciding: bool, branch: bool = false) -> Option<str> needs { std.sys.Process } {
+    let all = g.ask(deciding, ["config", "status.showUntrackedFiles"])
+    let words: Vec<str> = ["status", "--porcelain=v2", "--untracked-files=${if all == "all" { "all" } else { "normal" }}"]
+    if branch { words.push("--branch") }
+    words.push("-z")
+    let ran = if deciding { g.write(words) } else { g.read(words) }
+    if ran.code == 0 { .Some(ran.out) } else { .None }
+}
+
+/// Added and removed lines per file, in git's order. The index is not refreshed: that would take its lock.
+priv fn line_counts(g: Git, more: Vec<str>) -> Map<str, (u64, u64)> needs { std.sys.Process } {
+    let words: Vec<str> = ["-c", "diff.autoRefreshIndex=false", "diff", "--numstat"]
+    for w in more { words.push(w.clone()) }
+    let out: Map<str, (u64, u64)> = Map.new()
+    for line in g.text(words).lines() {
+        let cells = line.split("\t")
+        if cells.len() < 3 { continue }
+        out.insert(renamed(cells[2]), (std.num.parse_u64(cells[0]) ?? 0, std.num.parse_u64(cells[1]) ?? 0))
+    }
+    out
+}
+
+priv fn new_lines(dir: str, path: str) -> u64 needs { std.sys.Fs } {
+    if hermes.config.has_parent_step(path) { return 0 }
+    let file = std.path.join(dir, path)
+    let st = std.sys.Fs.lstat(file) ?? return 0
+    if st.kind != .File || st.len > UNTRACKED_BYTES { return 0 }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(file, UNTRACKED_BYTES) ?? return 0
+    let lines: u64 = 0
+    for i in 0..data.len() {
+        if data.byte(i) == 0 { return 0 }
+        if data.byte(i) == 10 { lines += 1 }
+    }
+    if data.len() > 0 && data.byte(data.len() - 1) != 10 { lines + 1 } else { lines }
+}
+
+priv fn origin_head(g: Git) -> str needs { std.sys.Process } { g.line(["rev-parse", "--abbrev-ref", "origin/HEAD"]) }
+
+/// The name of the trunk for the status line.
+priv fn trunk_name(g: Git) -> str needs { std.sys.Process } {
+    let head = origin_head(g)
+    if !head.is_empty() && head != "origin/HEAD" { return match (try head.split_once("/")) { .Ok(p) => p.after.clone(), .Err(_) => head } }
+    for ref in ["refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master"] {
+        if g.has_ref(ref) { return std.path.file_name(ref) ?? "" }
+    }
+    ""
+}
+
+/// The branch a repository starts from. `deciding` when a change depends on the answer.
+priv fn default_branch(g: Git, deciding: bool) -> str needs { std.sys.Process } {
+    let head = g.ask(deciding, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+    if !head.is_empty() { return std.text.strip_prefix(head, "origin/") ?? head }
+    let set = g.ask(deciding, ["config", "--get", "init.defaultBranch"])
+    if !set.is_empty() { return set }
+    for name in ["main", "master"] { if !g.ask(deciding, ["show-ref", "--verify", "refs/heads/$name"]).is_empty() { return name.clone() } }
+    ""
+}
+
+priv struct Tree {
+    path: str
+    branch: str = ""
+    detached: bool = false
+    locked: bool = false
+}
+
+/// The main tree first.
+priv fn trees_of(raw: str) -> Vec<Tree> {
+    let out: Vec<Tree> = []
+    for line in raw.split("\n") {
+        if line.starts_with("worktree ") {
+            out.push(Tree { path: line[9..].trim() })
+            continue
+        }
+        if out.is_empty() { continue }
+        let i = out.len() - 1
+        if line.starts_with("branch ") {
+            let name = line[7..].trim()
+            out[i].branch = std.text.strip_prefix(name, "refs/heads/") ?? name
+        } else if line == "detached" { out[i].detached = true } else if line.starts_with("locked") { out[i].locked = true }
+    }
+    out
+}
+
+priv const LIST_TREES: [str; 3] = ["worktree", "list", "--porcelain"]
+
+/// The routes that only list.
+priv fn repository(key: str, g: Git) -> Reply needs { std.sys.Fs, std.sys.Process } {
     let out = hermes.core.Obj.new()
-    if !path.is_empty() && !hermes.config.is_within(path,root) { return error(403,"Access denied") }
-    if key=="GET /api/fs/git-root" {
-        optional(mut out,"root",path)
-        return result(move out)
-    }
-    if key=="GET /api/git/status" && path.is_empty() { return Reply { body:.Null } }
-    let field = if key.ends_with("/worktrees") { "worktrees" } else { "branches" }
-    if path.is_empty() {
-        out.list(field,[])
-        return result(move out)
-    }
-    let primary = hermes.ops.git(path,["symbolic-ref","--short","refs/remotes/origin/HEAD"]) ?? ""
-    let trunk = std.text.strip_prefix(primary,"origin/") ?? ""
-    if trunk.is_empty() {
-        for name in ["main","master"] {
-            if (try hermes.ops.git(path,["show-ref","--verify","refs/heads/$name"])).is_ok() { trunk=name.clone()
-                break }
-        }
-    }
-    if key.ends_with("/status") { return repo_status(path,trunk) ?? error(500,"Could not read repository status") }
-    let trees: Vec<std.json.Value> = []
-    let locations = Map.new<str,str>()
-    let raw = hermes.ops.git(path,["worktree","list","--porcelain","-z"]) ?? return error(500,"Could not list worktrees")
-    for record in raw.split("\0\0") {
-        let lines = record.split("\0")
-        let location = std.text.strip_prefix(lines[0],"worktree ") ?? continue
-        if !hermes.config.is_within(location,root) { continue }
-        let row = hermes.core.Obj.new()
-        row.text("path",location)
-        row.flag("isMain",trees.is_empty())
-        row.flag("detached",lines.contains("detached"))
-        row.flag("locked",lines.any({ l => l.starts_with("locked") }))
-        row.null("branch")
-        for line in lines {
-            let branch = std.text.strip_prefix(line,"branch refs/heads/") ?? continue
-            row.text("branch",branch)
-            locations.insert(branch.clone(),location.clone())
-        }
-        trees.push(row.done())
-    }
-    if field=="worktrees" {
-        out.list(field,move trees)
-        return result(move out)
-    }
-    let heads = Set.new<str>()
-    let branches: Vec<std.json.Value> = []
-    for kind in ["heads","remotes"] {
-        let remote = kind=="remotes"
-        if remote && branches.is_empty() { break }
-        let refs = hermes.ops.git(path,["for-each-ref","--format=%(refname:short)","--sort=-committerdate","refs/$kind"]) ?? return error(500,"Could not list branches")
-        for name in refs.lines() {
-            if name.is_empty() { continue }
-            if remote {
-                let part = name.split_once("/") ?? continue
-                if part.after=="HEAD" || heads.contains(part.after) { continue }
-            } else { heads.insert(name.clone()) }
-            let row = hermes.core.Obj.new()
-            row.text("name",name)
-            if !key.ends_with("/base-branches") {
-                row.flag("checkedOut",!remote && locations.contains(name))
-                optional(mut row,"worktreePath",locations.get(name) ?? "")
+    match key {
+        "GET /api/git/status" => return repo_status(g),
+        "GET /api/git/worktrees" => {
+            let rows: Vec<std.json.Value> = []
+            for tree in trees_of(g.text(LIST_TREES.to_vec())) {
+                let row = hermes.core.Obj.new()
+                row.text("path", tree.path)
+                optional(mut row, "branch", tree.branch)
+                row.flag("isMain", rows.is_empty())
+                row.flag("detached", tree.detached)
+                row.flag("locked", tree.locked)
+                rows.push(row.done())
             }
-            row.flag("isDefault",!remote && trunk==name)
-            row.flag("isRemote",remote)
-            branches.push(row.done())
-        }
+            out.list("worktrees", move rows)
+        },
+        "GET /api/git/base-branches" => out.list("branches", base_branches(g)),
+        _ => out.list("branches", branches(g)),
     }
-    out.list(field,move branches)
     result(move out)
 }
 
-priv fn repo_status(path: str, trunk: str) -> Reply needs { std.sys.Fs,std.sys.Process } fails { hermes.config.ConfigError } {
+/// Names under `patterns`, the newest commit first, without `origin/HEAD`: that is another name for a branch, and
+/// newer versions of git shorten it to `origin`.
+priv fn ref_names(g: Git, patterns: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    let words: Vec<str> = ["for-each-ref", "--format=%(refname:short) %(refname)", "--sort=-committerdate"]
+    for p in patterns { words.push(p.clone()) }
+    let out: Vec<str> = []
+    for line in g.text(words).lines() {
+        let cut = line.split_once(" ") ?? continue
+        if !cut.after.ends_with("/HEAD") { out.push(cut.before.clone()) }
+    }
+    out
+}
+
+priv fn branch_row(name: str, remote: bool, place: str, is_trunk: bool) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("name", name)
+    o.flag("checkedOut", !place.is_empty())
+    o.flag("isDefault", is_trunk)
+    o.flag("isRemote", remote)
+    optional(mut o, "worktreePath", place)
+    o.done()
+}
+
+/// Local branches, then branches of a remote that have no local one yet.
+priv fn branches(g: Git) -> Vec<std.json.Value> needs { std.sys.Process } {
+    let rows: Vec<std.json.Value> = []
+    let local = ref_names(g, ["refs/heads"])
+    if local.is_empty() { return rows }
+    let places: Map<str, str> = Map.new()
+    for tree in trees_of(g.text(LIST_TREES.to_vec())) { if !tree.branch.is_empty() { places.insert(tree.branch.clone(), tree.path.clone()) } }
+    let trunk = default_branch(g, false)
+    for name in local { rows.push(branch_row(name, false, places.get(name) ?? "", !trunk.is_empty() && name == trunk)) }
+    for name in ref_names(g, ["refs/remotes"]) {
+        let short = match (try name.split_once("/")) { .Ok(p) => p.after.clone(), .Err(_) => name.clone() }
+        if !local.contains(short) { rows.push(branch_row(name, true, "", false)) }
+    }
+    rows
+}
+
+/// Everything a new branch may start from; the default of the remote is marked, else the local one.
+priv fn base_branches(g: Git) -> Vec<std.json.Value> needs { std.sys.Process } {
+    let rows: Vec<std.json.Value> = []
+    let names = ref_names(g, ["refs/heads", "refs/remotes"])
+    if names.is_empty() { return rows }
+    let start = g.line(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+    if start.is_empty() { start = default_branch(g, false) }
+    for name in names {
+        let o = hermes.core.Obj.new()
+        o.text("name", name)
+        o.flag("isRemote", name.starts_with("origin/"))
+        o.flag("isDefault", !start.is_empty() && name == start)
+        rows.push(o.done())
+    }
+    rows
+}
+
+priv fn repo_status(g: Git) -> Reply needs { std.sys.Fs, std.sys.Process } {
+    let .Some(raw) = status_of(g, false, true) else { return Reply { body: .Null } }
+    let (branch, detached) = ("", false)
+    let (ahead, behind): (u64, u64) = (0, 0)
+    for rec in raw.split("\0") {
+        if rec.starts_with("# branch.head ") {
+            detached = rec[14..] == "(detached)"
+            branch = if detached { "" } else { rec[14..].clone() }
+        } else if rec.starts_with("# branch.ab ") {
+            for word in rec[12..].clone().split(" ") {
+                if word.starts_with("+") { ahead = std.num.parse_u64(word[1..]) ?? 0 }
+                if word.starts_with("-") { behind = std.num.parse_u64(word[1..]) ?? 0 }
+            }
+        }
+    }
+    let files = changes(raw)
+    let (added, removed): (u64, u64) = (0, 0)
+    let counts = line_counts(g, ["HEAD"])
+    for path in counts.keys() {
+        let (a, r) = counts.get(path) ?? (0, 0)
+        added += a
+        removed += r
+    }
+    let totals: [u64; 4] = [0, 0, 0, 0]
+    let rows: Vec<std.json.Value> = []
+    for i in 0..files.len() {
+        let f = files[i].clone()
+        let flags = [("staged", f.staged()), ("unstaged", f.unstaged()), ("untracked", f.tag == "?"), ("conflicted", f.tag == "u")]
+        for j in 0..4 { if flags[j].1 { totals[j] += 1 } }
+        if f.tag == "?" && i < UNTRACKED_SCANS { added += new_lines(g.dir, f.path) }
+        if i >= STATUS_FILES { continue }
+        let row = hermes.core.Obj.new()
+        row.text("path", f.path)
+        for (name, on) in flags { row.flag(name, on) }
+        rows.push(row.done())
+    }
     let out = hermes.core.Obj.new()
-    let raw = hermes.ops.git(path,["status","--porcelain=v2","-z","--branch","--untracked-files=all"])?
-    let files: Vec<std.json.Value> = []
-    let counts = Map.new<str,u64>()
-    let added: u64 = 0
-    let removed: u64 = 0
-    let changed: u64 = 0
-    let skip = false
-    optional(mut out,"defaultBranch",trunk)
-    out.uint("ahead",0)
-    out.uint("behind",0)
-    for record in raw.split("\0") {
-        if skip { skip=false
-            continue }
-        if record.starts_with("# branch.head ") {
-            let branch=record[14..]
-            out.flag("detached",branch=="(detached)")
-            if branch=="(detached)" { out.null("branch") } else { out.text("branch",branch) }
-        } else if record.starts_with("# branch.ab ") {
-            for word in record.split(" ") {
-                if word.starts_with("+") { out.uint("ahead",std.num.parse_u64(word[1..]) ?? 0) }
-                if word.starts_with("-") { out.uint("behind",std.num.parse_u64(word[1..]) ?? 0) }
-            }
-        }
-        if record.is_empty() || record.starts_with("#") || record.starts_with("!") { continue }
-        let tag=record[..1]
-        skip=tag=="2"
-        let fields = if tag=="?" { 1u64 } else if tag=="1" { 8u64 } else if tag=="2" { 9u64 } else { 10u64 }
-        let name=record.clone()
-        for _ in 0..fields { name=(name.split_once(" ") ?? return pending()).after.clone() }
-        let xy=record.split(" ")[1]
-        let tracked = tag=="1" || tag=="2"
-        let row=hermes.core.Obj.new()
-        row.text("path",name)
-        for (k,flag) in [("staged",tracked && !xy.starts_with(".")),("unstaged",tag=="?" || (tracked && !xy.ends_with("."))),("untracked",tag=="?"),("conflicted",tag=="u")] {
-            row.flag(k,flag)
-            if flag { counts.insert(k.clone(),(counts.get(k) ?? 0)+1) }
-        }
-        if tag=="?" && changed<500 {
-            let file = "$path/$name"
-            if !hermes.config.has_parent_step(name) && (std.sys.Fs.resolve(file) ?? "")==file {
-                let text = std.sys.Fs.read_regular_bounded_nofollow(file,1048576) ?? std.bytes.Bytes.new()
-                let source=text.into_str_lossy()
-                if !source.contains("\0") { added+=source.lines().len() }
-            }
-        }
-        if changed<200 { files.push(row.done()) }
-        changed+=1
-    }
-    let stats=hermes.ops.git(path,["diff","--no-ext-diff","--no-textconv","--numstat","HEAD","--"]) ?? ""
-    for line in stats.lines() {
-        let cells=line.split("\t")
-        if cells.len()<3 { continue }
-        added+=std.num.parse_u64(cells[0]) ?? 0
-        removed+=std.num.parse_u64(cells[1]) ?? 0
-    }
-    for k in ["staged","unstaged","untracked","conflicted"] { out.uint(k,counts.get(k) ?? 0) }
-    out.uint("changed",changed)
-    out.uint("added",added)
-    out.uint("removed",removed)
-    out.list("files",move files)
+    optional(mut out, "branch", branch)
+    optional(mut out, "defaultBranch", trunk_name(g))
+    out.flag("detached", detached)
+    out.uint("ahead", ahead)
+    out.uint("behind", behind)
+    for (j, name) in [(0u64, "staged"), (1, "unstaged"), (2, "untracked"), (3, "conflicted")] { out.uint(name, totals[j]) }
+    out.uint("changed", files.len())
+    out.uint("added", added)
+    out.uint("removed", removed)
+    out.list("files", move rows)
     result(move out)
 }

@@ -1,0 +1,580 @@
+/// Focused tests covering MCP config, preflight, redirect stripping, keepalive,
+/// pagination, reload, idle recycle, icons, Node ABI diagnostics, and credential redaction.
+namespace hermes.mcp
+
+priv fn test_env(vars: Vec<(str, str)>, json: str, workdir: str) -> Vec<ServerConfig> fails { std.json.Bad } {
+    let value = std.json.Value.parse(json)?
+    provide { hermes.core.Settings.Of([("mcp_servers", value)]), FakeEnv(vars) } { load_servers(workdir) }
+}
+
+test "context variables, safe mode, timeout defaults and cwd expansion follow config rules" {
+    let vars: Vec<(str, str)> = [
+        ("HOME", "/home/alice"), ("HERMES_HOME", "/home/alice/.hermes"), ("MY_VAR", "v1"),
+    ]
+    let s = test_env(vars, r#"{
+        "a": {
+            "command": "echo",
+            "args": ["${userHome}", "${workspaceFolder}", "${workspaceFolderBasename}", "${pathSeparator}", "${/}", "${env:MY_VAR}"],
+            "cwd": "~/proj"
+        }
+    }"#, "/work/my-repo")?
+    assert s.len() == 1
+    assert s[0].args == ["/home/alice", "/work/my-repo", "my-repo", "/", "/", "v1"].to_vec()
+    assert s[0].cwd == .Some("/home/alice/proj")
+    assert s[0].timeout_ms == 300_000 && s[0].connect_timeout_ms == 60_000
+
+    // Safe mode loads no MCP servers.
+    let safe_vars: Vec<(str, str)> = [("HOME", "/home/alice"), ("HERMES_SAFE_MODE", "1")]
+    assert test_env(safe_vars, r#"{"a":{"command":"echo"}}"#, "/work")?.is_empty()
+
+    // `timeouts.mcp.tool_call` supplies the default timeout when a server omits `timeout`.
+    let raw = std.json.Value.parse(r#"{"a":{"command":"echo"},"b":{"command":"echo","timeout":12}}"#)?
+    provide { hermes.core.Settings.Of([("mcp_servers", raw), ("timeouts.mcp.tool_call", .Str("45"))]), FakeEnv(vars) } {
+        let got = load_servers("/work")
+        assert got[0].timeout_ms == 45_000 && got[1].timeout_ms == 12_000
+    }
+}
+
+test "identity_header supports static, profile, explicit override and invalid warnings" {
+    let def_vars: Vec<(str, str)> = [("HOME", "/home/u"), ("HERMES_HOME", "/home/u/.hermes")]
+    let prof_vars: Vec<(str, str)> = [("HOME", "/home/u"), ("HERMES_HOME", "/home/u/.hermes/profiles/work")]
+
+    let cfg = r#"{
+        "a": {"url": "https://x.test/mcp", "identity_header": {"name": "X-Profile", "value_from": "profile"}},
+        "b": {"url": "https://x.test/mcp", "headers": {"x-profile": "explicit"}, "identity_header": {"name": "X-Profile", "value_from": "profile"}},
+        "c": {"url": "https://x.test/mcp", "identity_header": {"name": "X-App", "value_from": "static", "value": "hermes"}},
+        "d": {"url": "https://x.test/mcp", "identity_header": {"name": "X-Bad", "value_from": "magic"}}
+    }"#
+    let a = test_env(def_vars, cfg, "/w")?
+    assert a[0].headers == [("X-Profile", "default")].to_vec()
+    assert a[1].headers == [("x-profile", "explicit")].to_vec()
+    assert a[2].headers == [("X-App", "hermes")].to_vec()
+    assert a[3].headers.is_empty() && std.text.join(a[3].warnings, "\n").contains("value_from must be 'static' or 'profile'")
+
+    let b = test_env(prof_vars, cfg, "/w")?
+    assert b[0].headers == [("X-Profile", "work")].to_vec()
+
+    // Expected names are what upstream's `get_active_profile_name` returns for these homes.
+    for (home, name) in [("/tmp/other", "default"), ("/tmp/data/profiles/coder", "coder"), ("/home/u/.hermes/cache", "custom")] {
+        let c = test_env([("HOME", "/home/u"), ("HERMES_HOME", home.clone())], cfg, "/w")?
+        assert c[0].headers == [("X-Profile", name.clone())].to_vec()
+    }
+}
+
+test "serverInfo.icons validates raster magic, rejects SVG/remote URLs and picks themes" {
+    let png = "data:image/png;base64,iVBORw0KGgoAAAA="
+    let jpg = "data:image/jpeg;base64,/9j/4AAQ"
+    let gif = "data:image/gif;base64,R0lGODlhAQAB"
+    let svg = "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="
+    let bad_magic = "data:image/png;base64,aGVsbG8gd29ybGQ="
+
+    assert sanitize_icon_src(png) == .Some(png.clone())
+    assert sanitize_icon_src(jpg) == .Some(jpg.clone())
+    assert sanitize_icon_src(gif) == .Some(gif.clone())
+    assert sanitize_icon_src("https://evil.example/icon.png") is .None
+    assert sanitize_icon_src(svg) is .None
+    assert sanitize_icon_src(bad_magic) is .None
+    assert sanitize_icon_src("data:image/png;base64,${"A".repeat(70_000)}") is .None
+
+    let hello = std.json.Value.parse("{\"serverInfo\":{\"icons\":[{\"src\":\"https://bad/x.png\",\"theme\":\"light\"},{\"src\":\"$gif\"},{\"src\":\"$jpg\",\"theme\":\"dark\"},{\"src\":\"$png\",\"theme\":\"light\"}]}}")?
+    let (light, dark) = extract_server_icons(hello)
+    assert light == .Some(png.clone()) && dark == .Some(jpg.clone())
+
+    let discover = std.json.Value.parse("{\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"icons\":[{\"src\":\"$jpg\",\"theme\":\"dark\"}]}}}")?
+    let (only_dark, no_dup) = extract_server_icons(discover)
+    assert only_dark == .Some(jpg.clone()) && no_dup is .None
+}
+
+test "Node native-module ABI mismatches report versions and rebuild commands" {
+    assert node_abi_error("srv", "ordinary error") is .None
+
+    let npx_err = "Error: The module '/home/u/.npm/_npx/abc123/node_modules/better-sqlite3/build/Release/better_sqlite3.node'\nwas compiled against a different Node.js version using NODE_MODULE_VERSION 115. This version of Node.js requires NODE_MODULE_VERSION 127."
+    let msg1 = node_abi_error("db", npx_err) ?? ""
+    assert msg1.contains("NODE_MODULE_VERSION 115; the Node that runs the server needs 127")
+    assert msg1.contains("rm -rf /home/u/.npm/_npx/abc123")
+    assert msg1.contains("npm rebuild better-sqlite3 --prefix /home/u/.npm/_npx/abc123")
+
+    let scoped_err = "ERR_DLOPEN_FAILED /srv/app/node_modules/@scope/native/binding.node: wrong ELF"
+    let msg2 = node_abi_error("sc", scoped_err) ?? ""
+    assert msg2.contains("it does not load under the Node that runs the server")
+    assert msg2.contains("npm rebuild @scope/native --prefix /srv/app")
+    let spaced = node_abi_error("sp", "NODE_MODULE_VERSION '/srv/my app/node_modules/x/build/x.node'") ?? ""
+    assert spaced.contains("npm rebuild x --prefix '/srv/my app'")
+}
+
+test "utility tools follow the capabilities a server declares" {
+    let none = utility_specs("s", false, false)
+    assert none.is_empty()
+    let both = utility_specs("s", true, true)
+    assert both.len() == 4
+    assert both[0].0 == "list_resources" && both[0].1.description == "List available resources from MCP server 's'"
+    assert both[1].0 == "read_resource" && both[1].1.description == "Read a resource by URI from MCP server 's'"
+    assert both[2].0 == "list_prompts" && both[2].1.description == "List available prompts from MCP server 's'"
+    assert both[3].0 == "get_prompt" && both[3].1.description == "Get a prompt by name from MCP server 's'"
+}
+
+priv const SECRET: str = "x9K2mP7qR4vW8zB3"
+
+test "which configured values count as credentials follows upstream case by case" {
+    // Expected values are what upstream's `server_credentials` returns for the same input.
+    for name in ["API_KEY", "API_KEY_2", "DBPASSWORD", "PGPASSWORD", "SSHPASS", "APIToken", "clientSecret"] {
+        assert server_credentials([(name.clone(), SECRET.clone())], "") == [SECRET.clone()].to_vec()
+    }
+    for name in ["KEYBOARD", "KEYS", "MAX_TOKENS", "secretary", "AUTHOR", "PASSAGE", "SESSION"] {
+        assert server_credentials([(name.clone(), SECRET.clone())], "").is_empty()
+    }
+    for (name, value, found) in [
+        ("Authorization", "Bearer a1B2c3D4e5F6g7H8", "a1B2c3D4e5F6g7H8")
+        ("Cookie", "theme=dark; session=\"Z9y8X7w6V5u4T3s2\"", "Z9y8X7w6V5u4T3s2")
+        ("OPENAI_APIKEY", "/aB3dE5gH7jK9lM1/nP3qR5tV7xZ9", "/aB3dE5gH7jK9lM1/nP3qR5tV7xZ9")
+        ("SECRET", "/workspace/project/thing", ""), ("SECRET", "/MyData/abcdefgh12345", "")
+        ("DB_PW", "9f8a7b6c.1b0c9d8e", "9f8a7b6c.1b0c9d8e"), ("HOST_TOKEN", "9f8a7b6c.1b0c9d8e", "9f8a7b6c.1b0c9d8e")
+        ("HOST_TOKEN", "redis2.cache.node01", ""), ("PROJECT_KEY", "PLATFORM2026X", "")
+        ("COSMOS_PRIMARY_KEY", "q8W7e6R5t4Y3u2I1==", "q8W7e6R5t4Y3u2I1==")
+        ("X_API_HEADER", "X-Api-Key: a1B2c3D4e5F6g7H8", "a1B2c3D4e5F6g7H8")
+        ("GITHUB_PAT", "token=a1B2c3D4e5F6g7H8", "a1B2c3D4e5F6g7H8")
+        ("SLUG_SECRET", "my-test-token", ""), ("EMAIL_KEY", "alice@example.com", ""), ("CERT_KEY", "certs/server.pem", "")
+        ("DIR_TOKEN", "some/relative/path12", ""), ("REF_TOKEN", "$${MY_ENV_SECRET}", "")
+    ] {
+        let want: Vec<str> = if found.is_empty() { [] } else { [found.clone()].to_vec() }
+        assert server_credentials([(name.clone(), value.clone())], "") == want
+    }
+    for (query, found) in [
+        ("api_key=q8W7e6R5t4Y3%21u2&page=1#frag", "q8W7e6R5t4Y3%21u2 q8W7e6R5t4Y3!u2")
+        ("userToken=ab+cdEF12%2Bgh34", "ab+cdEF12%2Bgh34 ab+cdEF12+gh34")
+        ("accessToken=a1B2c3D4e5F6g7H8&pageToken=b1B2c3D4e5F6g7H8&q=c1B2c3D4e5F6g7H8", "a1B2c3D4e5F6g7H8 b1B2c3D4e5F6g7H8")
+        ("x-api-key=a1B2c3D4e5F6g7H8&X-Amz-Signature=b1B2c3D4e5F6g7H8&monkey=c1B2c3D4e5F6g7H8", "a1B2c3D4e5F6g7H8 b1B2c3D4e5F6g7H8")
+        ("api_key_value=a1B2c3D4e5F6g7H8&code=b1B2c3D4e5F6g7H8", "a1B2c3D4e5F6g7H8 b1B2c3D4e5F6g7H8")
+    ] {
+        assert std.text.join(server_credentials([], "https://api.test/mcp?$query"), " ") == found
+    }
+}
+
+test "a configured credential is masked wherever its text shows up, unless redaction is off" {
+    let creds = server_credentials([("API_KEY", SECRET), ("Authorization", "Bearer a1B2c3D4e5F6g7H8")], "")
+    assert redact_credentials("failed using $SECRET and a1B2c3D4e5F6g7H8", creds) == "failed using [REDACTED] and [REDACTED]"
+    let config = r#"{"s":{"command":"x","env":{"API_KEY":"x9K2mP7qR4vW8zB3"}}}"#
+    let on = test_env([("HOME", "/h")], config, "/w")?
+    assert on[0].secrets == [SECRET.clone()].to_vec() && server_secrets(on) == [SECRET.clone()].to_vec()
+    let value = std.json.Value.parse(config)?
+    provide { hermes.core.Settings.Of([("mcp_servers", value), ("security.redact_secrets", .Bool(false))]), FakeEnv([("HOME", "/h")]) } {
+        assert load_servers("/w")[0].secrets.is_empty()
+    }
+}
+
+test "error results keep failure screenshots; audio and oversize resources follow caps" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = Render { server: "srv", home: "/h", secrets: ["zQ9wE8rT7yU6iO5p"] }
+        let err_out = render_call(r, std.json.Value.parse(r#"{"isError":true,"content":[{"type":"text","text":"failed with zQ9wE8rT7yU6iO5p"},{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}]}"#)?)
+        assert err_out.is_error
+        assert err_out.text.contains("failed with [REDACTED]")
+        assert err_out.text.contains(r#""images":["MEDIA:/h/cache/images/img_"#)
+
+        let audio = render_call(r, std.json.Value.parse(r#"{"content":[{"type":"audio","mimeType":"audio/ogg","data":"T2dnUw=="}]}"#)?)
+        assert audio.text.contains("MEDIA:/h/cache/audio/audio_") && audio.text.contains(".ogg")
+
+        // > 50 MiB embedded resource is rejected without decoding.
+        let big_obj = hermes.core.Obj.new()
+        big_obj.text("uri", "file:///big.bin")
+        big_obj.text("blob", "A".repeat(70_000_000))
+        let big = render_resource(r, hermes.core.Obj.done(move big_obj))
+        assert big.starts_with("[MCP embedded resource too large to cache:")
+        assert truncate_result("a".repeat(50), 20).contains("MCP RESULT TRUNCATED")
+    }
+}
+
+test "stdio stderr is redacted into mcp-stderr.log and shown on connect failure" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        std.test.with_temp_dir("mcp-stderr") { dir =>
+            let cfg = ServerConfig {
+                name: "crash"
+                command: "/bin/sh"
+                args: ["-c", "echo 'fatal error with zQ9wE8rT7yU6iO5p token' >&2; exit 1"]
+                child_env: [("PATH", "/usr/bin:/bin")]
+                secrets: ["zQ9wE8rT7yU6iO5p"]
+                connect_timeout_ms: 5_000
+            }
+            // 20 kB of output: only the last 16 KiB are shown. It also tells where it was started.
+            let chatty = ServerConfig {
+                args: ["-c", "echo FIRSTMARK >&2; head -c 20000 /dev/zero | tr '\\0' x >&2; echo >&2; pwd >&2; echo LASTMARK >&2; exit 1"]
+                name: "chatty", ..cfg.clone()
+            }
+            let native = ServerConfig {
+                args: ["-c", "echo \"NODE_MODULE_VERSION 115, needs NODE_MODULE_VERSION 127\" >&2; exit 1"]
+                name: "native", ..cfg.clone()
+            }
+            let plan = options(dir, [cfg, chatty, native])
+            provide { http.Client.Reactor(local()), Person("", .Deny), Four, Pool(plan) } {
+                let _ = Servers.specs("t")
+                let st = Servers.status()
+                assert st.len() == 3
+                assert st[0].error.contains("Last stderr output:") && st[0].error.contains("[REDACTED]") && !st[0].error.contains("zQ9wE8rT7yU6iO5p")
+                assert st[1].error.contains("LASTMARK") && st[1].error.contains(dir) && !st[1].error.contains("FIRSTMARK")
+                assert st[1].error.len() < 17_000
+                assert st[2].error.starts_with("MCP server 'native': native addon built for a different Node.js (NODE_MODULE_VERSION 115;")
+            }
+            let log = std.sys.Fs.read_text(std.path.join(dir, "home/logs/mcp-stderr.log"))?
+            assert log.contains(" ===== starting MCP server 'crash' =====\n") && log.starts_with("\n2")
+            assert log.contains("[crash] fatal error with [REDACTED] token") && !log.contains("zQ9wE8rT7yU6iO5p")
+        }?
+    }
+}
+
+test "preflight rejects web pages unless probe initialize answers MCP, and skip_preflight bypasses it" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let html_listener = listen()?
+        defer std.sys.Net.close_quiet(move html_listener)
+        let probe_listener = listen()?
+        defer std.sys.Net.close_quiet(move probe_listener)
+        scope {
+            let s1 = fork {
+                loop {
+                    let .Ok(fd) = try std.sys.Net.accept(html_listener) else { break () }
+                    let req = read_request(fd)
+                    if req.is_empty() { std.sys.Net.close_quiet(move fd); break () }
+                    send_text(fd, reply("200 OK", "Content-Type: text/html; charset=utf-8\r\n", "<html>nope</html>"))
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+            let s2 = fork {
+                loop {
+                    let .Ok(fd) = try std.sys.Net.accept(probe_listener) else { break () }
+                    let req = read_request(fd)
+                    if req.is_empty() { std.sys.Net.close_quiet(move fd); break () }
+                    if req.starts_with("HEAD") {
+                        send_text(fd, reply("405 Method Not Allowed", "", ""))
+                    } else if req.starts_with("GET") {
+                        send_text(fd, reply("200 OK", "Content-Type: text/html\r\n", "<html>landing</html>"))
+                    } else {
+                        send_text(fd, reply("200 OK", "Content-Type: application/json\r\n", r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}"#))
+                    }
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+            provide { http.Client.Reactor(local()) } {
+                let bad = RemoteLink { url: "http://127.0.0.1:${std.sys.Net.local_port(html_listener) ?? 0}/", headers: [] }
+                let err = match (try bad.check_is_mcp("docs")) { .Ok(_) => "", .Err(f) => f.message }
+                assert err.contains("MCP server 'docs' at http://127.0.0.1:") && err.contains("returned Content-Type 'text/html', not an MCP response")
+
+                let rescued = RemoteLink { url: "http://127.0.0.1:${std.sys.Net.local_port(probe_listener) ?? 0}/mcp", headers: [] }
+                assert (try rescued.check_is_mcp("ok")) is .Ok(_)
+            }
+            // `skip_preflight` and `transport: sse` go straight to the server.
+            let page = "http://127.0.0.1:${std.sys.Net.local_port(html_listener) ?? 0}/"
+            let skipping = ServerConfig { name: "skip", url: .Some(page.clone()), skip_preflight: true, connect_timeout_ms: 5_000 }
+            let events = ServerConfig { name: "events", url: .Some(page.clone()), transport: "sse", connect_timeout_ms: 5_000 }
+            let checked = ServerConfig { name: "checked", url: .Some(page), connect_timeout_ms: 5_000 }
+            let plan = options("/nowhere", [skipping, events, checked])
+            provide { http.Client.Reactor(local()), Person("", .Deny), Four, Pool(plan) } {
+                let _ = Servers.specs("t")
+                let st = Servers.status()
+                assert !st[0].error.is_empty() && !st[0].error.contains("not an MCP response")
+                assert !st[1].error.is_empty() && !st[1].error.contains("not an MCP response")
+                assert st[2].error.contains("not an MCP response")
+            }
+            stop_web(html_listener)
+            stop_web(probe_listener)
+            std.tasks.Task.join_ok(move s1)
+            std.tasks.Task.join_ok(move s2)
+        }
+    }
+}
+
+test "cross-origin redirects strip Authorization and strict_redirect_headers strips every header" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let origin_a = listen()?
+        defer std.sys.Net.close_quiet(move origin_a)
+        let origin_b = listen()?
+        defer std.sys.Net.close_quiet(move origin_b)
+        let target_url = "http://127.0.0.1:${std.sys.Net.local_port(origin_b) ?? 0}/mcp"
+        scope {
+            let sa = fork {
+                loop {
+                    let .Ok(fd) = try std.sys.Net.accept(origin_a) else { break () }
+                    let req = read_request(fd)
+                    if req.is_empty() { std.sys.Net.close_quiet(move fd); break () }
+                    send_text(fd, reply("307 Temporary Redirect", "Location: $target_url\r\n", ""))
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+            let sb = fork {
+                let heads: Vec<str> = []
+                loop {
+                    let .Ok(fd) = try std.sys.Net.accept(origin_b) else { break () }
+                    let req = read_request(fd)
+                    if req.is_empty() { std.sys.Net.close_quiet(move fd); break () }
+                    heads.push(std.text.ascii_lower_str(req))
+                    send_text(fd, reply("200 OK", "Content-Type: application/json\r\n", "{}"))
+                    std.sys.Net.close_quiet(move fd)
+                }
+                heads
+            }
+            let (r1, r2) = provide { http.Client.Reactor(local()) } {
+                let start = "http://127.0.0.1:${std.sys.Net.local_port(origin_a) ?? 0}/mcp"
+                let normal = RemoteLink { url: start.clone(), headers: [("Authorization", "Bearer s1"), ("X-Custom", "keep")], strict_redirects: false }
+                let a = try normal.post_quiet("{}")
+                let strict = RemoteLink { url: start, headers: [("Authorization", "Bearer s1"), ("X-Custom", "drop")], strict_redirects: true }
+                let b = try strict.post_quiet("{}")
+                (a, b)
+            }
+            stop_web(origin_a)
+            stop_web(origin_b)
+            std.tasks.Task.join_ok(move sa)
+            let heads = std.tasks.Task.join_ok(move sb)
+            assert r1 is .Ok(_) && r2 is .Ok(_)
+            assert heads.len() == 2
+            assert !heads[0].contains("authorization:") && heads[0].contains("x-custom: keep")
+            assert !heads[1].contains("authorization:") && !heads[1].contains("x-custom:")
+        }
+    }
+}
+
+test "keepalive falls back from ping to tools/list and latches, but never after 401" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let l_fallback = listen()?
+        defer std.sys.Net.close_quiet(move l_fallback)
+        let l_auth = listen()?
+        defer std.sys.Net.close_quiet(move l_auth)
+        std.test.with_temp_dir("mcp-keepalive") { dir =>
+            scope {
+                let s1 = fork {
+                    let methods: Vec<str> = []
+                    loop {
+                        let .Ok(fd) = try std.sys.Net.accept(l_fallback) else { break () }
+                        let req = read_request(fd)
+                        if req.is_empty() { std.sys.Net.close_quiet(move fd); break () }
+                        if req.starts_with("HEAD") { send_text(fd, reply("200 OK", "Content-Type: application/json\r\n", "")); std.sys.Net.close_quiet(move fd); continue }
+                        let (_, body) = parts_of(req) ?? ("", "")
+                        let m = std.json.Value.parse(body) ?? .Null
+                        let method = hermes.core.text_or(m, "method", "")
+                        let id = hermes.core.uint_at(m, "id") ?? 0
+                        methods.push(method.clone())
+                        let resp = match method {
+                            "initialize" => reply("200 OK", "Content-Type: application/json\r\n", result(id, r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}"#)),
+                            "tools/list" => reply("200 OK", "Content-Type: application/json\r\n", result(id, r#"{"tools":[{"name":"echo"}]}"#)),
+                            "ping" => reply("200 OK", "Content-Type: application/json\r\n", "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"),
+                            _ => reply("202 Accepted", "", ""),
+                        }
+                        send_text(fd, resp)
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                    methods
+                }
+                let s2 = fork {
+                    let methods: Vec<str> = []
+                    loop {
+                        let .Ok(fd) = try std.sys.Net.accept(l_auth) else { break () }
+                        let req = read_request(fd)
+                        if req.is_empty() { std.sys.Net.close_quiet(move fd); break () }
+                        if req.starts_with("HEAD") { send_text(fd, reply("200 OK", "Content-Type: application/json\r\n", "")); std.sys.Net.close_quiet(move fd); continue }
+                        let (_, body) = parts_of(req) ?? ("", "")
+                        let m = std.json.Value.parse(body) ?? .Null
+                        let method = hermes.core.text_or(m, "method", "")
+                        let id = hermes.core.uint_at(m, "id") ?? 0
+                        methods.push(method.clone())
+                        let resp = match method {
+                            "initialize" => reply("200 OK", "Content-Type: application/json\r\n", result(id, r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}"#)),
+                            "tools/list" => reply("200 OK", "Content-Type: application/json\r\n", result(id, r#"{"tools":[{"name":"echo"}]}"#)),
+                            "ping" => reply("401 Unauthorized", "", "expired"),
+                            _ => reply("202 Accepted", "", ""),
+                        }
+                        send_text(fd, resp)
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                    methods
+                }
+                provide { http.Client.Reactor(local()), hermes.core.Front.Silent } {
+                    let around = Surroundings { home: dir.clone(), workdir: dir.clone(), version: "t" }
+                    let o1 = PoolOptions { servers: [web_config("fb", l_fallback)], around: around.clone() }
+                    let p1 = PoolRef.of(o1)
+                    defer PoolRef.release(move p1)
+                    p1.pass(o1)
+                    p1.note(1, { mut s => s.last_check = 0 })
+                    p1.pass(o1)
+                    p1.note(1, { mut s => s.last_check = 0 })
+                    p1.pass(o1)
+                    assert p1.status()[0].state is .Ready
+
+                    let o2 = PoolOptions { servers: [web_config("unauth", l_auth)], around: around.clone() }
+                    let p2 = PoolRef.of(o2)
+                    defer PoolRef.release(move p2)
+                    p2.pass(o2)
+                    p2.note(1, { mut s => s.last_check = 0 })
+                    p2.pass(o2)
+                    assert p2.status()[0].state is .Down
+                }
+                stop_web(l_fallback)
+                stop_web(l_auth)
+                assert std.tasks.Task.join_ok(move s1) == ["initialize", "notifications/initialized", "tools/list", "ping", "tools/list", "tools/list"]
+                assert std.tasks.Task.join_ok(move s2) == ["initialize", "notifications/initialized", "tools/list", "ping"]
+            }
+        }?
+    }
+}
+
+test "pagination fetches multiple pages and reload hot-swaps view fields while restarting transport changes" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let paged = listen()?
+        defer std.sys.Net.close_quiet(move paged)
+        std.test.with_temp_dir("mcp-page-reload") { dir =>
+            scope {
+                let sp = fork {
+                    loop {
+                        let .Ok(fd) = try std.sys.Net.accept(paged) else { break () }
+                        let req = read_request(fd)
+                        if req.is_empty() { std.sys.Net.close_quiet(move fd); break () }
+                        if req.starts_with("HEAD") { send_text(fd, reply("200 OK", "Content-Type: application/json\r\n", "")); std.sys.Net.close_quiet(move fd); continue }
+                        let (_, body) = parts_of(req) ?? ("", "")
+                        let m = std.json.Value.parse(body) ?? .Null
+                        let method = hermes.core.text_or(m, "method", "")
+                        let id = hermes.core.uint_at(m, "id") ?? 0
+                        let cursor = hermes.core.text_or(hermes.core.at(m, "params") ?? .Null, "cursor", "")
+                        let resp = match method {
+                            "initialize" => reply("200 OK", "Content-Type: application/json\r\n", result(id, r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}"#)),
+                            "tools/list" => if cursor.is_empty() {
+                                reply("200 OK", "Content-Type: application/json\r\n", result(id, r#"{"tools":[{"name":"t1"},{"name":""}],"nextCursor":"p2"}"#))
+                            } else {
+                                reply("200 OK", "Content-Type: application/json\r\n", result(id, r#"{"tools":[{"name":"t2","inputSchema":{"properties":{"x":{"type":"string"}}}}]}"#))
+                            },
+                            _ => reply("202 Accepted", "", ""),
+                        }
+                        send_text(fd, resp)
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                }
+                let child = fork { play_child(dir, 2) }
+                provide { http.Client.Reactor(local()), Person("", .Deny), Four } {
+                    let c1 = child_config("loc", dir)
+                    c1.identity = "id-1"
+                    let plan = options(dir, [web_config("pg", paged), c1.clone()])
+                    provide { Pool(plan) } {
+                        let tools = Servers.specs("t")
+                        let names: Vec<str> = []
+                        for t in tools { names.push(t.name.clone()) }
+                        assert names.contains("mcp__pg__t1") && names.contains("mcp__pg__t2")
+                        let first_pid = Servers.status()[1].pid
+                        assert first_pid > 1
+                        // View-only change (same identity) keeps the child process running.
+                        let view_only = c1.clone()
+                        view_only.filter = .Only(["echo"])
+                        Servers.reload([web_config("pg", paged), view_only])
+                        assert Servers.status()[1].pid == first_pid
+                        assert Servers.listed().any({ x => x.1.name == "mcp__loc__echo" })
+                        assert !Servers.listed().any({ x => x.1.name == "mcp__loc__write" })
+                        // Transport change (different identity) restarts the child.
+                        let changed = c1.clone()
+                        changed.identity = "id-2"
+                        Servers.reload([web_config("pg", paged), changed])
+                        let _ = Servers.specs("t")
+                        let second_pid = Servers.status()[1].pid
+                        assert second_pid > 1 && second_pid != first_pid
+                    }
+                }
+                stop_web(paged)
+                std.tasks.Task.join_ok(move sp)
+                let _ = std.tasks.Task.join_ok(move child)
+            }
+        }?
+    }
+}
+
+test "lazy servers register tools from the schema cache and connect only on the first call" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.test.with_temp_dir("mcp-lazy") { dir =>
+            scope {
+                let server = fork { play_web(listener, .Modern) }
+                provide { http.Client.Reactor(local()), Person("", .Deny), Four } {
+                    let cfg = web_config("lz", listener)
+                    cfg.lazy = true
+                    // First run populates `$HERMES_HOME/cache/mcp_schema_cache.json`.
+                    let first = options(dir, [cfg.clone()])
+                    provide { Pool(first) } {
+                        let tools = Servers.specs("t")
+                        assert tools.any({ t => t.name == "mcp__lz__echo" })
+                    }
+                    // Second run starts Resting from cache: `specs` does NOT contact the server.
+                    let second = options(dir, [cfg.clone()])
+                    provide { Pool(second) } {
+                        let tools = Servers.specs("t")
+                        assert tools.any({ t => t.name == "mcp__lz__echo" })
+                        assert tools.any({ t => t.name == "mcp__lz__list_resources" })
+                        assert Servers.status()[0].state is .Resting
+                        // First tool call connects transparently and runs the tool.
+                        assert run_tool("mcp__lz__echo", r#"{"say":"awake"}"#) == r#"{"result":"echo: awake"}"#
+                        assert Servers.status()[0].state is .Ready
+                    }
+                }
+                stop_web(listener)
+                let heard = std.tasks.Task.join_ok(move server)
+                let inits: u64 = 0
+                for h in heard { if h == "initialize" { inits += 1 } }
+                assert inits == 2 && heard.contains("tools/call echo")
+            }
+        }?
+    }
+}
+
+test "a listing that never ends stops after 50 pages" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.test.with_temp_dir("mcp-endless") { dir =>
+            scope {
+                let server = fork {
+                    let pages: u64 = 0
+                    loop {
+                        let .Ok(fd) = try std.sys.Net.accept(listener) else { break () }
+                        let req = read_request(fd)
+                        if req.is_empty() { std.sys.Net.close_quiet(move fd); break () }
+                        if req.starts_with("HEAD") { send_text(fd, reply("200 OK", "Content-Type: application/json\r\n", "")); std.sys.Net.close_quiet(move fd); continue }
+                        let (_, body) = parts_of(req) ?? ("", "")
+                        let m = std.json.Value.parse(body) ?? .Null
+                        let id = hermes.core.uint_at(m, "id") ?? 0
+                        let response = match hermes.core.text_or(m, "method", "") {
+                            "initialize" => reply("200 OK", "Content-Type: application/json\r\n", result(id, r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}"#)),
+                            "tools/list" => {
+                                pages += 1
+                                reply("200 OK", "Content-Type: application/json\r\n", result(id, "{\"tools\":[{\"name\":\"t$pages\"}],\"nextCursor\":\"c$pages\"}"))
+                            },
+                            _ => reply("202 Accepted", "", ""),
+                        }
+                        send_text(fd, response)
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                    pages
+                }
+                provide { http.Client.Reactor(local()), Person("", .Deny), Four } {
+                    let plan = options(dir, [web_config("long", listener)])
+                    provide { Pool(plan) } {
+                        assert Servers.specs("t").len() == 50
+                    }
+                }
+                stop_web(listener)
+                assert std.tasks.Task.join_ok(move server) == 50
+            }
+        }?
+    }
+}

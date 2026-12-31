@@ -20,7 +20,7 @@ Settled by the orchestrator so that no worker has to guess. Reopen one only with
 | D14 | Translations | English first; the locale files are data and load unchanged. |
 | D15 | Chat without a gateway process | The session host in `hermes.rpc` is a library. CLI and TUI run it in-process; the gateway and `hermes serve` expose the same host over sockets. Same methods, same events, no second code path. |
 | D16 | Interrupts inside tools | A tool layer declares `needs { hermes.core.Front }` and checks `Front.stopped()` between steps and while it waits. |
-| D17 | WhatsApp Web and Photon (Node bridges upstream) | The port speaks to the running bridge over HTTP on 127.0.0.1, but does not contain or start it: no Blood library speaks those protocols and the port ships no JavaScript. The user runs upstream's Node bridge. WhatsApp Cloud API is ported completely. |
+| D17 | WhatsApp Web and Photon (Node bridges upstream) | The port speaks to the bridge or sidecar over HTTP on 127.0.0.1 and contains neither: no Blood library speaks those protocols and the port ships no JavaScript. It starts one only when the user has configured its path, `platforms.whatsapp.extra.bridge_script` for upstream's Node bridge and `platforms.photon.extra.sidecar_dir` (or `PHOTON_SIDECAR_DIR`) for the Photon sidecar, and it never downloads or installs one. Without the path the user runs it. WhatsApp Cloud API is ported completely. |
 | D18 | Platform send and receive rules named in both `gateway.md` and `platforms.md` | The kit in `packages/platforms/kit` owns them. The gateway owns sessions, authorization, commands and delivery order. |
 
 ## Packages

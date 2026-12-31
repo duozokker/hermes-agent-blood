@@ -1,8 +1,53 @@
 namespace hermes.plugins
 
+/// What `path` leads to, links followed: the file that would run. `.None` when nothing has that name. A name that
+/// cannot be looked at fails, so that it never counts as unchanged.
+priv fn followed(path: str) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } fails { PluginError } {
+    // The process's own streams are no files, and mean something else in every run.
+    if ["/dev/stdin", "/dev/stdout", "/dev/stderr"].to_vec().contains(path) || path.starts_with("/dev/fd/") || path.starts_with("/proc/") {
+        return .None
+    }
+    // `stat` is the link itself here.
+    match try std.sys.Fs.stat(path) {
+        .Err(e) => {
+            // Nothing is there, or the argument is too long (ENAMETOOLONG) to name anything.
+            if e.kind is .NotFound || e.kind is .NotDir || (e.kind is .Other { code } && code == 36) { return .None }
+            fail PluginError { message: "cannot read hook file $path: ${e.kind.message()}" }
+        },
+        .Ok(_) => {},
+    }
+    let target = std.sys.Fs.resolve(path) ?? fail PluginError { message: "cannot resolve hook file $path" }
+    let info = std.sys.Fs.stat(target) ?? fail PluginError { message: "cannot read hook file $path" }
+    .Some((target, info))
+}
+
 priv fn regular_arg(path: str) -> bool needs { std.sys.Fs } {
-    let .Ok(info) = try std.sys.Fs.stat(path) else { return false }
-    info.kind is .File
+    match try followed(path) {
+        .Ok(.Some(found)) => found.1.kind is .File,
+        _ => false,
+    }
+}
+
+priv const HASHED_BYTES: u64 = 134217728
+
+priv fn interpreter(program: str) -> bool {
+    let name = std.path.file_name_in(.Posix, program) ?? ""
+    // `python3.12` is python.
+    let end = name.len()
+    while end > 0 && "0123456789.".contains(name[end - 1..end]) { end -= 1 }
+    ["sh", "bash", "zsh", "dash", "ksh", "fish", "python", "node", "deno", "bun", "ruby", "perl", "lua", "php"].to_vec().contains(name[0..end])
+}
+
+/// What an interpreter in the command is handed to run: the first word after it that is no option.
+priv fn operand(cmd: std.sys.Command) -> Option<str> {
+    let words: Vec<str> = [cmd.program.clone()]
+    for arg in cmd.args { words.push(arg.clone()) }
+    let running = false
+    for word in words {
+        if running && !word.starts_with("-") && word != "run" { return .Some(word.clone()) }
+        if !running && interpreter(word) { running = true }
+    }
+    .None
 }
 
 /// A launcher may consume any number of arguments before the interpreter or script.
@@ -16,6 +61,7 @@ pub fn script_hash(p: Profile, cmd: std.sys.Command) -> Option<str> needs { std.
             if regular_arg(path) { files.push(path.clone()); break }
         }
     }
+    let program_found = !files.is_empty()
     let input = cmd.program.clone()
     for arg in cmd.args {
         input.push("\0$arg")
@@ -25,11 +71,24 @@ pub fn script_hash(p: Profile, cmd: std.sys.Command) -> Option<str> needs { std.
             files.push(std.path.join(p.cwd, pair.after.clone()))
         }
     }
+    // A directory run as a program holds files this hash would miss.
+    let script = false
+    if operand(cmd) is .Some(word) && !word.is_empty() && followed(std.path.join(p.cwd, word))? is .Some(found) {
+        if found.1.kind is .Dir { fail PluginError { message: "cannot hash hook directory $word: name the script file itself" } }
+        script = found.1.kind is .File
+    }
     let hashes: Vec<str> = []
-    for path in files {
-        if !regular_arg(path) { continue }
-        let resolved = std.sys.Fs.resolve(path) ?? fail PluginError { message: "cannot resolve hook file $path" }
-        let bytes = std.sys.Fs.read_regular_bounded(resolved, 134217728) ?? fail PluginError { message: "cannot read hook file $path" }
+    for i in 0..files.len() {
+        let path = files[i].clone()
+        let .Some(found) = followed(path)? else { continue }
+        let (resolved, info) = found
+        if !(info.kind is .File) { continue }
+        // An interpreter too large to hash is pinned by where it is and how long: its script is hashed.
+        if i == 0 && program_found && script && interpreter(cmd.program) && info.len > HASHED_BYTES {
+            hashes.push("$resolved\0size:${info.len}")
+            continue
+        }
+        let bytes = std.sys.Fs.read_regular_bounded(resolved, HASHED_BYTES) ?? fail PluginError { message: "cannot read hook file $path" }
         hashes.push("$resolved\0${std.enc.hex_str(std.crypto.sha256(bytes.view_of()))}")
     }
     if hashes.is_empty() { return .None }
@@ -100,6 +159,34 @@ pub fn approved_hooks(p: Profile, config: std.json.Value) -> Vec<ShellHook>
         result.push(move h)
     }
     result
+}
+
+/// Approves a hook of this profile as it is now: a changed script asks again. Whether it may stand in the
+/// config is for the caller to check.
+pub fn approve_hook(p: Profile, event: str, command: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { PluginError } {
+    let h = ShellHook { event: event.clone(), command: command.clone(), user_home: std.sys.Env.var("HOME") ?? "" }
+    let cmd = h.argv() catch { _ => fail PluginError { message: "cannot read the hook's command" } }
+    h.digest = script_hash(p, cmd)?
+    store_approval("${p.home}/shell-hooks-allowlist.json", h) catch { e => fail PluginError { message: "cannot write the allowlist: $e" } }
+}
+
+/// Takes back every approval of `command` in this profile, whatever the event, and says how many there were.
+pub fn revoke_hook(p: Profile, command: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${p.home}/shell-hooks-allowlist.json"
+    if (try std.sys.Fs.stat(path)) is .Err { return 0 }
+    std.sys.Fs.with_lock("${path}.lock", .Exclusive) {
+        let rows: Vec<std.json.Value> = []
+        let gone: u64 = 0
+        for old in hermes.core.items_at(read_json(path), "approvals") {
+            if hermes.core.text_or(old, "command", "") == command { gone += 1 } else { rows.push(old.clone()) }
+        }
+        if gone > 0 {
+            let obj = hermes.core.Obj.new()
+            obj.list("approvals", move rows)
+            save(path, hermes.core.Obj.done(move obj))?
+        }
+        gone
+    }?
 }
 
 priv fn store_approval(path: str, h: ShellHook) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {

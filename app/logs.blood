@@ -1,0 +1,128 @@
+/// What the program writes into `logs/agent.log`, `logs/errors.log`, `logs/gateway.log` and `logs/gui.log`, in upstream's words.
+namespace hermes
+
+/// Every line on its way into a log file goes through the redaction rules of the profile.
+pub layer HiddenKeys(redactor: hermes.safety.Redactor): hermes.config.Redactor {
+    fn clean(text: str) -> str { hermes.safety.redact(redactor, text) }
+}
+
+/// The settings of `logging.*`; an unreadable logs folder must not keep the program from starting.
+fn log_files(start: Startup, mode: hermes.config.LogMode) -> hermes.config.LogOptions needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let cfg = hermes.config.load_config(start.plugins.profile.home, .None, false)
+    hermes.config.log_options(cfg, mode) catch { e => {
+        std.sys.Stdio.eprintln(e.message)
+        hermes.config.LogOptions { home: cfg.home.clone(), mode: mode.clone(), level: .Info, max_bytes: 5242880, keep: 3, shared: false }
+    } }
+}
+
+priv fn seconds_text(ms: u64, digits: u64) -> str { std.text.fmt_f64_fixed(ms.to_f64() / 1000.0, digits) }
+
+/// One line of a text, cut like upstream's `error_preview`.
+priv fn log_preview(text: str, most: u64) -> str {
+    let line = std.text.join(std.text.split_whitespace(text), " ")
+    if line.char_count() <= most { line } else { "${hermes.store.take_chars(line, most)}..." }
+}
+
+/// Counts and times the calls of one turn to the model, and says why one failed.
+priv layer ModelLog(session: str, provider: str): hermes.core.Model needs { hermes.core.Model, std.Log, std.sys.Clock } {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn send(req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        let n = calls.fetch_add(1, std.sync.Ordering.Relaxed) + 1
+        let timer = std.time.Timer.start()
+        match (try hermes.core.Model.send(req, on)) {
+            .Ok(reply) => {
+                let u = reply.usage
+                let input = u.input + u.cache_read + u.cache_write
+                std.Log.log(.Info, "agent.conversation_loop",
+                    "API call #$n: model=${reply.served_model ?? req.model.clone()} provider=$provider in=$input out=${u.output} total=${input + u.output} latency=${seconds_text(timer.elapsed_ms(), 1)}s",
+                    [.Str("session", session)])
+                reply
+            },
+            .Err(e) => {
+                if e.kind != .Cancelled {
+                    let status = if e.status == 0 { "" } else { " status=${e.status}" }
+                    std.Log.log(.Warn, "agent.conversation_loop",
+                        "API call failed (call #$n) error_type=${e.kind}$status provider=$provider model=${req.model} summary=${log_preview(e.message, 500)}",
+                        [.Str("session", session)])
+                }
+                fail e
+            },
+        }
+    }
+}
+
+/// A provider that fails, retries or gives up belongs in `errors.log` too, long before the turn is over.
+priv fn notice_level(text: str) -> std.log.Level { if text.starts_with("⚠") || text.starts_with("⏳") { .Warn } else { .Info } }
+
+test "warnings a person saw reach errors.log, plain news does not" {
+    assert notice_level("⏳ Provider temporarily unavailable — retrying automatically in 17s (cycle 1/5)") is .Warn
+    assert notice_level("⚠️ Model fallback: a via b could not respond") is .Warn
+    assert notice_level("Operation interrupted: waiting for model response") is .Info
+}
+
+/// Tools and the lines a person saw, as they happen.
+priv layer FrontLog(session: str): hermes.core.Front needs { hermes.core.Front, std.Log } {
+    fn emit(event: hermes.core.Event) {
+        match event {
+            .ToolFinished { name, output, is_error, ms, .. } => if is_error {
+                std.Log.log(.Warn, "agent.tool_executor", "Tool $name returned error (${seconds_text(ms, 2)}s): ${log_preview(output, 200)}", [.Str("session", session)])
+            } else {
+                std.Log.log(.Info, "agent.tool_executor", "tool $name completed (${seconds_text(ms, 2)}s, ${output.char_count()} chars)", [.Str("session", session)])
+            },
+            .Notice { value } | .Status { value } => std.Log.log(notice_level(value), "agent.status", log_preview(value, 500), [.Str("session", session)]),
+            _ => {},
+        }
+        hermes.core.Front.emit(event)
+    }
+    ..
+}
+
+fn log_turn_start(i: hermes.prompt.Inputs, text: str, history: u64) needs { std.Log } {
+    std.Log.log(.Info, "agent.turn_context",
+        "conversation turn: session=${i.session_id} model=${i.model} provider=${i.provider} platform=${i.platform} history=$history msg_len=${text.char_count()}",
+        [.Str("session", i.session_id)])
+}
+
+fn log_turn_end(r: hermes.agent.TurnResult, opts: hermes.agent.TurnOptions, history: Vec<hermes.core.Message>) needs { std.Log } {
+    let tools: u64 = 0
+    for m in history { if !m.tool_calls.is_empty() { tools += 1 } }
+    let budget = if opts.max_iterations is .Some(n) { "$n" } else { "unlimited" }
+    if r.error is .Some(e) {
+        std.Log.log(.Error, "agent.conversation_loop", "Turn failed: ${log_preview(e.message, 500)} | provider=${opts.provider} model=${opts.model}", [.Str("session", opts.session_id)])
+    }
+    std.Log.log(.Info, "agent.conversation_loop",
+        "Turn ended: reason=${r.reason} model=${opts.model} api_calls=${r.model_calls}/$budget tool_turns=$tools response_len=${r.answer.char_count()} session=${opts.session_id}",
+        [.Str("session", opts.session_id)])
+}
+
+/// The arrival of a message and its answer, for the file of the gateway (`gateway.run`) or of the desktop's backend.
+pub layer TurnsLog(target: str): hermes.core.Turns needs { hermes.core.Turns, std.Log, std.sys.Clock } {
+    fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        let timer = std.time.Timer.start()
+        std.Log.log(.Info, target, "inbound message: platform=${turn.platform} session=${turn.session_id} msg_len=${turn.text.char_count()}")
+        let r = hermes.core.Turns.run(turn)
+        let time = seconds_text(timer.elapsed_ms(), 1)
+        if r.ending == .Failed {
+            std.Log.log(.Warn, target, "turn failed: platform=${turn.platform} session=${turn.session_id} time=${time}s reason=${r.reason} error=${log_preview(r.error, 500)}")
+        } else {
+            std.Log.log(.Info, target, "response ready: platform=${turn.platform} session=${turn.session_id} time=${time}s response=${r.text.char_count()} chars")
+        }
+        r
+    }
+}
+
+/// A line for whoever watches the gateway, kept in its log as well.
+fn gateway_says(level: std.log.Level, text: str) needs { std.Log, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    std.Log.log(level, "gateway.run", text)
+}
+
+/// Why the gateway did not start, for `gateway.log`, before the layers of the gateway exist.
+fn gateway_refuses(start: Startup, text: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    let redactor = provide { hermes.config.LoadedSettings(start.settings) } { safety_redactor(start, []) ?? return }
+    provide { std.Log.Null, HiddenKeys(redactor), hermes.config.LogFiles(log_files(start, .Gateway)) } {
+        std.Log.log(.Warn, "gateway.run", text)
+    }
+}

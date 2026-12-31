@@ -72,6 +72,7 @@ priv fn sweep(mut db: bsqlite.Database, cfg: Retention, stamp: f64) -> Maintenan
         if prune && (ghost || (expired && !v[3].is_null())) && chain.len()==1 {
             let key = bsqlite.OwnedVal.text(id)
             if !db.query_params("SELECT 1 FROM sessions WHERE parent_session_id=? LIMIT 1",[key.clone()])?.is_empty() { continue }
+            retire_spillover(mut db,id)?
             let _ = db.exec_params("DELETE FROM messages WHERE session_id=?",[key.clone()])?
             let _ = db.exec_params("DELETE FROM sessions WHERE id=?",[key])?
             report.removed.push(id)
@@ -98,8 +99,9 @@ priv fn sweep(mut db: bsqlite.Database, cfg: Retention, stamp: f64) -> Maintenan
 pub fn maintain(mut db: bsqlite.Database, cfg: Retention, exclusive: bool = false, sessions_dir: str = "") -> Maintenance needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     if cfg.auto_prune && cfg.retention_days<0 { std.sys.Stdio.eprintln("state.db auto-maintenance skipped: sessions.retention_days=${cfg.retention_days} is outside the allowed range (a whole number of days >= 0); set sessions.auto_prune: false to disable pruning") }
     let stamp = now()
-    let report = db.transaction_immediate(|mut tx: bsqlite.Database| -> Maintenance { sweep(mut tx,cfg,stamp)? })?
+    let report = write_now(mut db,|mut tx: bsqlite.Database| -> Maintenance { sweep(mut tx,cfg,stamp)? })?
     remove_session_files(sessions_dir,report.removed)
+    if !report.removed.is_empty() { let _ = try collect_retired_spillover(mut db,store_home_of(mut db) ?? "") }
     if exclusive && cfg.vacuum_after_prune && !report.removed.is_empty() && due(mut db,"last_vacuum",cfg.min_vacuum_interval_days.to_f64()*86400.0,stamp)? {
         let free = real(db.query("PRAGMA freelist_count")?.rows[0].vals[0])
         let pages = real(db.query("PRAGMA page_count")?.rows[0].vals[0])
@@ -141,4 +143,83 @@ pub fn remove_session_files(dir: str, ids: [str]) needs { std.sys.Fs } {
         }
         if remove { std.sys.Fs.remove(std.path.join(dir,name)) ?? () }
     }
+}
+
+/// Fire the `on_session_delete` plugin hook after a committed delete, prune, or archive.
+pub fn emit_session_deleted(deleted_ids: [str], reason: str, profile: str, primary: Option<str> = .None, sessions_dir: Option<str> = .None) needs { hermes.core.Hooks } {
+    if !hermes.core.Hooks.has("on_session_delete") { return }
+    let seen = Set.new<str>()
+    let ids: Vec<str> = []
+    for id in deleted_ids {
+        if !id.is_empty() && seen.insert(id.clone()) { ids.push(id.clone()) }
+    }
+    if ids.is_empty() { return }
+    ids.sort()
+    let chosen = match primary {
+        .Some(p) if ids.contains(p) => p.clone(),
+        _ => ids[0].clone(),
+    }
+    let payload = hermes.core.Obj.new()
+    payload.text("session_id", chosen)
+    payload.text("reason", reason)
+    payload.text("profile", profile)
+    if ids.len() > 1 {
+        let items: Vec<std.json.Value> = []
+        for id in ids { items.push(.Str(id.clone())) }
+        payload.list("deleted_ids", move items)
+    }
+    if sessions_dir is .Some(dir) && !dir.is_empty() { payload.text("sessions_dir", dir) }
+    let _ = hermes.core.Hooks.invoke("on_session_delete", hermes.core.Obj.done(move payload))
+}
+
+/// Delete sessions (refusing `session_pinned` in-transaction when `protect_pinned`) and emit `on_session_delete` after commit.
+pub fn delete_sessions_notify(mut db: bsqlite.Database, epoch: i64, profile: str, targets: [str], protect_pinned: bool = true, skip_leased: bool = false, sessions_dir: str = "")
+    -> Vec<str> needs { std.sys.Fs, std.sys.Clock, hermes.core.Hooks } fails { Error, bsqlite.Error } {
+    let removed = delete_sessions(mut db, epoch, profile, targets, protect_pinned, skip_leased, sessions_dir)?
+    let primary: Option<str> = if targets.len() == 1 { .Some(targets[0].clone()) } else { .None }
+    let dir: Option<str> = if sessions_dir.is_empty() { .None } else { .Some(sessions_dir.clone()) }
+    emit_session_deleted(removed, "delete", profile, primary, dir)
+    removed
+}
+
+/// Run retention maintenance and emit `on_session_delete` for pruned and archived rows after commit.
+pub fn maintain_notify(mut db: bsqlite.Database, cfg: Retention, profile: str, exclusive: bool = false, sessions_dir: str = "")
+    -> Maintenance needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, hermes.core.Hooks } fails { bsqlite.Error } {
+    let report = maintain(mut db, cfg, exclusive, sessions_dir)?
+    let dir: Option<str> = if sessions_dir.is_empty() { .None } else { .Some(sessions_dir.clone()) }
+    if !report.removed.is_empty() { emit_session_deleted(report.removed, "prune", profile, .None, dir.clone()) }
+    if !report.archived.is_empty() { emit_session_deleted(report.archived, "archive", profile, .None, dir) }
+    report
+}
+
+/// The auto-archive and auto-prune the `sessions` settings ask for, gated by `sessions.min_interval_hours`.
+pub fn auto_maintenance(mut db: bsqlite.Database, home: str, profile: str, sessions: std.json.Value)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, hermes.core.Hooks } {
+    let cfg = retention_settings(sessions)
+    if !cfg.auto_prune && !cfg.auto_archive { return }
+    if (try maintain_notify(mut db, cfg, profile, false, std.path.join(home, "sessions"))) is .Err(e) {
+        std.sys.Stdio.eprintln("state.db maintenance failed: ${bsqlite.error_text(e)}")
+    }
+}
+
+/// The same when a terminal chat starts; the database is opened only when something is asked for.
+pub fn startup_maintenance(path: str, home: str, profile: str, sessions: std.json.Value)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, hermes.core.Hooks } {
+    let cfg = retention_settings(sessions)
+    if !cfg.auto_prune && !cfg.auto_archive { return }
+    let db = open(path) catch { _ => return }
+    defer bsqlite.Database.close(move db)
+    auto_maintenance(mut db, home, profile, sessions)
+}
+
+/// One pass of the gateway's store chores, made once a minute: old settled results are compacted, and every hour
+/// the automatic maintenance runs.
+pub fn housekeeping(path: str, home: str, profile: str, sessions: std.json.Value, minute: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, hermes.core.Hooks } {
+    let db = open(path) catch { _ => return }
+    defer bsqlite.Database.close(move db)
+    if (try compact_settled_results(mut db)) is .Err(e) {
+        std.sys.Stdio.eprintln("Settled result compaction failed: ${bsqlite.error_text(e)}")
+    }
+    if minute % 60 == 0 { auto_maintenance(mut db, home, profile, sessions) }
 }

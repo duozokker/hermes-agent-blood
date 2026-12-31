@@ -1,0 +1,188 @@
+namespace hermes.rpc
+
+priv const TALK: str = """
+    {"id":"s1","title":"Garden","source":"tui","messages":[{"role":"user","content":"go"},{"role":"assistant","content":"ok"},{"role":"user","content":"go"},{"role":"assistant","content":"ok"}]}
+    {"id":"gone","title":"Old","source":"tui","messages":[{"role":"user","content":"forget me"}]}
+    """
+
+priv fn stored_texts(mut db: bsqlite.Database, id: str) -> str needs { std.sys.Fs } {
+    let texts: Vec<str> = []
+    let messages: Option<Vec<hermes.core.Message>> = try hermes.store.transcript(mut db, id, .Active, 0)
+    if messages is .Some(found) { for m in found { texts.push(m.plain()) } }
+    std.text.join(texts, ",")
+}
+
+priv fn mutation(session: str, request: str, operation: str, revision: u64, body: str) -> str {
+    let head = "\"session_id\":\"$session\",\"request_id\":\"$request\",\"operation\":\"$operation\""
+    "{$head,\"expected_revision\":$revision,\"payload\":{$body}}"
+}
+
+/// Whether `session.list` names the session.
+priv fn listed(mut p: Peer, id: str, scope: str, hidden: bool) -> bool needs { Link, std.test.Asserts } fails { Lost } {
+    let found = ask(mut p, "session.list", "{\"scope\":\"$scope\",\"include_hidden\":$hidden}")?
+    let out = false
+    for row in hermes.core.items_at(found, "sessions") { if field(row, "id") == id { out = true } }
+    out
+}
+
+priv fn row_id_at(messages: [std.json.Value], n: u64) -> u64 { hermes.core.uint_at(messages[n], "row_id") ?? 0 }
+
+test "a stored session is branched, rewound, archived and deleted, never under a running turn or across profiles" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Stdio.Capture
+        hermes.core.HostMethods.None, FileTools, Summarizer, hermes.core.CommandGuard.AskUnlessReadOnly
+        hermes.core.Settings.Of([
+            ("model.provider", .Str("custom")), ("model.default", .Str("fake model")), ("model.base_url", .Str("http://127.0.0.1:9/v1"))
+        ]) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let home = "${tmp.path()}/.hermes"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.write("$home/config.yaml", std.bytes.of_str("_config_version: 67\n"))?
+        let db = hermes.store.open("$home/state.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = hermes.store.import_jsonl(mut db, TALK, "default")?
+        let _ = hermes.store.import_jsonl(mut db, r#"{"id":"theirs","source":"tui","messages":[{"role":"user","content":"private"}]}"#, "other")?
+        let h = Host.new("default")?
+        defer h.release()
+        let env = std.sys.EnvMap.from([("HOME", tmp.path())])?
+        provide {
+            hermes.store.Live("$home/state.db", hermes.store.Options { source: "tui" })
+            hermes.core.Hooks.None, hermes.llm.NoWindows, SessionFacts(h, home.clone(), env, tmp.path(), hermes.skills.Profile { home: home.clone() })
+        } {
+            scope {
+                let serving = fork { provide { HostStage(h), Scripted } { h.serve() } }
+                defer serving.join_ok()
+                defer h.close()
+                provide { Direct(h, h.connect("test") ?? 0) } {
+                    let p = Peer {}
+                    let _ = ask(mut p, "session.resume", r#"{"session_id":"s1"}"#)?
+                    // The row ids are known once the session's facts are.
+                    let _ = facts_event(mut p)?
+                    let history = hermes.core.items_at(ask(mut p, "session.history", r#"{"session_id":"s1"}"#)?, "messages")
+                    assert history.len() == 4 && row_id_at(history, 0) != 0 && row_id_at(history, 2) > row_id_at(history, 1)
+                    let page = hermes.core.items_at(ask(mut p, "session.transcript", r#"{"session_id":"s1"}"#)?, "rows")
+                    assert row_id_at(page, 2) == row_id_at(history, 2)
+                    let now = ask(mut p, "session.resume", r#"{"session_id":"s1"}"#)?
+                    assert row_id_at(hermes.core.items_at(now, "messages"), 2) == row_id_at(history, 2)
+                    let revision = hermes.core.uint_at(now, "revision") ?? 0
+
+                    // A branch copies up to the named row and leaves the original alone.
+                    let body = "\"through_message_id\":${row_id_at(history, 1)},\"title\":\"Side\""
+                    let branched = ask(mut p, "session.mutate", mutation("s1", "b1", "branch", revision, body))?
+                    assert hermes.core.uint_at(branched, "copied_messages") == .Some(2)
+                    let child = field(branched, "branched_session_id")
+                    assert stored_texts(mut db, child) == "go,ok" && stored_texts(mut db, "s1") == "go,ok,go,ok"
+                    assert ask(mut p, "session.mutate", mutation("s1", "b1", "branch", revision, body))? == branched
+                    assert error_message(ask(mut p, "session.mutate", mutation("s1", "b2", "branch", revision, body))?) == "revision_conflict"
+
+                    // A rewind names a user turn; an answer's row is not one.
+                    let wrong = mutation("s1", "w1", "rewind", revision + 1, "\"target_message_id\":${row_id_at(history, 1)}")
+                    assert error_message(ask(mut p, "session.mutate", wrong)?) == "invalid_params"
+                    let back = mutation("s1", "w2", "rewind", revision + 1, "\"target_message_id\":${row_id_at(history, 2)}")
+                    let rewound = ask(mut p, "session.mutate", back)?
+                    assert hermes.core.uint_at(rewound, "rewound_count") == .Some(2)
+                    assert field(hermes.core.at(rewound, "target_message") ?? .Null, "content") == "go"
+                    assert hermes.core.uint_at(rewound, "new_head_id") == .Some(row_id_at(history, 1))
+                    assert stored_texts(mut db, "s1") == "go,ok"
+                    let left = hermes.core.items_at(ask(mut p, "session.history", r#"{"session_id":"s1"}"#)?, "messages")
+                    assert left.len() == 2 && row_id_at(left, 0) == row_id_at(history, 0) && row_id_at(left, 1) == row_id_at(history, 1)
+
+                    // While a turn runs, nothing is taken away; archiving only hides.
+                    let _ = say(mut p, "s1", "steer", "t1")?
+                    let g = hermes.core.uint_at(event(mut p, "message.start")?, "execution_generation") ?? 0
+                    let busy = hermes.core.uint_at(ask(mut p, "session.resume", r#"{"session_id":"s1"}"#)?, "revision") ?? 0
+                    let cut = mutation("s1", "w3", "rewind", busy, "\"target_message_id\":${row_id_at(history, 0)}")
+                    assert error_message(ask(mut p, "session.mutate", cut)?) == "session_busy"
+                    assert error_message(ask(mut p, "session.mutate", mutation("s1", "d1", "delete", busy, ""))?) == "session_busy"
+                    let hidden = ask(mut p, "session.mutate", mutation("s1", "a1", "archive", busy, "\"archived\":true"))?
+                    assert hermes.core.flag_at(hidden, "archived") == .Some(true)
+                    // No list brings it back, but it is still there and open.
+                    assert !listed(mut p, "s1", "live", false)? && !listed(mut p, "s1", "stored", false)?
+                    assert !listed(mut p, "s1", "stored", true)? && listed(mut p, "s1", "live", true)?
+                    let _ = ask(mut p, "session.mutate", mutation("s1", "a2", "archive", busy + 1, "\"archived\":false"))?
+                    assert listed(mut p, "s1", "live", false)? && listed(mut p, "s1", "stored", false)?
+                    assert stored_texts(mut db, "s1").starts_with("go,ok")
+                    let _ = ask(mut p, "session.interrupt", "{\"session_id\":\"s1\",\"execution_generation\":$g}")?
+                    let _ = event(mut p, "message.complete")?
+
+                    // Another profile's session cannot even be opened.
+                    assert error_message(ask(mut p, "session.resume", r#"{"session_id":"theirs"}"#)?) == "not_found"
+                    assert error_message(ask(mut p, "session.mutate", mutation("theirs", "d2", "delete", 0, ""))?) == "not_found"
+                    assert stored_texts(mut db, "theirs") == "private"
+
+                    // A session nobody has opened is at revision 0 here.
+                    let drop = mutation("gone", "d3", "delete", 0, "")
+                    let deleted = ask(mut p, "session.mutate", drop)?
+                    assert (hermes.core.at(deleted, "deleted_ids") ?? .Null).encode() == r#"["gone"]"#
+                    assert ask(mut p, "session.mutate", drop)? == deleted
+                    assert error_message(ask(mut p, "session.resume", r#"{"session_id":"gone"}"#)?) == "not_found"
+                }
+            }
+        }
+    }
+}
+
+priv layer Summarizer: hermes.core.SideModel {
+    fn ask(_task: str, _messages: Vec<hermes.core.Message>) -> str { "## Goal\nPlant the roses." }
+}
+
+/// Forty long turns, more than the window keeps verbatim.
+priv fn long_talk() -> str {
+    let rows: Vec<str> = []
+    let filler = "word ".repeat(400)
+    for i in 0..30 {
+        rows.push("{\"role\":\"user\",\"content\":\"u$i $filler\"}")
+        rows.push("{\"role\":\"assistant\",\"content\":\"a$i $filler\"}")
+    }
+    "{\"id\":\"long\",\"title\":\"Long\",\"source\":\"tui\",\"messages\":[${std.text.join(rows, ",")}]}"
+}
+
+test "session.mutate compress previews, then stores a shorter conversation under the same id" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Stdio.Capture
+        hermes.core.HostMethods.None, FileTools, Summarizer, hermes.core.CommandGuard.AskUnlessReadOnly
+        hermes.core.Settings.Of([
+            ("model.provider", .Str("custom")), ("model.default", .Str("fake model")), ("model.base_url", .Str("http://127.0.0.1:9/v1"))
+            ("model.context_length", std.json.Value.from_i64(64000))
+        ]) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let home = "${tmp.path()}/.hermes"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.write("$home/config.yaml", std.bytes.of_str("_config_version: 67\n"))?
+        let db = hermes.store.open("$home/state.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = hermes.store.import_jsonl(mut db, long_talk(), "default")?
+        let h = Host.new("default")?
+        defer h.release()
+        let env = std.sys.EnvMap.from([("HOME", tmp.path())])?
+        provide {
+            hermes.store.Live("$home/state.db", hermes.store.Options { source: "tui" })
+            hermes.core.Hooks.None, hermes.llm.NoWindows, SessionFacts(h, home.clone(), env, tmp.path(), hermes.skills.Profile { home: home.clone() })
+        } {
+            scope {
+                let serving = fork { provide { HostStage(h), Scripted } { h.serve() } }
+                defer serving.join_ok()
+                defer h.close()
+                provide { Direct(h, h.connect("test") ?? 0) } {
+                    let p = Peer {}
+                    let revision = hermes.core.uint_at(ask(mut p, "session.resume", r#"{"session_id":"long"}"#)?, "revision") ?? 0
+
+                    let looked = ask(mut p, "session.mutate", mutation("long", "c0", "compress", revision, "\"focus\":\"--preview\""))?
+                    assert field(looked, "status") == "preview" && hermes.core.uint_at(looked, "message_count") == .Some(60)
+                    let odd = mutation("long", "c1", "compress", revision, "\"focus\":\"--aggressive\"")
+                    assert error_message(ask(mut p, "session.mutate", odd)?) == "unsupported_compress_options"
+
+                    let run = mutation("long", "c2", "compress", revision, "")
+                    let done = ask(mut p, "session.mutate", run)?
+                    let count = hermes.core.uint_at(done, "message_count") ?? 0
+                    assert field(done, "target_session_id") == "long" && count > 0 && count < 60
+                    assert hermes.core.uint_at(done, "revision") == .Some(revision + 1)
+                    assert stored_texts(mut db, "long").contains("Plant the roses.")
+                    assert ask(mut p, "session.mutate", run)? == done
+                    let history = hermes.core.items_at(ask(mut p, "session.history", r#"{"session_id":"long"}"#)?, "messages")
+                    assert history.len() == count && row_id_at(history, count - 1) != 0
+                }
+            }
+        }
+    }
+}

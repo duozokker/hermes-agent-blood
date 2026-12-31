@@ -1,0 +1,129 @@
+/// Sending files, and addresses that open one file and nothing else.
+namespace hermes.server
+
+/// The most one answer holds. A player asks for the next piece itself.
+priv const MAX_FILE: u64 = 134_217_728
+priv const PIECE: u64 = 8_388_608
+
+priv const DOWNLOAD_SECONDS: u64 = 60
+/// A video may be played long after its page was opened.
+priv const STREAM_SECONDS: u64 = 3600
+priv const DOWNLOAD_USES: u32 = 3
+priv const MAX_FILE_TICKETS: u64 = 1024
+
+/// Lets one request through: this route with exactly these parameters.
+priv struct FileTicket { secret: str, scope: str, until: u64, uses: Option<u32> }
+
+priv fn scope_text(route: str, query: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    hermes.core.each_field(query) { name, v => if name != "ticket" { parts.push(std.json.Value.Str("$name=${v.as_str() ?? ""}").encode()) } }
+    parts.sort()
+    "$route\n${std.text.join(parts, "\n")}"
+}
+
+/// `.None` when the machine has no random numbers.
+fn Desk.mint_file_ticket(d: Desk, streams: bool, query: std.json.Value) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
+    let made: Option<str> = try random_text(32)
+    let secret = made ?? return .None
+    let now = unix_seconds()
+    let scope = scope_text(if streams { "/api/files/stream" } else { "/api/fs/download" }, query)
+    d.state.with_mutex { mut s =>
+        s.files.retain({ t => t.until > now })
+        while s.files.len() >= MAX_FILE_TICKETS { let _ = try s.files.remove(0) }
+        s.files.push(FileTicket { secret: secret.clone(), scope, until: now + (if streams { STREAM_SECONDS } else { DOWNLOAD_SECONDS }), uses: if streams { .None } else { .Some(DOWNLOAD_USES) } })
+    }
+    .Some(secret)
+}
+
+/// Whether the ticket in the address allows this very request; counts its use.
+fn Desk.opens_file(d: Desk, req: http.Request) -> bool needs { std.sys.Clock } {
+    if req.method() != .Get && req.method() != .Head { return false }
+    let query = query_of(req)
+    let secret = hermes.core.text_or(query, "ticket", "")
+    if secret.is_empty() { return false }
+    let scope = scope_text(path_of(req), query)
+    let now = unix_seconds()
+    d.state.with_mutex { mut s =>
+        for i in 0..s.files.len() {
+            let t = s.files[i]
+            if !is_same_secret(secret, t.secret) || t.scope != scope || t.until <= now { continue }
+            if t.uses is .Some(left) { if left <= 1 { let _ = try s.files.remove(i) } else { s.files[i].uses = .Some(left - 1) } }
+            return true
+        }
+        false
+    }
+}
+
+/// Whether a request without a credential is let in by its address: with a ticket, or for a saved file with the
+/// token itself, as the desktop app opens it. Not where people sign in: there the cookie is asked for.
+priv fn is_let_in_by_address(site: PanelSite, desk: Desk, req: http.Request) -> bool needs { std.sys.Clock } {
+    if site.is_gated() { return false }
+    let path = path_of(req)
+    if path != "/api/files/download" && path != "/api/files/stream" && path != "/api/fs/download" { return false }
+    if desk.opens_file(req) { return true }
+    path == "/api/files/download" && (req.method() == .Get || req.method() == .Head) && is_same_secret(hermes.core.text_or(query_of(req), "token", ""), site.token)
+}
+
+/// `POST /api/files/ticket {route, path, profile?, session_id?}`.
+priv fn file_ticket(site: PanelSite, desk: Desk, at: Scope, body: std.json.Value) -> http.Response
+    needs { hermes.dashboard.Outside, hermes.dashboard.Actions, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused }
+{
+    let route = hermes.core.text_or(body, "route", "")
+    if route != "download" && route != "stream" { fail refuse_with(422, "route must be download or stream") }
+    if hermes.core.text_or(body, "path", "").is_empty() { fail refuse_with(422, "path is required") }
+    let streams = route == "stream"
+    let query = hermes.core.Obj.new()
+    let params: Vec<(str, str)> = []
+    for key in ["path", "profile", "session_id"] {
+        if hermes.core.text_at(body, key) is .Some(v) { query.text(key, v); params.push((key.clone(), v.clone())) }
+    }
+    let .Some(found) = ask_rest(site, at, "GET", if streams { "/api/files/stream" } else { "/api/fs/download" }, params, .Null, files_root()?) else { fail refuse_with(404, "Not Found") }
+    if found.status != 200 { return json_reply(found.status, found.body) }
+    let o = hermes.core.Obj.new()
+    o.text("ticket", desk.mint_file_ticket(streams, query.done()) ?? fail refuse_with(503, "No random numbers for a ticket"))
+    json_reply(200, o.done()).with_header("Cache-Control", "no-store")
+}
+
+/// The name of a saved file as a header can carry it.
+priv fn saved_as(path: str, inline: bool) -> str {
+    let name = std.path.file_name(path) ?? "file"
+    let plain = ""
+    for b in std.bytes.of_str(name) {
+        // One mark for a letter, however many bytes it has.
+        if b >= 128 && b < 192 { continue }
+        if b < 32 || b > 126 || b == '"' || b == '\\' { plain.push("_") } else { std.text.push_char(mut plain, std.text.Char(b.to_u32())) }
+    }
+    "${if inline { "inline" } else { "attachment" }}; filename=\"$plain\"; filename*=UTF-8''${url_component(name)}"
+}
+
+/// The file `reply` names, whole or the part the request asks for.
+priv fn send_file(req: http.Request, reply: hermes.dashboard.Reply) -> http.Response needs { std.sys.Fs } {
+    defer { if reply.once { std.sys.Fs.remove(reply.file) ?? () } }
+    // The last name in the path is not followed: it was checked to be the file itself.
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open(reply.file, .ReadNonBlockNoFollow)
+    let .Some(fd) = move opened else { return detail_reply(404, "File not found") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+    let .Some(st) = stat else { return detail_reply(404, "File not found") }
+    if st.kind != .File { return detail_reply(404, "File not found") }
+    let from: u64 = 0
+    let count = st.len
+    let part = false
+    if req.header("Range") is .Some(asked) {
+        match http.parse_byte_range(asked, st.len) {
+            .Satisfied(range) => { from = range.start; count = range.len(); part = true },
+            .Unsatisfiable => return http.Response.empty(416).with_header("Content-Range", "bytes */${st.len}"),
+            _ => {},
+        }
+    }
+    if part && count > PIECE { count = PIECE }
+    if count > MAX_FILE { return detail_reply(413, "File is too large") }
+    let r = http.Response.empty(200)
+    if req.method() == .Head { r.body = .SizedEmpty(count) } else {
+        r.body = .Bytes(std.sys.Fs.read_exact_at(fd, from, count) catch { _ => return detail_reply(500, "Could not read file") })
+    }
+    if part { r.status = 206; r = r.with_header("Content-Range", "bytes $from-${from + count - 1}/${st.len}") }
+    // Whatever the file is, it does not run as a page of this server.
+    r.with_content_type(reply.kind).with_header("Accept-Ranges", "bytes").with_header("Content-Disposition", saved_as(if reply.saved_as.is_empty() { reply.file } else { reply.saved_as }, reply.inline))
+        .with_header("X-Content-Type-Options", "nosniff").with_header("Content-Security-Policy", "sandbox; default-src 'none'").with_header("Cache-Control", "no-store")
+}

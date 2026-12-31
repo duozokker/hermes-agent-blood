@@ -1,0 +1,291 @@
+/// `/goal` and `/loop` in a chat: what starts the next turn by itself, and what makes it void.
+namespace hermes.gateway
+
+priv const NO_GOALS: str = "Goals unavailable on this session."
+priv const NO_LOOPS: str = "Loops unavailable (no active session)."
+/// A claimed run whose turn is nowhere to be found is given up after this many seconds.
+priv const LOST_RUN: f64 = 60.0
+
+/// The gateway's own message to a chat. `automation` names the goal's round or the loop's run it belongs to.
+priv fn own_message(s: Source, text: str, automation: str) -> Inbound {
+    let source = s.clone()
+    source.message_id = ""
+    Inbound { source, message_id: "", text: text.clone(), continues: true, automation: automation.clone() }
+}
+
+/// Lets the gateway's own message wait behind what the chat already sent. A second reminder of a goal is none.
+priv fn Gateway.follow_with(mut g: Gateway, m: Inbound) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if g.closing || g.restart { return false }
+    let key = g.profile.session_key(m.source)
+    let busy: Option<u64> = .None
+    for i in 0..g.active.len() { if g.active[i].key == key && !g.active[i].task { busy = .Some(i) } }
+    if m.automation.starts_with("goal:") {
+        if g.pending.any({ q => q.automation.starts_with("goal:") && g.profile.session_key(q.source) == key }) { return true }
+        if busy is .Some(i) && g.active[i].queue.any({ q => q.automation.starts_with("goal:") }) { return true }
+    }
+    let item = m.clone()
+    if !(g.admit(mut item, "queue") ?? false) { return false }
+    if busy is .Some(i) { g.active[i].queue.push(move item) } else { g.pending.push(move item) }
+    true
+}
+
+/// Takes back the reminders of a goal that is paused or cleared.
+priv fn Gateway.drop_reminders(mut g: Gateway, key: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let p = g.profile.clone()
+    let epoch = g.authority_epoch
+    let rest: Vec<Inbound> = []
+    for q in g.pending {
+        if q.automation.starts_with("goal:") && p.session_key(q.source) == key { q.cancel_queued(p, epoch) } else { rest.push(q.clone()) }
+    }
+    g.pending = move rest
+    for i in 0..g.active.len() {
+        if g.active[i].key != key { continue }
+        let left: Vec<Inbound> = []
+        for q in g.active[i].queue { if q.automation.starts_with("goal:") { q.cancel_queued(p, epoch) } else { left.push(q.clone()) } }
+        g.active[i].queue = move left
+    }
+}
+
+/// Whether a queued message of the gateway still has its reason: the goal may be over, the loop stopped.
+pub fn Profile.still_wanted(p: Profile, m: Inbound) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if m.automation.is_empty() { return true }
+    let session = p.route(m.source, false) ?? return false
+    let db = hermes.store.open(p.database()) ?? return false
+    defer bsqlite.Database.close(move db)
+    if m.automation.starts_with("loop:") {
+        let l = hermes.goals.Loop.decode(hermes.goals.follow(mut db, "loop", session) ?? "")
+        return l.is_active() && l.is_running && m.automation == "loop:${l.claim}"
+    }
+    let goal = hermes.goals.Goal.decode(hermes.goals.follow(mut db, "goal", session) ?? "")
+    goal.is_active() && m.automation == "goal:${goal.round_key()}" && !goal.is_waiting(now())
+}
+
+priv fn newest_words(mut db: bsqlite.Database, session: str) -> str needs { std.sys.Fs } {
+    let rows = db.query_params("SELECT content FROM messages WHERE session_id=? AND active=1 AND role='user' ORDER BY id DESC LIMIT 1", [bsqlite.OwnedVal.text(session)]) ?? return ""
+    if rows.is_empty() { "" } else { hermes.store.decode_content(rows.rows[0].vals[0].as_str() ?? "").as_str() ?? "" }
+}
+
+/// Answers `/goal` outside the gateway's lock: a draft asks a model.
+priv fn goal_command(state: std.sync.Shared<std.sync.Mutex<Gateway>>, p: Profile, m: Inbound, args: str)
+    needs { Adapter, hermes.core.CommandGuard, hermes.core.SideModel, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let session = p.route(m.source, false) ?? { m.notice(NO_GOALS); return }
+    let db = hermes.store.open(p.database()) ?? { m.notice(NO_GOALS); return }
+    defer bsqlite.Database.close(move db)
+    let raw = hermes.goals.follow(mut db, "goal", session) ?? { m.notice(NO_GOALS); return }
+    let goal = hermes.goals.Goal.decode(raw)
+    let before = goal.encode()
+    let access = p.access(m.source)
+    let asked = hermes.goals.Asked {
+        in_chat: true, last_words: newest_words(mut db, session)
+        no_gates: if access.gated && access.admin { "" } else { "⛔ /goal gate add requires an explicitly configured gateway admin (allow_admin_from for DMs, group_allow_admin_from for groups)." }
+    }
+    let reply = provide { hermes.config.LoadedSettings(p.config.clone()) } { goal.command(args, asked) }
+    if goal.exists() { goal.chat = m.source.stored().encode() }
+    if goal.encode() != before && !(hermes.goals.save(mut db, "goal", session, raw, goal.encode()) ?? false) {
+        m.notice("Goal changed while saving. Try again.")
+        return
+    }
+    m.notice(p.redact(reply.text, false))
+    if !reply.halts && reply.prompt.is_empty() { return }
+    let next = own_message(m.source, reply.prompt, "goal:${goal.round_key()}")
+    if reply.begins { next.attachments = m.attachments.clone() }
+    std.sync.Shared.with_mutex(state) { mut g =>
+        // A reminder that waits belongs to the round before.
+        g.drop_reminders(g.profile.session_key(m.source))
+        if !next.text.is_empty() { let _ = g.follow_with(next) }
+    }
+}
+
+/// Runs a gate in the gateway's folder. Its command was typed by an admin.
+priv fn Profile.run_gate(p: Profile, gate: hermes.goals.Gate) -> (i64, str) needs { hermes.core.Front, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let has_frozen = false
+    hermes.core.each_field(gate.frozen) { _, _ => has_frozen = true }
+    if has_frozen { return (-1, "[gate not run: it freezes paths, and checking those is not ported yet]") }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", gate.command.clone()]
+    let dir = p.workdir()
+    if !dir.is_empty() { cmd.cwd = dir.clone() }
+    match (try hermes.terminal.run_child(cmd, .None, gate.seconds * 1000, 65_536)) {
+        .Ok(ran) => {
+            let output = "${ran.capture.start()}${ran.capture.end()}"
+            if ran.ending is .TimedOut { (-1, "$output\n[gate timed out after ${gate.seconds}s]") } else { (ran.code, output) }
+        },
+        .Err(_) => (-1, "[gate could not run: cannot start /bin/sh]"),
+    }
+}
+
+/// Stores what a judge said. The user may have added a criterion meanwhile, which stays; a goal they replaced,
+/// paused or cleared keeps their word, and nothing follows from the judgment.
+priv fn keep_judged(mut db: bsqlite.Database, session: str, raw: str, judged: hermes.goals.Goal) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if hermes.goals.save(mut db, "goal", session, raw, judged.encode()) ?? false { return true }
+    let current = hermes.goals.follow(mut db, "goal", session) ?? return false
+    let (was, goal) = (hermes.goals.Goal.decode(raw), hermes.goals.Goal.decode(current))
+    if goal.text != was.text || goal.status != was.status || goal.round_key() != was.round_key() { return false }
+    let next = judged.clone()
+    next.criteria = goal.criteria.clone()
+    next.contract = goal.contract.clone()
+    if goal.gates.len() != was.gates.len() { next.gates = goal.gates.clone() }
+    hermes.goals.save(mut db, "goal", session, current, next.encode()) ?? false
+}
+
+/// Ends the loop's run a turn belonged to, and lets the judge say whether the goal goes on.
+/// `answer` is empty when the turn has none, `began` is when it started.
+priv fn after_turn(state: std.sync.Shared<std.sync.Mutex<Gateway>>, p: Profile, m: Inbound, session: str, answer: str, began: f64)
+    needs { Adapter, hermes.core.Front, hermes.core.CommandGuard, hermes.core.SideModel, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let db = hermes.store.open(p.database()) ?? return
+    defer bsqlite.Database.close(move db)
+    let lost = "Hermes could not save the state of this chat's loop or goal."
+    provide { hermes.config.LoadedSettings(p.config.clone()) } {
+        if m.automation.starts_with("loop:") {
+            let raw = hermes.goals.follow(mut db, "loop", session) ?? { std.sys.Stdio.eprintln(lost); return }
+            let l = hermes.goals.Loop.decode(raw)
+            if l.is_running && m.automation == "loop:${l.claim}" {
+                let said = l.complete(answer, now())
+                // Stopped or replaced while the judge read the answer: nothing to say about the old one.
+                if (hermes.goals.save(mut db, "loop", session, raw, l.encode()) ?? false) && !said.is_empty() { m.notice(p.redact(said, false)) }
+            }
+        }
+        if answer.trim().is_empty() { return }
+        let raw = hermes.goals.follow(mut db, "goal", session) ?? { std.sys.Stdio.eprintln(lost); return }
+        let goal = hermes.goals.Goal.decode(raw)
+        let step = hermes.goals.Step {}
+        if goal.awaits_user() {
+            if m.continues { return }
+            step = goal.heard(m.text, now())
+        } else {
+            // A goal set while this turn ran starts with a turn of its own.
+            if !goal.is_active() || began < goal.created { return }
+            step = p.weigh(mut goal, answer)
+        }
+        if !keep_judged(mut db, session, raw, goal) { return }
+        if !step.text.is_empty() { m.notice(p.redact(step.text, false)) }
+        if step.prompt.is_empty() { return }
+        let next = own_message(m.source, step.prompt, "goal:${goal.round_key()}")
+        std.sync.Shared.with_mutex(state) { mut g => let _ = g.follow_with(next) }
+    }
+}
+
+/// The gates come before the judge: a command that fails is proof, whatever the answer says.
+priv fn Profile.weigh(p: Profile, mut goal: hermes.goals.Goal, answer: str) -> hermes.goals.Step
+    needs { hermes.core.Front, hermes.core.SideModel, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if goal.after_turn(now()) is .Some(step) { return step }
+    for i in 0..goal.gates.len() {
+        let (code, output) = p.run_gate(goal.gates[i])
+        if goal.gate_ran(i, code, output) is .Some(step) { return step }
+    }
+    goal.judge(answer, now())
+}
+
+pub fn Profile.loop_command(p: Profile, m: Inbound, args: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let session = p.route(m.source, false) ?? return NO_LOOPS
+    let db = hermes.store.open(p.database()) ?? return NO_LOOPS
+    defer bsqlite.Database.close(move db)
+    let raw = hermes.goals.follow(mut db, "loop", session) ?? return NO_LOOPS
+    let l = hermes.goals.Loop.decode(raw)
+    let before = l.encode()
+    let access = p.access(m.source)
+    let setter = hermes.core.text_or(l.route, "user_id", "")
+    if std.text.ascii_lower_str(args) == "resume" && l.prompt.trim().starts_with("/") && access.gated && !access.admin && (setter.is_empty() || setter != m.source.user_id) {
+        return access.denial("loop resume")
+    }
+    let route = hermes.core.Obj.new()
+    let s = m.source
+    for (key, value) in [("platform", s.platform.clone()), ("chat_id", s.chat_id.clone()), ("chat_type", s.chat_type.clone()), ("thread_id", s.thread_id.clone()), ("user_id", s.user_id.clone()), ("user_name", s.user_name.clone()), ("profile", s.profile.clone())] {
+        if !value.is_empty() { route.text(key, value) }
+    }
+    if s.is_bot { route.text("is_bot", "true") }
+    // Everything else that makes up the chat, so that a run finds the same conversation after a restart.
+    route.text("origin", s.stored().encode())
+    let reply = provide { hermes.config.LoadedSettings(p.config.clone()) } { l.command(args, hermes.core.Obj.done(move route), now()) }
+    if l.encode() != before && !(hermes.goals.save(mut db, "loop", session, raw, l.encode()) ?? false) { return "Loop changed while saving. Try again." }
+    let goal = hermes.goals.Goal.decode(hermes.goals.follow(mut db, "goal", session) ?? "")
+    if reply.begins && goal.is_active() && !goal.is_waiting(now()) {
+        reply.text.push("\nNote: an active /goal is driving this session — loop wakeups defer until the goal finishes, pauses, or parks.")
+    }
+    reply.text
+}
+
+priv fn word(v: std.json.Value, key: str) -> str { hermes.core.text_or(v, key, "") }
+
+priv fn Profile.route_source(p: Profile, route: std.json.Value) -> Option<Source> {
+    let origin = std.json.Value.parse(hermes.core.text_or(route, "origin", "")) ?? std.json.Value.Null
+    if origin.is_object() && stored_source(origin) is .Some(s) && s.profile == p.name { return .Some(s) }
+    if word(route, "platform").is_empty() || word(route, "chat_id").is_empty() || hermes.core.text_or(route, "profile", p.name) != p.name { return .None }
+    .Some(Source {
+        profile: p.name.clone(), platform: word(route, "platform"), chat_id: word(route, "chat_id"), user_id: word(route, "user_id"), user_name: word(route, "user_name")
+        chat_type: hermes.core.text_or(route, "chat_type", "dm"), thread_id: word(route, "thread_id"), is_bot: word(route, "is_bot") == "true"
+    })
+}
+
+/// One look at a time: a slow one is not followed by a second.
+pub fn Gateway.wake(mut g: Gateway) needs { std.sys.Fs, std.sys.Stdio } {
+    if g.errands.any({ e => e.chore is .Wake }) || !(std.sys.Fs.exists(g.profile.database()) ?? false) { return }
+    let nobody = Source { profile: g.profile.name.clone(), platform: "", chat_id: "", user_id: "" }
+    g.errands.push(Errand { message: Inbound { source: nobody, message_id: "", text: "" }, command: "", chore: .Wake })
+}
+
+/// Starts the loops that are due and the goals whose wait is over. Runs every five seconds beside the turns.
+priv fn wake_chats(state: std.sync.Shared<std.sync.Mutex<Gateway>>, p: Profile)
+    needs { Adapter, hermes.core.CommandGuard, hermes.core.SideModel, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let paused = hermes.monitor.Stop { home: p.home.clone(), fleet: hermes.config.layout_root(p.home) }.reply()
+    if !paused.is_empty() { return }
+    let db = hermes.store.open(p.database()) ?? return
+    defer bsqlite.Database.close(move db)
+    for (session, seen) in hermes.goals.parked_goals(mut db) ?? [] {
+        let goal = seen.clone()
+        if goal.is_waiting(now()) { continue }
+        let .Some(source) = stored_source(std.json.Value.parse(goal.chat) ?? .Null) else { continue }
+        if source.profile != p.name || (p.route(source, false) ?? "") != session || !p.authorized(source) { continue }
+        let is_open = std.sync.Shared.with_mutex(state) { mut g => !g.closing && !g.restart && !g.draining && (g.ready.is_empty() || g.ready.contains(source.platform)) }
+        if !is_open || !(hermes.goals.save(mut db, "goal", session, hermes.goals.stored(mut db, "goal", session) ?? "", goal.encode()) ?? false) { continue }
+        let next = own_message(source, goal.carry_on(), "goal:${goal.round_key()}")
+        next.notice("▶ Goal barrier lifted — resuming.")
+        std.sync.Shared.with_mutex(state) { mut g => let _ = g.follow_with(next) }
+    }
+    for (session, seen) in hermes.goals.active_loops(mut db) ?? [] {
+        if !seen.is_running && !seen.is_due(now()) { continue }
+        let .Some(source) = p.route_source(seen.route) else { continue }
+        // The chat moved on to another conversation: this loop belongs to the one it left.
+        if (p.route(source, false) ?? "") != session || !p.authorized(source) { continue }
+        let key = p.session_key(source)
+        let name = "loop:${seen.claim}"
+        let (is_open, is_busy, is_known) = std.sync.Shared.with_mutex(state) { mut g => (
+            !g.closing && !g.restart && !g.draining && (g.ready.is_empty() || g.ready.contains(source.platform)),
+            g.active.any({ a => a.key == key && !a.task }),
+            g.pending.any({ q => q.automation == name }) || g.active.any({ a => a.message.automation == name || a.queue.any({ q => q.automation == name }) })
+        ) }
+        if !is_open { continue }
+        let raw = hermes.goals.stored(mut db, "loop", session) ?? continue
+        let l = hermes.goals.Loop.decode(raw)
+        if l.is_running {
+            if is_known || l.claim != seen.claim || now() - l.fired < LOST_RUN { continue }
+            l.abandon()
+            let _ = hermes.goals.save(mut db, "loop", session, raw, l.encode()) ?? false
+            continue
+        }
+        // A fixed interval waits behind the running turn; the others wait until the chat is idle.
+        if is_busy && (l.interval == 0.0 || l.prompt.trim().starts_with("/")) { continue }
+        let goal = hermes.goals.Goal.decode(hermes.goals.follow(mut db, "goal", session) ?? "")
+        if goal.is_active() && !goal.is_waiting(now()) { continue }
+        let bytes = std.sys.Random.bytes(16) ?? continue
+        let claim = std.enc.hex_str(bytes)
+        let text = l.fire(now(), claim)
+        if text.is_empty() { continue }
+        let is_command = text.starts_with("/")
+        // A command has no turn that could end the run.
+        let said = if is_command { provide { hermes.config.LoadedSettings(p.config.clone()) } { l.complete("", now()) } } else { "" }
+        if !(hermes.goals.save(mut db, "loop", session, raw, l.encode()) ?? false) { continue }
+        if is_command {
+            let m = Inbound { source: source.clone(), message_id: "", text }
+            m.source.message_id = ""
+            std.sync.Shared.with_mutex(state) { mut g => g.typed.push(m.clone()) }
+            if !said.is_empty() { m.notice(p.redact(said, false)) }
+            continue
+        }
+        let queued = std.sync.Shared.with_mutex(state) { mut g => g.follow_with(own_message(source, text, "loop:$claim")) }
+        if queued { continue }
+        let fired = l.encode()
+        l.abandon()
+        let _ = hermes.goals.save(mut db, "loop", session, fired, l.encode()) ?? false
+    }
+}

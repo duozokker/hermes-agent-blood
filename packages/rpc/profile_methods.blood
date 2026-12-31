@@ -1,0 +1,245 @@
+/// Profile-home and session-file RPC methods served by `SessionFacts`:
+/// prompt history, session export/save, setup readiness checks, and masked config summary.
+namespace hermes.rpc
+
+priv const HISTORY_MAX_ENTRIES: u64 = 1000
+priv const HISTORY_MAX_CHARS: u64 = 2000
+
+// ---- prompt.history.list / prompt.history.add
+
+/// Whether `text` carries a credential shape that must never be stored in shared prompt history.
+priv fn carries_credential(text: str) -> bool {
+    let .Ok(r) = try hermes.safety.Redactor.load() else { return true }
+    hermes.safety.redact_outside(r, text, true, true) != text
+}
+
+priv fn history_path(home: str) -> str { std.path.join(home, ".hermes_history") }
+
+priv fn list_prompt_history(home: str) -> std.json.Value needs { std.sys.Fs } {
+    let all = hermes.cli.history(history_path(home))
+    let seen: Vec<str> = []
+    let entries: Vec<std.json.Value> = []
+    let i = all.len()
+    while i > 0 && entries.len() < HISTORY_MAX_ENTRIES {
+        i -= 1
+        let text = all[i].trim()
+        if text.is_empty() || text.len() > HISTORY_MAX_CHARS || seen.contains(text) || carries_credential(text) { continue }
+        seen.push(text.clone())
+        entries.push(.Str(text.clone()))
+    }
+    one("entries", hermes.core.list(entries))
+}
+
+priv fn add_prompt_history(home: str, params: std.json.Value) -> hermes.core.MethodReply
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    let .Some(raw) = hermes.core.text_at(params, "text") else { return refusal(refused("invalid_params")) }
+    let text = raw.trim()
+    let remembered = !text.is_empty() && !carries_credential(text)
+    if remembered {
+        let path = history_path(home)
+        let _ = try std.sys.Fs.make_dir_all(home)
+        let mode = match (try std.sys.Fs.stat(home)) { .Ok(st) => st.mode, .Err(_) => 0o700 }
+        let shared = (mode & 0o2000 != 0) && (mode & 0o007 == 0)
+        let file = match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, if shared { 0o660 } else { 0o600 })) {
+            .Ok(f) => f,
+            .Err(e) => return refusal(refused_field("storage_unavailable", "", "$e")),
+        }
+        defer std.sys.Fs.close_quiet(move file)
+        if !shared { let _ = try std.sys.set_file_mode(file, 0o600) }
+        let past = hermes.cli.history(path)
+        let repeat = !past.is_empty() && past[past.len() - 1].trim() == text
+        if !repeat {
+            let now = std.sys.Clock.wall()
+            let when = std.time.format_civil((try std.time.local(now)).ok() ?? std.time.utc(now), "%Y-%m-%d %H:%M:%S")
+            let entry = "\n# $when\n+${text.replace("\n", "\n+")}\n"
+            if (try std.sys.Fs.write_all(file, std.bytes.of_str(entry))) is .Err(e) {
+                return refusal(refused_field("storage_unavailable", "", "$e"))
+            }
+        }
+    }
+    let o = hermes.core.Obj.new()
+    o.flag("ok", true)
+    o.flag("remembered", remembered)
+    .Done { result: hermes.core.Obj.done(move o) }
+}
+
+// ---- session.export / session.save
+
+priv fn normalize_save_format(raw: str) -> Option<str> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "" | "json" | "snapshot" => .Some("json"),
+        "md" | "markdown" => .Some("md"),
+        "html" => .Some("html"),
+        _ => .None,
+    }
+}
+
+priv fn safe_stem(id: str) -> str {
+    let out = ""
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if ok { out.push(id[i..i + 1]) }
+    }
+    if out.is_empty() { "session" } else { out }
+}
+
+/// What the store's exporter asks to hide secrets, so that `redact` does not depend on the guard around the host.
+priv layer Scrub(r: hermes.safety.Redactor): hermes.core.CommandGuard {
+    fn check(_command: str, _backend: str) -> hermes.core.Verdict { .Ask { rule: "export", why: "not a place to run commands" } }
+    fn redact(text: str) -> str { hermes.safety.redact_outside(r, text, true, false) }
+}
+
+/// A stored session in the shape `sessions export` writes, indented. `.None` when the store has no row of it.
+priv fn stored_snapshot(home: str, id: str, redact: bool) -> Option<str>
+    needs { hermes.core.Settings, std.sys.Fs, std.sys.Stdio } fails { Refusal }
+{
+    let rules = match (try hermes.safety.Redactor.load()) {
+        .Ok(r) => r,
+        .Err(_) => fail refused_field("storage_unavailable", "", "cannot load the redaction rules"),
+    }
+    let path = hermes.store.choose_path(home)
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let db = match (try hermes.store.open_existing(path)) {
+        .Ok(d) => d,
+        .Err(e) => fail refused_field("storage_unavailable", "", "$e"),
+    }
+    defer bsqlite.Database.close(move db)
+    let limit = hermes.core.setting_uint("sessions.max_export_messages", 20000)
+    let opts = hermes.store.ExportOptions { max_export_messages: limit, redact }
+    let line = provide { Scrub(rules) } {
+        hermes.store.export_jsonl(mut db, [id.clone()], opts) catch {
+            hermes.store.Error.Invalid(message) => {
+                if message.starts_with("Unknown session") { return .None }
+                fail refused_field("export_too_large", "", message)
+            },
+            _ => fail refused("storage_unavailable"),
+        }
+    }
+    .Some((try std.json.format_pretty(line.trim())).ok() ?? line)
+}
+
+/// `session.export`: the JSON snapshot for the client to write. `md` and `html` are rendered by upstream's
+/// exporters, which the host cannot reach yet.
+priv fn export_session(h: Host, home: str, params: std.json.Value) -> hermes.core.MethodReply
+    needs { hermes.core.Settings, std.sys.Fs, std.sys.Stdio }
+{
+    let id = session_id_of(params)
+    if id.is_empty() { return refusal(refused("invalid_params")) }
+    let .Some(fmt) = normalize_save_format(hermes.core.text_or(params, "format", "json")) else {
+        return refusal(refused("invalid_params"))
+    }
+    if h.card(id) is .None { return refusal(refused("not_found")) }
+    if fmt != "json" { return refusal(not_ported("session.export $fmt")) }
+    let content = match (try stored_snapshot(home, id, hermes.core.flag_at(params, "redact") ?? false)) {
+        .Ok(found) => match found { .Some(text) => text.clone(), .None => return refusal(refused("not_found")) },
+        .Err(why) => return refusal(why),
+    }
+    let o = hermes.core.Obj.new()
+    o.text("format", fmt)
+    o.text("filename", "hermes_session_${safe_stem(id)}.$fmt")
+    o.text("content", content)
+    .Done { result: hermes.core.Obj.done(move o) }
+}
+
+/// `session.save` (classic `/save`): the snapshot written under `<home>/sessions/saved`. A session with no
+/// stored row is saved from the messages the journal has.
+priv fn save_session(h: Host, home: str, params: std.json.Value) -> hermes.core.MethodReply
+    needs { hermes.core.Settings, hermes.core.Journal, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let id = session_id_of(params)
+    if id.is_empty() { return refusal(refused("invalid_params")) }
+    let .Some(card) = h.card(id) else { return refusal(refused("not_found")) }
+    let stored = match (try stored_snapshot(home, id, false)) {
+        .Ok(found) => found.clone(),
+        .Err(why) => return refusal(why),
+    }
+    let content = match stored {
+        .Some(text) => text.clone(),
+        .None => {
+            let messages: Vec<std.json.Value> = []
+            match (try hermes.core.Journal.load(id)) {
+                .Ok(found) => for m in found { messages.push(m.to_json()) },
+                .Err(e) => return refusal(refused_field("storage_unavailable", "", e.message)),
+            }
+            let o = hermes.core.Obj.new()
+            o.text("id", id)
+            o.text("model", card.model)
+            o.float("started_at", card.started_at)
+            o.list("messages", messages)
+            let raw = hermes.core.Obj.encode(move o)
+            (try std.json.format_pretty(raw)).ok() ?? raw
+        },
+    }
+    let dir = std.path.join(std.path.join(home, "sessions"), "saved")
+    let now = std.sys.Clock.wall()
+    let stamp = std.time.format_civil((try std.time.local(now)).ok() ?? std.time.utc(now), "%Y%m%d_%H%M%S")
+    let path = std.path.join(dir, "hermes_conversation_$stamp.json")
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) {
+        return refusal(refused_field("storage_unavailable", "", "$e"))
+    }
+    if (try std.sys.Fs.write(path, std.bytes.of_str(content))) is .Err(e) {
+        return refusal(refused_field("storage_unavailable", "", "$e"))
+    }
+    .Done { result: one("file", .Str(path)) }
+}
+
+// ---- setup.status / setup.runtime_check
+
+priv fn setup_status(home: str, params: std.json.Value) -> std.json.Value
+    needs { hermes.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock }
+{
+    let configured = hermes.cli.has_provider(home)
+    let auth = hermes.llm.load_auth(home) ?? .Null
+    let chosen = hermes.llm.configured_model()
+    let provider = current_provider(chosen, auth)
+    let o = hermes.core.Obj.new()
+    o.flag("provider_configured", configured)
+    o.flag("ready", true)
+    o.flag("free_tier_account", false)
+    o.flag("free_tier_route", false)
+    o.flag("other_providers", configured)
+    o.text("inference_provider", provider)
+    if hermes.core.text_at(params, "profile") is .Some(p) && !p.is_empty() { o.text("profile", p) }
+    hermes.core.Obj.done(move o)
+}
+
+priv fn setup_runtime_check(home: str, params: std.json.Value) -> std.json.Value
+    needs { hermes.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Clock }
+{
+    let requested = hermes.core.text_or(params, "provider", "").trim()
+    let auth = hermes.llm.load_auth(home) ?? .Null
+    let chosen = hermes.llm.configured_model()
+    let wish = if !requested.is_empty() {
+        hermes.llm.RouteOptions { provider: requested.clone(), model: chosen.model.clone() }
+    } else { chosen.clone() }
+    let o = hermes.core.Obj.new()
+    let resolved: Result<hermes.llm.ResolvedRoute, str> = if !requested.is_empty() {
+        match (try hermes.llm.resolve_route(wish, auth)) { .Ok(r) => .Ok(r), .Err(e) => .Err(e.message.clone()) }
+    } else {
+        match (try hermes.llm.resolve_chain(wish, auth)) {
+            .Ok(chain) if !chain.is_empty() => .Ok(chain[0].clone()),
+            .Ok(_) => .Err("No Hermes provider is configured."),
+            .Err(e) => .Err(e.message.clone()),
+        }
+    }
+    match resolved {
+        .Ok(r) => {
+            o.flag("ok", true)
+            o.text("provider", r.provider)
+            o.text("model", r.model)
+            o.text("source", "configured")
+            o.flag("free_tier_route", false)
+        },
+        .Err(message) => {
+            o.flag("ok", false)
+            let blamed = if !requested.is_empty() { requested } else if !chosen.provider.is_empty() { chosen.provider } else { "provider" }
+            o.text("provider", blamed)
+            if !chosen.model.is_empty() { o.text("model", chosen.model) }
+            o.text("error", message)
+        },
+    }
+    if hermes.core.text_at(params, "profile") is .Some(p) && !p.is_empty() { o.text("profile", p) }
+    hermes.core.Obj.done(move o)
+}

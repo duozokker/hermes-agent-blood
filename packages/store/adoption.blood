@@ -1,0 +1,132 @@
+/// Cross-profile lineage adoption: copy a conversation's full compression lineage from a donor
+/// profile store into the target profile store, then archive (never delete) the donor segments
+/// with end_reason='adopted_by_profile' unless the donor has more messages than the target copy.
+namespace hermes.store
+
+pub struct AdoptionResult {
+    pub ok: bool = false
+    pub adopted: bool = false
+    pub donor_retired: bool = false
+    pub imported: u64 = 0
+    pub skipped: u64 = 0
+    pub detached: u64 = 0
+    pub error: Option<str> = .None
+}
+
+priv fn raw_wire_row(cols: [bsqlite.ColSpec], row: bsqlite.OutRow) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    for i in 0..cols.len() {
+        let key = cols[i].name
+        let cell = row.vals[i]
+        if key == "display_identity" || key == "display_order" { continue }
+        if key == "_compressed_summary" {
+            if cell.as_i64() == .Some(1) { o.flag(key, true) }
+            continue
+        }
+        match cell {
+            .Int(n) => o.int(key, n),
+            .Real(n) => o.float(key, n),
+            .Text(_) => {
+                let s = cell.as_str() ?? ""
+                let value: std.json.Value = match key {
+                    "content" => decode_content(s),
+                    "tool_calls" | "display_metadata" => std.json.Value.parse(s) ?? .Null,
+                    _ => .Str(s.clone()),
+                }
+                o.put(key, value)
+            },
+            _ => o.null(key),
+        }
+    }
+    o
+}
+
+priv fn export_raw_segments(mut db: bsqlite.Database, ids: [str]) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = ""
+    for id in ids {
+        let sessions = db.query_params("SELECT s.*,coalesce(p.prompt,s.system_prompt) AS system_prompt FROM sessions s LEFT JOIN system_prompts p ON p.hash=s.system_prompt_hash WHERE s.id=?", [bsqlite.OwnedVal.text(id)])?
+        if sessions.is_empty() { continue }
+        let o = raw_wire_row(sessions.columns, sessions.rows[0])
+        let rows = db.query_params("SELECT * FROM messages WHERE session_id=? ORDER BY id", [bsqlite.OwnedVal.text(id)])?
+        let messages: Vec<std.json.Value> = []
+        for row in rows.rows { messages.push(hermes.core.Obj.done(raw_wire_row(rows.columns, row))) }
+        o.list("messages", move messages)
+        out.push(hermes.core.Obj.encode(move o))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn message_row_count(mut db: bsqlite.Database, id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.query_params("SELECT count(*) FROM messages WHERE session_id=?", [bsqlite.OwnedVal.text(id)])?.rows[0].vals[0].as_i64() ?? 0
+}
+
+priv fn retire_donor_segment(mut target: bsqlite.Database, mut donor: bsqlite.Database, seg_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let donor_now = message_row_count(mut donor, seg_id)?
+    let local_now = message_row_count(mut target, seg_id)?
+    if donor_now > local_now { return false }
+    reopen(mut donor, seg_id)?
+    let _ = end_session(mut donor, seg_id, "adopted_by_profile")?
+    set_flag(mut donor, seg_id, .Archived, true)?
+    true
+}
+
+/// Adopt `session_id`'s entire compression lineage from `donor` into `target` under `profile`.
+/// Never deletes donor rows; refuses to retire the donor if any segment in `donor` has more messages than `target`.
+pub fn adopt_session_lineage(mut target: bsqlite.Database, mut donor: bsqlite.Database, session_id: str, profile: str, retire_donor: bool = true)
+    -> AdoptionResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    let chain = lineage(mut donor, session_id)?
+    if chain.is_empty() {
+        return AdoptionResult { error: .Some("session '$session_id' not found in donor store") }
+    }
+    let donor_ahead = false
+    for seg_id in chain {
+        let present = !target.query_params("SELECT 1 FROM sessions WHERE id=?", [bsqlite.OwnedVal.text(seg_id)])?.is_empty()
+        if !present { continue }
+        if message_row_count(mut donor, seg_id)? > message_row_count(mut target, seg_id)? {
+            donor_ahead = true
+        }
+    }
+    let jsonl = export_raw_segments(mut donor, chain)?
+    let res = import_jsonl(mut target, jsonl, profile)?
+    let adopted = (res.imported + res.skipped) == chain.len()
+    let donor_retired = false
+    if adopted && retire_donor && !donor_ahead {
+        let all_ok = true
+        for seg_id in chain {
+            if !retire_donor_segment(mut target, mut donor, seg_id)? { all_ok = false }
+        }
+        donor_retired = all_ok
+    }
+    AdoptionResult {
+        ok: true,
+        adopted,
+        donor_retired,
+        imported: res.imported,
+        skipped: res.skipped,
+        detached: res.detached,
+    }
+}
+
+/// A conversation of this profile that ran while its turns went to the default profile is in the default store
+/// (upstream tui_gateway/methods_session.py): when `id` is there and not archived, its whole lineage comes over.
+pub fn adopt_stranded(mut target: bsqlite.Database, path: str, profile: str, id: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if profile == "default" { return false }
+    // A profile's store is <root>/profiles/<name>/state.db, the default one <root>/state.db.
+    let profiles = std.path.parent(std.path.parent(path) ?? return false) ?? return false
+    if (std.path.file_name(profiles) ?? "") != "profiles" { return false }
+    let from = choose_path(std.path.parent(profiles) ?? return false)
+    if !(std.sys.Fs.exists(from) ?? false) { return false }
+    let adopted: Option<bool> = try adopt_from(mut target, from, profile, id)
+    if adopted.is_none() { std.sys.Stdio.eprintln("Could not adopt session $id from the default profile.") }
+    adopted ?? false
+}
+
+priv fn adopt_from(mut target: bsqlite.Database, from: str, profile: str, id: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Error } {
+    let donor = open(from)?
+    defer bsqlite.Database.close(move donor)
+    if donor.query_params("SELECT 1 FROM sessions WHERE id=? AND archived=0", [bsqlite.OwnedVal.text(id)])?.is_empty() { return false }
+    adopt_session_lineage(mut target, mut donor, id, profile)?.adopted
+}

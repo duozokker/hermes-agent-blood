@@ -9,19 +9,118 @@ pub linear struct EventStream {
     priv done: bool
     /// The answer is one JSON document: the server ignored `stream`.
     priv is_whole: bool
+    /// How long the server may go without a piece of the answer; 0 watches nothing.
+    priv stale_ms: u64
+    /// Since the last piece.
+    priv heard: std.time.Timer
+    /// The stale time is also the longest the socket waits, so a socket timeout means the same.
+    priv is_capped: bool
+    /// Model and size, for the message about a silent server.
+    priv asked: str
 }
 
-/// Sends the request. A status outside 2xx becomes a classified error that carries the body text.
+priv fn url_origin(raw: str) -> Option<(str, str, u16)> {
+    let u = (try std.url.parse(raw)).ok() ?? return .None
+    let port = match u.port {
+        .Some(p) => p,
+        .None => if u.scheme == "http" { 80u16 } else if u.scheme == "https" { 443u16 } else { 0u16 },
+    }
+    .Some((u.scheme.clone(), u.host.clone(), port))
+}
+
+priv fn is_redirect(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+/// Sends the request. Follows same-origin redirects; refuses any hop to another origin so keys never leak.
+/// A status outside 2xx becomes a classified error that carries the body text.
 pub fn EventStream.open(request: http.ClientRequest) -> EventStream needs { http.Client, std.sys.Clock } fails { hermes.core.ModelError } {
+    open_hop(request, request.url, 0)?
+}
+
+/// `EventStream.open` with the stale-stream detector: a server that goes `stale_ms` without a piece of the
+/// answer is given up with a timeout, which the turn loop retries. Keep-alive lines and pings are not pieces.
+/// An answer that does not stream is not watched.
+pub fn EventStream.open_watched(request: http.ClientRequest, route: Route, model: str, left_ms: u64, is_stream: bool = true) -> EventStream
+    needs { http.Client, std.sys.Clock }
+    fails { hermes.core.ModelError }
+{
+    let bytes: u64 = match request.body {
+        .Empty => 0,
+        .Bytes { data } => data.len(),
+        .Text { data } => data.len(),
+        .Json { data } => data.len(),
+    }
+    let ms = stale_ms(route, model, bytes, left_ms)
+    if !is_stream || ms == 0 { return EventStream.open(request)? }
+    let capped = request.clone()
+    let is_capped = ms <= capped.timeout.idle_ms
+    capped.timeout.headers_ms = std.num.min(capped.timeout.headers_ms, ms)
+    capped.timeout.idle_ms = std.num.min(capped.timeout.idle_ms, ms)
+    let heard = std.time.Timer.start()
+    let asked = "model: $model, context: ~${bytes / 4} tokens"
+    match (try open_hop(capped, capped.url, 0)) {
+        .Ok(stream) => {
+            stream.stale_ms = ms
+            stream.heard = heard
+            stream.is_capped = is_capped
+            stream.asked = asked.clone()
+            stream
+        },
+        .Err(e) => fail if is_capped && e.kind == .Timeout && e.status == 0 { silent_server(ms, asked) } else { e },
+    }
+}
+
+priv fn silent_server(ms: u64, asked: str) -> hermes.core.ModelError {
+    hermes.core.ModelError { kind: .Timeout, message: "No response from provider for ${ms / 1000}s ($asked)" }
+}
+
+/// A read that failed.
+priv fn EventStream.dropped(s: EventStream, e: http.ClientError) -> hermes.core.ModelError {
+    let plain = from_transport(e)
+    if s.is_capped && plain.kind == .Timeout { silent_server(s.stale_ms, s.asked) } else { plain }
+}
+
+priv fn refused_redirect(status: u16, message: str) -> hermes.core.ModelError {
+    hermes.core.ModelError { kind: .BadRequest, status, message: message.clone(), retry_forbidden: true, reason: "redirect_refused" }
+}
+
+/// Where a redirect from `request` leads, if that is the origin of the first request.
+priv fn next_hop(request: http.ClientRequest, status: u16, location: str, start_url: str) -> str fails { hermes.core.ModelError } {
+    let next_url = match (try std.url.resolve(request.url, location)) {
+        .Ok(u) => u.href(),
+        .Err(_) => fail refused_redirect(status, "Invalid redirect target: $location"),
+    }
+    let from = url_origin(start_url)
+    let to = url_origin(next_url)
+    if from != to {
+        let message = match (from, to) {
+            (.Some(a), .Some(b)) => "Refused a redirect from ${a.0}://${a.1}:${a.2} to a different origin (${b.0}://${b.1}:${b.2})",
+            _ => "Refused a redirect to a different origin ($next_url)",
+        }
+        fail refused_redirect(status, message)
+    }
+    next_url.clone()
+}
+
+priv fn open_hop(request: http.ClientRequest, start_url: str, hops: u64) -> EventStream needs { http.Client, std.sys.Clock } fails { hermes.core.ModelError } {
     let opened = match (try http.Client.open(request)) {
         .Ok(r) => r,
         .Err(e) => fail from_transport(e),
     }
     if !opened.is_ok() {
+        let location = (opened.header("Location") ?? "").trim().clone()
         let header = opened.header("Retry-After") ?? ""
         let millis = try std.num.parse_f64((opened.header("retry-after-ms") ?? "").trim())
         let is_final = std.text.ascii_lower_str((opened.header("x-should-retry") ?? "").trim()) == "false"
         let (status, _, body) = http.OpenedResponse.into_parts(move opened)
+        if is_redirect(status) && !location.is_empty() {
+            http.Client.close_body(move body) ?? ()
+            if hops >= 5 { fail refused_redirect(status, "Too many redirects from $start_url") }
+            let next = request.clone()
+            next.url = next_hop(request, status, location, start_url)?
+            return open_hop(next, start_url, hops + 1)?
+        }
         let text = read_all(mut body, ERROR_BODY_MAX)
         http.Client.close_body(move body) ?? ()
         let now = std.sys.Clock.wall()
@@ -38,7 +137,10 @@ pub fn EventStream.open(request: http.ClientRequest) -> EventStream needs { http
     }
     let is_whole = std.text.ascii_lower_str(opened.header("content-type") ?? "").contains("application/json")
     let (_, _, body) = http.OpenedResponse.into_parts(move opened)
-    EventStream { body: move body, parser: http.SseParser.new(), chunk: [], at: 0, done: false, is_whole }
+    EventStream {
+        body: move body, parser: http.SseParser.new(), chunk: [], at: 0, done: false, is_whole
+        stale_ms: 0, heard: std.time.Timer.start(), is_capped: false, asked: ""
+    }
 }
 
 /// When the provider says its limit ends, in Unix seconds. A time that has passed says nothing.
@@ -87,26 +189,34 @@ priv fn read_all(mut body: http.BodyHandle, max: u64) -> str needs { http.Client
 
 /// The next event, or none when the server closed the stream. A server that answers with one JSON
 /// document instead of a stream gives one event that holds it.
-pub fn EventStream.next(mut s: EventStream) -> Option<http.SseEvent> needs { http.Client } fails { hermes.core.ModelError } {
+pub fn EventStream.next(mut s: EventStream) -> Option<http.SseEvent> needs { http.Client, std.sys.Clock } fails { hermes.core.ModelError } {
     if s.is_whole {
         if s.done { return .None }
         s.done = true
         return .Some(http.SseEvent { event: "", data: read_all(mut s.body, WHOLE_BODY_MAX), id: "", retry: .None })
     }
+    let has_read = false
     loop {
         match (try s.parser.step(s.chunk.view_of(), mut s.at)) {
-            .Ok(.Some(event)) => return .Some(event),
+            .Ok(.Some(event)) => {
+                if s.stale_ms > 0 && (event.event == "ping" || event.event == "keepalive") { continue }
+                s.heard = std.time.Timer.start()
+                return .Some(event)
+            },
             .Ok(.None) => {},
             .Err(_) => fail hermes.core.ModelError { kind: .Malformed, message: "The provider sent a broken event stream" },
         }
         if s.done { return .None }
+        // Something came that was no piece of the answer: the socket is alive, the model may not be.
+        if has_read && s.stale_ms > 0 && s.heard.elapsed_ms() > s.stale_ms { fail silent_server(s.heard.elapsed_ms(), s.asked) }
         match (try http.Client.read_body(mut s.body, 16_384)) {
             .Ok(c) => {
                 s.done = c.done
                 s.chunk = c.data
                 s.at = 0
+                has_read = true
             },
-            .Err(e) => fail from_transport(e),
+            .Err(e) => fail s.dropped(e),
         }
     }
 }
@@ -122,7 +232,7 @@ pub fn EventStream.next_bytes(mut s: EventStream) -> Option<Vec<u8>> needs { htt
             s.done = c.done
             .Some(c.data)
         },
-        .Err(e) => fail from_transport(e),
+        .Err(e) => fail s.dropped(e),
     }
 }
 

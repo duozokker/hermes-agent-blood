@@ -1,0 +1,208 @@
+/// The dashboard routes that clear out old sessions, take in exported ones and name the owner of rows without one.
+namespace hermes.server
+
+priv const LAST_USE: str = "max(s.started_at,coalesce(s.last_activity_at,s.started_at),coalesce((SELECT max(timestamp) FROM messages WHERE session_id=s.id),s.started_at))"
+
+/// What the page asked to prune: conditions on the row `s` without the one that the session has ended.
+priv struct PruneWish {
+    clauses: Vec<str> = []
+    params: Vec<bsqlite.OwnedVal> = []
+}
+
+priv fn PruneWish.add(mut w: PruneWish, clause: str, move value: bsqlite.OwnedVal) {
+    w.clauses.push(clause.clone())
+    w.params.push(move value)
+}
+
+/// A filter this server does not understand must never widen what is deleted: a wrong type is refused.
+priv fn wish_of(body: std.json.Value) -> PruneWish needs { std.sys.Clock } fails { Refused } {
+    for name in ["min_cost", "max_cost"] {
+        if is_given(body, name) { fail refuse_with(422, "$name was removed because Hermes cannot know what a session cost. No sessions were changed. Filter by tokens or age instead.") }
+    }
+    let w = PruneWish {}
+    let filtered = false
+    for (name, clause) in [
+        ("source", "s.source=?"), ("title_like", "instr(lower(coalesce(s.title,'')),lower(?))>0"), ("end_reason", "s.end_reason=?")
+        ("model_like", "instr(lower(coalesce(s.model,'')),lower(?))>0"), ("provider", "lower(coalesce(s.billing_provider,''))=lower(?)")
+        ("user_id", "s.user_id=?"), ("chat_id", "s.chat_id=?"), ("chat_type", "s.chat_type=?")
+        ("branch_like", "instr(lower(coalesce(s.git_branch,'')),lower(?))>0")
+    ] {
+        if !is_given(body, name) { continue }
+        filtered = true
+        let text = hermes.core.text_at(body, name) ?? fail refuse_with(422, "$name must be a string")
+        if !text.is_empty() { w.add(clause, bsqlite.OwnedVal.text(text)) }
+    }
+    if is_given(body, "cwd_prefix") {
+        filtered = true
+        let dir = hermes.core.text_at(body, "cwd_prefix") ?? fail refuse_with(422, "cwd_prefix must be a string")
+        while dir.len() > 1 && (dir.ends_with("/") || dir.ends_with("\\")) { dir = dir[0..dir.len() - 1].clone() }
+        if !dir.is_empty() {
+            w.add("(s.cwd=? OR instr(s.cwd,?)=1 OR instr(s.cwd,?)=1)", bsqlite.OwnedVal.text(dir))
+            for sep in ["/", "\\"] { w.params.push(bsqlite.OwnedVal.text(if dir == "/" { "/" } else { "$dir$sep" })) }
+        }
+    }
+    for (name, clause) in [
+        ("min_messages", "s.message_count>=?"), ("max_messages", "s.message_count<=?")
+        ("min_tokens", "(coalesce(s.input_tokens,0)+coalesce(s.output_tokens,0))>=?"), ("max_tokens", "(coalesce(s.input_tokens,0)+coalesce(s.output_tokens,0))<=?")
+        ("min_tool_calls", "coalesce(s.tool_call_count,0)>=?"), ("max_tool_calls", "coalesce(s.tool_call_count,0)<=?")
+    ] {
+        if !is_given(body, name) { continue }
+        filtered = true
+        w.add(clause, .Int((hermes.core.at(body, name) ?? .Null).as_i64() ?? fail refuse_with(422, "$name must be a whole number")))
+    }
+    let window = false
+    for (name, clause) in [("started_before", "s.started_at<?"), ("started_after", "s.started_at>=?")] {
+        if !is_given(body, name) { continue }
+        window = true
+        w.add(clause, .Real((hermes.core.at(body, name) ?? .Null).as_f64() ?? fail refuse_with(422, "$name must be a number")))
+    }
+    // 90 days are the rule of a request that names nothing at all. Null means no limit by age.
+    let named = hermes.core.at(body, "older_than_days")
+    let days: Option<f64> = match named {
+        .None => if filtered { .None } else { .Some(90.0) },
+        .Some(v) => if v.is_null() { .None } else { .Some(v.as_f64() ?? fail refuse_with(422, "older_than_days must be a number")) },
+    }
+    if days is .Some(d) && !window {
+        if d < 1.0 { fail refuse_with(400, "older_than_days must be >= 1") }
+        let cut = std.sys.Clock.wall().ns.to_f64() / 1.0e9 - d * 86400.0
+        w.add("$LAST_USE<? AND (coalesce(s.end_reason,'')<>'startup_orphan_reap' OR s.ended_at<?)", .Real(cut))
+        w.params.push(.Real(cut))
+    }
+    if hermes.core.flag_at(body, "include_archived") != .Some(true) { w.clauses.push("s.archived=0") }
+    w.clauses.push("coalesce(s.pinned,0)=0")
+    w
+}
+
+priv fn is_given(body: std.json.Value, name: str) -> bool {
+    match hermes.core.at(body, name) { .Some(v) => !v.is_null(), .None => false }
+}
+
+/// Rows that match and may go, oldest use first. A piece of a conversation stays while a later piece of it stays, and
+/// so does what belongs to a pinned one: a chat in use must not lose its beginning.
+priv fn prunable(mut db: bsqlite.Database, w: PruneWish) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("""
+        SELECT s.id,s.source,s.title,s.model,s.started_at,$LAST_USE AS last_active,s.message_count FROM sessions s
+        WHERE s.ended_at IS NOT NULL AND ${std.text.join(w.clauses, " AND ")} ORDER BY last_active,s.started_at
+        """, w.params)?
+    let hit = Set.new<str>()
+    for row in rows.rows { hit.insert(row.vals[0].as_str() ?? "") }
+    let kept: Vec<bsqlite.OutRow> = []
+    for row in rows.rows {
+        let id = row.vals[0].as_str() ?? continue
+        let chain = hermes.store.lineage(mut db, id)?
+        let whole = true
+        for i in 0..chain.len() { if chain[chain.len() - 1 - i] == id { break } else if !hit.contains(chain[chain.len() - 1 - i]) { whole = false } }
+        if !whole || is_pinned(mut db, chain)? { continue }
+        kept.push(row.clone())
+    }
+    rows.rows = kept
+    rows
+}
+
+priv fn is_pinned(mut db: bsqlite.Database, chain: Vec<str>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    for id in chain {
+        if !db.query_params("SELECT 1 FROM sessions WHERE id=? AND pinned=1", [bsqlite.OwnedVal.text(id)])?.is_empty() { return true }
+    }
+    false
+}
+
+priv fn prune_sessions(mut db: bsqlite.Database, body: std.json.Value, mut removed: Vec<str>) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, hermes.core.Hooks } fails { Refused, bsqlite.Error }
+{
+    let w = wish_of(body)?
+    let open = db.query_params("SELECT count(*) FROM sessions s WHERE s.ended_at IS NULL AND ${std.text.join(w.clauses, " AND ")}", w.params)?
+    let rows = prunable(mut db, w)?
+    let o = hermes.core.Obj.new()
+    o.flag("ok", true)
+    let is_preview = hermes.core.flag_at(body, "dry_run") == .Some(true)
+    if !is_preview {
+        // From the newest piece back: when one is in use, what came before it stays with it.
+        let stays = Set.new<str>()
+        for i in 0..rows.rows.len() {
+            let id = rows.rows[rows.rows.len() - 1 - i].vals[0].as_str() ?? continue
+            if stays.contains(id) || removed.contains(id) { continue }
+            let again = w.params.clone()
+            again.push(bsqlite.OwnedVal.text(id))
+            let still = db.query_params("SELECT 1 FROM sessions s WHERE s.ended_at IS NOT NULL AND ${std.text.join(w.clauses, " AND ")} AND s.id=?", again)?
+            let chain = hermes.store.lineage(mut db, id)?
+            let gone: Vec<str> = if still.is_empty() { [] } else { try { delete_session(mut db, id, false)? } catch { Refused { .. } => [], _ => ? } }
+            if gone.is_empty() { for part in chain { stays.insert(part.clone()) } }
+            for part in gone { removed.push(part.clone()) }
+        }
+    }
+    o.uint("removed", removed.len())
+    if is_preview { o.uint("matched", rows.rows.len()) }
+    o.int("skipped_open", open.rows[0].vals[0].as_i64() ?? 0)
+    if is_preview {
+        let used = rows.rows.map({ r => hermes.store.real(r.vals[5]) })
+        let started = rows.rows.map({ r => hermes.store.real(r.vals[4]) })
+        for (name, values, last) in [("oldest_last_active", used.clone(), false), ("newest_last_active", used, true), ("oldest_started_at", started.clone(), false), ("newest_started_at", started, true)] {
+            if values.is_empty() { o.null(name) } else { o.float(name, edge_of(values, last)) }
+        }
+        o.list("sessions", rows.rows.map({ r => prune_row(r) }))
+    }
+    json_reply(200, hermes.core.Obj.done(move o))
+}
+
+priv fn edge_of(values: Vec<f64>, last: bool) -> f64 {
+    let out = values[0]
+    for v in values { out = if last { std.f64.max(out, v) } else { std.f64.min(out, v) } }
+    out
+}
+
+priv fn prune_row(row: bsqlite.OutRow) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("id", row.vals[0].as_str() ?? "")
+    for (name, i) in [("source", 1u64), ("title", 2u64), ("model", 3u64)] {
+        if row.vals[i].as_str() is .Some(text) { o.text(name, text) } else { o.null(name) }
+    }
+    o.float("started_at", hermes.store.real(row.vals[4]))
+    o.float("last_active", hermes.store.real(row.vals[5]))
+    o.int("message_count", row.vals[6].as_i64() ?? 0)
+    hermes.core.Obj.done(move o)
+}
+
+/// Sessions as `/export` gives them. One wrong entry refuses all, and nothing that is there is overwritten.
+priv fn import_sessions(mut db: bsqlite.Database, body: std.json.Value, profile: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } fails { Refused, bsqlite.Error, hermes.store.Error }
+{
+    if !(hermes.core.at(body, "sessions") ?? .Null).is_array() { fail refuse_with(400, "Invalid session import payload") }
+    let given = hermes.core.items_at(body, "sessions")
+    let known: Vec<std.json.Value> = []
+    let fresh: Vec<std.json.Value> = []
+    let lines: Vec<str> = []
+    for one in given {
+        if !one.is_object() { fail refuse_with(400, "Invalid session import payload") }
+        let id = hermes.core.text_or(one, "id", "").trim()
+        let there = !db.query_params("SELECT 1 FROM sessions WHERE id=?", [bsqlite.OwnedVal.text(id)])?.is_empty()
+        if there { known.push(.Str(id.clone())) } else { fresh.push(.Str(id.clone())) }
+        lines.push(one.encode())
+    }
+    let done = hermes.store.import_jsonl(mut db, std.text.join(lines, "\n"), profile) catch {
+        hermes.store.Error.Invalid { message: why } => {
+            let entry = hermes.core.Obj.new()
+            entry.text("error", why)
+            fail Refused { response: json_reply(400, wrap("detail", wrap("errors", hermes.core.list([hermes.core.Obj.done(move entry)])))), message: "" }
+        },
+        _ => ?,
+    }
+    let o = hermes.core.Obj.new()
+    o.flag("ok", true)
+    o.uint("imported", done.imported)
+    o.uint("skipped", done.skipped)
+    o.uint("detached", done.detached)
+    o.list("imported_ids", move fresh)
+    o.list("skipped_ids", move known)
+    o.list("errors", [])
+    json_reply(200, hermes.core.Obj.done(move o))
+}
+
+/// Old rows name no profile. A database belongs to exactly one, so this is no guess; a named owner stays.
+priv fn name_owner(mut db: bsqlite.Database, profile: str) -> http.Response needs { std.sys.Fs } fails { bsqlite.Error } {
+    let stamped = db.exec_params("UPDATE sessions SET profile_name=? WHERE profile_name IS NULL OR trim(profile_name)=''", [bsqlite.OwnedVal.text(profile)])?
+    let o = hermes.core.Obj.new()
+    o.flag("ok", true)
+    o.uint("stamped", stamped.to_u64())
+    o.text("profile", profile)
+    json_reply(200, hermes.core.Obj.done(move o))
+}

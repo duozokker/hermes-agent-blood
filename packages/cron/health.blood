@@ -1,0 +1,160 @@
+/// Degraded state for an unwritable cron store (ENOSPC, EROFS, EACCES): tracked per store,
+/// re-probed at most once every 60 seconds, and reported by `cron status` and `cron doctor`.
+namespace hermes.cron
+
+pub const PROBE_INTERVAL_SECONDS: f64 = 60.0
+
+pub struct StoreDegraded {
+    pub store: str
+    /// Unix seconds when the first write failure occurred.
+    pub since: f64
+    pub error: str
+    pub recovered_at: Option<f64> = .None
+    /// Distinct `"<job_id>|<next_run_at>"` keys skipped during this outage.
+    pub skipped: Vec<str> = []
+    /// Wall seconds of the last probe or failed dispatch write.
+    pub last_probe: Option<f64> = .None
+}
+
+priv fn fix_hint(store: str) -> str { "free disk space, remount it read-write, or fix permissions on $store" }
+
+priv fn report_fields(place: Place, store: str, error: str, since: Option<f64>) -> Record needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } {
+    let out = Record.new()
+    out.text("store", store)
+    out.text("error", error)
+    let since_text = match since {
+        .Some(s) => At { us: (s * 1_000_000.0).to_i64(), offset: 0 }.in_zone(moment(place).zone).iso(),
+        .None => "unknown",
+    }
+    out.text("since", since_text)
+    out.text("fix", fix_hint(store))
+    out
+}
+
+/// Write probe mirroring a `jobs.json` save: `.None` when the store accepts writes (or does not
+/// exist yet), else the error text. Stages a payload of `len(jobs.json) + 4096` bytes beside
+/// `jobs.json` and removes it before returning.
+pub fn probe_store(place: Place) -> Option<str> needs { std.sys.Fs } {
+    let dir = place.cron("")
+    if !is_dir(dir) { return .None }
+    let jobs_path = place.cron("jobs.json")
+    let size: u64 = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(jobs_path))) {
+        .Ok(s) => s.len + 4096,
+        .Err(_) => 4096,
+    }
+    // Check that an existing jobs.json or tick lock is not read-only for the owner.
+    for path in [jobs_path.clone(), place.cron("tick.lock"), place.cron(".tick.lock")] {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(st) {
+            if st.kind is .Dir { return .Some("EACCES: $path is a directory") }
+            if st.mode & 0o200 == 0 { return .Some("EACCES: permission denied ($path is read-only)") }
+        }
+    }
+    let probe_path = std.path.join(dir, ".probe_${place.pid}")
+    let file = std.sys.AtomicFile.create(probe_path, 0o600) catch {
+        e => return .Some(io_text(e)),
+    }
+    let chunk = Vec.filled<u8>(std.num.min(size, 65536u64), 0u8)
+    let left = size
+    let err: Option<str> = .None
+    while left > 0 {
+        let take = std.num.min(left, chunk.len())
+        if (try file.write_all(chunk.slice(0, take).view_of())) is .Err(e) {
+            err = .Some(io_text(e))
+            break
+        }
+        left -= take
+    }
+    if err.is_some() {
+        std.sys.AtomicFile.abort(move file)
+        return err
+    }
+    let commit = try std.sys.AtomicFile.commit_with(move file, .Some(.Stable))
+    std.sys.Fs.remove(probe_path) ?? ()
+    match commit { .Ok(_) => .None, .Err(e) => .Some(io_text(e)) }
+}
+
+/// Cross-process report for `hermes cron status` / `hermes cron doctor`: `.None` when writable.
+pub fn probe_report(place: Place) -> Option<Record> needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } {
+    let .Some(err) = probe_store(place) else { return .None }
+    let since: Option<f64> = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(place.cron("jobs.json")))) {
+        .Ok(st) => .Some(st.modified.ns.to_f64() / 1_000_000_000.0),
+        .Err(_) => .None,
+    }
+    .Some(report_fields(place, place.cron(""), err, since))
+}
+
+/// In-memory health tracker for a ticking scheduler process.
+pub struct StoreHealth {
+    pub degraded: Option<StoreDegraded> = .None
+    pub recovered: Option<StoreDegraded> = .None
+}
+
+pub fn StoreHealth.new() -> StoreHealth { StoreHealth {} }
+
+priv fn now_secs() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0 }
+
+priv fn add_skipped(mut list: Vec<str>, jobs: Vec<Record>) {
+    for job in jobs {
+        let key = "${job.text_or("id", "")}|${job.text_or("next_run_at", "")}"
+        if !list.contains(key) { list.push(key) }
+    }
+}
+
+/// Records an unwritable store error; returns `true` when entering degraded state for the first time.
+pub fn StoreHealth.note_unwritable(mut h: StoreHealth, place: Place, error: str, skipped_jobs: Vec<Record>) -> bool
+    needs { std.sys.Clock } {
+    let now = now_secs()
+    if h.degraded is .Some(d) {
+        let cur = d.clone()
+        cur.error = error.clone()
+        cur.last_probe = .Some(now)
+        add_skipped(mut cur.skipped, skipped_jobs)
+        h.degraded = .Some(cur)
+        return false
+    }
+    let since = match h.recovered { .Some(r) => r.since, .None => now }
+    h.recovered = .None
+    let skipped: Vec<str> = []
+    add_skipped(mut skipped, skipped_jobs)
+    h.degraded = .Some(StoreDegraded { store: place.cron(""), since, error: error.clone(), last_probe: .Some(now), skipped })
+    true
+}
+
+/// Clears degraded state when a write lands again; returns the ended outage record if it was degraded.
+pub fn StoreHealth.note_writable(mut h: StoreHealth) -> Option<StoreDegraded> needs { std.sys.Clock } {
+    let cur = match h.degraded { .Some(d) => d.clone(), .None => return .None }
+    cur.recovered_at = .Some(now_secs())
+    h.degraded = .None
+    h.recovered = .Some(cur.clone())
+    .Some(cur)
+}
+
+/// Whether this tick skips dispatch because the store is degraded and the 60s re-probe has not
+/// seen it become writable again.
+pub fn StoreHealth.dispatch_blocked(mut h: StoreHealth, place: Place, due_jobs: Vec<Record>) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    let cur = match h.degraded { .Some(d) => d.clone(), .None => return false }
+    let now = now_secs()
+    let throttled = match cur.last_probe { .Some(last) => now - last < PROBE_INTERVAL_SECONDS, .None => false }
+    let error: Option<str> = if throttled { .Some(cur.error.clone()) } else { probe_store(place) }
+    if !throttled { cur.last_probe = .Some(now) }
+    if error is .Some(err) {
+        cur.error = err
+        add_skipped(mut cur.skipped, due_jobs)
+        h.degraded = .Some(cur)
+        return true
+    }
+    // Probe passed: let the real write attempt confirm recovery (or re-degrade).
+    let _ = h.note_writable()
+    false
+}
+
+/// Whether a one-shot due at `due_s` fell inside the current or just-ended store outage.
+pub fn StoreHealth.outage_covers(h: StoreHealth, due_s: f64, grace_s: f64) -> bool {
+    for opt in [h.degraded.clone(), h.recovered.clone()] {
+        if opt is .Some(r) && r.since <= due_s + grace_s {
+            if r.recovered_at is .None || due_s <= (r.recovered_at ?? 0.0) { return true }
+        }
+    }
+    false
+}

@@ -49,6 +49,8 @@ pub fn backoff_ms(attempt: u64, base_ms: u64, seed: u64) -> u64 {
 /// One adapter call. A multi-wire client can dispatch here without rebuilding the retry loop.
 pub shareable service Wire {
     fn send(target: ResolvedRoute, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError };
+    /// Whether the first hop towards the target takes a connection: the proxy where there is one, else its host.
+    fn reachable(target: ResolvedRoute) -> bool;
 }
 
 /// One request in the format the target speaks.
@@ -72,6 +74,8 @@ pub layer ChatWire: Wire needs { http.Client, std.sys.Clock } {
     fn send(target: ResolvedRoute, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
         send_wire(target,habits,req,on)?
     }
+
+    fn reachable(target: ResolvedRoute) -> bool { hop_answers(target.route.base_url) }
 }
 
 pub fn fallback_entries(value: std.json.Value) -> Vec<RouteOptions> {
@@ -130,11 +134,18 @@ pub fn resolve_chain(opts: RouteOptions, auth: std.json.Value) -> Vec<ResolvedRo
     routes
 }
 
+/// Fails once the task that waits for the model has been cancelled.
+priv fn check_cancelled() fails { hermes.core.ModelError } {
+    if std.tasks.scope_cancelled() { fail hermes.core.ModelError { kind:.Cancelled, message:"Stopped by the user" } }
+}
+
 pub fn wait_ms(ms: u64) needs { std.sys.Clock, hermes.core.Front } fails { hermes.core.ModelError } {
     let left = ms
     while left > 0 {
+        // `Clock.sleep` is not woken by a cancel, so each short step looks for one.
+        check_cancelled()?
         if hermes.core.Front.stopped() { fail hermes.core.ModelError { kind:.Cancelled, message:"Stopped by the user" } }
-        let step = std.num.min(left,250)
+        let step = std.num.min(left,100)
         std.sys.Clock.sleep(std.time.millis(step.to_i64()))
         left -= step
     }
@@ -146,10 +157,14 @@ pub struct RouteState {
     priv warnings: Vec<str> = []
     priv pools: Map<str,CredentialPool>
     priv cooldowns: Map<str,(u64,u64)>
+    /// Routes that refused `temperature`, so the next request leaves it out at once.
+    priv cold: Vec<str> = []
+    /// Attempts left unanswered in a row, per conversation and route.
+    priv silent: Map<str,u64>
 }
 
 pub fn RouteState.new() -> RouteState {
-    RouteState { commands:Map.new(), pools:Map.new(), cooldowns:Map.new() }
+    RouteState { commands:Map.new(), pools:Map.new(), cooldowns:Map.new(), silent:Map.new() }
 }
 
 priv fn now_seconds() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64()/1000000000 }
@@ -224,6 +239,26 @@ pub struct SendProgress {
     pub last: u64 = 0
     pub tries: u64 = 0
     pub pending: Vec<str> = []
+    /// Waits before another try, and how long they took together in tenths of a second.
+    pub waits: u64 = 0
+    pub waited: u64 = 0
+}
+
+/// Waits before another try and counts it, also when the user ends the wait.
+pub fn SendProgress.wait(mut p: SendProgress, ms: u64) needs { std.sys.Clock, hermes.core.Front } fails { hermes.core.ModelError } {
+    let since = std.sys.Clock.now()
+    let outcome = try wait_ms(ms)
+    p.waits += 1
+    p.waited += ((std.sys.Clock.now()-since)/1_000_000+50)/100
+    if outcome is .Err(stopped) { fail stopped.clone() }
+}
+
+/// What the turn spent on waiting, for the end of a turn that failed anyway. Empty when it never waited.
+priv fn SendProgress.wait_summary(p: SendProgress) -> str {
+    if p.waits == 0 { return "" }
+    let attempts = "${p.waits} attempt${if p.waits == 1 { "" } else { "s" }}"
+    let waited = if p.waited > 0 { ", waited ${p.waited/10}.${p.waited%10}s" } else { "" }
+    "↻ Retry exhausted: provider retry wait ($attempts$waited)"
 }
 
 pub fn SendProgress.report(p: SendProgress, error: hermes.core.ModelError) -> hermes.core.ModelError needs { hermes.core.Front } {
@@ -239,6 +274,7 @@ pub fn SendProgress.attempt(mut p: SendProgress, e: hermes.core.ModelError, atte
 pub fn SendProgress.failure(p: SendProgress, error: hermes.core.ModelError) -> hermes.core.ModelError {
     let e = error.clone()
     e.tries = p.tries
+    if e.kind != .Cancelled { e.retry_summary = p.wait_summary() }
     if e.reason == "" { e.reason = verdict(e.status,e.message,e.retry_forbidden).reason }
     e
 }
@@ -268,7 +304,10 @@ priv fn walk_routes(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
         let request = req.clone()
         if target.model != "" { request.model = target.model.clone() }
         else { target.set_model(request.model) }
-        if auxiliary { side_body(mut request,target.mode) }
+        if auxiliary {
+            side_body(mut request,target.mode)
+            request.temperature = side_temperature(request.model,request.temperature)
+        }
         if target.provider == "nous" { target.route.data_use_policy = nous_data_use(request.messages) }
         request.model = wire_model(target.provider,request.model)
         let id = "${target.provider}|${target.route.base_url}|${target.model}"
@@ -293,6 +332,12 @@ priv fn walk_routes(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
         defer release(cache,id,chosen)
         loop {
             if hermes.core.Front.stopped() { fail hermes.core.ModelError { kind:.Cancelled, message:"Stopped by the user" } }
+            let quiet = "${target.route.session}|$id"
+            let unanswered = std.sync.Shared.with_mutex<RouteState,u64>(cache,{ mut state => state.silent.lookup(quiet) ?? 0 })
+            if target.route.stale_giveup > 0 && unanswered >= target.route.stale_giveup {
+                if next { break () }
+                fail hermes.core.ModelError { kind:.Timeout, retry_forbidden:true, message:"Provider has been unresponsive (no response received) for $unanswered consecutive stale attempts — aborting this call to avoid an indefinite stall. Switch models or start a new session, then retry." }
+            }
             if target.command is .Some(cmd) {
                 target.route.api_key = command_token(cache,"$id|${cmd.identity}",cmd)?
             }
@@ -302,11 +347,29 @@ priv fn walk_routes(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
                 else if next { break () }
                 else { fail hermes.core.ModelError { kind:.RateLimit, message:"No available credentials for provider '${target.provider}'." } }
             }
+            if request.temperature.is_some() && std.sync.Shared.with_mutex<RouteState,bool>(cache,{ mut state => state.cold.contains(id) }) {
+                request.temperature = .None
+            }
             let emitted = false
             progress.tries += 1
+            let asked_at = std.sys.Clock.now()
             let result = try Wire.send(target,request,{ d =>
                 emitted = true
                 on(d)
+            })
+            // An answer clears the count. A wait the user gave up after half a minute counts like a stale one.
+            let was_stale = match result {
+                .Ok(_) => false,
+                .Err(e) => !emitted && (e.message.starts_with("No response from provider for ")
+                    || e.kind == .Cancelled && std.sys.Clock.now() - asked_at >= 30_000_000_000),
+            }
+            let is_answered = emitted || result is .Ok(_)
+            std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state =>
+                if is_answered { let _ = state.silent.remove(quiet) }
+                else if was_stale {
+                    let count = state.silent.lookup(quiet) ?? 0
+                    state.silent.insert(quiet.clone(),count+1)
+                }
             })
             match result {
                 .Ok(reply) => {
@@ -326,6 +389,8 @@ priv fn walk_routes(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
                     let e = raw.clone()
                     if !target.route.api_key.is_empty() { e.message = e.message.replace(target.route.api_key,"***") }
                     if emitted || e.kind == .Cancelled { fail e.clone() }
+                    // A cancelled request fails like a dropped connection: nothing is tried again.
+                    check_cancelled()?
                     if !repaired.contains("output_budget") && lower_output(mut request,target,e,auxiliary) {
                         repaired.push("output_budget")
                         continue
@@ -335,6 +400,11 @@ priv fn walk_routes(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
                     if e.reason != "" { v.reason = e.reason.clone() }
                     let refused = e.retry_forbidden && v.reason == "server_error"
                     if refused { v.should_fallback = true }
+                    if request.temperature.is_some() && refuses_temperature(e) {
+                        std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state => state.cold.push(id.clone()) })
+                        request.temperature = .None
+                        continue
+                    }
                     if !repaired.contains(v.reason) && repair_request(mut request,e,v.reason) {
                         repaired.push(v.reason.clone())
                         continue
@@ -345,7 +415,7 @@ priv fn walk_routes(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
                     let sibling = rotate && rotated+1 < target.credentials.entries.len()
                     if sibling && e.kind == .RateLimit && attempt == 0 && hint < 60000 && retries > 0 {
                         attempt += 1
-                        wait_ms(if hint > 0 { hint } else { backoff_ms(1,base_ms,std.sys.Clock.now()) })?
+                        progress.wait(if hint > 0 { hint } else { backoff_ms(1,base_ms,std.sys.Clock.now()) })?
                         continue
                     }
                     if !sibling && next && e.status == 400 && e.message.lower().contains("model is not supported when using codex with a chatgpt account") {
@@ -374,7 +444,7 @@ priv fn walk_routes(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
                             progress.attempt(e,attempt,attempts)
                             if delay > 60000 && e.kind != .RateLimit { hermes.core.Front.emit(.Notice(line.clone())) } else { progress.pending.push(move line) }
                         }
-                        wait_ms(delay)?
+                        progress.wait(delay)?
                         continue
                     }
                     if rotate {

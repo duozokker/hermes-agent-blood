@@ -1,0 +1,295 @@
+/// What a deleted session leaves behind: the archives its messages pointed at (`cache/spillover`, `cache/pruned`),
+/// and the transcript copies in the stored results of admissions that are long settled.
+namespace hermes.store
+
+pub const SPILLOVER_SUBDIR: str = "cache/spillover"
+pub const PRUNED_SUBDIR: str = "cache/pruned"
+pub const RESULT_COMPACT_STATE_KEY: str = "gateway.admission.result_compaction.v1"
+pub const RETRY_HORIZON_S: f64 = 7.0 * 86400.0
+pub const RESULT_MARK_INTERVAL_S: f64 = 3600.0
+pub const RESULT_COMPACT_ROWS: u64 = 64
+pub const RESULT_COMPACT_BYTES: i64 = 16777216
+priv const RETIRED_SPILL: str = "gateway.spillover.retired.v1."
+priv const POINTS_AT_ARCHIVE: str = "instr(coalesce(content,''),'spillover')>0 OR instr(coalesce(content,''),'cache/pruned/')>0 OR instr(coalesce(api_content,''),'spillover')>0 OR instr(coalesce(api_content,''),'cache/pruned/')>0"
+/// A pruned original of an oversized result holds only its preview and the path of the full file, at the start.
+priv const LINK_HEAD_BYTES: u64 = 16384
+
+priv fn is_archive_name_char(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 46 || c == 45
+}
+
+priv fn scan_marker_refs(text: str, marker: str, subdir: str, mut seen: Set<str>, mut out: Vec<str>) {
+    let pos: u64 = 0
+    let mlen = marker.len()
+    while pos < text.len() {
+        let .Ok(found) = try text.find_from(marker, pos) else { break }
+        let at = found + mlen
+        if at >= text.len() { break }
+        // Accept `/` or one or more `\` right after `spillover`.
+        if marker == "spillover" {
+            let b = text.byte(at)
+            if b == 47 { at += 1 }
+            else if b == 92 {
+                while at < text.len() && text.byte(at) == 92 { at += 1 }
+            } else {
+                pos = found + mlen
+                continue
+            }
+        }
+        let start = at
+        while at < text.len() && is_archive_name_char(text.byte(at)) { at += 1 }
+        if at > start {
+            let name = text[start..at].clone()
+            if name != "." && name != ".." {
+                let key = "$subdir/$name"
+                if seen.insert(key.clone()) { out.push(key) }
+            }
+        }
+        pos = at
+    }
+}
+
+/// Extract every `"cache/spillover/<name>"` and `"cache/pruned/<name>"` archive reference in `text`.
+pub fn archive_refs_in_text(text: str) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    scan_marker_refs(text, "spillover", SPILLOVER_SUBDIR, mut seen, mut out)
+    scan_marker_refs(text, "cache/pruned/", PRUNED_SUBDIR, mut seen, mut out)
+    out
+}
+
+priv fn refs_in_rows(rows: [bsqlite.OutRow], mut refs: Set<str>) {
+    for row in rows {
+        for cell in [0u64, 1u64] {
+            for item in archive_refs_in_text(row.vals[cell].as_str() ?? "") { let _ = refs.insert(item.clone()) }
+        }
+    }
+}
+
+/// Records what the session's messages point at, inside the deletion transaction: the pointers go with the rows.
+pub fn retire_spillover(mut tx: bsqlite.Database, session_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params("SELECT content,api_content FROM messages WHERE session_id=? AND ($POINTS_AT_ARCHIVE)",
+        [bsqlite.OwnedVal.text(session_id)])?
+    let refs = Set.new<str>()
+    refs_in_rows(rows.rows, mut refs)
+    for found in refs.items_view() {
+        let name = if found.starts_with("$SPILLOVER_SUBDIR/") { found[SPILLOVER_SUBDIR.len() + 1..found.len()].clone() } else { found.clone() }
+        let _ = tx.exec_params("INSERT OR IGNORE INTO state_meta(key,value) VALUES(?,?)",
+            [bsqlite.OwnedVal.text("$RETIRED_SPILL$name"), bsqlite.OwnedVal.text(std.json.encode(name))])?
+    }
+}
+
+/// The spill files the pruned original at `path` links to. None when it is there but cannot be read.
+priv fn linked_spills(path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let none: Vec<str> = []
+    if !(std.sys.Fs.exists(path) ?? return .None) { return .Some(none) }
+    let fd = match (try std.sys.Fs.open(path, .Read)) { .Ok(file) => move file, .Err(_) => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_at(fd, 0, LINK_HEAD_BYTES, mut head)).is_err() { return .None }
+    // The cut may split a character: only the ASCII tag and names after it matter.
+    let text = std.text.from_utf8_lossy(head.view_of())
+    if !text.contains("<persisted-output>") { return .Some(none) }
+    let names: Vec<str> = []
+    for item in archive_refs_in_text(text) {
+        if item.starts_with("$SPILLOVER_SUBDIR/") { names.push(item[SPILLOVER_SUBDIR.len() + 1..item.len()].clone()) }
+    }
+    .Some(names)
+}
+
+/// Unlinks the recorded candidates no surviving message points at; a kept pruned original also keeps the spills it
+/// links to. Only what a deletion recorded is considered: a file a running turn just wrote is named by no row yet.
+/// Returns the unlinked references.
+pub fn collect_retired_spillover(mut db: bsqlite.Database, store_home: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let removed: Vec<str> = []
+    if store_home.is_empty() { return removed }
+    let rows = db.query("SELECT key,value FROM state_meta WHERE key GLOB '$RETIRED_SPILL*'")?
+    if rows.is_empty() { return removed }
+    let referenced = Set.new<str>()
+    refs_in_rows(db.query("SELECT content,api_content FROM messages WHERE $POINTS_AT_ARCHIVE")?.rows, mut referenced)
+    let still_linked = Set.new<str>()
+    let links_known = true
+    for found in referenced.items_view() {
+        if !found.starts_with("$PRUNED_SUBDIR/") { continue }
+        match (linked_spills(std.path.join(store_home, found))) {
+            .Some(names) => for name in names { let _ = still_linked.insert(name.clone()) },
+            .None => links_known = false,
+        }
+    }
+    let pruned: Vec<(str, str)> = []
+    let spills: Vec<(str, str)> = []
+    for row in rows.rows {
+        let key = row.vals[0].as_str() ?? ""
+        let found = (std.json.Value.parse(row.vals[1].as_str() ?? "") ?? .Null).as_str() ?? ""
+        if found.starts_with("$PRUNED_SUBDIR/") {
+            pruned.push((key.clone(), found[PRUNED_SUBDIR.len() + 1..found.len()].clone()))
+        } else {
+            spills.push((key.clone(), found.clone()))
+        }
+    }
+    let done: Vec<str> = []
+    // Originals first: they link to spills.
+    for pair in pruned {
+        let (key, name) = pair
+        if name.contains("/") { continue }
+        let found = "$PRUNED_SUBDIR/$name"
+        if !referenced.contains(found) {
+            let full = std.path.join(store_home, found)
+            let linked = match (linked_spills(full)) { .Some(names) => names.clone(), .None => continue }
+            if (std.sys.Fs.exists(full) ?? true) {
+                if (try std.sys.Fs.remove(full)).is_err() { continue }
+                removed.push(found.clone())
+            }
+            for spill in linked { spills.push(("", spill.clone())) }
+        }
+        done.push(key.clone())
+    }
+    for pair in spills {
+        if !links_known { break }
+        let (key, name) = pair
+        if name.is_empty() || name.contains("/") { continue }
+        let found = "$SPILLOVER_SUBDIR/$name"
+        if !referenced.contains(found) && !still_linked.contains(name) {
+            let full = std.path.join(store_home, found)
+            if (std.sys.Fs.exists(full) ?? true) {
+                if (try std.sys.Fs.remove(full)).is_err() { continue }
+                removed.push(found.clone())
+            }
+        }
+        if !key.is_empty() { done.push(key.clone()) }
+    }
+    for key in done {
+        let _ = db.exec_params("DELETE FROM state_meta WHERE key=?", [bsqlite.OwnedVal.text(key)])?
+    }
+    removed
+}
+
+/// The home a store's database sits in.
+pub fn store_home_of(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let path = db.query("PRAGMA database_list")?.rows[0].vals[2].as_str() ?? ""
+    if path.is_empty() { "" } else { std.path.parent(path) ?? "" }
+}
+
+/// Drops the transcript copies from the stored results of admissions settled more than `older_than` seconds ago, as
+/// deleting a session does; reply, flags and usage stay. An admission carries no settlement time, so a result ages
+/// from the first mark (at most one an hour, kept in `state_meta`) that sees it settled. Returns the number compacted.
+pub fn compact_settled_results(mut db: bsqlite.Database, older_than: f64 = RETRY_HORIZON_S, max_rows: u64 = RESULT_COMPACT_ROWS,
+    now_s: Option<f64> = .None, max_bytes: i64 = RESULT_COMPACT_BYTES) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let stamp = now_s ?? now()
+    write_now(mut db,|mut tx: bsqlite.Database| -> u64 {
+        let saved = meta_value(mut tx, RESULT_COMPACT_STATE_KEY)?
+        let cursor = (hermes.core.at(saved, "seq") ?? .Null).as_i64() ?? 0
+        let marks: Vec<(f64, i64)> = []
+        for item in hermes.core.items_at(saved, "marks") {
+            if item is .List(pair) && pair.len() == 2 {
+                if pair[0].as_f64() is .Some(at) && pair[1].as_i64() is .Some(top) { marks.push((at, top)) }
+            }
+        }
+        let waiting = Map.new<str, Option<f64>>()
+        if hermes.core.at(saved, "waiting") is .Some(wobj) && wobj.is_object() {
+            hermes.core.each_field(wobj) { k, v => waiting.insert(k.clone(), v.as_f64()) }
+        }
+        let mark_due = marks.is_empty() || stamp - marks[marks.len() - 1].0 >= RESULT_MARK_INTERVAL_S
+        if mark_due {
+            let unsettled = Set.new<str>()
+            let urows = tx.query("SELECT seq FROM session_admissions WHERE status!='terminal' UNION ALL SELECT seq FROM session_admissions WHERE status='terminal' AND outcome='steering'")?
+            for r in urows.rows {
+                if r.vals[0].as_i64() is .Some(seq) { let _ = unsettled.insert("$seq") }
+            }
+            let keys: Vec<str> = []
+            for k in waiting.keys_view() { keys.push(k.clone()) }
+            for k in keys {
+                if unsettled.contains(k) { waiting.insert(k.clone(), .None) }
+                else if (waiting.get_cloned(k) ?? .None).is_none() {
+                    let seq_n = std.num.parse_i64(k) ?? 0
+                    if !tx.query_params("SELECT 1 FROM session_admissions WHERE seq=?", [.Int(seq_n)])?.is_empty() {
+                        waiting.insert(k.clone(), .Some(stamp))
+                    } else {
+                        let _ = waiting.remove(k)
+                    }
+                }
+            }
+            for k in unsettled.items_view() {
+                if !waiting.contains(k) { waiting.insert(k.clone(), .None) }
+            }
+            let top = tx.query("SELECT coalesce(max(seq),0) FROM session_admissions")?.rows[0].vals[0].as_i64() ?? 0
+            marks.push((stamp, top))
+        }
+        let aged_idx: Option<u64> = .None
+        for i in 0..marks.len() {
+            if marks[i].0 <= stamp - older_than { aged_idx = .Some(i) }
+        }
+        let compacted: u64 = 0
+        let spent: i64 = 0
+        let visited: u64 = 0
+        if aged_idx is .Some(idx) {
+            let aged_top = marks[idx].1
+            marks = marks.slice(idx, marks.len())
+            let fresh = tx.query_params("""
+                SELECT seq,admission_id FROM session_admissions
+                WHERE seq>? AND seq<=? AND status='terminal' AND coalesce(outcome,'')<>'steering'
+                ORDER BY seq LIMIT ?
+                """, [bsqlite.OwnedVal.Int(cursor), .Int(aged_top), .Int(max_rows.to_i64())])?
+            let stopped = false
+            for row in fresh.rows {
+                if visited >= max_rows || (compacted > 0 && spent >= max_bytes) { stopped = true; break }
+                let seq = row.vals[0].as_i64() ?? 0
+                cursor = seq
+                if !waiting.contains("$seq") {
+                    visited += 1
+                    let size = compact_one(mut tx, row.vals[1].as_str() ?? "")?
+                    if size > 0 { compacted += 1; spent += size }
+                }
+            }
+            if !stopped && fresh.len() < max_rows { cursor = aged_top }
+        }
+        let ready: Vec<i64> = []
+        for k in waiting.keys_view() {
+            if (waiting.get_cloned(k) ?? .None) is .Some(at) && at <= stamp - older_than {
+                let seq_n = std.num.parse_i64(k) ?? 0
+                if seq_n <= cursor { ready.push(seq_n) }
+            }
+        }
+        ready.sort()
+        for seq_n in ready {
+            if visited >= max_rows || (compacted > 0 && spent >= max_bytes) { break }
+            visited += 1
+            let row = tx.query_params("SELECT admission_id,status='terminal' AND coalesce(outcome,'')<>'steering' FROM session_admissions WHERE seq=?", [.Int(seq_n)])?
+            if !row.is_empty() && row.rows[0].vals[1].as_i64() != .Some(1) {
+                waiting.insert("$seq_n", .None)
+                continue
+            }
+            let _ = waiting.remove("$seq_n")
+            if !row.is_empty() {
+                let size = compact_one(mut tx, row.rows[0].vals[0].as_str() ?? "")?
+                if size > 0 { compacted += 1; spent += size }
+            }
+        }
+        let next = hermes.core.Obj.new()
+        let mark_list: Vec<std.json.Value> = []
+        for m in marks {
+            mark_list.push(hermes.core.list([.from_f64(m.0), .from_i64(m.1)]))
+        }
+        next.list("marks", move mark_list)
+        next.int("seq", cursor)
+        let wout = hermes.core.Obj.new()
+        for k in waiting.keys_view() {
+            match (waiting.get_cloned(k) ?? .None) {
+                .Some(at) => wout.float(k, at),
+                .None => wout.null(k),
+            }
+        }
+        next.put("waiting", hermes.core.Obj.done(move wout))
+        save_meta(mut tx, RESULT_COMPACT_STATE_KEY, hermes.core.Obj.done(move next))?
+        compacted
+    })?
+}
+
+/// Compacts one stored result: its stored length, or 0 when there is none.
+priv fn compact_one(mut tx: bsqlite.Database, admission_id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let size = tx.query_params("SELECT length(value) FROM state_meta WHERE key=?",
+        [bsqlite.OwnedVal.text("gateway.admission.result.v1.$admission_id")])?
+    if size.is_empty() { return 0 }
+    compact_result(mut tx, admission_id)?
+    size.rows[0].vals[0].as_i64() ?? 0
+}
