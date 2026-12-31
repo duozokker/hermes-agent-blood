@@ -1,0 +1,282 @@
+namespace hermes.rpc
+
+/// A client's end of a socket.
+priv layer Socket(fd: std.os.Fd, wire: Wire): Link needs { std.sys.Net, std.sys.Clock } {
+    fn send(text: str) {
+        let bytes = match wire {
+            .Lines => std.bytes.Bytes.from_vec(std.bytes.of_str("$text\n")),
+            .WebSocket { .. } => http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .Some([1, 2, 3, 4])),
+        }
+        let _ = try std.sys.Net.send(fd, bytes.view_of())
+    }
+    fn pull(mut buf: std.bytes.Bytes) -> Vec<str> {
+        for _i in 0..500 {
+            if (std.sys.Net.readable(fd) ?? 0) > 0 { break () }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        if (std.sys.Net.readable(fd) ?? 0) > 0 { let _ = read_more(fd, mut buf) }
+        match wire { .Lines => lines_of(mut buf), .WebSocket { .. } => messages_of(mut buf) }
+    }
+}
+
+priv fn lines_of(mut buf: std.bytes.Bytes) -> Vec<str> {
+    let out: Vec<str> = []
+    while std.bytes.find_byte_opt(buf.view_of(), '\n') is .Some(n) {
+        out.push(std.text.from_utf8_lossy(buf.view_range(0, n)))
+        buf.consume(n + 1)
+    }
+    out
+}
+
+/// Text messages as they are; a pong as `pong:<payload>` and a close as `close:`.
+priv fn messages_of(mut buf: std.bytes.Bytes) -> Vec<str> {
+    let out: Vec<str> = []
+    while http.ws_decode_frame(buf.view_of(), FRAME_BYTES) is .Frame { frame, consumed } {
+        buf.consume(consumed)
+        let text = std.text.from_utf8_lossy(frame.payload)
+        out.push(match frame.opcode {
+            http.WS_OPCODE_PONG => "pong:$text",
+            http.WS_OPCODE_CLOSE => "close:",
+            _ => text,
+        })
+    }
+    out
+}
+
+/// stdin and stdout of a host in the same process.
+priv layer Pipes(input: std.sync.Shared<std.sync.Channel<str>>, output: std.sync.Shared<std.sync.Channel<str>>): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 { 0 }
+    fn read_in_max(mut into: std.bytes.Bytes, _max: u64) -> u64 {
+        let text: str = std.sync.Shared.with(input) { c => c.recv() ?? "" }
+        into.push_str(text)
+        text.len()
+    }
+    fn write_out(bytes: [u8]) {
+        let text = std.text.from_utf8_lossy(bytes)
+        std.sync.Shared.with(output) { c => let _ = c.send(text.clone()) }
+    }
+    fn write_err_bytes(_bytes: [u8]) {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv layer PipeEnd(input: std.sync.Shared<std.sync.Channel<str>>, output: std.sync.Shared<std.sync.Channel<str>>): Link {
+    fn send(text: str) { std.sync.Shared.with(input) { c => let _ = c.send("$text\n") } }
+    fn pull(mut buf: std.bytes.Bytes) -> Vec<str> {
+        let got = std.sync.Shared.with(output) { c => c.recv_timeout(1_000_000_000) }
+        if got is .Ok(text) { buf.push_str(text) }
+        lines_of(mut buf)
+    }
+}
+
+/// Sends the upgrade request and answers the response's status line and headers.
+priv fn shake(fd: std.os.Fd, target: str, extra: str, host: str = "localhost") -> str needs { std.sys.Net } {
+    let request = "GET $target HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n$extra\r\n"
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str(request))
+    let got = std.bytes.Bytes.with_capacity(0)
+    // One byte at a time, so the first frame stays in the socket.
+    while !std.text.from_utf8_lossy(got.view_of()).ends_with("\r\n\r\n") {
+        if (std.sys.Net.recv_upto(fd, mut got, 1) ?? 0) == 0 { break () }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+test "a client over a Unix socket leaves mid-turn and replays from a new connection" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.SystemFs, std.sys.Env.Empty, hermes.core.HostMethods.None, hermes.core.SessionBook.None, hermes.core.Settings.None, hermes.core.Journal.None } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let path = "${tmp.path()}/host.sock"
+        let listener = listen_unix(path)?
+        defer std.sys.Net.close_quiet(move listener)
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        // Somebody answers there, so it is not taken over.
+        match (try listen_unix(path)) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false },
+            .Err(_) => (),
+        }
+        with_host { h =>
+            scope {
+                let serving = fork { serve_socket(h, listener, .Lines) }
+                defer serving.join_ok()
+                defer h.close()
+                let first = std.sys.Unix.connect(path)?
+                let visit = provide { Socket(first, .Lines) } { try first_visit() }
+                std.sys.Net.close_quiet(move first)
+                let left = visit?
+                let second = std.sys.Unix.connect(path)?
+                defer std.sys.Net.close_quiet(move second)
+                provide { Socket(second, .Lines) } { second_visit(left)? }
+            }
+        }
+    }
+}
+
+test "a client over a WebSocket needs a ticket, leaves mid-turn and replays" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, hermes.core.HostMethods.None, hermes.core.SessionBook.None, hermes.core.Settings.None, hermes.core.Journal.None } {
+        let listener = listen_loopback(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: std.sys.Net.local_port(listener)? }
+        let ws: Wire = .WebSocket { gate: Gate { token: "s3c+r/t=" } }
+        with_host { h =>
+            scope {
+                let serving = fork { serve_socket(h, listener, ws) }
+                defer serving.join_ok()
+                defer h.close()
+                let ticket = h.mint_ticket()? ?? ""
+                let offer = "Sec-WebSocket-Protocol: hermes-gateway-v1, hermes-gateway-ticket.$ticket\r\n"
+                let first = std.sys.Net.connect(addr, .None)?
+                let answer = shake(first, "/api/ws", offer)
+                assert answer.starts_with("HTTP/1.1 101 ")
+                assert answer.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+                assert answer.contains("Sec-WebSocket-Protocol: hermes-gateway-v1\r\n")
+                let visit = provide { Socket(first, ws) } { try first_visit() }
+                std.sys.Net.close_quiet(move first)
+                let left = visit?
+
+                // Even a page of this server cannot use a ticket.
+                let again = "Sec-WebSocket-Protocol: hermes-gateway-v1, hermes-gateway-ticket.${h.mint_ticket()? ?? ""}\r\n"
+                // The ticket is used up; a wrong token, a page's origin and another path do not get in either.
+                for (target, extra, status) in [
+                    ("/api/ws", offer, "403"), ("/api/ws?token=wrong", "", "403"), ("/api/ws?token=", "", "403"), ("/api/ws?token=%zz", "", "400"), ("/api/ws", "", "403"),
+                    ("/api/ws?token=s3c%2Br%2Ft%3D", "Origin: http://localhost:3000\r\n", "403"), ("/api/ws", "Origin: http://localhost\r\n$again", "403"), ("/", "", "404"),
+                ] {
+                    let fd = std.sys.Net.connect(addr, .None)?
+                    let refusal = shake(fd, target, extra)
+                    std.sys.Net.close_quiet(move fd)
+                    assert refusal.starts_with("HTTP/1.1 $status ")
+                }
+
+                let second = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move second)
+                assert shake(second, "/api/ws?token=s3c%2Br%2Ft%3D", "").starts_with("HTTP/1.1 101 ")
+                let ping = http.ws_encode_frame(true, http.WS_OPCODE_PING, std.bytes.of_str("hey"), .Some([9, 8, 7, 6]))
+                std.sys.Net.send(second, ping.view_of())?
+                // A message in two parts, around a ping.
+                let head = http.ws_encode_frame(false, http.WS_OPCODE_TEXT, std.bytes.of_str(r#"{"id":"p","method":"#), .Some([1, 2, 3, 4]))
+                let tail = http.ws_encode_frame(true, http.WS_OPCODE_CONTINUATION, std.bytes.of_str(r#""gateway.ping"}"#), .Some([1, 2, 3, 4]))
+                for part in [head, ping, tail] { std.sys.Net.send(second, part.view_of())? }
+                provide { Socket(second, ws) } {
+                    let buf = std.bytes.Bytes.with_capacity(0)
+                    let got: Vec<str> = []
+                    for _i in 0..5 { if got.len() < 4 { for m in Link.pull(mut buf) { got.push(m.clone()) } } }
+                    assert got.filter({ m => m == "pong:hey" }).len() == 2
+                    assert got.contains(r#"{"jsonrpc":"2.0","id":"p","result":{"ok":true}}"#)
+                    second_visit(left)?
+                }
+            }
+        }
+    }
+}
+
+test "a client over stdio is served until its input ends" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, hermes.core.HostMethods.None, hermes.core.SessionBook.None, hermes.core.Settings.None, hermes.core.Journal.None } {
+        with_host { h =>
+            let left: Option<Left> = .None
+            for _visit in 0..2 {
+                let input = std.sync.Shared.new(std.sync.Channel.unbounded<str>())
+                let output = std.sync.Shared.new(std.sync.Channel.unbounded<str>())
+                defer std.sync.Shared.release_with(move output) { move c => c.release() }
+                defer std.sync.Shared.release_with(move input) { move c => c.release() }
+                provide { Pipes(input, output), PipeEnd(input, output) } {
+                    scope {
+                        let serving = fork { serve_stdio(h) }
+                        defer serving.join_ok()
+                        defer std.sync.Shared.with(input) { c => c.close() }
+                        match left {
+                            .None => left = .Some(first_visit()?),
+                            .Some(l) => second_visit(l)?,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a page reaches the WebSocket only from its own origin and under a name of this machine" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, hermes.core.HostMethods.None, hermes.core.SessionBook.None, hermes.core.Settings.None, hermes.core.Journal.None } {
+        let listener = listen_loopback(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+        with_host { h =>
+            scope {
+                let serving = fork { serve_socket(h, listener, .WebSocket { gate: Gate { token: "s3cret" } }) }
+                defer serving.join_ok()
+                defer h.close()
+                let own = "127.0.0.1:$port"
+                let wrong = ""
+                for (host, origin, status) in [
+                    (own.clone(), "", "101"), ("evil.com", "", "403"), ("", "", "400"),
+                    (own.clone(), "http://127.0.0.1:$port", "101"), (own.clone(), "http://localhost:$port", "101"),
+                    (own.clone(), "http://localhost:3000", "403"), (own.clone(), "https://evil.test", "403"), (own.clone(), "file://", "101"),
+                    ("localhost:8000", "http://localhost:8000", "101"), ("localhost:8000", "http://127.0.0.1:8000", "403"),
+                ] {
+                    let fd = std.sys.Net.connect(addr, .None)?
+                    let answer = shake(fd, "/api/ws?token=s3cret", if origin.is_empty() { "" } else { "Origin: $origin\r\n" }, host)
+                    std.sys.Net.close_quiet(move fd)
+                    if !answer.starts_with("HTTP/1.1 $status ") { wrong.push("$host $origin: ${answer.split("\r\n")[0]}\n") }
+                }
+                assert wrong == ""
+            }
+        }
+    }
+}
+
+test "a connection that says nothing or does not read is dropped" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.SystemFs, std.sys.Env.Empty, hermes.core.HostMethods.None, hermes.core.SessionBook.None, hermes.core.Settings.None, hermes.core.Journal.None } {
+        let web = listen_loopback(0)?
+        defer std.sys.Net.close_quiet(move web)
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        // The buffers of a Unix socket are small, so a client that does not read is felt soon.
+        let path = "${tmp.path()}/host.sock"
+        let plain = listen_unix(path)?
+        defer std.sys.Net.close_quiet(move plain)
+        let web_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: std.sys.Net.local_port(web)? }
+        with_host { h =>
+            scope {
+                let one = fork { serve_socket(h, web, .WebSocket { gate: Gate { token: "s3cret" } }, Limits { handshake_ms: 400, waiting: 1 }) }
+                defer one.join_ok()
+                let two = fork { serve_socket(h, plain, .Lines, Limits { send_ms: 200 }) }
+                defer two.join_ok()
+                defer h.close()
+                let member = std.sys.Net.connect(web_addr, .None)?
+                defer std.sys.Net.close_quiet(move member)
+                assert shake(member, "/api/ws?token=s3cret", "").starts_with("HTTP/1.1 101 ")
+                let timer = std.time.Timer.start()
+                let silent = std.sys.Net.connect(web_addr, .None)?
+                defer std.sys.Net.close_quiet(move silent)
+                std.sys.Clock.sleep(std.time.millis(100))
+                // Only one may keep the door busy: the second is turned away before the first runs out of time.
+                let second = std.sys.Net.connect(web_addr, .None)?
+                defer std.sys.Net.close_quiet(move second)
+                let got = std.bytes.Bytes.new()
+                assert (std.sys.Net.recv_upto(second, mut got, 10) ?? 0) == 0 && timer.elapsed_ms() < 400
+                // Whoever is in keeps working while the door is full.
+                provide { Socket(member, .WebSocket { gate: Gate {} }) } {
+                    let p = Peer {}
+                    assert hermes.core.flag_at(ask(mut p, "ping", "{}")?, "pong") == .Some(true)
+                }
+                assert timer.elapsed_ms() < 400
+                assert (std.sys.Net.recv_upto(silent, mut got, 10) ?? 0) == 0 && timer.elapsed_ms() >= 400
+                let third = std.sys.Net.connect(web_addr, .None)?
+                defer std.sys.Net.close_quiet(move third)
+                assert shake(third, "/api/ws?token=s3cret", "").starts_with("HTTP/1.1 101 ")
+
+                let deaf = std.sys.Unix.connect(path)?
+                defer std.sys.Net.close_quiet(move deaf)
+                let ask = std.text.repeat("{\"id\":1,\"method\":\"runtime.describe\"}\n", 3000)
+                let _ = try std.sys.Net.send(deaf, std.bytes.of_str(ask))
+                let left: u64 = 9
+                for _i in 0..200 {
+                    left = change(h) { mut s => s.clients.filter({ c => c.name == "socket" }).len() }
+                    if left == 2 { break () }
+                    std.sys.Clock.sleep(std.time.millis(20))
+                }
+                // `member` and `third` are still there, the deaf one is not.
+                assert left == 2
+            }
+        }
+    }
+}

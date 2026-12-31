@@ -1,0 +1,218 @@
+namespace hermes.gateway
+
+/// Profile loading selects once. Embedders can also supply the store path
+/// they chose when wiring the journal.
+pub fn Profile.database(p: Profile) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    if p.database_path.is_empty() { hermes.store.choose_path(p.home) } else { p.database_path.clone() }
+}
+
+pub fn valid_session_id(id: str) -> bool {
+    !id.is_empty() && !id.contains("..") && !id.contains("/") && !id.contains("\\") && !id.contains(":")
+}
+
+priv enum RouteChange { None, Yolo, Model { session: str, pin: Option<Selection> }, Resume { previous: str, target: str, wide: bool } }
+
+priv fn route_entry(mut db: bsqlite.Database, p: Profile, s: Source, dir: str, key: str, reset: bool, claim: bool, change: RouteChange)
+    -> (std.json.Value, bool, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT entry_json FROM gateway_routing WHERE scope=? AND session_key=?",
+        [bsqlite.OwnedVal.text(dir), bsqlite.OwnedVal.text(key)])?
+    let entry = std.json.Value.Null
+    if !rows.is_empty() {
+        entry = std.json.Value.parse(rows.rows[0].vals[0].as_str() ?? "") catch { _ => fail bsqlite.Error.Io }
+    } else {
+        let mirror = read_object("$dir/sessions.json") ?? std.json.Value.Null
+        entry = mirror.get(key) ?? std.json.Value.Null
+    }
+    let time = std.sys.Clock.wall()
+    let iso = std.time.format_rfc3339(time)
+    let id = hermes.core.text_or(entry, "session_id", "")
+    let row = without(entry, "is_fresh_reset")
+    let parent: Option<str> = .None
+    let replace = reset || !valid_session_id(id) || (hermes.core.flag_at(entry, "suspended") ?? false)
+    if valid_session_id(id) {
+        let old = db.query_params("SELECT end_reason,profile_name FROM sessions WHERE id=?", [bsqlite.OwnedVal.text(id)])?
+        if !old.is_empty() {
+            let reason = old.rows[0].vals[0].as_str() ?? ""
+            let owner = old.rows[0].vals[1].as_str() ?? p.name.clone()
+            if owner != p.name { replace = true }
+            else if reset {
+                parent = .Some(id.clone())
+                let _ = hermes.store.end_session(mut db, id, "session_reset")?
+            }
+            else if !replace && (reason == "agent_close" || reason == "ws_orphan_reap") { hermes.store.reopen(mut db, id)? }
+            else if !reason.is_empty() { replace = true }
+        }
+    }
+    if change is .Resume { previous, target, wide } {
+        if id != previous || replace || !valid_session_id(target) { fail bsqlite.Error.Io }
+        let allowed = db.query_params("""
+            SELECT id FROM sessions WHERE id=? AND profile_name=? AND hidden=0 AND archived=0
+            AND (? OR (session_key=? AND source=? AND chat_id=? AND (? OR user_id=?)))
+            """,[bsqlite.OwnedVal.text(target),bsqlite.OwnedVal.text(p.name),bsqlite.OwnedVal.bool(wide),
+                bsqlite.OwnedVal.text(key),bsqlite.OwnedVal.text(s.platform),bsqlite.OwnedVal.text(s.chat_id),
+                bsqlite.OwnedVal.bool(p.multi_user(s)),bsqlite.OwnedVal.text(s.user_id)])?
+        if allowed.is_empty() { fail bsqlite.Error.Io }
+        hermes.store.check_turn(mut db,target,"")?
+        let _ = hermes.store.end_session(mut db,id,"session_switch")?
+        hermes.store.reopen(mut db,target)?
+        id = target.clone()
+    }
+    if replace || change is .Resume {
+        if replace {
+            let bytes = std.sys.Random.bytes(4) catch { _ => fail bsqlite.Error.Io }
+            let date = std.time.local(time) ?? std.time.utc(time)
+            let prefix = std.time.format_civil(date, "%Y%m%d_%H%M%S")
+            id = "${prefix}_${std.enc.hex_str(bytes)}"
+        }
+        row = hermes.core.Obj.new()
+        row.text("session_key", key)
+        row.text("session_id", id)
+        row.text("created_at", iso)
+        row.text("platform", s.platform)
+        row.text("chat_type", s.chat_type)
+        row.text("transport_profile", p.name)
+    }
+    let had_session = parent.is_some()
+    hermes.store.ensure_session(mut db, hermes.store.NewSession {
+        id, parent, source: s.platform.clone(), profile: p.name.clone(), user_id: .Some(s.user_id.clone())
+    })?
+    let fresh = replace || (!(change is .Resume) && (hermes.core.flag_at(entry,"is_fresh_reset") ?? false))
+    if fresh && !claim { row.flag("is_fresh_reset",true) }
+    if change is .Yolo {
+        let on = !replace && yolo_enabled(entry)
+        had_session = on
+        if on || (p.access(s).admin && p.personal(s)) {
+            row.flag("yolo", !on)
+            row.flag("yolo_toggle", !on)
+        }
+    }
+    if change is .Model { session, pin } {
+        if replace || hermes.core.text_or(entry,"session_id","") != session { fail bsqlite.Error.Io }
+        row = without(hermes.core.Obj.done(move row),"model_override")
+        if pin is .Some(value) {
+            let item = hermes.core.Obj.new()
+            item.text("model",value.model)
+            item.text("provider",value.provider)
+            item.text_opt("reasoning",value.effort)
+            row.put("model_override",hermes.core.Obj.done(move item))
+        }
+    }
+    row.text("updated_at", iso)
+    let result = hermes.core.Obj.done(move row)
+    hermes.store.save_route(mut db,dir,key,result)?
+    (result, fresh, had_session)
+}
+
+/// Resolve under the same writer transaction as the reset and new session.
+/// The compatibility mirror must never override a committed database entry.
+pub fn Profile.route_info(p: Profile, s: Source, reset: bool, claim: bool) -> (std.json.Value, bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, bsqlite.Error, hermes.store.Error } {
+    let (entry, fresh, _) = p.resolve_route(s,reset,claim)?
+    (entry, fresh)
+}
+
+priv fn Profile.resolve_route(p: Profile, s: Source, reset: bool, claim: bool, change: RouteChange = .None) -> (std.json.Value, bool, bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, bsqlite.Error, hermes.store.Error } {
+    let path_dir = std.path.join(p.home, "sessions")
+    let key = p.session_key(s)
+    if key.contains("..") || key.starts_with("/") || s.profile != p.name { fail std.sys.io(.Invalid, path_dir) }
+    std.sys.Fs.make_dir_all(path_dir)?
+    let dir = std.path.resolve(path_dir)?
+    let db = hermes.store.open(p.database())?
+    defer bsqlite.Database.close(move db)
+    let (entry, fresh, previous) = db.transaction_immediate(|mut tx: bsqlite.Database| {
+        route_entry(mut tx, p, s, dir, key, reset, claim, change)?
+    })?
+    if fresh {
+        let id = hermes.core.text_or(entry,"session_id","")
+        hermes.store.record_peer(mut db,id,hermes.store.Peer {
+            key:key.clone(),source:s.platform.clone(),profile:p.name.clone(),chat:s.chat_id.clone(),
+            chat_type:s.chat_type.clone(),thread:s.thread_id.clone(),user:s.user_id.clone(),origin:.Some(s.json().encode())
+        })?
+    }
+    if p.setting("write_sessions_json").as_bool() ?? true {
+        std.sys.Fs.with_lock("$dir/sessions.json.lock", .Exclusive) {
+            let path = "$dir/sessions.json"
+            if (try read_object(path)) is .Ok(routes) {
+                let index = hermes.core.Obj.new()
+                index.text("_README", "LEGACY MIRROR of the gateway routing index (the primary copy lives in the gateway_routing table in ~/.hermes/state.db). Maps messaging session keys (agent:main:<platform>:...) to active session IDs. This is NOT the session list. ALL sessions (CLI, TUI, and gateway) live in ~/.hermes/state.db and are shown by `hermes sessions list` and `/sessions`. Disable this file with `gateway.write_sessions_json: false` in config.yaml.")
+                hermes.core.each_field(routes) { k, v => if !k.starts_with("_") && k != key { index.put(k, v.clone()) } }
+                index.put(key, entry.clone())
+                write_private(path, hermes.core.Obj.encode(move index)) ?? ()
+            }
+        } ?? ()
+    }
+    (entry, fresh, previous)
+}
+
+pub fn Profile.route(p: Profile, s: Source, reset: bool) -> str
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, bsqlite.Error, hermes.store.Error } {
+    let (entry, _) = p.route_info(s, reset, false)?
+    hermes.core.text_or(entry, "session_id", "")
+}
+
+pub fn Profile.reset(p: Profile, s: Source, args: str) -> str
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Hooks } {
+    let (entry, _, had_session) = p.resolve_route(s,true,false) ?? return "Session database not available."
+    let id = hermes.core.text_or(entry,"session_id","")
+    let key = p.session_key(s)
+    s.session_event("session:end", key, "")
+    s.session_event("session:reset", key, "")
+    let header = if had_session { "✨ Session reset! Starting fresh." } else { "✨ New session started!" }
+    if args.is_empty() { return header }
+    let sanitized = hermes.store.sanitize_title(args) catch { e => return "$header\n⚠️ Title rejected: ${e.message()}" }
+    let .Some(title) = sanitized else { return "$header\n⚠️ Title is empty after cleanup — session started untitled." }
+    let db = hermes.store.open(p.database()) ?? return header
+    defer bsqlite.Database.close(move db)
+    let saved = hermes.store.set_title(mut db,id,title,.User) catch {
+        hermes.store.Error.Conflict { title,holder } => return "$header\n⚠️ Title '$title' is already in use by session $holder — session started untitled.",
+        _ => { std.sys.Stdio.eprintln("Unable to set the new session title."); return header },
+    }
+    if saved { "✨ New session started: $title" } else { header }
+}
+
+pub fn Profile.personal(p: Profile, s: Source) -> bool {
+    if s.is_bot || s.shared_session || s.chat_type == "webhook" { return false }
+    let sender = !s.user_id.is_empty() || !s.user_id_alt.is_empty()
+    if s.chat_type == "dm" {
+        return s.platform != "ntfy" && s.platform != "raft" && s.platform != "a2a" && (sender || !s.chat_id.is_empty())
+    }
+    sender && (p.setting("group_sessions_per_user").as_bool() ?? true)
+        && ((s.thread_id.is_empty() && s.prospective_thread_id.is_empty()) || (p.setting("thread_sessions_per_user").as_bool() ?? false))
+}
+
+pub fn yolo_enabled(entry: std.json.Value) -> bool {
+    hermes.core.flag_at(entry,"yolo_toggle") ?? (hermes.core.flag_at(entry,"yolo") ?? false)
+}
+
+pub fn Gateway.yolo(mut g: Gateway, s: Source) -> str
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let (entry, _, was_on) = g.profile.resolve_route(s,false,false,.Yolo) ?? return "Session database not available."
+    let enabled = yolo_enabled(entry)
+    let id = hermes.core.text_or(entry,"session_id","")
+    for i in 0..g.active.len() {
+        if g.active[i].session_id == id && g.active[i].key == g.profile.session_key(s) {
+            g.active[i].yolo = enabled && g.active[i].message.source.user_id == s.user_id
+        }
+    }
+    if enabled { return "⚡ YOLO mode **ON** for this session — all commands auto-approved. Use with caution." }
+    if !was_on && !g.profile.access(s).admin { return "Only gateway admins can turn on YOLO mode." }
+    if !was_on && !g.profile.personal(s) { return "YOLO mode can't be turned on in a shared chat or thread — other members would inherit it. Use a DM." }
+    "⚠️ YOLO mode **OFF** for this session — dangerous commands will require approval."
+}
+
+pub fn Profile.switch_session(p: Profile, s: Source, current: str, target: str, wide: bool) -> bool
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let access = p.access(s)
+    if wide && (!access.gated || !access.admin || s.is_bot) { return false }
+    let update = RouteChange.Resume { previous:current.clone(),target:target.clone(),wide }
+    let _ = p.resolve_route(s,false,false,update) ?? return false
+    true
+}
+
+pub fn Profile.pin_model(p: Profile, s: Source, session: str, pin: Option<Selection>) -> bool
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let update = RouteChange.Model { session:session.clone(),pin:pin.clone() }
+    let _ = p.resolve_route(s,false,false,update) ?? return false
+    true
+}

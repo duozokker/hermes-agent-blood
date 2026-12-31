@@ -1,0 +1,128 @@
+namespace hermes.batch
+
+priv layer Replies(retry: bool): hermes.core.Model {
+    fn send(req: hermes.core.ModelRequest, _on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        if req.messages.len() != 4 || req.messages[0].plain() != "private instruction" || req.messages[2].plain() != "private example"
+            || !req.tools.is_empty() || req.model != "anthropic/claude-sonnet-4.6" {
+            fail hermes.core.ModelError { kind: .BadRequest, message: "unexpected batch request" }
+        }
+        let prompt = req.messages[3].plain()
+        if prompt == "retry" && !retry { fail hermes.core.ModelError { kind: .Auth, message: "no key" } }
+        let message = hermes.core.Message.text(.Assistant, "done")
+        if prompt != "skip" { message.reasoning = .Some("reason secret") }
+        hermes.core.ModelReply { message, finish: .Stop }
+    }
+}
+
+priv fn clean(text: str) -> str { text.replace("secret", "redacted") }
+
+priv layer Redact: hermes.core.CommandGuard {
+    fn check(_command: str, _backend: str) -> hermes.core.Verdict { .Allow }
+    fn redact(text: str) -> str { clean(text) }
+}
+
+test "batch output survives reorder retries failures and skips saved redacted prompts and tombstones" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hermes.core.Tools.None, hermes.core.Front.Silent, TaskEnvironment.Local, Redact } {
+        let tmp = std.r#test.TempDir.with_prefix("batch")?
+        defer tmp.close_quiet()
+        let input = tmp.join("input.jsonl")?
+        let dir = tmp.join("run")?
+        let options = Options { dataset_file: input.clone(), run_name: "run", batch_size: 2, data_dir: tmp.path() }
+        options.ephemeral_system_prompt = "private instruction"
+        options.prefill = [hermes.core.Message.text(.User, "sample"), hermes.core.Message.text(.Assistant, "private example")]
+        std.sys.write_text(input, r#"{"prompt":"secret"}
+{"prompt":"skip"}
+{"prompt":"retry"}"#)?
+        provide { Replies(false) } { assert run(options)? == 1 }
+        let data = std.sys.Fs.read_text("$dir/batch_0.jsonl")?
+        assert !data.contains("secret") && data.contains("reason redacted")
+        assert !data.contains("private example") && !data.contains("private instruction")
+        assert data.contains("no_reasoning")
+        let row = hermes.config.read_json("$dir/trajectories.jsonl")
+        assert prompt_text(row) == "redacted"
+        assert hermes.core.items_at(row, "conversations").len() == 3
+        assert hermes.config.value_at(row, "tool_stats.terminal.count") == .Some(std.json.Value.from_u64(0))
+        assert hermes.config.value_at(row, "metadata.batch_num") == .Some(std.json.Value.from_u64(0))
+        assert hermes.core.flag_at(row, "partial") == .Some(false)
+        assert hermes.core.uint_at(hermes.config.read_json("$dir/statistics.json"), "discarded_no_reasoning") == .Some(1)
+        assert hermes.core.items_at(hermes.config.read_json("$dir/checkpoint.json"), "completed_prompts").len() == 2
+        std.sys.write_text(input, r#"{"prompt":"retry"}
+{"prompt":"secret"}
+{"prompt":"skip"}"#)?
+        std.sys.write_text("$dir/batch_0.jsonl", "${data}{\"prompt_index\":")?
+        options.resume = true
+        provide { Replies(true) } { assert run(options)? == 2 }
+        assert hermes.core.items_at(hermes.config.read_json("$dir/checkpoint.json"), "completed_prompts").len() == 3
+        std.sys.write_text("$dir/batch_9.jsonl", "bad\n{\"tool_stats\":{\"made_up\":{}}}\n")?
+        assert combine(dir, hermes.tools.core_names())? == 2
+    }
+}
+
+test "reasoning markers and tool errors match evaluation rules" {
+    let msg = hermes.core.Message.text(.Assistant, "done")
+    msg.reasoning = .Some("  ")
+    assert !has_reasoning(msg)
+    assert has_reasoning(hermes.core.Message.text(.Assistant, "<REASONING_SCRATCHPAD>"))
+    msg.tool_calls.push(hermes.core.ToolCall { name: "terminal", id: "1", arguments: "{}" })
+    let stats = Stats {}
+    tally(mut stats, [msg, hermes.core.Message.tool_result("1", "terminal", r#"{"content":{"error":"bad"}}"#)])
+    assert hermes.core.uint_at(report(stats, ["terminal"], true), "terminal") == .Some(1)
+    assert succeeded("exit code 1") && succeeded("no error: all good")
+    assert !succeeded(" Error: missing") && !succeeded(r#"{"success":false}"#)
+}
+
+priv layer MissingImage(inspected: std.sync.Shared<std.sync.Mutex<bool>>): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "docker" && cmd.args == ["image", "inspect", "--", "test:missing"] {
+            std.sync.Shared.with_mutex(inspected) { mut flag => flag = true }
+            return std.sys.Output { status: .Code(1), stdout: "", stderr: "not local" }
+        }
+        if std.sync.Shared.with_mutex(inspected, { mut flag => flag }) && cmd.args == ["pull", "--", "test:missing"] {
+            return std.sys.Output { status: .Code(1), stdout: "", stderr: "cannot pull" }
+        }
+        std.sys.Output { status: .Code(0), stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "Docker inspects before pulling an unavailable image" {
+    let inspected = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move inspected)
+    provide { MissingImage(inspected) } {
+        match (try prepare_image("test:missing", true)) {
+            .Ok(_) => fail NotFound {},
+            .Err(e) => assert e.message == "Docker image not available: test:missing\ncannot pull",
+        }
+    }
+}
+
+test "batch flags separate provider credentials from workers and disabled overrides effort" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("batch-flags")?
+        defer tmp.close_quiet()
+        let path = tmp.join("prefill.json")?
+        std.sys.write_text(path, r#"[{"role":"assistant","content":"example"}]"#)?
+        assert parse_run(["--list_distributions"])?.is_none()
+        assert (try parse_run(["--dataset_file=rows", "--batch_size=0", "--run_name=run"])) is .Err
+        let min = parse_run(["--dataset_file=rows", "--batch_size", "3", "--run_name=run"])? ?? fail NotFound {}
+        assert min.options.model == "anthropic/claude-sonnet-4.6" && min.options.distribution == "default"
+        assert min.options.max_turns == 10 && min.options.num_workers == 4 && min.options.batch_size == 3
+        assert min.base_url == "https://openrouter.ai/api/v1" && min.log_prefix_chars == 100
+        let job = parse_run(["--dataset_file=rows", "--batch_size", "1", "--run_name=test", "--model=demo", "--base_url=http://127.0.0.1",
+            "--api_key", "test", "--max_turns=2", "--num_workers=3", "--verbose", "--resume", "--distribution=research",
+            "--ephemeral_system_prompt=instruction", "--log_prefix_chars=10", "--providers_allowed=a, b", "--providers_ignored=z",
+            "--providers_order=b,a", "--provider_sort=price", "--reasoning_effort=high", "--reasoning_disabled",
+            "--prefill_messages_file", path, "--max_samples=7"])? ?? fail NotFound {}
+        let o = job.options
+        assert o.prefill.len() == 1 && o.prefill[0].plain() == "example" && o.reasoning_effort == .Some("none")
+        assert o.max_samples == .Some(7) && o.ephemeral_system_prompt == "instruction" && o.model == "demo"
+        assert o.num_workers == 3 && o.max_turns == 2 && o.distribution == "research" && o.resume
+        assert job.verbose && job.log_prefix_chars == 10 && job.base_url == "http://127.0.0.1" && job.api_key == .Some("test")
+        assert job.providers_allowed == ["a","b"] && job.providers_ignored == ["z"]
+        assert job.providers_order == ["b","a"] && job.provider_sort == .Some("price")
+    }
+}

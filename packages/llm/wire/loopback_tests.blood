@@ -1,0 +1,433 @@
+/// Every wire against a real socket: request line, headers and body as the server reads them, and
+/// the turn loop with a tool call in the middle.
+namespace hermes.llm.wire
+
+priv const SSE: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+
+priv fn failure(status: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+/// One event per line of JSON.
+priv fn sse(events: [str]) -> str {
+    let out = "$SSE"
+    for e in events { out.push("data: $e\n\n") }
+    out
+}
+
+/// Answers one connection per entry, and returns the requests as they came.
+priv fn serve(listener: std.os.Fd, answers: Vec<Vec<u8>>) -> Vec<str> needs { std.sys.Net } {
+    let seen: Vec<str> = []
+    for a in answers {
+        let .Ok(fd) = try std.sys.Net.accept(listener) else { break () }
+        let data = std.bytes.Bytes.new()
+        loop {
+            if is_whole_request(data.to_str() ?? "") { break () }
+            let .Ok(n) = try std.sys.Net.recv_upto(fd, mut data, 65_536) else { break () }
+            if n == 0 { break () }
+        }
+        seen.push(data.to_str() ?? "")
+        std.sys.Net.send(fd, a.view_of()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+    seen
+}
+
+priv fn is_whole_request(text: str) -> bool {
+    let .Ok(p) = try text.split_once("\r\n\r\n") else { return false }
+    let head = std.text.ascii_lower_str(p.before)
+    let size = match (try head.split_once("content-length:")) {
+        .Ok(c) => (try c.after.split("\r\n")[0].trim().parse_u64()).ok() ?? 0,
+        .Err(_) => 0,
+    }
+    p.after.len() >= size
+}
+
+priv fn body_of(request: str) -> std.json.Value {
+    let .Ok(p) = try request.split_once("\r\n\r\n") else { return .Null }
+    std.json.Value.parse(p.after) ?? .Null
+}
+
+priv layer Adder: hermes.core.Tools {
+    fn specs() -> Vec<hermes.core.ToolSpec> {
+        [hermes.core.ToolSpec {
+            name: "add", description: "Adds two numbers."
+            parameters: std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"number"},"b":{"type":"number"}},"required":["a","b"]}"#) ?? .Null
+        }]
+    }
+    fn call(_name: str, args: std.json.Value, _ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput {
+        let sum = (hermes.core.uint_at(args, "a") ?? 0) + (hermes.core.uint_at(args, "b") ?? 0)
+        hermes.core.ToolOutput { text: "sum=$sum" }
+    }
+}
+
+/// The answer and the requests that led to it.
+priv struct Outcome { answer: str, requests: Vec<str> }
+
+/// Runs one user turn while the server gives these answers.
+priv fn turn(listener: std.os.Fd, model: str, answers: Vec<str>) -> Outcome
+    needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Fs, hermes.core.Model, hermes.core.Tools, hermes.core.Front }
+    fails { hermes.core.ModelError }
+{
+    let raw: Vec<Vec<u8>> = []
+    for a in answers { raw.push(std.bytes.of_str(a)) }
+    turn_bytes(listener, model, raw)?
+}
+
+priv fn turn_bytes(listener: std.os.Fd, model: str, answers: Vec<Vec<u8>>) -> Outcome
+    needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Fs, hermes.core.Model, hermes.core.Tools, hermes.core.Front }
+    fails { hermes.core.ModelError }
+{
+    scope {
+        let server = fork { serve(listener, answers) }
+        let history: Vec<hermes.core.Message> = [hermes.core.Message.text(.System, "You are a test agent.")]
+        let result = try hermes.agent.run_turn(mut history, "What is 2+3?", hermes.agent.TurnOptions { model: model.clone() })
+        let requests = std.tasks.Task.join_ok(move server)
+        Outcome { answer: result?.answer, requests }
+    }
+}
+
+priv fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+}
+
+priv fn local() -> http.ClientReactorConfig { http.ClientReactorConfig { allow_http: true, allow_private_ips: true } }
+
+test "chat completions: a turn with a tool call" {
+    let answers: Vec<str> = [
+        failure("400 Bad Request", r#"{"error":{"message":"Unrecognized request argument supplied: stream_options"}}"#),
+        sse([
+            r#"{"model":"m-1","choices":[{"delta":{"role":"assistant","reasoning_content":"Add them."}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"add","arguments":"{\"a\":2,"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"b\":3}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]),
+        failure("200 OK", r#"{"model":"m-1","choices":[{"message":{"role":"assistant","content":"It is 5."},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":3}}"#),
+    ]
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs,
+        http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let route = hermes.llm.Route {
+            base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1", api_key: "test-key", provider: "opencode-go"
+            session: "s1", headers: [("X-Title", "Hermes Agent")]
+        }
+        provide { http.Client.Reactor(local()), hermes.llm.ChatModel(route), Adder, hermes.core.Front.Silent } {
+            let out = turn(listener, "m-1", answers)?
+            check_chat(out)
+        }
+    }
+}
+
+priv fn check_chat(out: Outcome) {
+    assert out.answer == "It is 5."
+    assert out.requests.len() == 3
+    let first = std.text.ascii_lower_str(out.requests[0])
+    assert first.starts_with("post /v1/chat/completions http/1.1\r\n")
+    assert first.contains("authorization: bearer test-key\r\n")
+    assert first.contains("x-title: hermes agent\r\n")
+    assert first.contains("x-opencode-session: s1\r\n")
+    assert hermes.core.at(body_of(out.requests[0]), "stream_options") is .Some(_)
+    // Refused once, never sent again.
+    assert hermes.core.at(body_of(out.requests[1]), "stream_options") is .None
+    let last = body_of(out.requests[2])
+    assert hermes.core.at(last, "stream_options") is .None
+    let sent = (hermes.core.at(last, "messages") ?? .Null).encode()
+    assert sent.contains(r#""tool_calls":[{"id":"call_1","type":"function","function":{"name":"add","arguments":"{\"a\":2,\"b\":3}"}}]"#)
+    assert sent.contains(r#"{"role":"tool","content":"sum=5","tool_call_id":"call_1"}"#)
+}
+
+test "a whole answer is known by its media type in any case" {
+    let whole = r#"{"choices":[{"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}"#
+    let answers: Vec<str> = [failure("200 OK", whole).replace("application/json", "Application/JSON")]
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs,
+        http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let route = hermes.llm.Route { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1", api_key: "test-key" }
+        provide { http.Client.Reactor(local()), hermes.llm.ChatModel(route), Adder, hermes.core.Front.Silent } {
+            let out = turn(listener, "m-1", answers)?
+            assert out.answer == "hello"
+        }
+    }
+}
+
+test "anthropic messages: a turn with a tool call" {
+    let answers: Vec<str> = [
+        sse([
+            r#"{"type":"message_start","message":{"model":"claude-opus-4-8","usage":{"input_tokens":5,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"add","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"a\":2,"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"b\":3}"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]),
+        failure("400 Bad Request", r#"{"type":"error","error":{"type":"invalid_request_error","message":"stream is not supported here"}}"#),
+        failure("200 OK", r#"{"type":"message","model":"claude-opus-4-8","content":[{"type":"text","text":"It is 5."}],"stop_reason":"end_turn","usage":{"input_tokens":9,"output_tokens":3}}"#),
+    ]
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs,
+        http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let route = hermes.llm.Route { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1", api_key: "test-key" }
+        provide { http.Client.Reactor(local()), AnthropicModel(route), Adder, hermes.core.Front.Silent } {
+            let out = turn(listener, "claude-opus-4-8", answers)?
+            check_anthropic(out)
+        }
+    }
+}
+
+priv fn check_anthropic(out: Outcome) {
+    assert out.answer == "It is 5."
+    assert out.requests.len() == 3
+    let first = std.text.ascii_lower_str(out.requests[0])
+    assert first.starts_with("post /v1/messages http/1.1\r\n")
+    assert first.contains("x-api-key: test-key\r\n")
+    assert first.contains("anthropic-version: 2023-06-01\r\n")
+    assert !first.contains("authorization:")
+    assert hermes.core.flag_at(body_of(out.requests[1]), "stream") == .Some(true)
+    // Refused once, never asked for again.
+    let last = body_of(out.requests[2])
+    assert hermes.core.at(last, "stream") is .None
+    assert hermes.core.text_or(last, "system", "") == "You are a test agent."
+    let sent = (hermes.core.at(last, "messages") ?? .Null).encode()
+    assert sent.contains(r#"{"type":"tool_use","id":"toolu_1","name":"add","input":{"a":2,"b":3}}"#)
+    assert sent.contains(r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"sum=5"}]}"#)
+}
+
+test "responses: a turn with a tool call" {
+    let answers: Vec<str> = [
+        sse([
+            r#"{"type":"response.created","response":{"id":"r1"}}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","encrypted_content":"sealed-1","summary":[{"type":"summary_text","text":"Add them."}]}}"#,
+            r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"add","arguments":""}}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"{\"a\":2,\"b\":3}"}"#,
+            r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"add","arguments":"{\"a\":2,\"b\":3}","status":"completed"}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","model":"gpt-5.5","usage":{"input_tokens":5,"output_tokens":9}}}"#,
+        ]),
+        failure("400 Bad Request", r#"{"error":{"code":"invalid_encrypted_content","message":"The encrypted content for item rs_1 could not be verified."}}"#),
+        failure("200 OK", r#"{"object":"response","status":"completed","model":"gpt-5.5","output":[{"type":"message","id":"m","role":"assistant","status":"completed","content":[{"type":"output_text","text":"It is 5."}]}]}"#),
+    ]
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs,
+        http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let route = hermes.llm.Route { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1", api_key: "test-key", session: "s1" }
+        provide { http.Client.Reactor(local()), ResponsesModel(route), Adder, hermes.core.Front.Silent } {
+            let out = turn(listener, "gpt-5.5", answers)?
+            check_responses(out)
+        }
+    }
+}
+
+priv fn check_responses(out: Outcome) {
+    assert out.answer == "It is 5."
+    assert out.requests.len() == 3
+    let first = std.text.ascii_lower_str(out.requests[0])
+    assert first.starts_with("post /v1/responses http/1.1\r\n")
+    assert first.contains("authorization: bearer test-key\r\n")
+    assert hermes.core.text_or(body_of(out.requests[0]), "instructions", "") == "You are a test agent."
+    // The sealed reasoning goes back once, and not again after the refusal.
+    let second = (hermes.core.at(body_of(out.requests[1]), "input") ?? .Null).encode()
+    assert second.contains(r#""encrypted_content":"sealed-1""#)
+    let last = (hermes.core.at(body_of(out.requests[2]), "input") ?? .Null).encode()
+    assert !last.contains("sealed-1")
+    assert last.contains(r#"{"type":"function_call","call_id":"call_1","name":"add","arguments":"{\"a\":2,\"b\":3}"}"#)
+    assert last.contains(r#"{"type":"function_call_output","call_id":"call_1","output":"sum=5"}"#)
+}
+
+priv fn big_endian(mut out: Vec<u8>, n: u64, bytes: u64) {
+    for i in 0..bytes { out.push(((n >> ((bytes - 1 - i) * 8)) & 255).to_u8()) }
+}
+
+/// One AWS event frame.
+priv fn aws_frame(name: str, payload: str) -> Vec<u8> {
+    let head: Vec<u8> = []
+    for h in [(":event-type", name.clone()), (":message-type", "event")] {
+        big_endian(mut head, h.0.len(), 1)
+        head.push_bytes(std.bytes.of_str(h.0).view_of())
+        head.push(7u8)
+        big_endian(mut head, h.1.len(), 2)
+        head.push_bytes(std.bytes.of_str(h.1).view_of())
+    }
+    let out: Vec<u8> = []
+    big_endian(mut out, 16 + head.len() + payload.len(), 4)
+    big_endian(mut out, head.len(), 4)
+    big_endian(mut out, std.hash.crc32(out.view_of()).to_u64(), 4)
+    out.push_bytes(head.view_of())
+    out.push_bytes(std.bytes.of_str(payload).view_of())
+    big_endian(mut out, std.hash.crc32(out.view_of()).to_u64(), 4)
+    out
+}
+
+test "bedrock converse: a turn with a tool call" {
+    let stream = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nConnection: close\r\n\r\n")
+    for e in [
+        ("messageStart", r#"{"role":"assistant"}"#),
+        ("contentBlockStart", r#"{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"t1","name":"add"}}}"#),
+        ("contentBlockDelta", r#"{"contentBlockIndex":0,"delta":{"toolUse":{"input":"{\"a\":2,\"b\":3}"}}}"#),
+        ("contentBlockStop", r#"{"contentBlockIndex":0}"#),
+        ("messageStop", r#"{"stopReason":"tool_use"}"#),
+        ("metadata", r#"{"usage":{"inputTokens":5,"outputTokens":9}}"#),
+    ] { stream.push_bytes(aws_frame(e.0, e.1).view_of()) }
+    let answers: Vec<Vec<u8>> = [
+        std.bytes.of_str(failure("400 Bad Request", r##"{"message":"Malformed input request: #/toolConfig/tools/1: extraneous key [cachePoint] is not permitted"}"##)),
+        stream,
+        std.bytes.of_str(failure("403 Forbidden", r#"{"message":"User is not authorized to perform: bedrock:InvokeModelWithResponseStream"}"#)),
+        std.bytes.of_str(failure("200 OK", r#"{"output":{"message":{"role":"assistant","content":[{"text":"It is 5."}]}},"stopReason":"end_turn"}"#)),
+    ]
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs,
+        http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let host = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let login = BedrockLogin { keys: AwsKeys { id: "AKIDEXAMPLE", secret: "test-secret" } }
+        let route = hermes.llm.Route { base_url: "http://$host", login }
+        provide { http.Client.Reactor(local()), BedrockModel(route), Adder, hermes.core.Front.Silent } {
+            let out = turn_bytes(listener, "us.amazon.nova-pro-v1:0", answers)?
+            check_converse(out, host)
+        }
+    }
+}
+
+priv fn check_converse(out: Outcome, host: str) {
+    assert out.answer == "It is 5."
+    assert out.requests.len() == 4
+    assert out.requests[0].starts_with("POST /model/us.amazon.nova-pro-v1%3A0/converse-stream HTTP/1.1\r\n")
+    // The signature holds for the request as it arrived.
+    let seen = out.requests[0].split("\r\n")
+    let date = ""
+    let login = ""
+    for line in seen {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("x-amz-date: ") { date = line[12..].clone() }
+        if lower.starts_with("authorization: ") { login = line[15..].clone() }
+        if lower.starts_with("host: ") { assert line[6..] == host }
+    }
+    let when = "${date[0..4]}-${date[4..6]}-${date[6..11]}:${date[11..13]}:${date[13..16]}"
+    let now = std.time.parse_rfc3339(when) ?? std.time.Timestamp { ns: 0 }
+    let body = (try out.requests[0].split_once("\r\n\r\n")).ok().map({ move p => p.after.clone() }) ?? ""
+    let keys = AwsKeys { id: "AKIDEXAMPLE", secret: "test-secret" }
+    assert head_of(sign_aws(keys, "us-east-1", "bedrock", host, "/model/us.amazon.nova-pro-v1%3A0/converse-stream", body, now), "Authorization") == login
+    // The marker the model refused is gone for good, the others stay.
+    for i in 0..4 {
+        let sent = body_of(out.requests[i])
+        assert (hermes.core.at(sent, "toolConfig") ?? .Null).encode().contains("cachePoint") == (i == 0)
+        assert (hermes.core.at(sent, "system") ?? .Null).encode().contains("cachePoint")
+    }
+    assert out.requests[3].starts_with("POST /model/us.amazon.nova-pro-v1%3A0/converse HTTP/1.1\r\n")
+    let last = (hermes.core.at(body_of(out.requests[3]), "messages") ?? .Null).encode()
+    assert last.contains(r#"{"toolUse":{"toolUseId":"t1","name":"add","input":{"a":2,"b":3}}}"#)
+    assert last.contains(r#"{"toolResult":{"toolUseId":"t1","content":[{"text":"sum=5"}]}}"#)
+}
+
+test "gemini: a turn with a tool call" {
+    let answers: Vec<str> = [
+        sse([
+            r#"{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"Add them.","thought":true}]}}]}"#,
+            r#"{"candidates":[{"index":0,"content":{"role":"model","parts":[{"functionCall":{"id":"fc-1","name":"add","args":{"a":2,"b":3}},"thoughtSignature":"sig-1"}]},"finishReason":"STOP"}]}"#,
+        ]),
+        sse([r#"{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"It is 5."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}"#]),
+    ]
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs,
+        http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let route = hermes.llm.Route { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", api_key: "test-key" }
+        provide { http.Client.Reactor(local()), GeminiModel(route), Adder, hermes.core.Front.Silent } {
+            let out = turn(listener, "gemini-3.8-flash", answers)?
+            assert out.answer == "It is 5."
+            assert out.requests.len() == 2
+            assert out.requests[0].starts_with("POST /v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse HTTP/1.1\r\n")
+            assert std.text.ascii_lower_str(out.requests[0]).contains("x-goog-api-key: test-key\r\n")
+            let last = (hermes.core.at(body_of(out.requests[1]), "contents") ?? .Null).encode()
+            assert last.contains(r#"{"functionCall":{"id":"fc-1","name":"add","args":{"a":2,"b":3}},"thoughtSignature":"sig-1"}"#)
+            assert last.contains(r#"{"functionResponse":{"id":"fc-1","name":"add","response":{"output":"sum=5"}}}"#)
+        }
+    }
+}
+
+/// An answer by its name.
+priv fn canned(name: str) -> str {
+    let crash = failure("500 Internal Server Error", r#"{"error":{"message":"something went wrong"}}"#)
+    match name {
+        "say" => sse([r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#]),
+        "whole" => failure("200 OK", r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#),
+        "no_usage" => failure("422 Unprocessable Entity", r#"{"error":{"message":"stream_options: extra fields not permitted"}}"#),
+        "no_stream" => failure("400 Bad Request", r#"{"error":{"message":"Streaming is not supported by this model"}}"#),
+        "bad" => failure("400 Bad Request", r#"{"error":{"message":"tool 3 has no name"}}"#),
+        "final_crash" => crash.replace("Connection: close", "x-should-retry: false\r\nConnection: close"),
+        "blank" => "${SSE}data:\n\ndata:\n\n",
+        _ => crash,
+    }
+}
+
+/// Sends two requests to a server with these answers: what came back, how each connection was
+/// asked (`s` streaming, `u` with usage) and what the user was told.
+priv fn twice(provider: str, answers: str) -> str
+    needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, http.Client }
+    fails { std.sys.IoError }
+{
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let route = hermes.llm.Route { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1", provider: provider.clone() }
+    let habits = std.sync.Mutex.new(hermes.llm.Habits.new())
+    defer { let _ = std.sync.Mutex.into_inner(move habits) }
+    let req = hermes.core.ModelRequest { model: "m", messages: [hermes.core.Message.text(.User, "hi")] }
+    let raw: Vec<Vec<u8>> = []
+    for name in answers.split(" ") { raw.push(std.bytes.of_str(canned(name))) }
+    let out = ""
+    scope {
+        let server = fork { serve(listener, raw) }
+        for _ in 0..2 {
+            match (try hermes.llm.send_chat(route, habits, req, { _ => true })) {
+                .Ok(r) => {
+                    out.push("${r.message.plain()} ")
+                    for t in r.notices { out.push(if t == hermes.llm.NO_STREAM_NOTICE { "(Streaming) " } else { "(Provider) " }) }
+                },
+                .Err(e) => out.push("${e.status}:${e.message} "),
+            }
+        }
+        for r in std.tasks.Task.join_ok(move server) {
+            let b = body_of(r)
+            out.push("${if (hermes.core.flag_at(b, "stream") ?? false) { "s" } else { "-" }}${if hermes.core.at(b, "stream_options") is .Some(_) { "u" } else { "-" }} ")
+        }
+    }
+    out.trim()
+}
+
+test "what an endpoint refused once is not asked again" {
+    let rows: Vec<(str, str, str)> = [
+        ("custom", "no_usage say say", "hi hi su s- s-"),
+        ("custom", "no_stream whole whole", "ok (Streaming) ok su -- --"),
+        ("custom", "blank whole whole", "ok (Provider) ok su -- --"),
+        ("custom", "whole whole", "ok ok su --"),
+        // The crash hides a mistake that only a request without streaming brings to light.
+        ("custom", "crash bad crash", "400:tool 3 has no name 500:something went wrong su -- su"),
+        ("custom", "crash whole say", "ok hi su -- su"),
+        ("custom", "crash crash crash", "500:something went wrong 500:something went wrong su -- su"),
+        ("custom", "final_crash say", "500:something went wrong hi su su"),
+        ("llamacpp", "crash no_stream", "500:something went wrong 400:Streaming is not supported by this model su su"),
+    ]
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        provide { http.Client.Reactor(local()) } {
+            for (provider, answers, want) in rows { assert twice(provider, answers)? == want }
+        }
+    }
+}

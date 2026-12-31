@@ -1,0 +1,133 @@
+namespace hermes.kanban
+
+/// The host supplies the gateway's resolved channels (including environment overrides).
+pub fn home_channels(mut db: bsqlite.Database,homes: [std.json.Value],id: str = "") -> std.json.Value
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let output: Vec<std.json.Value> = []
+    for h in homes {
+        let obj = copy_fields(h)
+        let found = !id.is_empty() && !db.query_params("""
+            SELECT 1 FROM kanban_notify_subs WHERE task_id=? AND platform=? AND chat_id=? AND thread_id=?
+            """,[sql(id),value(h,"platform"),value(h,"chat_id"),sql(field(h,"thread_id"))])?.is_empty()
+        obj.flag("subscribed",found)
+        output.push(hermes.core.Obj.done(move obj))
+    }
+    output.sort_by({ a,b => field(a,"platform").cmp(field(b,"platform")) })
+    envelope("home_channels",hermes.core.list(move output))
+}
+
+pub fn home_subscribe(mut db: bsqlite.Database,homes: [std.json.Value],id: str,platform: str,profile: str,remove: bool = false) -> std.json.Value
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
+    for h in homes {
+        if field(h,"platform")!=platform { continue }
+        let d = Destination { id:id.clone(),platform:platform.clone(),chat:field(h,"chat_id"),thread:field(h,"thread_id"),profile:profile.clone() }
+        let _ = subscribe(mut db,d,"",remove)?
+        let obj = hermes.core.Obj.new()
+        obj.flag("ok",true)
+        obj.text("task_id",id)
+        obj.put("home_channel",h.clone())
+        return hermes.core.Obj.done(move obj)
+    }
+    let hint = if remove { "" } else { " Set one from the messenger via /sethome, or configure gateway.platforms.$platform.home_channel in config.yaml." }
+    fail Refused { status:404,message:"No home channel configured for platform '$platform'.$hint" }
+}
+
+pub fn get_run(mut db: bsqlite.Database,run: i64) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error,Refused } {
+    let found = rows(mut db,"SELECT * FROM task_runs WHERE id=?",[bsqlite.OwnedVal.Int(run)])?
+    if found.is_empty() { fail Refused { status:404,message:"run not found" } }
+    envelope("run",found[0].clone())
+}
+
+pub fn active_workers(mut db: bsqlite.Database) -> std.json.Value needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let workers = rows(mut db,"""
+        SELECT r.id AS run_id,r.task_id,t.title AS task_title,t.status AS task_status,
+            t.assignee AS task_assignee,r.profile,r.worker_pid,r.started_at,r.claim_lock,
+            r.claim_expires,r.last_heartbeat_at,r.max_runtime_seconds
+        FROM task_runs r JOIN tasks t ON t.id=r.task_id
+        WHERE r.ended_at IS NULL AND r.worker_pid IS NOT NULL AND t.status='running' ORDER BY r.started_at
+        """,[])?
+    let obj = hermes.core.Obj.new()
+    obj.uint("count",workers.len())
+    obj.list("workers",move workers)
+    obj.int("checked_at",now())
+    hermes.core.Obj.done(move obj)
+}
+
+pub fn task_log(mut db: bsqlite.Database,b: Board,id: str,tail: Option<u64>) -> std.json.Value
+    needs { std.sys.Fs } fails { bsqlite.Error,Refused,std.sys.IoError } {
+    let _ = task(mut db,id)?
+    if tail is .Some(n) && (n<1 || n>2000000) { fail Refused { status:422,message:"tail must be between 1 and 2000000" } }
+    let path = "${b.logs}/${segment(id)?}.log"
+    let exists = std.sys.Fs.exists(path)?
+    let obj = hermes.core.Obj.new()
+    obj.text("task_id",id)
+    obj.text("path",path)
+    obj.flag("exists",exists)
+    let size = if exists { std.sys.Fs.stat(path)?.len } else { 0 }
+    obj.uint("size_bytes",size)
+    obj.text("content",if exists { read_log(b,id,tail ?? 0)? } else { "" })
+    obj.flag("truncated",tail.is_some() && size>(tail ?? 0))
+    hermes.core.Obj.done(move obj)
+}
+
+pub fn recover(mut db: bsqlite.Database,id: str,reason: str,profile: Option<str> = .None,reclaim_first: bool = false,expected_run: i64 = 0) -> std.json.Value
+    needs { std.sys.Fs,std.sys.Clock,Workers } fails { bsqlite.Error,Refused } {
+    let snapshot = task(mut db,id)?
+    let seen = lease(snapshot)
+    if expected_run > 0 && seen.run != expected_run {
+        fail Refused { status:409,message:"cannot terminate run $expected_run: task $id is no longer in a reclaimable state" }
+    }
+    if owner_pending(mut db,seen)? { fail Refused { status:409,message:"task retained by owner" } }
+    let pid = number(snapshot,"worker_pid")
+    let fingerprint = field(snapshot,"worker_started_at")
+    if (profile.is_none() || reclaim_first) && pid > 1 && field(snapshot,"status") == "running" {
+        match Workers.probe(pid,fingerprint) {
+            .Dead(_) => (),
+            .Alive => if !stop_verified(seen.run,pid,fingerprint) { fail Refused { status:409,message:"worker termination unconfirmed" } },
+            .Unknown => fail Refused { status:409,message:"cannot verify worker identity" },
+        }
+    }
+    write_txn(mut db,|mut tx: bsqlite.Database| -> std.json.Value {
+        let t = task(mut tx,id)?
+        let c = lease(t)
+        if owner_pending(mut tx,c)? || seen.run != c.run || seen.lock != c.lock || number(t,"worker_pid") != pid || field(t,"worker_started_at") != fingerprint {
+            fail Refused { status:409,message:"claim changed while reclaiming $id" }
+        }
+        let active = field(t,"status")=="running" || !c.lock.is_empty()
+        if profile.is_none() && !active {
+            fail Refused { status:409,message:"cannot reclaim $id: not in a claimable state (not running, or unknown id)" }
+        }
+        let obj = hermes.core.Obj.new()
+        obj.flag("ok",true)
+        obj.text("task_id",id)
+        if expected_run > 0 { obj.int("run_id",expected_run) }
+        if active {
+            if profile.is_some() && !reclaim_first {
+                fail Refused { status:409,message:"cannot reassign $id: unknown id, or still running (pass reclaim_first=true to release the claim first)" }
+            }
+            let retry = if field(previous(mut tx,id,"claimed",c.run)?,"source_status")=="review" { "review" } else { "ready" }
+            let data = hermes.core.Obj.new()
+            data.flag("manual",true)
+            data.text("reason",reason)
+            data.text("prev_lock",c.lock)
+            data.text("retry_status",retry)
+            let payload = hermes.core.Obj.done(move data)
+            let _ = tx.exec_params("""
+                UPDATE tasks SET status=?,claim_lock=NULL,claim_expires=NULL,worker_pid=NULL,worker_started_at=NULL,
+                current_run_id=NULL,consecutive_failures=0,last_failure_error=NULL WHERE id=?
+                """,[sql(retry),sql(id)])?
+            end_run(mut tx,c,"reclaimed","reclaimed","",payload,"manual_reclaim: $reason")?
+            event(mut tx,id,"reclaimed",payload,c.run)?
+        }
+        if profile is .Some(name) {
+            let assignee = std.text.ascii_lower_str(name.trim())
+            let _ = tx.exec_params("UPDATE tasks SET assignee=?,consecutive_failures=0,last_failure_error=NULL WHERE id=?",[nullable(assignee),sql(id)])?
+            if assignee.is_empty() { obj.null("assignee") } else { obj.text("assignee",assignee) }
+            let data = hermes.core.Obj.new()
+            data.put("from",hermes.core.at(t,"assignee") ?? .Null)
+            data.text("assignee",assignee)
+            event(mut tx,id,"assigned",hermes.core.Obj.done(move data))?
+        }
+        hermes.core.Obj.done(move obj)
+    })?
+}

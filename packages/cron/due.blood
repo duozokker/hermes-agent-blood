@@ -1,0 +1,272 @@
+/// Which jobs are due now, and what happens to the ones that missed their time.
+namespace hermes.cron
+
+priv const LATE_SECONDS: f64 = 300.0
+priv const MOST_COUNTED: u64 = 1000
+
+/// Runs that will not happen, to be booked once the job file is saved.
+priv struct Missed { id: str, count: u64, first: str, detail: str }
+
+priv struct Scan {
+    at: Moment
+    due: Vec<Record> = []
+    missed: Vec<Missed> = []
+    wedged: Vec<Record> = []
+    late: Vec<Record> = []
+    caught_up: u64 = 0
+}
+
+/// A job at its stored time: as written, and on the clock of the job's zone.
+priv struct Slot { text: str, raw_wall: i64, raw_offset: i64, time: At }
+
+priv fn slot_of(text: str, at: Moment, zone: Option<Zone>) -> Option<Slot> {
+    let .Some(w) = read_iso(text) else { return .None }
+    let time = match zone {
+        .Some(z) => match read_at(text, z) { .Some(t) => t.in_zone(z), .None => return .None },
+        .None => match read_at(text, at.zone) { .Some(t) => t.in_zone(at.zone), .None => return .None },
+    }
+    .Some(Slot { text: text.clone(), raw_wall: std.i64.div_floor(w.wall_us, 1_000_000), raw_offset: w.offset ?? time.offset, time })
+}
+
+/// Per job, then `grace_minutes`, then `cron.catch_up_missed`; one-shots only when they say so.
+pub fn catches_up(job: Record) -> bool needs { hermes.core.Settings } {
+    if job.get("catch_up").as_bool() is .Some(own) { return own }
+    if !is_recurring(job) || job.uint_at("grace_minutes").is_some() { return false }
+    hermes.core.setting_flag("cron.catch_up_missed", true)
+}
+
+/// How long this job waits after its slot, so that many jobs at one minute do not start together.
+/// The wait is fixed per slot and never uses up the grace.
+pub fn spread_seconds(place: Place, job: Record, due: At) -> i64 needs { std.sys.Fs, std.sys.Random } {
+    let bound = (job.uint_at("jitter_seconds") ?? 0).to_i64()
+    if bound == 0 || kind_of(job) != "cron" { return 0 }
+    let schedule = schedule_of(job)
+    let room: i64 = 7200
+    if job.uint_at("grace_minutes") is .Some(m) { room = std.num.max(m.to_i64() * 60, ONESHOT_GRACE_SECONDS) } else {
+        let zone = zone_of(job) ?? Zone { name: "", tz: time.TimeZone.fixed(due.offset.to_i32(), "") }
+        let cron = Cron.parse(schedule.text_or("expr", "")) catch { _ => return 0 }
+        if cron_after(cron, due, zone) is .Some(next) {
+            room = std.num.max(ONESHOT_GRACE_SECONDS, std.num.min((next.since(due) / 2.0).to_i64(), 7200))
+        }
+    }
+    let most = std.num.min(bound, std.num.max(0, room - 60))
+    let path = place.cron("spread_salt")
+    if !(std.sys.Fs.exists(path) ?? false) { let _ = try write_private(path, hex_id(32) ?? "") }
+    let salt = (std.text.from_utf8(std.sys.Fs.read(path) ?? []) ?? "").trim()
+    let instant = instant_text(due.iso()) ?? ""
+    let digest = std.crypto.sha256(std.bytes.of_str("$salt|${job.text_or("id", "")}|$instant").view_of())
+    let n: u64 = 0
+    for i in 0u64..8 { n = (n << 8) | digest[i].to_u64() }
+    (n % (most.to_u64() + 1)).to_i64()
+}
+
+/// A recurring job whose last run failed and that has not run for a whole period since.
+priv fn stuck_after_error(place: Place, job: Record, at: Moment) -> bool needs { std.sys.Process } {
+    if job.text_or("last_status", "") != "error" || !is_recurring(job) { return false }
+    if read_at(job.text_or("quota_hold_until", ""), at.zone) is .Some(t) && t.us > at.now.us { return false }
+    if claim_live(place, job, "fire_claim", at, FIRE_CLAIM_SECONDS) { return false }
+    let .Some(last) = read_at(job.text_or("last_run_at", ""), at.zone) else { return false }
+    if read_at(job.text_or("skip_missed_resumed_at", ""), at.zone) is .Some(t) && t.us > last.us { last = t }
+    let wait = grace(schedule_of(job), .None, at)
+    at.now.since(last) > ((cadence(schedule_of(job), at) ?? wait) + wait).to_f64()
+}
+
+/// The slot of an occurrence that was taken off the schedule and then never claimed.
+priv fn lost_slot(place: Place, job: Record, at: Moment) -> Option<str> needs { std.sys.Process } {
+    let .Some(pending) = job.record_at("pending_slot") else { return .None }
+    let .Some(slot) = pending.filled("scheduled_at") else { return .None }
+    if !is_recurring(job) || read_iso(slot).is_none() || running_here(place, job, at) { return .None }
+    let own = pending.text_or("by", "") == place.me()
+    if !own && claim_live(place, job, "pending_slot", at, FIRE_CLAIM_SECONDS) { return .None }
+    .Some(slot)
+}
+
+priv fn missed_slots(schedule: Record, first: str, at: Moment, zone: Option<Zone>) -> u64 {
+    let n: u64 = 0
+    let cursor = first.clone()
+    while n < MOST_COUNTED {
+        let .Some(t) = read_at(cursor, at.zone) else { break }
+        if t.us > at.now.us { break }
+        n += 1
+        let .Some(next) = next_run(schedule, .Some(cursor.clone()), at, zone) else { break }
+        if next == cursor { break }
+        cursor = next
+    }
+    n
+}
+
+/// Decides one enabled job. Changes to it are written back; `true` means it is due.
+priv fn weigh(place: Place, mut scan: Scan, mut job: Record, mut gone: bool) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings } fails { Refused } {
+    let at = scan.at.clone()
+    let once = kind_of(job) == "once"
+    if once && claim_live(place, job, "run_claim", at, run_claim_seconds(place)) { return false }
+    let schedule = schedule_of(job)
+    let zone = zone_of(job)
+    if lost_slot(place, job, at) is .Some(slot) {
+        job.text("next_run_at", slot)
+        job.drop("pending_slot")
+    }
+    if job.filled("next_run_at").is_none() {
+        let last: Option<str> = if once { job.filled("last_run_at") } else { .Some(at.now.iso()) }
+        let .Some(next) = next_run(schedule, last, at, zone) else { return false }
+        job.text("next_run_at", next)
+        if job.text_or("state", "") == "error" { job.text("state", "scheduled") }
+    }
+    let stored = job.text_or("next_run_at", "")
+    let .Some(slot) = slot_of(stored, at, zone) else { return false }
+    let by_hand = job.filled("manual_run_at") == .Some(stored.clone())
+    let following: Option<str> = if once { .None } else { next_run(schedule, .Some(at.now.iso()), at, zone) }
+    let past = slot.time.us <= at.now.us
+
+    if past && !by_hand && instant_text(stored) is .Some(instant) && already_ran(place, job.text_or("id", ""), instant)? {
+        if following is .Some(next) { job.text("next_run_at", next) }
+        return false
+    }
+    // The profile moved to another zone: the job keeps its time on the clock.
+    if past && kind_of(job) == "cron" && !by_hand && zone.is_none() && slot.raw_offset != at.now.offset && slot.raw_wall > at.now.wall() {
+        if following is .Some(next) { job.text("next_run_at", next); return false }
+    }
+    if !past {
+        if !stuck_after_error(place, job, at) { return false }
+        let again = if kind_of(job) == "interval" { at.now } else { read_at(following ?? "", at.zone) ?? slot.time }
+        if again.us >= slot.time.us { return false }
+        job.text("next_run_at", again.iso())
+        if again.us > at.now.us { return false }
+        slot.time = again
+        slot.text = again.iso()
+    }
+    let wait = if by_hand { 0 } else { spread_seconds(place, job, slot.time) }
+    let late = at.now.since(slot.time)
+    if late < wait.to_f64() { return false }
+
+    if kind_of(job) == "cron" && !by_hand && off_schedule(job, schedule, slot) {
+        // Someone edited the expression in the file: the old time means nothing any more.
+        if following is .Some(next) { job.text("next_run_at", next) }
+        return false
+    }
+    let allowed = std.num.max(grace(schedule, job.uint_at("grace_minutes"), at), if wait > 0 { wait + 60 } else { 0 })
+    if !by_hand && !once && late > allowed.to_f64() && following is .Some(next) {
+        job.text("next_run_at", next)
+        let n = missed_slots(schedule, slot.text, at, zone)
+        let capped = if n >= MOST_COUNTED { "; counting stopped at $MOST_COUNTED" } else { "" }
+        let id = job.text_or("id", "")
+        if !catches_up(job) {
+            scan.missed.push(Missed { id, count: n, first: slot.text.clone(), detail: "skipped, catch-up off; next run $next$capped" })
+            return false
+        }
+        scan.caught_up += 1
+        if n > 1 { scan.missed.push(Missed { id, count: n - 1, first: slot.text.clone(), detail: "collapsed into one catch-up run$capped" }) }
+    }
+    if once {
+        let claimed = job.record_at("run_claim").is_some() || job.record_at("fire_claim").is_some()
+        if late > ONESHOT_GRACE_SECONDS.to_f64() && !by_hand && !catches_up(job) {
+            // A claimed one may still be running elsewhere, so its record stays.
+            if !claimed {
+                scan.late.push(job.clone())
+                scan.missed.push(Missed { id: job.text_or("id", ""), count: 1, first: slot.text.clone(), detail: "one-shot past its grace window; catch-up off" })
+                gone = true
+            }
+            return false
+        }
+        let repeat = job.record_at("repeat") ?? Record.new()
+        let times = repeat.uint_at("times") ?? 0
+        if times > 0 && (repeat.uint_at("completed") ?? 0) >= times {
+            if running_here(place, job, at) { return false }
+            scan.wedged.push(job.clone())
+            gone = true
+            return false
+        }
+        let claim = Record.new()
+        claim.text("at", at.now.iso())
+        claim.text("by", place.me())
+        job.record("run_claim", claim)
+    } else if !by_hand {
+        let stamp = Record.new()
+        stamp.text("scheduled_at", slot.text)
+        stamp.text("dispatched_at", at.now.iso())
+        stamp.put("lateness_seconds", std.json.Value.from_f64((std.num.max(late, 0.0) * 10.0).round() / 10.0))
+        let own = late - wait.to_f64()
+        stamp.text("kind", if own > allowed.to_f64() { "catch_up" } else if own > LATE_SECONDS { "late" } else { "on_time" })
+        job.record("last_dispatch", stamp)
+        let pending = Record.new()
+        pending.text("scheduled_at", slot.text)
+        pending.text("at", at.now.iso())
+        pending.text("by", place.me())
+        job.record("pending_slot", pending)
+    }
+    let run = job.clone()
+    run.text_or_null("_scheduled_instant", if by_hand { .None } else { instant_text(slot.text) })
+    scan.due.push(run)
+    // At most once: the next slot is on file before this one is handed out.
+    if !once && !extra_waiting(job) && following is .Some(next) { job.text("next_run_at", next) }
+    true
+}
+
+/// Whether the stored time is not one the current expression produces. A time that was right under
+/// another offset stays due, and so do planned re-runs.
+priv fn off_schedule(job: Record, schedule: Record, slot: Slot) -> bool {
+    let cron = Cron.parse(schedule.text_or("expr", "")) catch { _ => return false }
+    if cron.matches(slot.time.wall()) || cron.matches(slot.raw_wall) { return false }
+    let retry = job.record_at("unreachable_retry") ?? Record.new()
+    if retry.filled("at") == .Some(slot.text.clone()) && retry.filled("expr") == schedule.filled("expr") { return false }
+    !(job.filled("quota_hold_until") == .Some(slot.text.clone()) && job.filled("quota_hold_cron_expr") == schedule.filled("expr"))
+}
+
+/// Repairs what hand edits leave out.
+priv fn mend(mut job: Record, at: Moment) needs { std.sys.Random } fails { Refused } {
+    if job.filled("id").is_none() {
+        job.text("id", job.filled("job_id") ?? hex_id(12)?)
+        job.drop("job_id")
+    }
+    if job.record_at("schedule").is_none() { job.record("schedule", Record.new()) }
+    for key in ["next_run_at", "last_run_at"] {
+        if !(job.get(key) is .Null) && read_at(job.text_or(key, ""), at.zone).is_none() { job.drop(key) }
+    }
+}
+
+/// The jobs due now, each with `_scheduled_instant`. Their next slot, their dispatch stamp and the
+/// claim of one-shots are saved before this returns.
+pub fn due_jobs(place: Place) -> Vec<Record>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings } fails { Refused } {
+    let scan = Scan { at: moment(place) }
+    let days = hermes.core.setting_uint("cron.completed_retention_days", 7)
+    edit(place, |mut book: Book| {
+        let kept: Vec<Record> = []
+        for old in book.jobs {
+            let job = old.clone()
+            mend(mut job, scan.at)?
+            let gone = false
+            if job.text_or("state", "") == "completed" && kind_of(job) == "once" && days > 0 {
+                if read_at(job.text_or("last_run_at", ""), scan.at.zone) is .Some(t) { gone = scan.at.now.since(t) > (days * 86400).to_f64() }
+            } else if !is_finished(job) && job.flag_or("enabled", true) {
+                if has_pause_mark(job) {
+                    job.flag("enabled", false)
+                    job.text("state", "paused")
+                    if job.filled("paused_at").is_none() { job.text("paused_at", scan.at.now.iso()) }
+                    if job.filled("paused_reason").is_none() { job.text("paused_reason", "auto-disabled: enabled+paused contradiction") }
+                } else {
+                    let _ = weigh(place, mut scan, mut job, mut gone)?
+                }
+            }
+            if gone { book.touch(); continue }
+            if job.value().encode() != old.value().encode() { book.touch() }
+            kept.push(job)
+        }
+        book.jobs = kept
+    })?
+    for job in scan.wedged { explain_wedged(place, job) }
+    for job in scan.late { explain_late(place, job) }
+    for m in scan.missed { let _ = try book_missed(place, m.id, m.count, m.first, m.detail) }
+    if scan.caught_up > 0 {
+        let path = place.cron("catch_up_occurrences")
+        let before = (try std.num.parse_u64((std.text.from_utf8(std.sys.Fs.read(path) ?? []) ?? "").trim())).ok() ?? 0
+        let _ = try write_private(path, "${before + scan.caught_up}")
+    }
+    scan.due
+}
+
+priv fn explain_late(place: Place, job: Record) needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } {
+    let id = job.text_or("id", "")
+    let _ = try save_output(place, id, "# Cron job removed before firing (run time outside grace window)\n\n- job id: $id\n- name: ${job.text_or("name", "")}\n- scheduled run time: ${job.text_or("next_run_at", "")}\n- grace window: ${ONESHOT_GRACE_SECONDS}s\n- removed at: ${moment(place).now.iso()}\n\nThis one-shot's run time is more than the grace window in the past (scheduler down past the window, host asleep, or jobs.json edited), which is outside the 'will never fire' contract enforced at create/update/resume time. The job was removed without running; recreate it (or use the Run button) to schedule it again.\n")
+}

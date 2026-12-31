@@ -1,0 +1,196 @@
+namespace hermes
+
+priv enum Transport { Plain { wire: tls.io.Wire }, Secure { stream: tls.io.Stream } }
+priv struct Connection {
+    id: u64
+    endpoint: hermes.platforms.stream.Endpoint
+    transport: Transport
+    remaining: Vec<u8> = []
+}
+
+priv fn Transport.close(move transport: Transport) needs { std.sys.Net, tls.Tls } {
+    match move transport {
+        .Plain(wire) => wire.close(),
+        .Secure(stream) => stream.close(),
+    }
+}
+
+priv fn dispose_connection(move c: Connection) needs { std.sys.Net, tls.Tls } {
+    let Connection { id: _, endpoint: _, transport, remaining: _ } = move c
+    transport.close()
+}
+
+priv fn close_connections(move table: std.sync.Mutex<Vec<Connection>>) needs { std.sys.Net, tls.Tls } {
+    Vec.drain_with<Connection>(std.sync.Mutex.into_inner(move table), |move c: Connection| { dispose_connection(move c) })
+}
+
+priv fn take_connection(mut connections: Vec<Connection>, id: u64) -> Connection fails { hermes.platforms.stream.Error } {
+    for i in 0..connections.len() {
+        if connections[i].id == id { return connections.swap_remove(i) ?? fail .Closed }
+    }
+    fail .Closed
+}
+
+fn gateway_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn connect_wire(e: hermes.platforms.stream.Endpoint) -> tls.io.Wire
+    needs { std.sys.Dns, std.sys.Net } fails { hermes.platforms.stream.Error } {
+    let timeout = std.os.Timespec { sec: (e.timeout_ms / 1000).to_i64(), nsec: ((e.timeout_ms % 1000) * 1_000_000).to_i64() }
+    let ips: Vec<str> = if (try std.sys.SocketAddr.parse_ip(e.host, e.port)) is .Ok(_) { [e.host.clone()] }
+        else { std.sys.Dns.resolve(e.host) ?? fail .Connect }
+    for ip in ips {
+        let addr = std.sys.SocketAddr.parse_ip(ip, e.port) ?? continue
+        if e.ipv4_only && !addr.is_v4() { continue }
+        let fd = std.sys.Net.connect(addr, .Some(timeout)) ?? continue
+        if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+            std.sys.Net.close(move fd) ?? ()
+            continue
+        }
+        return tls.io.Wire.new(move fd)
+    }
+    fail .Connect
+}
+
+priv fn secure_wire(move wire: tls.io.Wire, e: hermes.platforms.stream.Endpoint) -> Transport
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { hermes.platforms.stream.Error } {
+    let roots = tls.TrustStore.system() ?? { wire.close(); fail .Tls }
+    let server_name = tls.ServerName.parse(e.host) ?? { wire.close(); fail .Tls }
+    let seed = std.sys.Random.bytes(32) ?? { wire.close(); fail .Tls }
+    let hs = tls.io.Handshake.client(tls.ClientConfig { roots, server_name }, wire.into_fd(), tls.array32(seed.view_of()),
+        std.sys.Clock.wall(), gateway_ms(), e.timeout_ms) ?? fail .Tls
+    loop(current: tls.io.Handshake = move hs) {
+        match move (try current.drive(gateway_ms())) {
+            .Ok(.Open(stream)) => return .Secure(move stream),
+            .Ok(.Waiting(next)) => {
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue(move next)
+            },
+            .Err(.Timeout) => fail .Timeout,
+            .Err(_) => fail .Tls,
+        }
+    }
+}
+
+priv fn Transport.receive(move transport: Transport, mut bytes: std.bytes.Bytes) -> (Transport, tls.io.Flow)
+    needs { std.sys.Net, tls.Tls } {
+    match move transport {
+        .Plain(wire) => {
+            let flow = wire.receive()
+            wire.take_read(mut bytes)
+            (Transport.Plain(move wire), flow)
+        },
+        .Secure(stream) => {
+            let (next, flow) = stream.read(mut bytes)
+            (Transport.Secure(move next), flow)
+        },
+    }
+}
+
+priv fn Transport.send(move transport: Transport, data: [u8]) -> Transport
+    needs { std.sys.Net, tls.Tls } fails { hermes.platforms.stream.Error } {
+    match move transport {
+        .Plain(wire) => {
+            wire.queue_write(data)
+            Transport.Plain(move wire)
+        },
+        .Secure(stream) => {
+            let (next, flow) = stream.write(data)
+            if !(flow is .Moved(_)) { next.close(); fail .Closed }
+            Transport.Secure(move next)
+        },
+    }
+}
+
+priv fn Transport.flush(move transport: Transport) -> (Transport, tls.io.Flush) needs { std.sys.Net, tls.Tls } {
+    match move transport {
+        .Plain(wire) => { let f = wire.flush(); (Transport.Plain(move wire), f) },
+        .Secure(stream) => { let f = stream.flush(); (Transport.Secure(move stream), f) },
+    }
+}
+
+priv fn finish_serial(move serial: std.sync.Atomic<u64>) { let _ = std.sync.Atomic.into_inner(move serial) }
+
+layer GatewayStreams: hermes.platforms.stream.Streams needs {
+    std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls,
+} {
+    let table: std.sync.Mutex<Vec<Connection>> = std.sync.Mutex.new(Vec.new_linear<Connection>())
+    defer close_connections(move table)
+    let serial: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64)
+    defer finish_serial(move serial)
+
+    fn open(endpoint: hermes.platforms.stream.Endpoint) -> u64 fails { hermes.platforms.stream.Error } {
+        let wire = connect_wire(endpoint)?
+        let transport = if endpoint.tls { secure_wire(move wire, endpoint)? } else { Transport.Plain(move wire) }
+        let id = serial.fetch_add(1, .Relaxed)
+        std.sync.Mutex.with(table, { mut connections =>
+            connections.push_linear(Connection { id, endpoint: endpoint.clone(), transport: move transport })
+        })
+        id
+    }
+
+    fn start_tls(id: u64) fails { hermes.platforms.stream.Error } {
+        let c = std.sync.Mutex.with(table, { mut connections => try take_connection(mut connections, id) })?
+        if !c.remaining.is_empty() { dispose_connection(move c); fail .Protocol }
+        let transport = match move c.transport {
+            .Plain(wire) => secure_wire(move wire, c.endpoint)?,
+            .Secure(stream) => { stream.close(); fail .Protocol },
+        }
+        std.sync.Mutex.with(table, { mut connections =>
+            connections.push_linear(Connection { id, endpoint: c.endpoint.clone(), transport: move transport })
+        })
+    }
+
+    fn read(id: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { hermes.platforms.stream.Error } {
+        if max == 0 { fail .Limit }
+        let start = gateway_ms()
+        loop {
+            let result = std.sync.Mutex.with(table, { mut connections => try {
+                let c = take_connection(mut connections, id)?
+                let bytes = std.bytes.Bytes.from_vec(move c.remaining)
+                let transport = if bytes.len() == 0 {
+                    let (next, flow) = c.transport.receive(mut bytes)
+                    if flow is .Ended || flow is .Failed(_) { next.close(); fail hermes.platforms.stream.Error.Closed }
+                    move next
+                } else { move c.transport }
+                let n = std.num.min(max, bytes.len())
+                let result: Vec<u8> = []
+                result.push_bytes(bytes.view_of()[0..n])
+                let remaining: Vec<u8> = []
+                remaining.push_bytes(bytes.view_of()[n..bytes.len()])
+                connections.push_linear(Connection { id, endpoint: c.endpoint.clone(), transport: move transport, remaining })
+                result
+            } })?
+            if !result.is_empty() { return result }
+            if timeout_ms != 0 && gateway_ms() - start >= timeout_ms { fail .Timeout }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+
+    fn write(id: u64, data: [u8]) fails { hermes.platforms.stream.Error } {
+        let start = gateway_ms()
+        let queued = false
+        loop {
+            let done = std.sync.Mutex.with(table, { mut connections => try {
+                let c = take_connection(mut connections, id)?
+                let transport = if queued { move c.transport } else { c.transport.send(data)? }
+                let (ready, flush) = transport.flush()
+                if flush is .Failed(_) || gateway_ms() - start >= c.endpoint.timeout_ms {
+                    ready.close()
+                    fail hermes.platforms.stream.Error.Closed
+                }
+                connections.push_linear(Connection { id, endpoint: c.endpoint.clone(), transport: move ready, remaining: c.remaining.clone() })
+                flush is .Done
+            } })?
+            if done { return }
+            queued = true
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+
+    fn close(id: u64) {
+        std.sync.Mutex.with(table, { mut connections =>
+            let .Ok(c) = try take_connection(mut connections, id) else { return }
+            dispose_connection(move c)
+        })
+    }
+}

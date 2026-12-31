@@ -1,0 +1,181 @@
+namespace hermes.rooms
+
+pub enum Inspection { Active, Unknown, Terminal(hermes.core.TurnReport) }
+
+/// The host resolves these against the running member session. A missing
+/// session or a stale request must never grant approval or permit re-execution.
+pub shareable service MemberControl {
+    fn inspect(task:MemberTask) -> Inspection;
+    fn approve(task:MemberTask,request:str,choice:str) -> Option<std.json.Value>;
+    fn discard(task:MemberTask) -> bool;
+    /// True only after inspecting the exact attempt and proving it never ran.
+    fn retryable(task:MemberTask) -> bool;
+    fn interrupt(task:MemberTask) -> bool;
+}
+
+pub struct MemberTask {
+    pub room:str
+    pub member:str
+    pub profile:str
+    pub task:str
+    pub generation:i64
+}
+
+pub layer Unavailable:MemberControl {
+    fn inspect(_task:MemberTask) -> Inspection {.Unknown}
+    fn approve(_task:MemberTask,_request:str,_choice:str) -> Option<std.json.Value> {.None}
+    fn discard(_task:MemberTask) -> bool {false}
+    fn retryable(_task:MemberTask) -> bool {false}
+    fn interrupt(_task:MemberTask) -> bool {false}
+}
+
+priv fn identity(id:str,task:str,raw:str,generation:i64) -> MemberTask {
+    let v=std.json.Value.parse(raw) ?? .Null
+    MemberTask {room:id.clone(),task:task.clone(),member:field(v,"target_member_id"),profile:field(v,"target_profile"),generation}
+}
+
+pub fn task_action(mut db:bsqlite.Database,c:Config,method:str,p:std.json.Value,room:std.json.Value) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Random,MemberControl} fails {bsqlite.Error,hermes.store.Error} {
+    let id=field(room,"room_id")
+    let task=key(p,"task_id")?
+    let retry=method=="groups.retry"
+    let approve=method=="groups.approve"
+    let choice=field(p,"choice")
+    if approve && choice!="once" && choice!="deny" {fail hermes.store.Error.Invalid("room approval choice must be once or deny")}
+    let stale=hermes.store.Error.Invalid(if approve {"room approval is no longer pending"} else {"stale_generation"})
+    if db.query("SELECT name FROM sqlite_master WHERE name='hosted_room_driver_tasks'")?.is_empty() {fail stale}
+    let rows=db.query_params("""
+        SELECT thread_id,turn_id,payload_json,status,execution_generation,cancel_generation,cancel_id
+        FROM hosted_room_driver_tasks WHERE room_id=? AND task_id=?
+        """,[bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(task)])?
+    if rows.is_empty() {fail stale}
+    let row=rows.rows[0].vals
+    let generation=row[4].as_i64() ?? 0
+    let cancel=row[5].as_i64() ?? 0
+    let status=row[3].as_str() ?? ""
+    let who=identity(id,task,row[2].as_str() ?? "",generation)
+    if who.member.is_empty() || (hermes.core.text_at(p,"member_id") ?? (if retry {who.member.clone()} else {""}))!=who.member ||
+        (hermes.core.uint_at(p,"execution_generation") ?? (if retry {generation.to_u64()} else {0}))!=generation.to_u64() {fail stale}
+    let o=hermes.core.Obj.new()
+    if approve {
+        if status!="running" {fail stale}
+        let request=key(p,"request_id")?
+        let result=MemberControl.approve(who,request,choice) ?? fail stale
+        o.flag("approved",true)
+        o.put("result",move result)
+        return hermes.core.Obj.done(move o)
+    }
+    let discard="discard:$generation"
+    let replay=!retry && status=="cancelled" && row[6].as_str()==.Some(discard.clone())
+    if retry && status=="indeterminate" {
+        let d=hermes.store.acquire_driver(mut db,id,c.gateway,number(room,"authority_epoch").to_i64(),hermes.store.uuid()?)?
+        defer {let _=try hermes.store.release_driver(mut db,d)}
+        let attempt=hermes.store.Attempt {driver:d.clone(),id:task.clone(),execution:generation,cancellation:cancel,payload:row[2].as_str() ?? ""}
+        if !MemberControl.retryable(who) {fail hermes.store.Error.Invalid("unknown_execution")}
+        if !hermes.store.requeue_unseen(mut db,attempt)? {fail stale}
+    } else if !replay {
+        if retry {
+            if status!="deferred" || !row[6].is_null() {fail stale}
+            if !MemberControl.retryable(who) {fail hermes.store.Error.Invalid("session_busy")}
+        } else {
+            if (status!="indeterminate" && status!="deferred") || !row[6].is_null() {fail stale}
+            if !MemberControl.discard(who) {fail hermes.store.Error.Invalid("unknown_execution")}
+        }
+        let update=if retry {"status='queued',run_gateway_id=NULL,run_process_generation=NULL,run_lease_generation=NULL,started_at=NULL,indeterminate_at=NULL"}
+            else {"status='cancelled',cancel_id='discard:$generation',cancel_generation=cancel_generation+1,terminal_at=updated_at"}
+        let n=db.exec_params("""
+            UPDATE hosted_room_driver_tasks SET $update,updated_at=?
+            WHERE room_id=? AND task_id=? AND execution_generation=? AND cancel_generation=? AND status=?
+            AND EXISTS (SELECT 1 FROM hosted_rooms WHERE room_id=? AND authority_gateway_id=? AND authority_epoch=? AND disbanded_at IS NULL)
+            """,[bsqlite.OwnedVal.Real(hermes.store.now()),bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(task),.Int(generation),.Int(cancel),bsqlite.OwnedVal.text(status),
+            bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(c.gateway),.Int(number(room,"authority_epoch").to_i64())])?
+        if n!=1 {fail stale}
+    }
+    let receipt=hermes.core.Obj.new()
+    receipt.text("room_id",id)
+    receipt.text("task_id",task)
+    receipt.text("thread_id",row[0].as_str() ?? "")
+    receipt.text("turn_id",row[1].as_str() ?? "")
+    receipt.text("status",if retry {"queued"} else {"cancelled"})
+    receipt.int("execution_generation",generation)
+    receipt.int("cancel_generation",if retry || replay {cancel} else {cancel+1})
+    o.flag(if retry {"retried"} else {"discarded"},true)
+    o.put("task",hermes.core.Obj.done(move receipt))
+    hermes.core.Obj.done(move o)
+}
+
+/// Only notify the host after the stop fence is durable. A stopped turn
+/// cannot publish even when it finishes before its interruption arrives.
+pub fn interrupt_stopped(mut db:bsqlite.Database,room:std.json.Value,cancel:str) -> i64
+    needs {MemberControl,std.sys.Fs,std.sys.Clock} fails {bsqlite.Error} {
+    if db.query("SELECT name FROM sqlite_master WHERE name='hosted_room_driver_tasks'")?.is_empty() {return 0}
+    let id=field(room,"room_id")
+    let rows=db.query_params("""
+        SELECT task_id,payload_json,execution_generation,status,cancel_generation FROM hosted_room_driver_tasks
+        WHERE room_id=? AND cancel_id=? AND (status='deferred' OR (status='cancelled' AND started_at IS NOT NULL))
+        """,[bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(cancel)])?
+    let confirmed:i64=0
+    for row in rows.rows {
+        let v=row.vals
+        let task=identity(id,v[0].as_str() ?? "",v[1].as_str() ?? "",v[2].as_i64() ?? 0)
+        if !MemberControl.interrupt(task) || v[3].as_str()!=.Some("deferred") {continue}
+        confirmed+=db.exec_params("""
+            UPDATE hosted_room_driver_tasks SET status='cancelled',terminal_at=?1,updated_at=?1
+            WHERE room_id=?2 AND task_id=?3 AND status='deferred' AND execution_generation=?4 AND cancel_generation=?5
+              AND EXISTS(SELECT 1 FROM hosted_rooms WHERE room_id=?2 AND authority_gateway_id=?6 AND authority_epoch=?7)
+            """,[bsqlite.OwnedVal.Real(hermes.store.now()),bsqlite.OwnedVal.text(id),v[0].clone(),v[2].clone(),v[4].clone(),
+                bsqlite.OwnedVal.text(field(room,"authority_gateway_id")),.Int(number(room,"authority_epoch").to_i64())])?
+    }
+    confirmed
+}
+
+pub fn driver_status(mut db:bsqlite.Database,id:str,room:std.json.Value) -> Option<std.json.Value>
+    needs {std.sys.Fs} fails {bsqlite.Error} {
+    let actions:Vec<std.json.Value> = []
+    let error=stalled(mut db,id)?
+    if error.is_some() {
+        let action=hermes.core.Obj.new()
+        action.text("kind","retry")
+        action.text("task_id","prepare:$id")
+        action.int("execution_generation",1)
+        let names=hermes.core.items_at(room,"members").map {m=>hermes.core.text_or(m,"handle",field(m,"member_id"))}
+        action.text("member_id",std.text.join(names,", "))
+        actions.push(hermes.core.Obj.done(move action))
+    }
+    let counts=hermes.core.Obj.new()
+    let blocked=error.is_some()
+    let working=false
+    if !db.query("SELECT name FROM sqlite_master WHERE name='hosted_room_driver_tasks'")?.is_empty() {
+        let summary=db.query_params("SELECT status,count(*) FROM hosted_room_driver_tasks WHERE room_id=? GROUP BY status",[bsqlite.OwnedVal.text(id)])?
+        for row in summary.rows {
+            let name=row.vals[0].as_str() ?? ""
+            if name=="indeterminate" || name=="stopping" {blocked=true}
+            if name=="running" {working=true}
+            counts.int(name,row.vals[1].as_i64() ?? 0)
+        }
+        let rows=db.query_params("""
+            SELECT task_id,payload_json,execution_generation FROM hosted_room_driver_tasks
+            WHERE room_id=? AND status IN ('indeterminate','deferred') AND cancel_id IS NULL ORDER BY source_event_seq,task_id
+            """,[bsqlite.OwnedVal.text(id)])?
+        for row in rows.rows {
+            let v=row.vals
+            let task=identity(id,v[0].as_str() ?? "",v[1].as_str() ?? "",v[2].as_i64() ?? 0)
+            let action=hermes.core.Obj.new()
+            action.text("kind","retry")
+            action.text("task_id",task.task)
+            action.text("member_id",task.member)
+            action.int("execution_generation",task.generation)
+            actions.push(hermes.core.Obj.done(move action))
+        }
+    }
+    if actions.is_empty() && !blocked && !working {return .None}
+    let status=hermes.core.Obj.new()
+    status.flag("running",working)
+    status.flag("working",working)
+    status.flag("blocked",blocked)
+    status.put("counts",hermes.core.Obj.done(move counts))
+    status.list("peer_routes",[])
+    status.list("pending_actions",move actions)
+    status.text_opt("last_error",error)
+    .Some(hermes.core.Obj.done(move status))
+}

@@ -1,0 +1,174 @@
+/// Finding the jobs that are due and running them. Any number of processes may tick at once: one of
+/// them scans, and a job runs only for the process that claimed it.
+namespace hermes.cron
+
+/// A due job that has its row in the ledger.
+priv struct Start { job: Record, run_id: str }
+
+/// `hermes pause` stops new work for this profile, or for all when it was given at the root.
+pub fn is_paused(place: Place) -> bool needs { std.sys.Fs } {
+    let homes: Vec<str> = [place.home.clone()]
+    if (try place.home.find("/profiles/")) is .Ok(i) { homes.push(place.home[..i].clone()) }
+    // A home that cannot be read counts as paused.
+    for home in homes { if std.sys.Fs.exists(std.path.join(home, "ESTOP")) ?? true { return true } }
+    false
+}
+
+/// `HERMES_CRON_MAX_PARALLEL`, else `cron.max_parallel_jobs`; `.None` is no limit.
+priv fn parallel_limit(place: Place) -> Option<u64> needs { hermes.core.Settings } {
+    let n = match place.number("HERMES_CRON_MAX_PARALLEL") { .Some(x) => std.num.max(x, 0.0).to_u64(), .None => hermes.core.setting_uint("cron.max_parallel_jobs", 0) }
+    if n == 0 { .None } else { .Some(n) }
+}
+
+/// The jobs due now, their next slot already on file. Empty when another process is scanning.
+priv fn take_due(place: Place) -> Vec<Start>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings } fails { Refused } {
+    let out: Vec<Start> = []
+    if is_paused(place) { return out }
+    ensure_dir(place, place.cron(""))?
+    let taken = std.sys.Fs.try_lock_path(place.cron("tick")) catch { e => fail Refused { why: "Cron tick could not acquire tick lock: ${io_text(e)}" } }
+    let .Some(lock) = move taken else { return out }
+    defer std.sys.Fs.Lock.release(move lock)
+    let _ = recover_runs(place)?
+    for job in due_jobs(place)? {
+        let run_id = open_run(place, job.text_or("id", ""), "builtin", job.filled("_scheduled_instant"))?
+        out.push(Start { job: job.clone(), run_id })
+    }
+    out
+}
+
+/// Claims and runs one due job. What goes wrong around the run ends up in its row.
+priv fn start_one(place: Place, s: Start)
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, hermes.core.Settings, hermes.core.CommandGuard,
+        hermes.core.Turns, hermes.core.Courier, http.Client, hermes.net.Targets,
+    }
+{
+    let failure = match (try claim_fire(place, s.job.text_or("id", ""), false, false)) {
+        .Err(e) => "Fire claim failed: ${e.why}",
+        .Ok(.None) => "Fire claim lost; execution was not started.",
+        .Ok(.Some(job)) => match (try run_job(place, job, s.run_id, s.job.filled("_scheduled_instant"))) { .Ok(_) => return, .Err(e) => e.why.clone() },
+    }
+    let _ = try close_run(place, s.run_id, "failed", .Some(failure), .None)
+}
+
+/// One tick from start to end: runs what is due, waits for it, and says how many jobs that were.
+pub fn tick(place: Place) -> u64
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, hermes.core.Settings, hermes.core.CommandGuard,
+        hermes.core.Turns, hermes.core.Courier, http.Client, hermes.net.Targets,
+    }
+    fails { Refused }
+{
+    let batch = take_due(place)?
+    if !batch.is_empty() {
+        let _ = std.tasks.for_n_bounded<bool>(batch.len(), std.num.min(batch.len(), parallel_limit(place) ?? batch.len()), |i: u64| -> bool {
+            start_one(place, batch[i])
+            true
+        })
+    }
+    let _ = drain(place)?
+    batch.len()
+}
+
+/// The due jobs of a ticking process: those that wait for room, those a task may take, and the run
+/// ids of all that left the wait.
+priv struct Line { waiting: Vec<Start> = [], ready: Vec<Start> = [], at_work: Vec<str> = [] }
+
+/// Lets in as many waiting jobs as there is room for and says how many tasks that needs.
+priv fn admit(line: std.sync.Shared<std.sync.Mutex<Line>>, limit: Option<u64>) -> u64 {
+    std.sync.Shared.with_mutex(line) { mut l =>
+        let n: u64 = 0
+        while !l.waiting.is_empty() && l.at_work.len() < (limit ?? std.u64.MAX) {
+            let s = l.waiting.remove(0) ?? break
+            l.at_work.push(s.run_id.clone())
+            l.ready.push(s)
+            n += 1
+        }
+        n
+    }
+}
+
+/// Waits for the finished ones and gives back the others.
+priv fn reap(move all: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+    let still = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    loop {
+        let .Ok(t) = try all.pop_linear() else { break }
+        if t.is_finished() { t.join_ok() } else { still.push_linear(move t) }
+    }
+    Vec.drain_with(move all) { move t => t.join_ok() }
+    still
+}
+
+/// Ticks once a minute until `stop` is set: the gateway's scheduler. A long job does not hold up the
+/// next tick. At the end running jobs have `grace_ms` to finish before they are interrupted.
+pub fn keep_ticking(place: Place, stop: std.sync.Shared<std.sync.Mutex<bool>>, every_ms: u64 = 60_000, grace_ms: u64 = 0)
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, hermes.core.Settings, hermes.core.CommandGuard,
+        hermes.core.Turns, hermes.core.Courier, http.Client, hermes.net.Targets,
+    }
+{
+    let line: std.sync.Shared<std.sync.Mutex<Line>> = std.sync.Shared.new_mutex(Line {})
+    defer std.sync.Shared.release_mutex(move line)
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let timer = std.time.Timer.start()
+        let next: u64 = 0
+        while !std.sync.Shared.with_mutex(stop, { mut s => s }) {
+            if timer.elapsed_ms() >= next {
+                next = timer.elapsed_ms() + every_ms
+                scan_once(place, line)
+            }
+            for _ in 0..admit(line, parallel_limit(place)) { running.push_linear(fork { work_off(place, line) }) }
+            running = reap(move running)
+            std.tasks.sleep(std.time.millis(std.num.min(every_ms, 250).to_i64())) ?? ()
+        }
+        let left = std.sync.Shared.with_mutex(line) { mut l => l.waiting.clone() }
+        for s in left { let _ = try close_run(place, s.run_id, "failed", .Some("Not started: the gateway is shutting down."), .None) }
+        let stopping = std.time.Timer.start()
+        while !running.is_empty_linear() {
+            if stopping.elapsed_ms() >= grace_ms {
+                let ids = std.sync.Shared.with_mutex(line) { mut l => l.at_work.clone() }
+                for id in ids { let _ = try leave_mark(place, id, "cancel", GATEWAY_STOPS) }
+            }
+            running = reap(move running)
+            std.tasks.sleep(std.time.millis(20)) ?? ()
+        }
+        Vec.drain_with(move running) { move t => t.join_ok() }
+    }
+}
+
+/// Runs one of the jobs let in.
+priv fn work_off(place: Place, line: std.sync.Shared<std.sync.Mutex<Line>>)
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, hermes.core.Settings, hermes.core.CommandGuard,
+        hermes.core.Turns, hermes.core.Courier, http.Client, hermes.net.Targets,
+    }
+{
+    let next: Option<Start> = std.sync.Shared.with_mutex(line) { mut l => try l.ready.remove(0) }
+    let .Some(s) = next else { return }
+    start_one(place, s)
+    std.sync.Shared.with_mutex(line) { mut l => l.at_work.retain(|id: str| -> bool { id != s.run_id }) }
+}
+
+/// Puts the jobs due now in line and sends what waits for delivery.
+priv fn scan_once(place: Place, line: std.sync.Shared<std.sync.Mutex<Line>>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings, hermes.core.Courier } {
+    note_time(place, "ticker_heartbeat", " ${place.pid}")
+    match (try take_due(place)) {
+        .Ok(batch) => {
+            std.sync.Shared.with_mutex(line) { mut l => for s in batch { l.waiting.push(s.clone()) } }
+            note_time(place, "ticker_last_success", "")
+            std.sys.Fs.remove(place.cron("ticker_last_error")) ?? ()
+        },
+        .Err(e) => note_time(place, "ticker_last_error", "\n${kept_error(e.why.trim())}\n"),
+    }
+    let _ = try drain(place)
+}
+
+/// `<unix seconds><rest>`; the file only informs, so a failure to write it is no failure of the tick.
+priv fn note_time(place: Place, name: str, rest: str) needs { std.sys.Fs, std.sys.Clock } {
+    let us = std.sys.Clock.wall().ns / 1000
+    let part = "${us % 1_000_000}"
+    let _ = try write_private(place.cron(name), "${us / 1_000_000}.${"0".repeat(6 - part.len())}$part$rest")
+}

@@ -1,0 +1,554 @@
+namespace hermes
+
+priv fn failed(message: str) -> hermes.core.TurnReport {
+    hermes.core.TurnReport { ending: .Failed, error: message.clone() }
+}
+
+priv fn report(result: hermes.agent.TurnResult) -> hermes.core.TurnReport {
+    let ending = match result.end {
+        .Answered => hermes.core.TurnEnding.Answered,
+        .Stopped => hermes.core.TurnEnding.Interrupted,
+        _ => hermes.core.TurnEnding.Failed,
+    }
+    hermes.core.TurnReport {
+        ending, text: result.answer.clone(), usage: result.usage, reason: result.reason.clone()
+        error: if ending == .Failed { result.answer.clone() } else { "" }
+    }
+}
+
+priv fn inputs_for(turn: hermes.core.TurnRequest, profile: hermes.plugins.Profile, route: hermes.llm.ResolvedRoute)
+    -> hermes.prompt.Inputs needs { std.sys.Fs, std.sys.Env, std.sys.Clock, hermes.core.Settings } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) ?? 0
+    let local = std.time.at_offset(now, offset)
+    let release = std.sys.Fs.read_text("/proc/sys/kernel/osrelease") ?? ""
+    let cwd = std.sys.Fs.resolve(turn.workdir) ?? turn.workdir.clone()
+    let i = hermes.prompt.Inputs {
+        date: std.time.format_civil(local, "%A, %B %d, %Y")
+        timezone: if offset == 0 { "UTC, UTC+00:00" } else { std.sys.Env.var("TZ") ?? "" }
+        session_id: turn.session_id.clone(), profile: profile.name.clone(), home: profile.home.clone(), cwd
+        default_root: hermes.config.home_root(), safe_worker: profile.safe_worker
+        platform: if turn.platform == "oneshot" { "cli" } else { turn.platform.clone() }
+        oneshot: turn.platform == "oneshot", unattended: !profile.interactive
+        provider: route.provider.clone(), model: route.model.clone()
+        environment: hermes.prompt.Environment {
+            host: if release.is_empty() { "" } else { "Linux (${release.trim()})" }
+            user_home: std.sys.Env.var("HOME") ?? ""
+            scratch: "${profile.home}/cache/scratch"
+        }
+    }
+    i.configure()
+    i
+}
+
+/// PluginTools is a leaf, as are the skills. Only a granted override can reach here
+/// with the same name as a builtin.
+priv layer Extensions(turn_id: str, runtime: hermes.plugins.Runtime): hermes.core.Tools, hermes.tools.McpCatalog
+    needs { hermes.core.Tools, hermes.core.Front, std.sys.Process, hermes.plugins.Processes, Mcp } {
+    fn listed() -> Vec<(str, hermes.core.ToolSpec)> { Mcp.listed() }
+    fn specs() -> Vec<hermes.core.ToolSpec> {
+        let out: Vec<hermes.core.ToolSpec> = []
+        for tool in runtime.tools { out.push(tool.0.clone()) }
+        for spec in hermes.core.Tools.specs() { out.push(spec.clone()) }
+        out
+    }
+    fn call(name: str, args: std.json.Value, ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput {
+        for tool in runtime.tools {
+            if tool.0.name == name {
+                provide { hermes.plugins.PluginTools(runtime) } { return hermes.core.Tools.call(name, args, ctx) }
+            }
+        }
+        if name.starts_with("mcp__") && Mcp.call(turn_id, name, args) is .Some(reply) { return reply.clone() }
+        hermes.core.Tools.call(name, args, ctx)
+    }
+}
+
+pub fn compact_memory() -> std.sync.Shared<std.sync.Mutex<Map<str, hermes.compact.State>>> {
+    std.sync.Shared.new_mutex(Map.new<str, hermes.compact.State>())
+}
+
+pub layer Agent(start: Startup, path: str, folding: std.sync.Shared<std.sync.Mutex<Map<str, hermes.compact.State>>>): hermes.core.Turns needs {
+    hermes.core.Stage, hermes.core.Settings, hermes.core.Journal, hermes.core.SessionBook, hermes.tools.Recall, hermes.compact.History, hermes.compact.Guards,
+    hermes.llm.Wire, http.Client, hermes.net.Targets, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio,
+    std.tasks.Tasks, std.sys.Threads, std.os.Libc, pty.PtySys, hermes.plugins.Processes, hermes.socket.Sockets,
+    std.sys.Net, http.HostLookup, Mcp, Background, hermes.connectors.Servers, hermes.safety.Approvals,
+} {
+
+    let terminal: hermes.terminal.State = hermes.terminal.State.new()
+    defer hermes.terminal.State.close(move terminal)
+    let browsers: std.sync.Mutex<Vec<BrowserSession>> = std.sync.Mutex.new(Vec.new_linear<BrowserSession>())
+    defer close_browsers(move browsers)
+    let seen: std.sync.Mutex<Map<str, hermes.skills.Views>> = std.sync.Mutex.new(Map.new<str, hermes.skills.Views>())
+    let counts: std.sync.Mutex<Map<str, hermes.learn.Counters>> = std.sync.Mutex.new(Map.new<str, hermes.learn.Counters>())
+
+    fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        provide { std.sys.Env.Fixed(start.env.clone()), hermes.core.Front.On(turn.turn_id) } {
+            Background.begin(turn.session_id)
+            let options = hermes.llm.RouteOptions { model: turn.model.clone(), provider: turn.provider.clone() }
+            let routes = hermes.llm.session_chain(start.plugins.profile.home, turn.session_id, options, start.auth) catch { e => return failed(e.message) }
+            if routes.is_empty() { return failed("No model configured") }
+            let side = hermes.llm.side_routes(routes, start.auth)
+            let i = inputs_for(turn, start.plugins.profile, routes[0])
+            if start.ignore_rules {
+                i.ignore_rules = true
+                i.skip_context_files = true
+                i.skip_memory = true
+            }
+            i.pass_session_id = start.pass_session_id
+            let window = hermes.llm.context_length(i.provider, i.model, routes[0].route.base_url, hermes.llm.load_context_cache(i.home))
+            let ctx = hermes.core.ToolContext {
+                session_id: i.session_id.clone(), call_id: "", workdir: i.cwd.clone(), platform: i.platform.clone()
+            }
+            let skills = hermes.skills.profile(ctx)
+            start.plugins.add_skills(mut skills)
+            skills.oneshot = i.oneshot
+            let before = hermes.compact.recall(folding, i.session_id).compactions
+            let prior = seen.with { mut sessions => sessions.remove(i.session_id) }
+            let views = std.sync.Shared.new_mutex(prior ?? hermes.skills.Views.new())
+            defer std.sync.Shared.release_mutex(move views)
+            defer {
+                if hermes.compact.recall(folding, i.session_id).compactions == before {
+                    let saved = std.sync.Shared.with_mutex(views) { mut v => v.clone() }
+                    seen.with { mut sessions => let _ = sessions.insert(i.session_id.clone(), saved.clone()) }
+                }
+            }
+            let memory = hermes.tools.MemoryOptions {
+                home: i.home.clone(), memory: i.memory_enabled, user: i.user_profile_enabled, limits: i.limits
+            }
+            let search = hermes.tools.search_options(start.settings)
+            search.context_length = window
+            let servers = Mcp.discover(turn.turn_id)
+            for entry in servers { search.sources.insert(entry.1.name.clone(), "mcp-${entry.0}") }
+            let selection = selection_for(start, turn, i, servers, window)
+            let shell = hermes.terminal.read_env()
+            let files = hermes.tools.file_options(start.settings, hermes.terminal.env_get(shell, "TERMINAL_ENV"))
+            memory.backend = files.backend.clone()
+            files.user_home = i.environment.user_home.clone()
+            files.profile_home = i.home.clone()
+            files.openai = hermes.llm.wire.openai_family(i.model).is_some()
+            let browser = browser_specs(browsers, ctx, i.model)
+            let p = guard_policy(model_keys(routes))
+            let keys = p.exact.clone()
+            let verify = !i.safe_worker && hermes.lsp.verify_enabled(i.platform != "cli" && i.platform != "tui")
+            let chat = watched_session(turn, start.launch)
+            chat.host_access = true
+            let paths = hermes.safety.paths_here(start.env, i.home, [std.sys.Process.self_path() ?? ""])
+            provide {
+                PrivateJournal(keys),
+                Guards(p, i.home, turn.platform, start.env), TurnCheckpoints(checkpoint_config(i.home, start.checkpoints), p),
+                Outages(path), hermes.llm.PersistentFallbackModel(routes), hermes.llm.Auxiliary(side), hermes.compact.Patient,
+                hermes.plugins.Live(start.plugins),
+            // One list hands every layer the fully wrapped service. The answers use the side model and the plugins'
+            // hooks, which need a front, and the tool rules need the answers: three lists, or they form a circle.
+            } { provide { hermes.safety.Answers(chat) } { provide {
+                hermes.safety.ToolRules(chat),
+                hermes.safety.Guard(chat), hermes.prompt.Guard(p), hermes.safety.PathAccess(paths), hermes.prompt.Reads(p),
+                KeptHistory(turn.history.is_none()), hermes.compact.Folding.In(folding, compact_setup(side, routes[0], files)),
+                hermes.skills.Runtime.Offline, hermes.skills.Tools(skills, views),
+                hermes.tools.State(memory), hermes.web.FromEnv(start.env), hermes.net.Guarded, hermes.web.Tools,
+                BrowserTools(browsers, browser, start.env),
+                Extensions(turn.turn_id, start.plugins), hermes.tools.Files(files), Diagnostics(files, start.env),
+                hermes.terminal.Sessions(terminal, shell),
+                RecordChecks(i.home, verify, start.env, keys), Verify(i.home, verify, start.env),
+                hermes.connectors.Hosted.None, hermes.connectors.Catalog.None, hermes.connectors.ConnectionTools(connection_profile(start, turn)),
+                // Below the registry, so that a script's own calls are guarded too and nothing is shortened into a
+                // file before its secrets are hidden.
+                GuardedTools(p), hermes.tools.Registry(selection), Kin(i, skills, keys),
+                hermes.terminal.Scripts(terminal, shell), ScriptOutput(p, selection),
+                hermes.tools.Bridge(search), Offered,
+                hermes.prompt.Transcripts(p),
+            } {
+                if hermes.core.SessionBook.find(i.session_id).is_none() {
+                    hermes.core.SessionBook.save(hermes.core.SessionCard {
+                        id: i.session_id.clone(), model: i.model.clone(), provider: i.provider.clone(),
+                        cwd: i.cwd.clone(), source: turn.platform.clone()
+                    })
+                }
+                let wanted = if turn.skills.is_empty() { start.requested_skills.clone() } else { std.text.join(turn.skills, ",") }
+                let prompt = session_prompt(path, i, skills, keys, wanted) ?? return failed("Cannot load or save the session prompt")
+                if !turn.system.is_empty() { prompt = "$prompt\n\n${turn.system}".trim() }
+                for note in Background.reports(i.session_id) { prompt.push("\n\n$note") }
+                let history = [hermes.core.Message.text(.System, prompt)].to_vec()
+                let rows = turn.history.clone() ?? (hermes.core.Journal.load(i.session_id) catch { e => return failed(hide_keys(e.message, keys)) })
+                for row in rows { history.push(row.clone()) }
+                let content = turn.content.clone()
+                if content.is_none() && !turn.attachments.is_empty() {
+                    content = .Some(attachments(turn, ctx, files) ?? return failed("Cannot read attachment or unsupported attachment type"))
+                }
+                let ignored: Vec<str> = []
+                let opts = hermes.agent.TurnOptions {
+                    finite: i.oneshot || i.platform == "cron"
+                    delegation_dir: .Some("${i.home}/cache/delegation")
+                    project_context: if i.safe_worker { "" } else { hermes.prompt.project_context(i, i.files, mut ignored) }
+                    profile: if i.profile == "default" { "" } else { i.profile.clone() }
+                    home_label: hermes.config.show_home(i.home)
+                    content, note: turn.note.clone()
+                    model: i.model.clone(), provider: i.provider.clone(), session_id: i.session_id.clone(), workdir: i.cwd.clone(), platform: i.platform.clone()
+                    max_iterations: turn.max_turns, context_window: window, spill_dir: .Some("${i.home}/cache/spillover"), delegates: true
+                    effort: .Some(turn.effort.clone() ?? hermes.core.setting_text("agent.reasoning_effort", "medium"))
+                }
+                let plan: Option<hermes.llm.MoaPlan> = .None
+                if routes[0].provider == "moa" {
+                    let resolved = hermes.llm.moa_plan(routes[0], start.auth) catch { e => return failed(hide_keys(e.message, keys)) }
+                    plan = .Some(move resolved)
+                }
+                let first = history.len()
+                let result = provide { Kept(turn.history.is_none()) } { respond(mut history, turn.text, opts, plan) }
+                if turn.history.is_some() { return result }
+                let cfg = hermes.learn.config()
+                if cfg.enabled && !i.oneshot && i.platform != "cron" && !i.safe_worker {
+                    let request = hermes.core.ModelRequest { messages: move history, model: i.model.clone(), tools: hermes.core.Tools.specs() }
+                    let decision = counts.with { mut all =>
+                        let c = all.remove(i.session_id) ?? hermes.learn.Counters {}
+                        let decision = c.finish(cfg, request, first, result.ending)
+                        all.insert(i.session_id.clone(), c)
+                        decision
+                    }
+                    if result.ending == .Answered {
+                        Background.review(hermes.learn.Job { request, ctx, due: decision.due, window, provider: i.provider.clone() }, skills)
+                    }
+                }
+                if hermes.compact.exhausted(folding, i.session_id, result.reason) { result.reason = "compression_exhausted" }
+                result
+            } } }
+        }
+    }
+}
+
+/// Saves nothing when the caller keeps the conversation itself. It decides while running: a second `provide`
+/// with another journal compiles the whole agent loop a second time.
+priv layer Kept(stored: bool): hermes.core.Journal needs { hermes.core.Journal } {
+    fn append(id: str, message: hermes.core.Message, usage: Option<hermes.core.Usage>) { if stored { hermes.core.Journal.append(id, message, usage) } }
+    fn load(id: str) -> Vec<hermes.core.Message> fails { hermes.core.JournalError } { if stored { hermes.core.Journal.load(id)? } else { [] } }
+    fn hide_last(id: str, rows: u64) { if stored { hermes.core.Journal.hide_last(id, rows) } }
+}
+
+priv fn respond(mut history: Vec<hermes.core.Message>, text: str, opts: hermes.agent.TurnOptions,
+    plan: Option<hermes.llm.MoaPlan>) -> hermes.core.TurnReport needs {
+    hermes.core.Model, hermes.core.Tools, hermes.core.Front, hermes.core.Settings, hermes.core.Journal,
+    hermes.core.Compactor, hermes.core.Children, hermes.core.CommandGuard,
+    hermes.llm.Wire, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+} {
+    // Delegated work ends inside the call until the program can bring its results back later.
+    provide { hermes.llm.MoaModel(plan), hermes.agent.Subagents.None } { report(hermes.agent.take_turn(mut history, text, opts)) }
+}
+
+priv fn attachments(turn: hermes.core.TurnRequest, ctx: hermes.core.ToolContext, files: hermes.tools.FileOptions)
+    -> Option<hermes.core.Content> needs { std.sys.Fs, hermes.core.ToolAccess } {
+    let parts: Vec<std.json.Value> = []
+    if !turn.text.is_empty() {
+        let text = hermes.core.Obj.new()
+        text.text("type", "text")
+        text.text("text", turn.text)
+        parts.push(hermes.core.Obj.done(move text))
+    }
+    let remaining: u64 = 52_428_800
+    for file in turn.attachments {
+        let name = hermes.core.text_at(file, "path") ?? return .None
+        let mime = hermes.core.text_at(file, "mime") ?? return .None
+        let path = hermes.tools.resolved(name, ctx, files) ?? return .None
+        if hermes.core.ToolAccess.path(ctx, path, false).is_some() { return .None }
+        let stat = std.sys.Fs.stat(path) ?? return .None
+        if stat.kind != .File || stat.len > remaining { return .None }
+        let bytes = std.sys.Fs.read(path) ?? return .None
+        if bytes.len() > remaining { return .None }
+        remaining -= bytes.len()
+        let data = std.enc.base64_str(bytes.view_of(), .Standard)
+        match mime {
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif" => parts.push(hermes.web.image_part("data:$mime;base64,$data")),
+            "audio/wav" | "audio/mpeg" | "audio/mp3" => {
+                let audio = hermes.core.Obj.new()
+                audio.text("format", if mime == "audio/wav" { "wav" } else { "mp3" })
+                audio.text("data", data)
+                let part = hermes.core.Obj.new()
+                part.text("type", "input_audio")
+                part.put("input_audio", hermes.core.Obj.done(move audio))
+                parts.push(hermes.core.Obj.done(move part))
+            },
+            _ => return .None,
+        }
+    }
+    .Some(.Parts(move parts))
+}
+
+/// The agent names the visible tools. Bridge resolves a deferred call before Registry
+/// checks that same list, so keep the requested names for that check. Registry's own selection
+/// still limits what they reach, and the agent refuses what a subagent must not have.
+priv layer Offered: hermes.core.Tools needs { hermes.core.Tools } {
+    fn specs() -> Vec<hermes.core.ToolSpec> { hermes.core.Tools.specs() }
+    fn call(name: str, args: std.json.Value, ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput {
+        if name != "tool_call" || !ctx.enabled.contains(name) {
+            return hermes.core.Tools.call(name, args, ctx)
+        }
+        let next = ctx.clone()
+        if hermes.core.text_at(args, "name") is .Some(tool) { next.enabled.push(tool.clone()) }
+        for entry in hermes.core.items_at(args, "calls") {
+            if hermes.core.text_at(entry, "name") is .Some(tool) { next.enabled.push(tool.clone()) }
+        }
+        hermes.core.Tools.call(name, args, next)
+    }
+}
+
+pub shareable service Background {
+    fn begin(id: str);
+    fn review(job: hermes.learn.Job, profile: hermes.skills.Profile);
+    fn edited(_id: str, _env: hermes.lsp.ServerEnv, _server: hermes.lsp.Server, _edit: hermes.lsp.Edit, _started: u64, mut _output: hermes.core.Obj) {}
+    fn reports(_id: str) -> Vec<str> { [] }
+    fn run();
+    fn stop();
+}
+
+pub layer Background.Off: Background {
+    fn begin(_id: str) {}
+    fn review(_job: hermes.learn.Job, _profile: hermes.skills.Profile) {}
+    fn run() {}
+    fn stop() {}
+}
+
+priv enum ReviewEvent {
+    Begin { id: str },
+    Finished { job: hermes.learn.Job, profile: hermes.skills.Profile },
+}
+
+priv fn review_queue() -> std.sync.Channel<ReviewEvent> { std.sync.Channel.new<ReviewEvent>(0) }
+priv fn release_reviews(move queue: std.sync.Channel<ReviewEvent>) { std.sync.Channel.release(move queue) }
+
+/// The CLI has one active conversation. Switching conversations retires its review worker.
+pub layer Workers: Background needs {
+    hermes.core.SideModel, hermes.core.Tools, hermes.core.Hooks, hermes.core.Front, hermes.core.Settings,
+    std.sys.Fs, std.sys.Clock, std.sys.Process, hermes.skills.Runtime, std.tasks.Tasks,
+} {
+    let queue: std.sync.Channel<ReviewEvent> = review_queue()
+    defer release_reviews(move queue)
+    let queues: std.sync.Mutex<Vec<Checks>> = check_queues()
+    defer release_checks(move queues)
+    let starts: std.sync.Channel<u64> = launches()
+    defer release_launches(move starts)
+
+    fn edited(id: str, env: hermes.lsp.ServerEnv, server: hermes.lsp.Server, edit: hermes.lsp.Edit, started: u64, mut output: hermes.core.Obj) {
+        let check = check_queue(queues, starts, id, env, server)
+        defer std.sync.Shared.release_with(move check, hermes.lsp.Checks.release)
+        check.with { q => q.after_edit(edit, started, mut output) }
+    }
+
+    fn reports(id: str) -> Vec<str> {
+        queues.with { mut all =>
+            let notes: Vec<str> = []
+            for i in 0..all.len_linear() {
+                if all.view_linear()[i].id == id {
+                    all.view_linear()[i].queue.with { q =>
+                        for note in q.drain() { notes.push(note.clone()) }
+                    }
+                }
+            }
+            notes
+        }
+    }
+
+    fn begin(id: str) { let _ = queue.try_send(.Begin(id.clone())) }
+    fn review(job: hermes.learn.Job, profile: hermes.skills.Profile) {
+        let _ = queue.try_send(.Finished { job: job.clone(), profile: profile.clone() })
+    }
+    fn run() {
+        scope {
+            let checks = fork { check_loop(queues, starts) }
+            defer checks.join_ok()
+            provide { hermes.learn.ViaSideModel } { review_loop(queue) }
+        }
+    }
+    fn stop() {
+        queue.close()
+        starts.close()
+        queues.with { mut all =>
+            for i in 0..all.len_linear() { all.view_linear()[i].queue.with { q => q.stop() } }
+        }
+    }
+}
+
+priv fn review_loop(queue: std.sync.Channel<ReviewEvent>) needs {
+    hermes.core.Tools, hermes.core.Hooks, hermes.core.Front, hermes.core.Settings,
+    std.sys.Fs, std.sys.Clock, std.sys.Process, hermes.skills.Runtime, std.tasks.Tasks, hermes.core.Model,
+} {
+    let cfg = hermes.learn.config()
+    loop {
+        let event = queue.recv() ?? return
+        let .Finished { job, profile } = event else { continue }
+        if !job.due.memory && !job.due.skills { continue }
+        let session = hermes.learn.Session.new()
+        defer session.release()
+        scope {
+            let worker = fork { session.worker(profile, cfg) }
+            defer worker.join_ok()
+            defer session.stop()
+            session.submit(job)
+            loop {
+                let next = queue.recv() ?? break
+                match next {
+                    .Begin { id } => if id == job.ctx.session_id { session.begin() } else { break },
+                    .Finished { job: update, .. } => session.submit(update),
+                }
+            }
+        }
+    }
+}
+
+priv linear struct BrowserSession {
+    id: str
+    browsers: hermes.browser.Browsers
+}
+
+priv fn close_browsers(move sessions: std.sync.Mutex<Vec<BrowserSession>>)
+    needs { http.Client, hermes.socket.Sockets, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    std.sync.Mutex.into_inner(move sessions).drain_with { move entry =>
+        let BrowserSession { browsers, .. } = move entry
+        browsers.close()
+    }
+}
+
+priv fn browser_specs(sessions: std.sync.Mutex<Vec<BrowserSession>>, ctx: hermes.core.ToolContext, model: str)
+    -> Vec<hermes.core.ToolSpec> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, hermes.core.Settings, hermes.socket.Sockets, http.Client } {
+    let cdp = !hermes.browser.endpoint().is_empty()
+    sessions.with { mut all =>
+        for slot in 0..all.len_linear() {
+            if all.view_linear()[slot].id == ctx.session_id {
+                let .Some(entry) = all.try_remove(slot) else { break }
+                entry.browsers.sweep(std.sys.Clock.now())
+                let specs = hermes.browser.specs(!hermes.browser.endpoint(entry.browsers.live).is_empty(), false)
+                specs.push(entry.browsers.spec())
+                all.push_linear(move entry)
+                return specs
+            }
+        }
+        let state = hermes.browser.Browsers.configured(true, hermes.web.native_images(model))
+        let .Some(browsers) = move state else { return Vec.new<hermes.core.ToolSpec>() }
+        let specs = hermes.browser.specs(cdp, false)
+        specs.push(browsers.spec())
+        all.push_linear(BrowserSession { id: ctx.session_id.clone(), browsers: move browsers })
+        specs
+    }
+}
+
+priv layer BrowserTools(sessions: std.sync.Mutex<Vec<BrowserSession>>, offered: Vec<hermes.core.ToolSpec>, env: std.sys.EnvMap): hermes.core.Tools
+    needs { hermes.core.Tools, hermes.core.Settings, hermes.core.Front, hermes.core.CommandGuard, hermes.net.Targets,
+        std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, hermes.socket.Sockets, http.Client } {
+    fn specs() -> Vec<hermes.core.ToolSpec> {
+        let out = hermes.core.Tools.specs()
+        for spec in offered { out.push(spec.clone()) }
+        out
+    }
+    fn call(name: str, args: std.json.Value, ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput {
+        for spec in offered {
+            if spec.name != name { continue }
+            provide { std.sys.Env.Fixed(env.clone()), std.sys.Unix.Live, hermes.browser.ProfilePolicy } {
+                return sessions.with { mut all =>
+                    for slot in 0..all.len_linear() {
+                        if all.view_linear()[slot].id == ctx.session_id {
+                            let .Some(entry) = all.try_remove(slot) else { break }
+                            let reply = entry.browsers.dispatch(name, args)
+                            all.push_linear(move entry)
+                            return reply
+                        }
+                    }
+                    hermes.core.ToolOutput.error("No browser in this session")
+                }
+            }
+        }
+        hermes.core.Tools.call(name, args, ctx)
+    }
+}
+
+priv struct Checks {
+    id: str
+    server: hermes.lsp.Server
+    env: hermes.lsp.ServerEnv
+    queue: std.sync.Shared<hermes.lsp.Checks>
+}
+
+priv fn check_queues() -> std.sync.Mutex<Vec<Checks>> { std.sync.Mutex.new(Vec.new_linear<Checks>()) }
+priv fn launches() -> std.sync.Channel<u64> { std.sync.Channel.new<u64>(0) }
+priv fn release_launches(move starts: std.sync.Channel<u64>) { std.sync.Channel.release(move starts) }
+
+priv fn release_checks(move queues: std.sync.Mutex<Vec<Checks>>) {
+    std.sync.Mutex.into_inner(move queues).drain_with { move entry =>
+        let Checks { queue, .. } = move entry
+        std.sync.Shared.release_with(move queue, hermes.lsp.Checks.release)
+    }
+}
+
+priv fn check_queue(queues: std.sync.Mutex<Vec<Checks>>, starts: std.sync.Channel<u64>, id: str, env: hermes.lsp.ServerEnv, server: hermes.lsp.Server)
+    -> std.sync.Shared<hermes.lsp.Checks> {
+    queues.with { mut all =>
+        for i in 0..all.len_linear() {
+            if all.view_linear()[i].id == id && all.view_linear()[i].server.id == server.id && all.view_linear()[i].server.root == server.root {
+                return all.view_linear()[i].queue.share()
+            }
+        }
+        let queue = std.sync.Shared.new(hermes.lsp.Checks.new())
+        let index = all.len_linear()
+        all.push_linear(Checks { id: id.clone(), env: env.clone(), server: server.clone(), queue: queue.share() })
+        let _ = starts.try_send(index)
+        move queue
+    }
+}
+
+priv fn check_worker(queues: std.sync.Mutex<Vec<Checks>>, index: u64)
+    needs { std.sys.Process, std.sys.Clock, hermes.core.Settings } {
+    let (queue, server, env) = queues.with { mut all =>
+        (all.view_linear()[index].queue.share(), all.view_linear()[index].server.clone(), all.view_linear()[index].env.clone())
+    }
+    defer std.sync.Shared.release_with(move queue, hermes.lsp.Checks.release)
+    queue.with { q => q.worker(hermes.lsp.config(), server, env) }
+}
+
+priv fn check_loop(queues: std.sync.Mutex<Vec<Checks>>, starts: std.sync.Channel<u64>)
+    needs { std.sys.Process, std.sys.Clock, hermes.core.Settings, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let index = starts.recv() ?? break
+            tasks.push_linear(fork { check_worker(queues, index) })
+        }
+        Vec.drain_with(move tasks) { move task => task.join_ok() }
+    }
+}
+
+priv fn read_edit(path: str) -> Option<str> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) ?? return .None
+    if stat.kind != .File || stat.len > 52_428_800 { return .None }
+    (try std.sys.Fs.read_text(path)).ok()
+}
+
+priv layer Diagnostics(files: hermes.tools.FileOptions, env: std.sys.EnvMap): hermes.core.Tools
+    needs { hermes.core.Tools, hermes.core.ToolAccess, hermes.core.Settings, Background, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fn specs() -> Vec<hermes.core.ToolSpec> { hermes.core.Tools.specs() }
+    fn call(name: str, args: std.json.Value, ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput {
+        let started = std.sys.Clock.now()
+        let server: Option<hermes.lsp.Server> = .None
+        let path = ""
+        let before: Option<str> = .None
+        if (name == "write_file" || name == "patch") && hermes.lsp.config().enabled {
+            path = hermes.tools.resolved(hermes.core.text_or(args, "path", ""), ctx, files) ?? ""
+            provide { std.sys.Env.Fixed(env.clone()), hermes.tools.FileAccess(files, false) } {
+                if !path.is_empty() && hermes.lsp.under(path, ctx.workdir) && hermes.core.ToolAccess.path(ctx, path, false).is_none() {
+                    server = hermes.lsp.resolve(hermes.lsp.config(), files.profile_home, ctx.workdir, path)
+                    if server.is_some() { before = read_edit(path) }
+                }
+            }
+        }
+        let reply = hermes.core.Tools.call(name, args, ctx)
+        if reply.is_error || (server.is_none() && !hermes.lsp.config().enabled) { return reply }
+        let value = std.json.Value.parse(reply.text) ?? return reply
+        if !(value is .Object { .. }) { return reply }
+        let notes = Background.reports(ctx.session_id)
+        if notes.is_empty() && server.is_none() { return reply }
+        let output = hermes.tools.object(value)
+        if !notes.is_empty() { output.text("previous_lsp_diagnostics", std.text.join(notes, "\n")) }
+        if server is .Some(s) && (std.sys.Fs.resolve(path) ?? "") == path && read_edit(path) is .Some(after) {
+            let edit = hermes.lsp.Edit { path, language: s.language.clone(), before, after: after.clone() }
+            let child = provide { std.sys.Env.Fixed(env.clone()) } { hermes.lsp.server_env(ctx) }
+            Background.edited(ctx.session_id, child, s, edit, started, mut output)
+        }
+        reply.text = hermes.core.Obj.encode(move output)
+        reply
+    }
+}

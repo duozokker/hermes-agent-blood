@@ -1,0 +1,387 @@
+/// Signing in, against one small server that is the MCP server and its sign-in server at once.
+namespace hermes.mcp
+
+/// What the fake server does differently.
+@derive(Copy, Eq)
+priv enum Desk { Plain, Denies, Refuses, Outage, Closed, NoRegister, OnlyApproved }
+
+priv fn form_field(body: str, key: str) -> str { std.url.query_param(body, key) ?? "" }
+
+/// Serves until a connection comes without a request. Tokens are `at-1`, `at-2` and so on, and a
+/// refresh token works once.
+priv fn play_desk(listener: std.os.Fd, desk: Desk) -> Vec<str> needs { std.sys.Net } {
+    let base = "http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}"
+    let brain = Brain {}
+    let heard: Vec<str> = []
+    let issued: u64 = 0
+    let polls: u64 = 0
+    // The server forgets this token when the tool `revoke` runs.
+    let is_revoked = false
+    loop {
+        let .Ok(fd) = try std.sys.Net.accept(listener) else { break () }
+        let request = read_request(fd)
+        if request.len() == 0 {
+            std.sys.Net.close_quiet(move fd)
+            break ()
+        }
+        let (head, body) = parts_of(request) ?? ("", "")
+        let path = head.split(" ")[1].clone()
+        let json = "Content-Type: application/json\r\n"
+        let answer = match path {
+            "/.well-known/oauth-protected-resource/mcp" => reply("200 OK", json, "{\"resource\":\"$base/mcp\",\"authorization_servers\":[\"$base\"],\"scopes_supported\":[\"notes.read\"]}"),
+            "/.well-known/oauth-authorization-server" => reply("200 OK", json, "{\"issuer\":\"$base\",\"authorization_endpoint\":\"$base/authorize\",\"token_endpoint\":\"$base/token\",\"registration_endpoint\":\"$base/register\",\"device_authorization_endpoint\":\"$base/device\"}"),
+            "/register" => {
+                let about = std.json.Value.parse(body) ?? .Null
+                heard.push("register ${hermes.core.text_or(about, "client_name", "")} ${hermes.core.text_or(about, "scope", "")}")
+                match desk {
+                    .NoRegister => reply("404 Not Found", "", ""),
+                    .OnlyApproved => reply("403 Forbidden", "", ""),
+                    _ => reply("201 Created", json, r#"{"client_id":"cid-1","token_endpoint_auth_method":"none"}"#),
+                }
+            },
+            "/device" => reply("200 OK", json, "{\"device_code\":\"d-1\",\"user_code\":\"ABCD\",\"verification_uri\":\"$base/activate\",\"interval\":0.02,\"expires_in\":60}"),
+            "/token" => {
+                let kind = form_field(body, "grant_type")
+                let secret = form_field(body, "client_secret")
+                heard.push("token ${if kind.ends_with("device_code") { "device_code" } else { kind }} ${form_field(body, "client_id")} $secret${form_field(body, "refresh_token")}")
+                polls += 1
+                if kind.ends_with("device_code") && desk is .Denies {
+                    reply("400 Bad Request", json, r#"{"error":"access_denied"}"#)
+                } else if kind.ends_with("device_code") && polls < 3 {
+                    reply("400 Bad Request", json, r#"{"error":"authorization_pending"}"#)
+                } else if kind == "refresh_token" && desk is .Outage {
+                    reply("503 Service Unavailable", "Retry-After: 900\r\n", "")
+                } else if kind == "refresh_token" && (desk is .Refuses || form_field(body, "refresh_token") != "rt-$issued") {
+                    reply("400 Bad Request", json, r#"{"error":"invalid_grant"}"#)
+                } else {
+                    issued += 1
+                    is_revoked = false
+                    reply("200 OK", json, "{\"access_token\":\"at-$issued\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"rt-$issued\",\"scope\":\"notes.read\"}")
+                }
+            },
+            "/mcp" => {
+                let is_in = !is_revoked && issued > 0 && std.text.ascii_lower_str(head).contains("authorization: bearer at-$issued")
+                let m = std.json.Value.parse(body) ?? .Null
+                let tool = hermes.core.text_or(hermes.core.at(m, "params") ?? .Null, "name", "")
+                if !is_in {
+                    heard.push("401")
+                    reply("401 Unauthorized", "WWW-Authenticate: Bearer resource_metadata=\"$base/.well-known/oauth-protected-resource/mcp\"\r\n", "")
+                } else if head.starts_with("HEAD") {
+                    reply("200 OK", json, "")
+                } else {
+                    if tool.len() > 0 { heard.push("call $tool at-$issued") }
+                    if tool == "write" { is_revoked = true }
+                    let frames = brain.hear(m)
+                    if frames.is_empty() { reply("202 Accepted", "", "") } else { reply("200 OK", json, frames[0]) }
+                }
+            },
+            _ => reply("404 Not Found", "", ""),
+        }
+        send_text(fd, answer)
+        std.sys.Net.close_quiet(move fd)
+    }
+    heard
+}
+
+priv fn signed_config(listener: std.os.Fd, oauth: str) -> ServerConfig needs { std.sys.Net } {
+    let c = web_config("w", listener)
+    c.headers = []
+    c.oauth = .Some(args(oauth))
+    c
+}
+
+/// The browser's part: the user agrees and is sent back with this sign-in's state.
+priv fn approve(p: PendingLogin) -> Callback { Callback { code: "c1", state: std.url.query_param(p.url, "state") ?? "" } }
+
+priv fn sign_in(c: ServerConfig, home: str) -> str needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let done = try {
+        let p = begin_login(c, home, "http://127.0.0.1:9/callback")?
+        finish_login(c, home, p, approve(p))?
+        p.url
+    }
+    match done { .Ok(url) => url, .Err(e) => "failed: ${e.message}" }
+}
+
+/// Makes the stored access token look old.
+priv fn expire(c: ServerConfig, home: str) needs { std.sys.Fs, std.sys.Clock } {
+    let store = TokenStore.of(home, c.name, c.url ?? "")
+    if (store.grant() ?? .None) is .Some(g) {
+        let old = g.clone()
+        old.expires_at = .Some(1.0)
+        store.save_grant(old) ?? ()
+    }
+}
+
+/// Remembers what it shows, and pastes the redirect when it is asked for one.
+priv layer Window(shown: std.sync.Shared<std.sync.Mutex<Vec<str>>>, pastes: bool): hermes.core.Front {
+    fn emit(event: hermes.core.Event) {
+        if event is .Notice { value } { std.sync.Shared.with_mutex(shown) { mut s => s.push(value.clone()) } }
+    }
+    fn approve(_command: str, _rule: str, _why: str) -> hermes.core.Approval { .Deny }
+    fn stopped() -> bool { false }
+    fn clarify(_question: str, _choices: [str]) -> Option<str> {
+        if !pastes { return .None }
+        .Some("https://elsewhere.example/callback?code=c1&state=${shown_state(shown)}")
+    }
+}
+
+priv fn shown_state(shown: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> str {
+    let text = std.sync.Shared.with_mutex(shown) { mut s => if s.is_empty() { "" } else { s[0].clone() } }
+    std.url.query_param(text.trim(), "state") ?? ""
+}
+
+/// Plays a browser: first a visit that belongs to another sign-in, then the real redirect.
+priv fn browse(shown: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = now_ms() + 10_000
+    while shown_state(shown).len() == 0 && now_ms() < deadline { std.tasks.sleep(std.time.millis(10)) ?? () }
+    let state = shown_state(shown)
+    let text = std.sync.Shared.with_mutex(shown) { mut s => if s.is_empty() { "" } else { s[0].clone() } }
+    let back = std.url.query_param(text.trim(), "redirect_uri") ?? ""
+    let port = port_of(back)
+    [visit(port, "/favicon.ico"), visit(port, "/callback?code=x&state=other"), visit(port, "/callback?code=c1&state=$state")]
+}
+
+priv fn visit(port: u16, target: str) -> str needs { std.sys.Net } {
+    let fd = match move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) {
+        .Ok(f) => move f,
+        .Err(_) => return "no connection",
+    }
+    send_text(fd, "GET $target HTTP/1.1\r\nHost: x\r\n\r\n")
+    let status = read_request(fd).split("\r\n")[0].clone()
+    std.sys.Net.close_quiet(move fd)
+    status
+}
+
+/// Runs `login` with the window, and a browser when `has_browser`.
+priv fn log_in(c: ServerConfig, home: str, flow: LoginFlow, has_browser: bool) -> Vec<str>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client }
+{
+    let none: Vec<str> = []
+    let shown = std.sync.Shared.new_mutex(move none)
+    defer std.sync.Shared.release_mutex(move shown)
+    scope {
+        let browser = fork { if has_browser { browse(shown) } else { [] } }
+        let outcome = provide { Window(shown, !has_browser) } { try login(c, home, flow) }
+        let out = std.tasks.Task.join_ok(move browser)
+        out.push(match outcome { .Ok(_) => "signed in", .Err(e) => e.message.clone() })
+        out
+    }
+}
+
+priv struct Visit { said: Vec<str>, heard: Vec<str> }
+
+/// One user story: signs in with `oauth`, then `then` says what happens before the tools run.
+priv fn story(desk: Desk, oauth: str, is_expired: bool, todo: Vec<(str, str)>) -> Visit
+    needs {
+        std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env,
+        http.HostLookup, std.sys.TlsRoots, tls.Tls,
+    }
+    fails { std.sys.IoError }
+{
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    std.test.with_temp_dir("mcp") { dir =>
+        let c = signed_config(listener, oauth)
+        let plan = options(dir, [c.clone()])
+        let home = plan.around.home.clone()
+        scope {
+            let server = fork { play_desk(listener, desk) }
+            let said = provide { http.Client.Reactor(local()), Person("", .Deny), Four, Pool(plan) } {
+                let all: Vec<str> = [sign_in(c, home)]
+                if is_expired { expire(c, home) }
+                if !todo.is_empty() { for line in run_all(todo) { all.push(line.clone()) } }
+                let left = (TokenStore.of(home, c.name, c.url ?? "").grant() ?? .None)
+                all.push(if left is .Some(g) { "${g.access} ${g.refresh ?? ""}" } else { "signed out" })
+                all
+            }
+            stop_web(listener)
+            Visit { said, heard: std.tasks.Task.join_ok(move server) }
+        }
+    }?
+}
+
+test "a sign-in is stored, used, and refreshed when it is old or refused" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let r = story(.Plain, "{}", true, [("mcp__w__echo", r#"{"say":"in"}"#), ("mcp__w__write", "{}"), ("mcp__w__echo", r#"{"say":"back"}"#)])?
+        assert r.said[0].contains("/authorize?response_type=code&client_id=cid-1&")
+        assert r.said[0].contains("code_challenge_method=S256")
+        assert r.said[0].contains("scope=notes.read")
+        assert r.said[1] == r#"{"result":"echo: in"}"#
+        assert r.said[3] == r#"{"result":"echo: back"}"#
+        assert r.said[4] == "at-3 rt-3"
+        // The first 401 is the knock that finds the sign-in server.
+        assert r.heard == [
+            "401", "register Hermes Agent notes.read", "token authorization_code cid-1 ", "token refresh_token cid-1 rt-1",
+            "call echo at-2", "call write at-2", "401", "token refresh_token cid-1 rt-2", "call echo at-3",
+        ]
+    }
+}
+
+test "an outage of the sign-in server keeps the sign-in and is not asked again too early" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let r = story(.Outage, "{}", true, [("specs", ""), ("specs", "")])?
+        assert r.said[3] == "at-1 rt-1"
+        let refreshes: u64 = 0
+        for h in r.heard { if h.starts_with("token refresh_token") { refreshes += 1 } }
+        assert refreshes == 1
+    }
+}
+
+test "a refresh token the server refuses asks for a new sign-in" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        // The token dies while the server is connected, so the call itself finds out.
+        let r = story(.Refuses, "{}", false, [("mcp__w__write", "{}"), ("mcp__w__echo", "{}")])?
+        assert r.said[2].contains("MCP server 'w' requires re-authentication. Run `hermes mcp login w`")
+        assert r.said[2].contains(r#""needs_reauth":true"#)
+        assert !r.heard.contains("call echo at-1")
+    }
+}
+
+test "scopes the user pinned are never widened" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let r = story(.Plain, r#"{"scope":"notes.list","client_name":"Mine"}"#, false, [])?
+        assert r.said[0].contains("scope=notes.list")
+        assert r.heard[1] == "register Mine notes.list"
+    }
+    let a = AuthServer { doc: .Null, issuer: "https://as.example", named: .None, served_from: "", resource: "", asked_scope: .Some("a b"), offered_scope: .Some("c") }
+    let c = ServerConfig { name: "x", oauth: .Some(args(r#"{"scope":"a"}"#)) }
+    let refused = match (try wanted_scope(c, a)) { .Ok(_) => "", .Err(e) => e.message }
+    assert refused.contains("demands scopes outside the configured oauth.scope (b)")
+    assert (wanted_scope(ServerConfig { name: "x" }, a) ?? .None) == .Some("a b")
+}
+
+test "servers without open registration say what to do" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let none = story(.NoRegister, "{}", false, [])?
+        assert none.said[0].contains("'w' does not support automatic client registration")
+        let approved = story(.OnlyApproved, "{}", false, [])?
+        assert approved.said[0].contains("'w' only allows pre-approved OAuth clients")
+        // With the user's own client nobody registers, and a changed one ends the old sign-in.
+        let own = story(.NoRegister, r#"{"client_id":"mine","client_secret":"s3"}"#, false, [("mcp__w__echo", r#"{"say":"own"}"#)])?
+        assert own.said[1] == r#"{"result":"echo: own"}"#
+        assert own.heard == ["401", "token authorization_code mine s3", "call echo at-1"]
+    }
+}
+
+test "the browser's answer counts only with this sign-in's state, and a pasted one works too" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.test.with_temp_dir("mcp") { home =>
+            let c = signed_config(listener, "{}")
+            scope {
+                let server = fork { play_desk(listener, .Plain) }
+                provide { http.Client.Reactor(local()) } {
+                    assert log_in(c, home, .Browser, true) == ["HTTP/1.1 404 Not Found", "HTTP/1.1 400 Bad Request", "HTTP/1.1 200 OK", "signed in"]
+                    assert log_in(c, home, .Browser, false) == ["signed in"]
+                }
+                stop_web(listener)
+                assert std.tasks.Task.join_ok(move server).contains("token authorization_code cid-1 ")
+            }
+        }?
+    }
+}
+
+test "a device sign-in waits for the user, and a refusal ends it" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        for case in [(Desk.Plain, "signed in"), (Desk.Denies, "Device authorization failed: access_denied")] {
+            let listener = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            std.test.with_temp_dir("mcp") { home =>
+                let c = signed_config(listener, "{}")
+                scope {
+                    let server = fork { play_desk(listener, case.0) }
+                    let said = provide { http.Client.Reactor(local()) } { log_in(c, home, .Device, false) }
+                    stop_web(listener)
+                    let heard = std.tasks.Task.join_ok(move server)
+                    assert said == [case.1.clone()]
+                    let polls: u64 = 0
+                    for h in heard { if h.starts_with("token device_code") { polls += 1 } }
+                    assert polls == if case.0 is .Plain { 3 } else { 1 }
+                    assert std.sys.Fs.exists(TokenStore.of(home, "w", c.url ?? "").path(".json"))? == (case.0 is .Plain)
+                }
+            }?
+        }
+    }
+}
+
+test "a callback from another server is refused" {
+    let a = AuthServer { doc: .Null, issuer: "https://as.example", named: .None, served_from: "", resource: "", asked_scope: .None, offered_scope: .None }
+    assert (try check_issuer(a, .Some("https://as.example/"))) is .Ok(_)
+    assert (try check_issuer(a, .None)) is .Ok(_)
+    assert (try check_issuer(a, .Some("https://evil.example"))) is .Err(_)
+    a.doc = args(r#"{"authorization_response_iss_parameter_supported":true}"#)
+    assert (try check_issuer(a, .None)) is .Err(_)
+}
+
+test "a server's document has to be its own" {
+    assert is_own_document("https://as.example/", "https://as.example", "x", "x")
+    assert !is_own_document("https://evil.example", "https://as.example", "x", "x")
+    let at = "https://as.example/.well-known/oauth-authorization-server/mcp-issuer"
+    assert is_own_document("https://as.example", "https://as.example/mcp-issuer", at, at)
+    assert !is_own_document("https://as.example", "https://as.example/mcp-issuer", "https://other.example/x", at)
+    assert is_entra_template("https://login.microsoftonline.com/{tenantid}/v2.0", "https://login.microsoftonline.com/common/v2.0")
+    assert !is_entra_template("https://evil.example/{tenantid}/v2.0", "https://login.microsoftonline.com/common/v2.0")
+}
+
+test "stored tokens belong to one address" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        std.test.with_temp_dir("mcp") { home =>
+            let a = TokenStore.of(home, "reports", "https://reports-a.example/mcp")
+            a.save_grant(Grant { access: "saved", refresh: .Some("r"), expires_at: .Some(epoch_seconds() + 60.0) })?
+            for same in ["https://REPORTS-A.example/mcp", "https://reports-a.example:443/mcp", "https://reports-a.example/mcp/"] {
+                let g = TokenStore.of(home, "reports", same).grant()?
+                assert g is .Some(_)
+            }
+            for other in ["https://reports-b.example/mcp", "https://reports-a.example/other", "https://reports-a.example/mcp?t=2"] {
+                let g = TokenStore.of(home, "reports", other).grant()?
+                assert g is .None
+            }
+            // A file from before addresses were recorded belongs to the first address that uses it.
+            a.write(".json", args(r#"{"access_token":"old"}"#))?
+            let first = a.grant()?
+            assert first is .Some(_)
+            let moved = TokenStore.of(home, "reports", "https://reports-b.example/mcp").grant()?
+            assert moved is .None
+            std.sys.Fs.write(a.path(".json"), std.bytes.of_str("{broken"))?
+            let broken = a.grant()?
+            assert broken is .None
+        }?
+    }
+}
+
+test "a changed client in the configuration ends the old sign-in" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        std.test.with_temp_dir("mcp") { home =>
+            let c = ServerConfig { name: "s", url: .Some("https://s.example/mcp"), oauth: .Some(args(r#"{"client_id":"new"}"#)) }
+            let store = TokenStore.of(home, "s", "https://s.example/mcp")
+            store.save_grant(Grant { access: "a" })?
+            store.save_client(ClientId { id: "new", is_own: true }, .Null)?
+            assert (try drop_foreign_grant(c, store)) is .Ok(_)
+            store.save_client(ClientId { id: "old", is_own: true }, .Null)?
+            assert (try drop_foreign_grant(c, store)) is .Err(_)
+            assert !std.sys.Fs.exists(store.path(".json"))?
+        }?
+    }
+}

@@ -1,0 +1,175 @@
+namespace hermes.platforms.webhook
+
+/// Per-account state survives a listener restart. Only the single HTTP reactor
+/// admits events. Concurrent senders can atomically spend single-use tokens.
+priv struct Memory {
+    stopped: bool = false
+    port: u16 = 0
+    seen: hermes.platforms.kit.Seen
+    values: std.OrderedMap<str, str>
+    chats: std.OrderedMap<str, str>
+}
+
+priv fn open_memory() -> std.sync.Shared<std.sync.Mutex<Memory>> {
+    std.sync.Shared.new_mutex(Memory { seen: hermes.platforms.kit.Seen.new(5000, 360000), values: std.OrderedMap.new<str, str>(), chats: std.OrderedMap.new<str, str>() })
+}
+
+priv fn release(move mem: std.sync.Shared<std.sync.Mutex<Memory>>) { std.sync.Shared.release_mutex<Memory>(move mem) }
+
+priv fn store(mut map: std.OrderedMap<str, str>, key: str, value: str, limit: u64) {
+    let _ = map.remove(key)
+    map.insert(key.clone(), value.clone())
+    if map.len() > limit {
+        let oldest = map.key_at(0) ?? ""
+        let _ = map.remove(oldest)
+    }
+}
+
+pub shareable service State {
+    fn start(port: u16);
+    fn port() -> u16;
+    fn stop();
+    fn stopped() -> bool;
+    fn known(id: str) -> bool;
+    fn done(id: str);
+    fn put(key: str, value: str);
+    fn replace_if(key: str, expected: Option<str>, value: Option<str>) -> bool;
+    fn read(key: str) -> Option<str>;
+    fn take(key: str) -> Option<str>;
+    fn remember_chat(address: str, id: str);
+    fn cached_chat(address: str) -> Option<str>;
+}
+
+pub layer State.Local: State needs { std.sys.Clock } {
+    let mem: std.sync.Shared<std.sync.Mutex<Memory>> = open_memory()
+    defer release(move mem)
+
+    fn start(port: u16) { std.sync.Shared.with_mutex(mem, { mut m => m.stopped = false; m.port = port }) }
+    fn port() -> u16 { std.sync.Shared.with_mutex(mem, { mut m => m.port }) }
+    fn stop() { std.sync.Shared.with_mutex(mem, { mut m => m.stopped = true }) }
+    fn stopped() -> bool { std.sync.Shared.with_mutex(mem, { mut m => m.stopped }) }
+    fn known(id: str) -> bool { std.sync.Shared.with_mutex(mem, { mut m => m.seen.contains(id, hermes.platforms.kit.wall_ms()) }) }
+    fn done(id: str) { std.sync.Shared.with_mutex(mem, { mut m => m.seen.add(id, hermes.platforms.kit.wall_ms()) }) }
+    fn put(key: str, value: str) {
+        std.sync.Shared.with_mutex(mem, { mut m => store(mut m.values, key, value, 2000) })
+    }
+    fn replace_if(key: str, expected: Option<str>, value: Option<str>) -> bool {
+        std.sync.Shared.with_mutex(mem, { mut m =>
+            if (try m.values.get(key)).ok() != expected { return false }
+            if value is .Some(v) { store(mut m.values, key, v, 2000) }
+            else { let _ = m.values.remove(key) }
+            true
+        })
+    }
+    fn remember_chat(address: str, id: str) {
+        std.sync.Shared.with_mutex(mem, { mut m => store(mut m.chats, address, id, 500) })
+    }
+    fn cached_chat(address: str) -> Option<str> {
+        std.sync.Shared.with_mutex(mem, { mut m =>
+            let found = m.chats.remove(address)
+            if found is .Some(id) { m.chats.insert(address.clone(), id.clone()) }
+            found
+        })
+    }
+    fn read(key: str) -> Option<str> { std.sync.Shared.with_mutex(mem, { mut m => (try m.values.get(key)).ok() }) }
+    fn take(key: str) -> Option<str> { std.sync.Shared.with_mutex(mem, { mut m => m.values.remove(key) }) }
+}
+
+priv layer Shutdown: http.Ticker needs { State } {
+    fn on_tick(_now: u64) -> http.TickAction { if State.stopped() { .Stop } else { .Continue } }
+}
+
+pub fn fatal(code: str, message: str) -> hermes.platforms.kit.Fatal { hermes.platforms.kit.Fatal { code: code.clone(), message: message.clone(), retryable: false } }
+
+/// The gateway terminates public traffic. Bind only the local callback.
+pub fn serve(account: str, port: u16, limit: u64 = 1048576, connections: u64 = 16)
+    needs { http.App, State, hermes.platforms.kit.Inbox, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { hermes.platforms.kit.Fatal }
+{
+    let cfg = http.ServerConfig {
+        port, tick_ms: .Some(50), drain_ms: 500, max_conns: connections
+        config: http.Config { max_body: limit, max_chunked_wire: limit + 65536, idle_ms: 10000 }
+    }
+    let (server, handle) = http.BoundServer.bind(cfg) catch {
+        _ => fail fatal("CONNECT_FAILED", "Cannot bind webhook to 127.0.0.1:$port"),
+    }
+    State.start(handle.port())
+    handle.release()
+    hermes.platforms.kit.Inbox.receive(.Connected(account.clone()))
+    provide { http.Exchange.FromApp, Shutdown, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        server.run() catch {
+            std.sys.IoError { .. } => fail hermes.platforms.kit.Fatal { code: "CONNECT_FAILED", message: "Webhook listener stopped", retryable: true },
+            _ => fail fatal("CONNECT_FAILED", "Conflicting webhook routes"),
+        }
+    }
+}
+
+pub fn param(query: str, name: str) -> str { (try std.url.query_param(query, name)).ok() ?? "" }
+
+pub fn matches(expected: str, supplied: str) -> bool {
+    !expected.is_empty() && std.crypto.ct_eq(std.crypto.sha256(expected), std.crypto.sha256(supplied))
+}
+
+pub fn fresh(at: u64) -> bool needs { std.sys.Clock } {
+    let now = hermes.platforms.kit.wall_ms()
+    at > 0 && at <= now + 60000 && (at >= now || now - at <= 300000)
+}
+
+pub fn field(v: std.json.Value, name: str) -> std.json.Value { hermes.core.at(v, name) ?? .Null }
+pub fn text(v: std.json.Value, name: str) -> str { hermes.core.text_or(v, name, "") }
+pub fn number(v: std.json.Value, name: str) -> u64 { hermes.core.uint_at(v, name) ?? (try text(v, name).parse_u64()).ok() ?? 0 }
+pub fn object(raw: [u8]) -> Option<std.json.Value> {
+    let .Ok(v) = try std.json.Value.parse(std.bytes.to_str(raw) ?? "") else { return .None }
+    if v is .Object { .. } { .Some(v) } else { .None }
+}
+
+pub fn error(message: str) -> hermes.platforms.kit.SendError { hermes.platforms.kit.SendError { kind: .Unknown, message: message.clone() } }
+
+pub fn bearer(move request: http.ClientRequest, token: str) -> http.ClientRequest fails { hermes.platforms.kit.SendError } {
+    if token.is_empty() { fail error("Missing access token") }
+    request.with_bearer(token) catch { _ => fail error("Invalid access token") }
+}
+
+pub fn exchange(request: http.ClientRequest) -> std.json.Value needs { http.Client } fails { hermes.platforms.kit.SendError } {
+    let reply = hermes.platforms.kit.call(request) catch { e => fail e.send_error() }
+    if !reply.is_ok() {
+        let kind: hermes.platforms.kit.SendErrorKind = match reply.status {
+            429 => .RateLimited, 401 | 403 => .Forbidden, 404 => .NotFound,
+            _ => if reply.status >= 500 { .Transient } else { .Unknown },
+        }
+        fail hermes.platforms.kit.SendError { kind, message: "HTTP ${reply.status}", retry_after_ms: reply.retry_after_ms }
+    }
+    reply.json()
+}
+
+pub fn partial(e: hermes.platforms.kit.SendError, ids: Vec<str>, parts: Vec<str>) -> hermes.platforms.kit.SendError {
+    let out = e.clone()
+    out.sent = ids.clone()
+    if e.kind != .Uncertain { out.rest = parts[ids.len()..parts.len()].to_vec() }
+    out
+}
+
+priv fn open_receipts(path: str) -> std.sync.Shared<std.sync.Mutex<hermes.platforms.kit.Receipts>> needs { std.sys.Fs } {
+    std.sync.Shared.new_mutex(hermes.platforms.kit.Receipts.load(path))
+}
+
+priv fn close_receipts(move saved: std.sync.Shared<std.sync.Mutex<hermes.platforms.kit.Receipts>>) {
+    std.sync.Shared.release_mutex<hermes.platforms.kit.Receipts>(move saved)
+}
+
+/// Supply a different receipts file for every account. Keep the memory
+/// window too, including events accepted during a disk failure.
+pub layer State.Persistent(path: str): State needs { State, std.sys.Fs, std.sys.Clock } {
+    let saved: std.sync.Shared<std.sync.Mutex<hermes.platforms.kit.Receipts>> = open_receipts(path)
+    defer close_receipts(move saved)
+
+    fn known(id: str) -> bool {
+        State.known(id) || std.sync.Shared.with_mutex(saved, { mut receipts => receipts.contains(id) })
+    }
+    fn done(id: str) {
+        State.done(id)
+        let recorded = std.sync.Shared.with_mutex(saved, { mut receipts => (try receipts.done(id)).is_ok() })
+        if !recorded { State.put("receipts_error", "Could not save webhook receipts") }
+    }
+    ..
+}

@@ -1,0 +1,279 @@
+namespace hermes.rooms
+
+/// The caller binds the recipient's Bot Chat and the sender's principal once.
+/// Pending UI state is sampled on every observation, never saved on a receipt.
+pub shareable service BotState default BotState.Offline {
+    fn state(session:str) -> str;
+}
+
+pub layer BotState.Offline:BotState {
+    fn state(_session:str) -> str {""}
+}
+
+priv fn request_key(id:str) -> str fails {hermes.store.Error} {
+    if id.len()<32 || id.len()>64 {fail hermes.store.Error.Invalid("invalid_params")}
+    for ch in id.chars() {
+        if !(ch>='a' && ch<='f') && !(ch>='0' && ch<='9') {fail hermes.store.Error.Invalid("invalid_params")}
+    }
+    "bot:$id"
+}
+
+/// Refusals about the owner's state, not about the message: the same id may be sent again.
+priv const PASSING:[str;9]=["queue_full","runtime_draining","runtime_retired","stale_epoch","stale_generation",
+    "storage_unavailable","runtime_coordination_required","session_busy","not_found"]
+/// An admission pins, commits and cleans up in well under a second. An older pin has no request behind it.
+priv const PIN_GRACE_NS:i64=300000000000
+
+priv fn save_receipt(path:str,record:std.json.Value) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let file=std.sys.AtomicFile.create(path,0o600)?
+    if (try file.write_all(std.bytes.of_str(record.encode()))) is .Err(e) {
+        file.abort()
+        fail e
+    }
+    let _=std.sys.AtomicFile.commit_durable(move file,.Stable)?
+}
+
+/// The pin written before an admission: it has no admission id and was never refused.
+priv fn is_pin(record:std.json.Value) -> bool {
+    field(record,"status")=="ambiguous" && field(record,"admission_id").is_empty() && record.get_view("refused").is_none()
+}
+
+/// A deleted chat may have taken its admissions along, so it counts as committed.
+priv fn committed(mut db:bsqlite.Database,session:str,key:str) -> bool needs {std.sys.Fs} fails {bsqlite.Error} {
+    let rows=db.query_params("SELECT 1 FROM session_admissions WHERE request_id=? UNION ALL SELECT 1 FROM state_meta WHERE key=?",
+        [bsqlite.OwnedVal.text(key),bsqlite.OwnedVal.text("gateway.retired_session.v1.$session")])?
+    !rows.is_empty()
+}
+
+/// Under the mailbox lock: drops pins of a process that died before it admitted anything, so the
+/// sender's next attempt runs once. A pin whose turn was admitted stays an unknown outcome.
+priv fn drop_stale_pins(mut db:bsqlite.Database,home:str,root:str)
+    needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error,std.sys.IoError} {
+    let now=std.sys.Clock.wall().ns
+    for entry in std.sys.Fs.list(root)? {
+        if !entry.name.ends_with(".json") {continue}
+        let id=entry.name[0..entry.name.len()-5].clone()
+        let .Ok(key)=try request_key(id) else {continue}
+        let path=std.path.join(root,entry.name)
+        let stat=std.sys.Fs.lstat(path) ?? continue
+        if !(stat.kind is .File) || now-stat.modified.ns<PIN_GRACE_NS {continue}
+        let record=std.json.Value.parse(std.sys.Fs.read_text(path) ?? continue) ?? continue
+        if !is_pin(record) || field(record,"delivery_id")!=id || field(record,"profile_home")!=home ||
+            committed(mut db,field(record,"session_id"),key)? {continue}
+        std.sys.Fs.remove(path)?
+    }
+}
+
+priv fn put_result(mut o:hermes.core.Obj,receipt:hermes.store.Receipt) {
+    let status=match receipt.status {
+        "queued"=>"queued",
+        "started"=>"claimed",
+        "terminal"=>match receipt.outcome {
+            .Some("cancelled") | .Some("interrupted")=>"cancelled",
+            .Some("failed") | .Some("rejected")=>"failed",
+            .Some("completed")=>if receipt.result.is_null() {"ambiguous"} else {"settled"},
+            _=>"ambiguous",
+        },
+        _=>"ambiguous",
+    }
+    o.text("status",status)
+    if status=="settled" {o.text("reply",field(receipt.result,"final_response"))}
+    if status=="failed" {
+        let detail=hermes.core.text_or(receipt.result,"error","Bot Chat delivery failed")
+        o.text("error",detail)
+        o.text("reason",delivery_reason(field(receipt.result,"failure_reason"),detail))
+    }
+}
+
+/// Ends the pin of a refused admission. If the turn was admitted after all, the pin stays the
+/// record of an unknown outcome. A passing refusal frees the id, any other one is its answer.
+priv fn settle_pin(mut db:bsqlite.Database,session:str,key:str,path:str,pin:std.json.Value,passing:bool)
+    needs {std.sys.Fs} fails {bsqlite.Error,std.sys.IoError} {
+    if committed(mut db,session,key)? {return}
+    if passing {std.sys.Fs.remove(path)?;return}
+    let record=hermes.store.replace_field(pin,"refused",.Some(.Bool(true)))
+    for (k,v) in [("status","failed"),("reply",""),("error","Bot Chat delivery was refused"),("reason","agent_blocked")] {
+        record=hermes.store.replace_field(record,k,.Some(.Str(v.clone())))
+    }
+    save_receipt(path,record)?
+}
+
+/// Saves a private receipt in the recipient's home before it admits the turn. A process that
+/// exits between the two leaves an unknown outcome, never a second run or another target.
+pub fn Client.deliver(c:Client,mut db:bsqlite.Database,id:str,message:str,author:std.json.Value = .Null) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Random,BotState} fails {bsqlite.Error,hermes.store.Error,std.sys.IoError} {
+    let key=request_key(id)?
+    let max=if author.is_null() {1048576u64} else {100200u64}
+    if message.trim().is_empty() || std.text.char_count(message)>max {fail hermes.store.Error.Invalid("invalid_params")}
+    let payload=hermes.core.Obj.new()
+    payload.text("text",message)
+    let from:std.json.Value=.Null
+    if !author.is_null() {
+        if !author.is_object() {fail hermes.store.Error.Invalid("invalid_params")}
+        from=turn_author(author)?
+        payload.put("turn_author",from.clone())
+    }
+    if c.home.is_empty() {fail hermes.store.Error.Invalid("runtime_unavailable")}
+    hermes.store.fence(mut db,c.epoch)?
+    let home=std.sys.Fs.resolve(c.home)?
+    let root=std.path.join(home,"runtime/bot_live_delivery")
+    std.sys.Fs.make_dir_all(std.path.join(home,"runtime"))?
+    if !std.sys.Fs.exists(root)? {std.sys.Fs.create_dir_mode(root,0o700)?}
+    let lock=std.sys.Fs.lock_path("$root/.lock")?
+    defer std.sys.Fs.Lock.release(move lock)
+    drop_stale_pins(mut db,home,root)?
+    let path="$root/$id.json"
+    let record:std.json.Value=.Null
+    let receipt:Option<hermes.store.Receipt> = .None
+    if std.sys.Fs.exists(path)? {
+        // One id names one delivery: the same message from the same sender.
+        let text=std.sys.Fs.read_text(path) ?? fail hermes.store.Error.Invalid("unknown_execution")
+        record=std.json.Value.parse(text) ?? fail hermes.store.Error.Invalid("unknown_execution")
+        if field(record,"message")!=message || field(record,"principal_id")!=c.principal ||
+            (hermes.core.at(record,"author") ?? .Null).encode()!=from.encode() {fail hermes.store.Error.Invalid("admission_conflict")}
+        if is_pin(record) {fail hermes.store.Error.Invalid("unknown_execution")}
+        let admitted=field(record,"admission_id")
+        if !admitted.is_empty() {
+            receipt=hermes.store.receipt(mut db,c.principal,admitted)?
+            // The chat is gone: a finished answer stays, an unfinished one is unknown.
+            if receipt.is_none() && (field(record,"status")=="queued" || field(record,"status")=="claimed") {
+                record=hermes.store.replace_field(record,"status",.Some(.Str("ambiguous")))
+            }
+        }
+    } else {
+        let pin=hermes.core.Obj.new()
+        pin.text("delivery_id",id)
+        pin.text("profile_home",home)
+        pin.text("session_id",c.session)
+        pin.text("principal_id",c.principal)
+        pin.text("message",message)
+        if !from.is_null() {pin.put("author",from.clone())}
+        pin.text("status","ambiguous")
+        record=hermes.core.Obj.done(move pin)
+        save_receipt(path,record)?
+        receipt=.Some(c.submit(mut db,key,hermes.core.Obj.done(move payload)) catch {
+            hermes.store.Error.Invalid(why)=>{
+                settle_pin(mut db,c.session,key,path,record,PASSING.to_vec().contains(why))?
+                fail hermes.store.Error.Invalid(why)
+            },
+            e=>{
+                settle_pin(mut db,c.session,key,path,record,true)?
+                fail e
+            },
+        })
+    }
+    let response=hermes.core.Obj.new()
+    response.text("delivery_id",id)
+    if receipt is .Some(r) {
+        response.text("session_id",r.session)
+        response.text("admission_id",r.id)
+        response.text("message",message)
+        put_result(mut response,r)
+    } else {
+        for k in ["session_id","admission_id","message","status","refused","reply","error","reason"] {
+            if record.get_view(k) is .Some(v) {response.put(k,v.to_owned())}
+        }
+    }
+    let result=hermes.core.Obj.done(move response)
+    hermes.core.each_field(result) {k,v=>record=hermes.store.replace_field(record,k,.Some(v.clone()))}
+    save_receipt(path,record)?
+    // Stale a second later, so it is not part of the receipt.
+    hermes.store.replace_field(result,"target_state",.Some(.Str(BotState.state(field(result,"session_id")))))
+}
+
+pub fn Client.cancel_delivery(mut c:Client,mut db:bsqlite.Database,id:str) -> bool
+    needs {std.sys.Fs} fails {bsqlite.Error,hermes.store.Error} {
+    c.cancel(mut db,request_key(id)?)?
+}
+
+priv fn bot_preview(message:str) -> str {
+    let body=message.clone()
+    if body.starts_with("Message from ") && (try body.split_once("): ")) is .Ok(parts) {body=parts.after.clone()}
+    let words:Vec<str> = []
+    for word in body.replace("\n"," ").replace("\t"," ").split(" ") {
+        if !word.trim().is_empty() {words.push(word.trim())}
+    }
+    let preview=std.text.join(words," ")
+    if std.text.char_count(preview)>140 {"${hermes.store.take_chars(preview,139)}…"} else {preview}
+}
+
+priv fn delivery_row(id:str,target:str,handle:str,record:std.json.Value,since:f64,now:f64,admission:str,waiting:str)
+    -> Option<std.json.Value> {
+    let status=field(record,"status")
+    let state=match status {
+        "failed" | "cancelled" | "ambiguous"=>if now-since>86400.0 {return .None} else {"failed"},
+        "claimed" | "queued" | "canonical"=>match admission {
+            "unknown"=>"failed",
+            "started"=>if waiting.is_empty() {"working"} else {"waiting_on_you"},
+            "terminal"=>"claimed",
+            "queued"=>"queued",
+            _=>if status=="claimed" {"claimed"} else {"queued"},
+        },
+        _=>return .None,
+    }
+    let row=hermes.core.Obj.new()
+    row.text("delivery_id",id)
+    row.text("target",target)
+    row.text("target_handle",handle)
+    row.float("since",since)
+    row.text("state",state)
+    row.text("preview",bot_preview(field(record,"message")))
+    if state=="waiting_on_you" {row.text("waiting_on",waiting)}
+    if state=="failed" {
+        let reason=if status=="ambiguous" || admission=="unknown" {"unknown_outcome"}
+            else {hermes.core.text_or(record,"reason",if status=="cancelled" {"cancelled"} else {"unknown"})}
+        row.text("reason",reason)
+        if !field(record,"error").is_empty() {row.text("error",hermes.store.take_chars(field(record,"error"),500))}
+    }
+    .Some(hermes.core.Obj.done(move row))
+}
+
+/// Only the host's served roster supplies paths. A sender cannot name a
+/// sibling as its identity, nor does this read-only scan claim a delivery.
+pub fn sender_deliveries(c:Config) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Random,BotState} fails {bsqlite.Error,hermes.store.Error,std.sys.IoError,std.Malformed} {
+    let rows:Vec<(i64,std.json.Value)> = []
+    let now=hermes.store.now()
+    for (name,path) in c.siblings {
+        if name==c.profile {continue}
+        let handle=if name=="default" && !c.profiles.contains("hermes") {"hermes"} else {name.clone()}
+        let root=std.path.join(std.path.parent(path) ?? continue,"runtime/bot_live_delivery")
+        if !std.sys.Fs.exists(root)? {continue}
+        for entry in std.sys.Fs.list(root)? {
+            if !entry.name.ends_with(".json") {continue}
+            let id=entry.name[0..entry.name.len()-5].clone()
+            if (try request_key(id)).is_err() {continue}
+            let file=std.path.join(root,entry.name)
+            let stat=std.sys.Fs.lstat(file) ?? continue
+            if !(stat.kind is .File) {continue}
+            let record=std.json.Value.parse(std.sys.Fs.read_text(file)?) ?? continue
+            if field(hermes.core.at(record,"author") ?? .Null,"id")!="bot:${c.profile}" {continue}
+            let admission=""
+            let waiting=""
+            let aid=hermes.core.text_or(record,"retry_admission_id",field(record,"admission_id"))
+            if !aid.is_empty() && std.sys.Fs.exists(path)? && observe(path,field(record,"principal_id"),aid)? is .Some(r) {
+                admission=r.status.clone()
+                if admission=="started" {
+                    waiting=match BotState.state(r.session) {"waiting_approval"=>"approval","waiting_clarify"=>"clarify",_=>""}
+                }
+            }
+            let since=stat.modified.ns
+            if delivery_row(id,name,handle,record,since.to_f64()/1000000000.0,now,admission,waiting) is .Some(row) {
+                rows.push((since,row.clone()))
+            }
+        }
+    }
+    rows.sort_by({a,b=>b.0.cmp(a.0)})
+    let o=hermes.core.Obj.new()
+    o.text("sender",c.profile)
+    o.list("deliveries",rows.map {pair=>pair.1.clone()})
+    hermes.core.Obj.done(move o)
+}
+
+test "failed Bot Chat receipts stay for one day and cap previews by character" {
+    let v=std.json.Value.parse(r#"{"status":"ambiguous"}"#)?
+    let failed=hermes.store.replace_field(v,"message",.Some(.Str("ä".repeat(141))))
+    assert delivery_row("x","a","a",failed,1.0,86401.0,"","") is .Some(row) &&
+        field(row,"reason")=="unknown_outcome" && field(row,"preview")=="${"ä".repeat(139)}…"
+    assert delivery_row("x","a","a",failed,1.0,86402.0,"","").is_none()
+}

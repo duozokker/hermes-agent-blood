@@ -1,0 +1,323 @@
+namespace hermes.kanban
+
+priv layer Script: Workers needs { std.sys.Fs,std.sys.Clock } {
+    fn start(work: Work) -> Launch {
+        let db=open(work.board.db) catch { _ => return .Exited(1) }
+        defer bsqlite.Database.close(move db)
+        let c=work.claim
+        if work.tools.len()!=13 || !work.turn.text.contains("First") || (work.env.get("HERMES_KANBAN_TASK") ?? "") != c.id {
+            return .Exited(2)
+        }
+        if !(std.sys.Fs.exists(work.turn.workdir) ?? false) { return .Exited(3) }
+        if !(heartbeat(mut db,c,"running") ?? false) { return .Exited(4) }
+        let obj=hermes.core.Obj.new()
+        obj.text("summary","verified")
+        let done=transition(mut db,c.id,"done",hermes.core.Obj.done(move obj),.Some(c.clone())) ?? ""
+        .Exited(if done=="done" { 0 } else { 5 })
+    }
+    fn stop(_run: i64, _pid: i64, _fingerprint: str) -> bool { assert false
+        false }
+    fn inspect(_pid: i64, _fingerprint: str) -> std.json.Value { .Null }
+    fn probe(_pid: i64,_fingerprint: str) -> Life { .Unknown }
+}
+
+pub layer Crashing: Workers {
+    fn start(_work: Work) -> Launch { .Started { pid:22,fingerprint:"boot:123|111" } }
+    fn stop(_run: i64, _pid: i64, _fingerprint: str) -> bool { assert false
+        false }
+    fn inspect(_pid: i64, _fingerprint: str) -> std.json.Value { .Null }
+    fn probe(pid: i64,fingerprint: str) -> Life {
+        if pid==22 && fingerprint=="boot:123|111" { .Dead(1) } else { .Unknown }
+    }
+}
+
+test "scripted worker starts, heartbeats, completes and cleans up its scratch directory" {
+    provide { std.sys.Host,Checks.Unavailable } {
+        let tmp=std.r#test.TempDir.with_prefix("dispatch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Fixed, Auxiliary.None, Script } {
+            let b=board(tmp.path(),"default")?
+            let id={
+                let db=open(b.db)?
+                defer bsqlite.Database.close(move db)
+                create(mut db,std.json.Value.parse(r#"{"title":"First","assignee":"default"}"#)?)?
+            }
+            assert dispatch(b,"node:3")?.len()==1
+            assert dispatch(b,"node:4")?.is_empty()
+            let db=open(b.db)?
+            defer bsqlite.Database.close(move db)
+            assert field(task(mut db,id)?,"status")=="done"
+            assert !(std.sys.Fs.exists("${b.workspaces}/$id")?)
+            assert rows(mut db,"SELECT * FROM task_runs WHERE outcome='completed' AND summary='verified'",[])?.len()==1
+            assert rows(mut db,"SELECT * FROM task_events WHERE kind='heartbeat'",[])?.len()==1
+        }
+    }
+}
+
+test "dead worker grace, stale worker rejection and two failures give up" {
+    provide { std.sys.Host,Checks.Unavailable } {
+        let tmp=std.r#test.TempDir.with_prefix("reap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test,Auxiliary.None,Crashing } {
+            let b=board(tmp.path(),"default")?
+            let id={
+                let db=open(b.db)?
+                defer bsqlite.Database.close(move db)
+                create(mut db,std.json.Value.parse(r#"{"title":"job","assignee":"default"}"#)?)?
+            }
+            assert dispatch(b,"node:3")?.len()==1
+            assert dispatch(b,"node:4")?.is_empty()
+            let first={
+                let db=open(b.db)?
+                defer bsqlite.Database.close(move db)
+                lease(task(mut db,id)?)
+            }
+            std.sys.Clock.sleep(std.time.seconds(31))
+            assert dispatch(b,"node:3")?.len()==1
+            {
+                let db=open(b.db)?
+                defer bsqlite.Database.close(move db)
+                assert !heartbeat(mut db,first)?
+                let rejected: Option<str> = try transition(mut db,id,"blocked",.Null,.Some(first.clone()))
+                assert rejected.is_none()
+            }
+            std.sys.Clock.sleep(std.time.seconds(31))
+            assert dispatch(b,"node:4")?.is_empty()
+            let db=open(b.db)?
+            defer bsqlite.Database.close(move db)
+            let t=task(mut db,id)?
+            assert field(t,"status")=="blocked" && number(t,"consecutive_failures")==2
+            assert rows(mut db,"SELECT * FROM task_runs WHERE outcome='crashed'",[])?.len()==2
+        }
+    }
+}
+
+test "quota exit is neutral, bad provider is terminal, protocol violations have their own budget" {
+    provide { std.sys.Host,Checks.Unavailable } {
+        let tmp=std.r#test.TempDir.with_prefix("budget")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test,Auxiliary.None,Crashing } {
+            let db=open(std.path.join(tmp.path(),"kanban.db"))?
+            defer bsqlite.Database.close(move db)
+            let id=create(mut db,std.json.Value.parse(r#"{"title":"limits"}"#)?)?
+            for code in [75i64,0,0,0,78] {
+                let .Some(c)=claim(mut db,id,"node:3")? else { assert false
+                    return }
+                exit_worker(mut db,c,code,Limits {})?
+                if code==75 {
+                    assert cooldown(mut db,id)?
+                    std.sys.Clock.sleep(std.time.seconds(300))
+                    assert !cooldown(mut db,id)?
+                }
+                let t=task(mut db,id)?
+                if code==78 { assert field(t,"status")=="blocked" }
+                else { assert number(t,"consecutive_failures")==0 }
+                if c.run==4 {
+                    assert field(t,"status")=="blocked"
+                    let _ = transition(mut db,id,"ready",.Null)?
+                }
+            }
+        }
+    }
+}
+
+test "dispatch serializes ticks, pauses, limits profiles across lanes and counts other boards" {
+    provide { std.sys.Host,Checks.Unavailable } {
+        let tmp = std.r#test.TempDir.with_prefix("capacity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test,Crashing,Auxiliary.None } {
+            let b = board(tmp.path(),"default")?
+            let other = board(tmp.path(),"second")?
+            save_board(other,.Null)?
+            let db = open(b.db)?
+            defer bsqlite.Database.close(move db)
+            let first = create(mut db,std.json.Value.parse(r#"{"title":"job","assignee":"dev","priority":2}"#)?)?
+            let second = create(mut db,std.json.Value.parse(r#"{"title":"job"}"#)?)?
+            let third = create(mut db,std.json.Value.parse(r#"{"title":"review","assignee":"qa"}"#)?)?
+            let _ = transition(mut db,third,"review",envelope("summary",.Str("inspect")))?
+            let cap = Limits { per_profile:1,default_assignee:"dev",max_spawn:0 }
+            assert dispatch(b,"node:3",cap)?.is_empty()
+            assert field(task(mut db,second)?,"assignee")=="dev"
+            cap.max_spawn=1
+            {
+                let fd = std.sys.Fs.open("${b.db}.dispatch.lock",.ReadWriteCreateNoFollow)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?
+                assert dispatch(b,"node:3",cap)?.is_empty()
+            }
+            assert dispatch(b,"node:3",cap)?.len()==1
+            assert field(task(mut db,first)?,"status")=="running"
+            cap.profiles=["dev"]
+            assert dispatch(b,"node:3",cap)?.is_empty()
+            cap.profiles=["dev","qa"]
+            cap.review=false
+            assert dispatch(b,"node:3",cap)?.is_empty()
+            cap.review=true
+            assert dispatch(b,"node:3",cap)?.len()==1
+            assert field(task(mut db,third)?,"status")=="running"
+            let db2 = open(other.db)?
+            defer bsqlite.Database.close(move db2)
+            let _ = create(mut db2,std.json.Value.parse(r#"{"title":"job","assignee":"dev"}"#)?)?
+            cap.max_in_progress=2
+            assert dispatch(other,"node:3",cap)?.is_empty()
+            cap.max_in_progress=3
+            assert dispatch_once(other,"node:3",cap)?.capped.len()==1
+            cap.per_profile=2
+            {
+                let fd=std.sys.Fs.open("${b.root}/kanban.dispatch.lock",.ReadWriteCreateNoFollow)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?
+                assert dispatch_once(other,"node:3",cap)?.locked
+            }
+            assert dispatch(other,"node:3",cap)?.len()==1
+        }
+    }
+}
+
+test "quota reset hint, past reset on repeated rate limit, six-hour ceiling, and temporary failure" {
+    provide { std.sys.Host,Checks.Unavailable } {
+        let tmp = std.r#test.TempDir.with_prefix("rate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test } {
+            let db = open(std.path.join(tmp.path(),"kanban.db"))?
+            defer bsqlite.Database.close(move db)
+            let id = create(mut db,std.json.Value.parse(r#"{"title":"job"}"#)?)?
+            for i in 0..10 {
+                let .Some(c) = claim(mut db,id,"host:20")? else { assert false
+                    return }
+                let reset = if i==0 { now()+14*86400 } else if i==1 { now() } else { 0 }
+                let reason = if i==9 { "timeout" } else { "billing" }
+                exit_worker(mut db,c,75,Limits {},"",false,reset,reason)?
+                let seconds:i64 = if i==0 { 14*86400 } else if i==1 || i==9 { 300 }
+                    else { [0i64,0,1200,2400,4800,9600,19200,21600,21600,300][i] }
+                std.sys.Clock.sleep(std.time.seconds(seconds-1))
+                assert cooldown(mut db,id)?
+                std.sys.Clock.sleep(std.time.seconds(1))
+                assert !cooldown(mut db,id)?
+            }
+        }
+    }
+}
+
+test "expired leases detect an hour without heartbeats and a late PID registration prevents reclamation" {
+    provide { std.sys.Host,Checks.Unavailable } {
+        let tmp = std.r#test.TempDir.with_prefix("ttl")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test,Crashing } {
+            let b = board(tmp.path(),"default")?
+            let db = open(b.db)?
+            defer bsqlite.Database.close(move db)
+            let args = std.json.Value.parse(r#"{"title":"job"}"#)?
+            let id = create(mut db,args)?
+            let other = create(mut db,args)?
+            let .Some(c) = claim(mut db,id,"node:3")? else { assert false
+                return }
+            let .Some(second) = claim(mut db,other,"node:4")? else { assert false
+                return }
+            assert heartbeat(mut db,c)? && heartbeat(mut db,second)?
+            std.sys.Clock.sleep(std.time.seconds(3601))
+            let snapshot = task(mut db,id)?
+            assert register(mut db,c,25,"instance")?
+            exit_worker(mut db,c,-1,Limits {},"claim expired",true,0,"",.Some(snapshot.clone()))?
+            assert owns(c,task(mut db,id)?)
+            maintain(mut db,"node:2",Limits {})?
+            assert owns(c,task(mut db,id)?) && number(task(mut db,id)?,"claim_expires")==4501
+            assert rows(mut db,"SELECT * FROM task_events WHERE kind='reclaim_deferred'",[])?.len()==1
+            assert field(task(mut db,other)?,"status")=="ready"
+            assert hermes.core.flag_at(previous(mut db,other,"reclaimed")?,"heartbeat_stale")==.Some(true)
+        }
+    }
+}
+
+test "dispatch dry run previews routing and caps without a claim, workspace or assignment" {
+    provide { std.sys.Host,Checks.Unavailable } {
+        let tmp = std.r#test.TempDir.with_prefix("dry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test,Crashing,Auxiliary.None } {
+            let b = board(tmp.path(),"default")?
+            let db = open(b.db)?
+            defer bsqlite.Database.close(move db)
+            let id = create(mut db,envelope("title",.Str("first")))?
+            let _ = create(mut db,envelope("title",.Str("second")))?
+            let cap = Limits { per_profile:1,default_assignee:"dev" }
+            let pass = dispatch_once(b,"node:3",cap,true)?
+            assert pass.spawned.len()==1 && pass.capped.len()==1 && pass.assigned.len()==2
+            let rows = hermes.core.items_at(report(pass),"spawned")
+            assert rows.len()==1 && rows[0].encode().contains("dev")
+            assert dispatch_text(pass,true,false).contains(" (dry)")
+            assert field(task(mut db,id)?,"assignee").is_empty() && db.query("SELECT * FROM task_runs")?.is_empty()
+            let args = ["dispatch","--dry-run","--max","1","--json"]
+            let text = run(tmp.path(),args,"node:3","default","",Routing {},true,cap)?
+            let planned = hermes.core.items_at(std.json.Value.parse(text)?,"spawned")
+            assert planned.len()==1 && field(planned[0],"assignee")=="dev"
+            assert !(std.sys.Fs.exists(b.workspaces)?)
+        }
+    }
+}
+
+test "respawn guards distinguish operator handoff, same-second PR comments, review and auth evidence" {
+    provide { std.sys.Host,Checks.Unavailable } {
+        let tmp = std.r#test.TempDir.with_prefix("respawn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test,Crashing,Auxiliary.None } {
+            let b = board(tmp.path(),"default")?
+            let db = open(b.db)?
+            defer bsqlite.Database.close(move db)
+            let id = create(mut db,std.json.Value.parse(r#"{"title":"job","assignee":"dev"}"#)?)?
+            let _ = db.exec("UPDATE tasks SET last_failure_error='authoring'")?
+            assert respawn_guard(mut db,task(mut db,id)?)?.is_none()
+            let _ = db.exec("UPDATE tasks SET last_failure_error='HTTP 403 forbidden'")?
+            assert dispatch(b,"node:3")?.is_empty()
+            assert field(previous(mut db,id,"respawn_guarded")?,"reason") == "blocker_auth"
+            let _ = db.exec("UPDATE tasks SET last_failure_error=NULL")?
+            let _ = insert_comment(mut db,id,"dev","https://github.com/test/repo/pull/42")?
+            let _ = recover(mut db,id,"",.Some("qa"))?
+            assert respawn_guard(mut db,task(mut db,id)?)? == .Some("active_pr")
+            let _ = db.exec("UPDATE tasks SET status='review'")?
+            assert respawn_guard(mut db,task(mut db,id)?)?.is_none()
+            let _ = db.exec("UPDATE tasks SET status='ready'")?
+            std.sys.Clock.sleep(std.time.seconds(1))
+            let _ = recover(mut db,id,"",.Some("qa"))?
+            assert respawn_guard(mut db,task(mut db,id)?)? == .Some("active_pr")
+            let _ = recover(mut db,id,"",.Some("dev"))?
+            assert respawn_guard(mut db,task(mut db,id)?)?.is_none()
+            let _ = transition(mut db,id,"done",envelope("summary",.Str("done")))?
+            let _ = db.exec("UPDATE tasks SET status='ready'")?
+            let _ = db.exec_params("INSERT INTO task_runs(task_id,status,started_at,ended_at,outcome) VALUES(?,'done',0,1,'completed')",[sql(id)])?
+            assert respawn_guard(mut db,task(mut db,id)?)? == .Some("recent_success")
+            event(mut db,id,"unblocked",.Null)?
+            assert respawn_guard(mut db,task(mut db,id)?)?.is_none()
+        }
+    }
+}
+
+test "one claim reserves the board default directory and its aliases before worker launch" {
+    provide { std.sys.Host,Checks.Unavailable } {
+        let tmp = std.r#test.TempDir.with_prefix("shared")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test,Crashing,Auxiliary.None } {
+            let b=board(tmp.path(),"default")?
+            let shared="${b.root}/repo"
+            save_board(b,envelope("default_workdir",.Str(shared.clone())))?
+            let db=open(b.db)?
+            defer bsqlite.Database.close(move db)
+            let input=std.json.Value.parse(r#"{"title":"job","workspace_kind":"dir","assignee":"dev","priority":1}"#)?
+            let first=create(mut db,input)?
+            let second=create(mut db,input)?
+            let alias=hermes.core.Obj.new()
+            alias.text("title","alias")
+            alias.text("workspace_kind","dir")
+            alias.text("workspace_path","$shared/")
+            alias.text("assignee","qa")
+            let third=create(mut db,hermes.core.Obj.done(move alias))?
+            assert dispatch_once(b,"node:3",Limits {},true)?.spawned.len()==1
+            let tick=dispatch_once(b,"node:3",Limits {})?
+            assert tick.spawned.len()==1 && tick.guarded.len()==2
+            assert tick.spawned[0].2==shared
+            let remaining=if tick.spawned[0].0==first { second.clone() } else { first.clone() }
+            for id in [remaining.clone(),third.clone()] {
+                assert claim(mut db,id,"node:4",Limits {},"",.Some(b.clone()))? is .None
+            }
+        }
+    }
+}

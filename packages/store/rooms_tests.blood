@@ -1,0 +1,136 @@
+namespace hermes.store
+
+test "room log enforces authority, cursor, roles and idempotent retry" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open(std.path.join(tmp.path(),"state.db"))?
+        defer bsqlite.Database.close(move db)
+        let members = std.json.Value.parse("[]")?
+        create_room(mut db,"r","Garden",members,"host")?
+        create_room(mut db,"r","Garden",members,"host")?
+        let event = RoomEvent { id: "one", kind: "message.user", gateway: "host", epoch: 1, expected_seq: .Some(0),
+            actor: std.json.Value.parse(r#"{"kind":"user","id":"a"}"#)?, payload: std.json.Value.parse(r#"{"text":"hi"}"#)? }
+        assert append_event(mut db,"r",event)?==1
+        assert append_event(mut db,"r",event)?==1
+        event.payload = std.json.Value.parse("{}")?
+        let conflict: Option<i64> = try append_event(mut db,"r",event)
+        assert conflict.is_none()
+        event.id = "two"
+        let stale: Option<i64> = try append_event(mut db,"r",event)
+        assert stale.is_none()
+        event.expected_seq = .Some(1)
+        event.epoch = 2
+        let wrong: Option<i64> = try append_event(mut db,"r",event)
+        assert wrong.is_none()
+        event.epoch = 1
+        event.kind = "room.created"
+        let denied: Option<i64> = try append_event(mut db,"r",event)
+        assert denied.is_none()
+        event.kind = "message.user"
+        assert append_event(mut db,"r",event)?==2
+        let page = room_log(mut db,"r",0,1)?
+        assert hermes.core.uint_at(page,"cursor")==.Some(1)
+        assert hermes.core.uint_at(page,"latest_seq")==.Some(2)
+        assert hermes.core.items_at(page,"events").len()==1
+        assert hermes.core.uint_at(room_log(mut db,"r",1)?,"cursor")==.Some(2)
+        let future: Option<std.json.Value> = try room_log(mut db,"r",3)
+        let large: Option<std.json.Value> = try room_log(mut db,"r",0,501)
+        assert future.is_none() && large.is_none()
+    }
+}
+
+test "room log enforces byte limits and reserves control capacity" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room-size")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open(std.path.join(tmp.path(),"state.db"))?
+        defer bsqlite.Database.close(move db)
+        let members = std.json.Value.parse("[]")?
+        assert ROOM_PROTOCOL==2
+        let bad: Option<()> = try create_room(mut db,std.text.repeat("x",129),"name",members,"host")
+        let long: Option<()> = try create_room(mut db,"r",std.text.repeat("x",201),members,"host")
+        let entries = std.text.repeat("{},",128)
+        let many = std.json.Value.parse("[$entries{}]")?
+        let crowded: Option<()> = try create_room(mut db,"r","name",many,"host")
+        assert bad.is_none() && long.is_none() && crowded.is_none()
+        create_room(mut db,"r","name",members,"host")?
+        let event = RoomEvent { id: "one",kind: "room.activity",gateway: "host",epoch: 1,
+            actor: std.json.Value.parse(r#"{"kind":"gateway","id":"host"}"#)?,payload: std.json.Value.parse("{}")? }
+        let large = hermes.core.Obj.new()
+        large.text("data",std.text.repeat("x",262144))
+        event.payload = hermes.core.Obj.done(move large)
+        let denied: Option<i64> = try append_event(mut db,"r",event)
+        assert denied.is_none()
+        event.payload = std.json.Value.parse("{}")?
+        let _ = db.exec("UPDATE hosted_rooms SET next_seq=50001,event_bytes=16777216")?
+        let limit: Option<i64> = try append_event(mut db,"r",event)
+        assert limit.is_none()
+        event.kind="room.stop_requested"
+        assert append_event(mut db,"r",event)?==50001
+    }
+}
+
+priv fn promote(mut db: bsqlite.Database, event: RoomEvent, interrupted: bool) needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error } {
+    let members=std.json.Value.parse("[]") ?? fail Error.Invalid("members")
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        create_room_tx(mut tx,"r","Garden",members,"host")?
+        let _=append_event_tx(mut tx,"r",event)?
+        if interrupted { fail Error.Invalid("promotion interrupted") }
+    })?
+}
+
+test "replica promotion rolls back room and events together and only its caller can vouch for manifests" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("promote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db=open(std.path.join(tmp.path(),"state.db"))?
+        defer bsqlite.Database.close(move db)
+        let event=RoomEvent { id:"event",kind:"message.user",gateway:"host",epoch:1,
+            actor:std.json.Value.parse(r#"{"kind":"user","id":"a"}"#)?,
+            payload:std.json.Value.parse(r#"{"attachments":[{"id":"photo"}]}"#)? }
+        let failed: Option<()> = try promote(mut db,event,true)
+        assert failed.is_none()
+        assert db.query("SELECT name FROM sqlite_master WHERE name='hosted_rooms'")?.is_empty()
+        promote(mut db,event,false)?
+        let duplicate: Option<()> = try promote(mut db,event,false)
+        assert duplicate.is_none()
+        event.id="another"
+        let unverified: Option<i64> = try append_event(mut db,"r",event)
+        assert unverified.is_none()
+        let _=db.exec("UPDATE hosted_rooms SET disbanded_at=1 WHERE room_id='r'")?
+        let hidden: Option<std.json.Value> = try room_log(mut db,"r")
+        assert hidden.is_none()
+        let page=room_log(mut db,"r",0,100,true)?
+        assert hermes.core.items_at(page,"events").len()==1
+    }
+}
+
+test "the host reclaims disbanded history at 16 MiB, preserves retired ids and rolls back an impossible append" {
+    provide { std.sys.Host } {
+        let tmp=std.r#test.TempDir.with_prefix("room-quota")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db=open(std.path.join(tmp.path(),"state.db"))?
+        defer bsqlite.Database.close(move db)
+        let members=std.json.Value.parse("[]")?
+        for id in ["old","new","live"] { create_room(mut db,id,id,members,"host")? }
+        let event=RoomEvent { id:"one",kind:"message.user",gateway:"host",epoch:1,
+            actor:std.json.Value.parse(r#"{"kind":"user","id":"a"}"#)?,payload:std.json.Value.parse(r#"{"text":"hi"}"#)? }
+        assert append_event(mut db,"old",event)?==1
+        let _=db.exec("""
+            UPDATE hosted_rooms SET disbanded_at=1.0,event_bytes=16777216 WHERE room_id='old';
+            UPDATE hosted_rooms SET disbanded_at=2.0,event_bytes=0 WHERE room_id='new'
+            """)?
+        assert append_event(mut db,"live",event)?==1
+        assert db.query("SELECT room_id FROM hosted_rooms WHERE room_id='old'")?.is_empty()
+        assert db.query("SELECT room_id FROM hosted_room_events WHERE room_id='old'")?.is_empty()
+        assert db.query("SELECT room_id FROM hosted_room_retired_ids WHERE room_id='old' AND retired_at=1.0")?.len()==1
+        let reuse: Option<()> = try create_room(mut db,"old","again",members,"host")
+        assert reuse.is_none()
+        let _=db.exec("UPDATE hosted_rooms SET event_bytes=16777216 WHERE room_id='live'")?
+        event.id="two"
+        let full: Option<i64> = try append_event(mut db,"live",event)
+        assert full.is_none() && db.query("SELECT room_id FROM hosted_rooms WHERE room_id='new'")?.len()==1
+        assert db.query("SELECT room_id FROM hosted_room_retired_ids WHERE room_id='new'")?.is_empty()
+    }
+}

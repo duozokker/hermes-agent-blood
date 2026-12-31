@@ -1,0 +1,131 @@
+namespace hermes.store
+
+pub fn forked(config: bsqlite.OwnedVal) -> bool {
+    let v = std.json.Value.parse(config.as_str() ?? "") ?? .Null
+    hermes.core.text_at(v, "_delegate_from").is_some() ||
+        hermes.core.text_at(v, "_branched_from").is_some() || hermes.core.text_at(v, "_reset_from").is_some()
+}
+
+/// Compression is the only parent edge that joins two segments of one conversation.
+pub fn lineage(mut db: bsqlite.Database, id: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let root = id.clone()
+    let seen = Set.new<str>()
+    while seen.insert(root.clone()) {
+        let p = db.query_params("""
+            SELECT p.id,c.model_config FROM sessions c JOIN sessions p ON p.id=c.parent_session_id
+            WHERE c.id=? AND p.end_reason='compression'
+            """, [bsqlite.OwnedVal.text(root)])?
+        if p.is_empty() || forked(p.rows[0].vals[1]) { break }
+        root = p.rows[0].vals[0].as_str() ?? ""
+    }
+    let ids: Vec<str> = []
+    let visited = Set.new<str>()
+    while visited.insert(root.clone()) {
+        let row = db.query_params("SELECT end_reason FROM sessions WHERE id=?", [bsqlite.OwnedVal.text(root)])?
+        if row.is_empty() { break }
+        ids.push(root.clone())
+        if row.rows[0].vals[0].as_str() != .Some("compression") { break }
+        let children = db.query_params("SELECT id,model_config FROM sessions WHERE parent_session_id=? ORDER BY started_at", [bsqlite.OwnedVal.text(root)])?
+        for child in children.rows {
+            if !forked(child.vals[1]) {
+                root = child.vals[0].as_str() ?? ""
+                break
+            }
+        }
+    }
+    ids
+}
+
+pub fn compress_into(mut db: bsqlite.Database, parent: str, child: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        if !end_session(mut tx, parent, "compression")? { fail Error.Invalid("No live parent session") }
+        let _ = tx.exec_params("""
+            INSERT INTO sessions(id,source,model,cwd,user_id,parent_session_id,profile_name,started_at)
+            SELECT ?,source,model,cwd,user_id,id,profile_name,? FROM sessions WHERE id=?
+            """, [bsqlite.OwnedVal.text(child), .Real(now()), bsqlite.OwnedVal.text(parent)])?
+    })?
+}
+
+@derive(Copy)
+pub enum Flag { Archived, Hidden, Pinned, Read }
+
+pub fn set_flag(mut db: bsqlite.Database, id: str, flag: Flag, enabled: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let assignment = match flag {
+        .Archived => "archived=?1,auto_archived=0",
+        .Hidden => "hidden=?1",
+        .Pinned => "pinned=?1,hidden=CASE WHEN ?1 THEN 0 ELSE hidden END",
+        .Read => "last_read_at=?1",
+    }
+    let value = match flag {
+        .Read => bsqlite.OwnedVal.Real(if enabled { now() } else { 0.0 }),
+        _ => bsqlite.OwnedVal.bool(enabled),
+    }
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let chain = lineage(mut tx,id)?
+        if enabled && flag is .Pinned && !tx.query_params("SELECT 1 FROM sessions WHERE id=? AND hidden=1 AND title='Bot Chat'",[bsqlite.OwnedVal.text(id)])?.is_empty() {
+            assignment = "pinned=?1"
+        }
+        let retired_bot = false
+        for segment in chain {
+            let key = bsqlite.OwnedVal.text(segment)
+            let _ = tx.exec_params("UPDATE sessions SET $assignment WHERE id=?2", [value.clone(),key.clone()])?
+            if enabled && flag is .Archived {
+                if tx.exec_params("UPDATE sessions SET title=NULL,title_source=NULL WHERE id=? AND title='Bot Chat'",[key])? > 0 { retired_bot=true }
+            }
+        }
+        if retired_bot {
+            for segment in chain {
+                let _ = tx.exec_params("""
+                    UPDATE sessions SET hidden=0,end_reason=CASE WHEN end_reason IN
+                    ('agent_close','ws_orphan_reap','superseded_by_resume','startup_orphan_reap') THEN NULL ELSE end_reason END WHERE id=?
+                    """,[bsqlite.OwnedVal.text(segment)])?
+            }
+        }
+    })?
+}
+
+pub fn reopen_orphan(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let chain = lineage(mut tx,id)?
+        if chain.is_empty() || chain[chain.len()-1] != id { return false }
+        let _ = tx.exec_params("DELETE FROM compression_locks WHERE session_id=? AND expires_at<?",[bsqlite.OwnedVal.text(id),.Real(now())])?
+        tx.exec_params("""
+            UPDATE sessions SET end_reason=NULL,ended_at=NULL WHERE id=? AND end_reason='compression'
+                AND ended_at IS NOT NULL AND id NOT IN (SELECT session_id FROM compression_locks)
+            """,[bsqlite.OwnedVal.text(id)])? > 0
+    })?
+}
+
+pub fn close_abandoned_children(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let stamp = now()
+    db.exec_params("""
+        UPDATE sessions SET ended_at=?,end_reason='orphaned_compression'
+        WHERE api_call_count=0 AND end_reason IS NULL AND ended_at IS NULL AND started_at<?
+            AND parent_session_id IN (SELECT id FROM sessions WHERE end_reason='compression' AND ended_at IS NOT NULL)
+            AND id IN (SELECT session_id FROM messages)
+        """,[bsqlite.OwnedVal.Real(stamp),.Real(stamp-604800.0)])?
+}
+
+/// Only a routing host that still owns the session may clear an explicit close.
+pub fn reopen_if_explicitly_closed(mut db: bsqlite.Database, id: str) -> Option<str> needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    if id.is_empty() { return .None }
+    write_tx(mut db,.Routine,|mut tx: bsqlite.Database| -> Option<str> {
+        let key=bsqlite.OwnedVal.text(id)
+        let rows=tx.query_params("SELECT ended_at,end_reason FROM sessions WHERE id=? AND ended_at IS NOT NULL",[key.clone()])?
+        if rows.is_empty() { return .None }
+        let stamp=rows.rows[0].vals
+        let reason=stamp[1].as_str() ?? ""
+        match reason {
+            "agent_close" | "ws_orphan_reap" | "superseded_by_resume" | "startup_orphan_reap" |
+            "tui_shutdown" | "ws_disconnect" | "idle_timeout" | "lru_evict" |
+            "session_reset" | "session_switch" | "idle" | "daily" | "suspended" | "resume_pending_expired" |
+            "new_session" | "compression" => return .None,
+            _ => {},
+        }
+        let children=tx.query_params("SELECT model_config FROM sessions WHERE parent_session_id=? AND source!='tool'",[key.clone()])?
+        for child in children.rows { if !forked(child.vals[0]) { return .None } }
+        if tx.exec_params("UPDATE sessions SET ended_at=NULL,end_reason=NULL WHERE id=? AND ended_at=? AND end_reason IS ?",
+            [key,stamp[0].clone(),stamp[1].clone()])?==0 { return .None }
+        .Some(reason)
+    })?
+}

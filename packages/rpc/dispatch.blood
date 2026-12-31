@@ -1,0 +1,285 @@
+/// One frame from a client: check it, answer it, or hand it to whoever owns the method.
+namespace hermes.rpc
+
+/// What this host supports, by upstream's names.
+priv const CAPABILITIES: [str; 7] = [
+    "event-replay-v1", "local-cli-create-v1", "session-client-v1", "session-transcript-v1",
+    "session-list-picker-v1", "session-list-cursor-v1", "client-identity-v1",
+]
+
+/// Handles one frame. Its reply, if it gets one, arrives through `Host.next`.
+pub fn Host.receive(h: Host, client: u64, text: str)
+    needs { hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal, std.sys.Clock, std.sys.Random }
+{
+    let line = match read_frame(text) {
+        .Bad { id, why } => error_frame(id, why),
+        .Answer { id, result, code } => {
+            answer_request(h, client, id, result, code)
+            return
+        },
+        .Call { id, method, params } => match (try h.call(client, method, params)) {
+            .Ok(result) => {
+                if result is .None {
+                    // Someone else's method: it runs beside this reader and answers when it is done.
+                    change(h) { mut s =>
+                        s.jobs.push(.Call { client, id: id.clone(), method: method.clone(), params: params.clone() })
+                        s.ring.push(WORK_BELL)
+                    }
+                    return
+                }
+                result_frame(id, result ?? .Null)
+            },
+            .Err(why) => error_frame(id, why),
+        },
+    }
+    change(h) { mut s => let _ = s.send(client, line, true) }
+}
+
+/// Answers one method for a connected client: `.None` when the host leaves it to `HostMethods`.
+pub fn Host.call(h: Host, client: u64, method: str, params: std.json.Value) -> Option<std.json.Value>
+    needs { hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal, std.sys.Clock, std.sys.Random }
+    fails { Refusal }
+{
+    if method == "gateway.ping" { return .Some(one("ok", .Bool(true))) }
+    let .Some(shape) = method_shape(method) else {
+        if method.starts_with("plugin.") { return .None }
+        fail unknown_method(method)
+    }
+    if shape.fallback { check_keys(method, shape, params)? } else { check_params(shape, params)? }
+    let profile = change(h) { mut s => s.profile.clone() }
+    if hermes.core.text_at(params, "profile") is .Some(p) && !p.is_empty() && p != profile {
+        fail refused("profile_mismatch")
+    }
+    if shape.fallback { return .None }
+    let answer = match method {
+        "ping" => one("pong", .Bool(true)),
+        "runtime.describe" => describe(h),
+        "client.hello" => hello(h, client, params)?,
+        "client.capabilities" => capabilities(h, client, params),
+        "session.create" => create(h, client, params)?,
+        "session.resume" => resume(h, client, params)?,
+        "session.detach" => detach(h, client, params)?,
+        "session.list" => list_sessions(h, params)?,
+        "session.active_list" => active_sessions(h, params),
+        "session.info" => session_info(h, params)?,
+        "session.history" => history(h, params)?,
+        "session.usage" => usage(h, params)?,
+        "session.events.since" => events_since(h, client, params)?,
+        "session.mutate" => mutate(h, params)?,
+        "session.interrupt" => interrupt(h, params)?,
+        "session.steer" | "session.redirect" => steer(h, params)?,
+        "prompt.submit" => submit(h, client, params)?,
+        "prompt.receipt" => receipt(h, params)?,
+        "prompt.cancel" => cancel(h, params)?,
+        "prompt.replace_queued" => replace_queued(h, client, params)?,
+        "prompt.steer_queued" => steer_queued(h, params)?,
+        "prompt.send_queued_next" => send_next(h, params)?,
+        "prompt.resume_queue" => resume_queue(h, params)?,
+        "prompt.resolve_unknown" => fail refused("unknown_execution"),
+        "approval.respond" => respond(h, client, params, .Approval, "choice")?,
+        "approval.pending" => approvals(h, params)?,
+        "approval.received" => approval_received(h, params),
+        "clarify.respond" => respond(h, client, params, .Clarify, "answer")?,
+        "clarify.activity" => clarify_activity(h, client, params),
+        "clarify.lock" => clarify_lock(h, client, params)?,
+        "config.get" | "config.set" => {
+            let answered = session_config(h, params, method == "config.set")?
+            if answered is .None { return .None }
+            answered ?? .Null
+        },
+        _ => return .None,
+    }
+    .Some(answer)
+}
+
+/// Unknown and missing keys are the client's mistake. A name both wires have answers a missing key itself.
+priv fn check_params(shape: MethodShape, params: std.json.Value) fails { Refusal } {
+    let wrong: Vec<std.json.Value> = []
+    for p in shape_problems(shape.params, params) {
+        if p.fault == .Missing && shape.shared { continue }
+        if p.fault == .Invalid && !shape.shared { continue }
+        wrong.push(.Str(p.path.clone()))
+    }
+    if wrong.is_empty() { return }
+    let why = refused("invalid_params")
+    let data = hermes.core.Obj.new()
+    data.text("reason", "invalid_params")
+    data.list("fields", wrong)
+    why.data = hermes.core.Obj.done(move data)
+    fail why
+}
+
+/// A method that is passed on checks its values itself, with its own codes. Only a key nobody declared is refused here.
+priv fn check_keys(method: str, shape: MethodShape, params: std.json.Value) fails { Refusal } {
+    for p in shape_problems(shape.params, params) {
+        if p.fault != .Unknown { continue }
+        fail Refusal {
+            code: 4000
+            message: "invalid params for $method: ${p.path}: Extra inputs are not permitted — the client and the Hermes backend are out of sync (different versions); run `hermes update` and restart both"
+        }
+    }
+}
+
+priv fn one(key: str, move value: std.json.Value) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.put(key, move value)
+    hermes.core.Obj.done(move o)
+}
+
+priv fn words(all: [str]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for w in all { out.push(.Str(w.clone())) }
+    hermes.core.list(out)
+}
+
+priv fn session_id_of(params: std.json.Value) -> str { hermes.core.text_or(params, "session_id", "") }
+
+/// Runs `body` on a loaded session, or refuses with `not_found`.
+priv fn with_session(h: Host, params: std.json.Value, body: |mut State, u64| -> Result<std.json.Value, Refusal> from { body }) -> std.json.Value fails { Refusal } {
+    let id = session_id_of(params)
+    let answer: Result<std.json.Value, Refusal> = change(h) { mut s =>
+        match s.session(id) {
+            .Some(i) => body(mut s, i),
+            .None => .Err(refused("not_found")),
+        }
+    }
+    answer?
+}
+
+priv fn describe(h: Host) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    let (instance, profile) = change(h) { mut s => (s.instance.clone(), s.profile.clone()) }
+    o.text("instance_id", instance)
+    o.text("profile_id", profile)
+    o.uint("authority_epoch", 1)
+    o.put("capabilities", words(CAPABILITIES))
+    let create = hermes.core.Obj.new()
+    create.put("sources", words(["cli", "tui", "gui", "acp", "tool", "oneshot"]))
+    create.put("parameters", words(CREATE_PARAMS))
+    o.put("session_create", hermes.core.Obj.done(move create))
+    hermes.core.Obj.done(move o)
+}
+
+// ---- the connection
+
+priv fn capabilities(h: Host, client: u64, params: std.json.Value) -> std.json.Value {
+    let answers = hermes.core.flag_at(params, "server_requests") ?? false
+    let name = match hermes.core.at(params, "client") { .Some(c) => hermes.core.text_or(c, "name", ""), .None => "" }
+    change(h) { mut s =>
+        if s.client(client) is .Some(c) {
+            s.clients[c].answers_requests = answers
+            if !name.is_empty() { s.clients[c].name = name.clone() }
+        }
+    }
+    let o = hermes.core.Obj.new()
+    let kinds: Vec<std.json.Value> = if answers { [.Str("clarify"), .Str("secret")] } else { [] }
+    o.list("server_requests", kinds)
+    o.flag("declines_not_shown", true)
+    o.flag("canonical_clarify_batch", true)
+    hermes.core.Obj.done(move o)
+}
+
+/// The reconnect handshake in one call: capabilities, then the replay of every session the client names.
+/// A session that is gone is an entry with `error`, so it does not cost the others their replay.
+priv fn hello(h: Host, client: u64, params: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { Refusal } {
+    let nothing: std.json.Value = hermes.core.Obj.done(hermes.core.Obj.new())
+    let marks = hermes.core.at(params, "watermarks") ?? nothing.clone()
+    let epochs = hermes.core.at(params, "session_epochs") ?? nothing.clone()
+    let common = hermes.core.text_or(params, "replay_epoch", "")
+    let caps = capabilities(h, client, hermes.core.at(params, "capabilities") ?? nothing)
+    let ids: Vec<str> = []
+    hermes.core.each_field(marks) { k, _v => ids.push(k.clone()) }
+    let entries: Vec<std.json.Value> = []
+    let requests: Vec<std.json.Value> = []
+    for id in ids {
+        let ask = hermes.core.Obj.new()
+        ask.text("session_id", id)
+        ask.uint("last_sequence", hermes.core.uint_at(marks, id) ?? 0)
+        ask.text("replay_epoch", hermes.core.text_or(epochs, id, common))
+        if hermes.core.uint_at(params, "replay_budget_bytes") is .Some(b) { ask.uint("max_bytes", b) }
+        let entry = hermes.core.Obj.new()
+        match (try events_since(h, client, hermes.core.Obj.done(move ask))) {
+            .Ok(window) => {
+                hermes.core.each_field(window) { k, v => entry.put(k, v.clone()) }
+                for r in hermes.core.items_at(window, "open_requests") { requests.push(r.clone()) }
+            },
+            .Err(why) => {
+                entry.list("events", [])
+                for key in ["latest_seq", "last_sequence", "count"] { entry.uint(key, 0) }
+                for key in ["epoch", "replay_epoch"] { entry.text(key, "") }
+                for key in ["truncated", "snapshot_required"] { entry.flag(key, false) }
+                entry.text("error", why.message)
+            },
+        }
+        entry.text("session_id", id)
+        entries.push(hermes.core.Obj.done(move entry))
+    }
+    let o = hermes.core.Obj.new()
+    o.put("capabilities_result", caps)
+    o.list("per_session_replay", entries)
+    o.list("open_requests", requests)
+    hermes.core.Obj.done(move o)
+}
+
+/// The answer to a secret or a form. Only a client that watches the session may give it.
+priv fn answer_request(h: Host, client: u64, id: str, result: Option<std.json.Value>, code: i64) {
+    change(h) { mut s =>
+        let .Some((i, q)) = s.question(id) else { return }
+        if s.sessions[i].questions[q].settled || !s.sessions[i].is_watched_by(client) { return }
+        let is_form = s.sessions[i].questions[q].kind == .Form
+        if result is .Some(r) && !is_form {
+            let value = hermes.core.text_or(r, "value", "")
+            s.settle(i, q, if value.is_empty() { .None } else { .Some(value) }, "resolved")
+            return
+        }
+        // "Not shown here" and "cannot do that" leave the question to the other clients.
+        let declines = result is .None && (code == 4404 || code == -32601)
+        if declines {
+            s.sessions[i].questions[q].declined.push(client)
+            for v in s.sessions[i].viewers {
+                if s.can_answer(v.client, s.sessions[i].questions[q].kind) && !s.sessions[i].questions[q].declined.contains(v.client) { return }
+            }
+            s.sessions[i].questions[q].end = .Undelivered
+        } else if is_form { close_form(mut s.sessions[i].questions[q], result) }
+        s.settle(i, q, .None, "resolved")
+    }
+}
+
+/// The events a client missed. It then resumes, and the resume continues from here.
+priv fn events_since(h: Host, client: u64, params: std.json.Value) -> std.json.Value fails { Refusal } {
+    let seen = hermes.core.uint_at(params, "last_sequence") ?? hermes.core.uint_at(params, "last_seen") ?? 0
+    let epoch = hermes.core.text_or(params, "replay_epoch", "")
+    let budget = hermes.core.uint_at(params, "max_bytes")
+    with_session(h, params) { mut s, i =>
+        let latest = s.sessions[i].seq
+        let ring = s.sessions[i].ring.clone()
+        let lost = epoch != s.sessions[i].epoch || seen > latest || ring.has_hole(seen)
+            || (budget is .Some(_) && ring.is_cheaper_to_reload(seen))
+        let events: Vec<std.json.Value> = []
+        let more = false
+        if !lost {
+            let (page, rest) = ring.after(seen, budget)
+            more = rest
+            for text in page { if (try std.json.Value.parse(text)) is .Ok(v) { events.push(v) } }
+            let last = if events.is_empty() { seen } else { hermes.core.uint_at(events[events.len() - 1], "seq") ?? seen }
+            if s.client(client) is .Some(c) {
+                let id = s.sessions[i].card.id.clone()
+                s.clients[c].cursors = s.clients[c].cursors.filter({ k => k.0 != id })
+                s.clients[c].cursors.push((id, last))
+            }
+        }
+        let o = hermes.core.Obj.new()
+        let count = events.len()
+        o.list("events", events)
+        o.uint("latest_seq", latest)
+        o.uint("last_sequence", latest)
+        o.text("epoch", s.sessions[i].epoch)
+        o.text("replay_epoch", s.sessions[i].epoch)
+        o.flag("truncated", lost)
+        o.flag("snapshot_required", lost)
+        o.uint("count", count)
+        if more { o.flag("more", true) }
+        o.put("open_requests", s.sessions[i].open_requests())
+        .Ok(hermes.core.Obj.done(move o))
+    }?
+}

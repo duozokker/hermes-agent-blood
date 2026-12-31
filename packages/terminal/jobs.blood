@@ -1,0 +1,576 @@
+/// Background processes. Each one has a thread of its own that reads what it prints, passes on what
+/// is typed and sees it end. Everyone else sees only the record behind the lock.
+///
+/// A thread may not use the services of a layer with state, so it uses none: whoever starts, ends or
+/// disposes of a process does that on their own side.
+namespace hermes.terminal
+
+/// The rolling end of the output that is kept, in characters.
+pub const KEPT_OUTPUT: u64 = 200_000
+
+/// Something the agent should hear about.
+pub enum Happening {
+    Exit,
+    Match { pattern: str, output: str, suppressed: u64 },
+    WatchOff { suppressed: u64, message: str },
+    Beat { seq: u64, elapsed: u64, output: str, omitted: u64 },
+}
+
+pub struct Event {
+    pub at_ms: u64
+    pub what: Happening
+}
+
+/// Waits for lines that hold one of `patterns`, and stops itself when there are too many.
+pub struct Watch {
+    pub patterns: Vec<str> = []
+    pub hits: u64 = 0
+    pub off: bool = false
+    priv suppressed: u64 = 0
+    /// Until then further matches are dropped.
+    priv quiet_until: u64 = 0
+    /// Whether this quiet window dropped something.
+    priv struck: bool = false
+    priv strikes: u64 = 0
+}
+
+pub struct Job {
+    pub id: str
+    pub command: str
+    pub cwd: str
+    /// The session or subagent that started it.
+    pub owner: str
+    pub session: str
+    pub tty: bool
+    pub persist: bool
+    pub notify: bool = false
+    /// Seconds between two reports while it runs; `0` is never.
+    pub heartbeat: u64 = 0
+    pub watch: Watch = Watch {}
+    /// Wall clock.
+    pub started_ms: u64
+    pub ended_ms: u64 = 0
+    /// On this machine; `0` for a process in a rented sandbox, so nothing here is signalled for it.
+    pub pid: u64 = 0
+    pub exited: bool = false
+    pub code: i64 = 0
+    pub reason: str = "exited"
+    /// Who killed it.
+    pub source: str = ""
+    /// Everything printed so far, in characters.
+    pub total: u64 = 0
+    pub events: Vec<Event> = []
+    /// The agent already has the result.
+    pub consumed: bool = false
+    /// The agent saw the exit in a poll.
+    pub polled: bool = false
+    /// An unfinished line typed into the terminal.
+    pub typed: str = ""
+    /// `total` at the last look, and how many looks since found nothing new.
+    pub seen: u64 = 0
+    pub idle_looks: u64 = 0
+    priv tail: std.bytes.Bytes
+    /// Ends it at the other end, and what holds back a remote greeting.
+    priv stop: Option<std.sys.Command> = .None
+    priv gate: Gate
+    // What the thread should do next.
+    priv keys: std.bytes.Bytes
+    priv end_input: bool = false
+    /// Set before it is killed, so the exit is reported as that.
+    priv kill_by: Option<str> = .None
+    /// Finish the thread; the process runs on.
+    priv leave: bool = false
+    priv beat_at: u64
+    priv beat_total: u64 = 0
+    priv beats: u64 = 0
+    /// A process in a rented sandbox: no thread attends it, [[hermes.terminal.catch_up]] does.
+    priv far: Option<Errand> = .None
+    priv far_pid: u64 = 0
+    /// When someone last began to look after it.
+    priv looked_ms: u64 = 0
+}
+
+pub fn Job.new(id: str, command: str, cwd: str, owner: str, session: str, tty: bool, persist: bool) -> Job
+    needs { std.sys.Clock }
+{
+    let now = wall_ms()
+    Job {
+        id: id.clone(), command: command.clone(), cwd: cwd.clone(), owner: owner.clone(), session: session.clone()
+        tty, persist, started_ms: now, tail: std.bytes.Bytes.new(), keys: std.bytes.Bytes.new(), beat_at: now, gate: Gate.new(false)
+    }
+}
+
+pub fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// The last `max` characters of `text`.
+priv fn last_chars(text: str, max: u64) -> str {
+    let count = text.char_count()
+    if count <= max { return text.clone() }
+    let skip = count - max
+    for i in 0..text.len() {
+        if text.byte(i) & 0xC0 == 0x80 { continue }
+        if skip == 0 { return text[i..text.len()].clone() }
+        skip = skip - 1
+    }
+    ""
+}
+
+/// The last `max` characters of what it printed.
+pub fn Job.output(j: Job, max: u64) -> str {
+    last_chars(std.text.from_utf8_lossy(j.tail.view_of()), std.num.min(max, KEPT_OUTPUT))
+}
+
+/// The process id to show.
+pub fn Job.shown_pid(j: Job) -> u64 { if j.far is .Some(_) { j.far_pid } else { j.pid } }
+
+pub fn Job.uptime(j: Job) -> u64 needs { std.sys.Clock } { wall_ms().saturating_sub(j.started_ms) / 1000 }
+
+priv const WATCH_QUIET_MS: u64 = 15_000
+priv const WATCH_STRIKES: u64 = 3
+priv const WATCH_LIFETIME: u64 = 8
+
+priv fn Job.stop_watching(mut j: Job, now: u64, suppressed: u64, why: str) {
+    j.watch.off = true
+    j.notify = true
+    let message = "Watch patterns disabled for process ${j.id} — ${why}Falling back to notify_on_complete semantics; you'll get exactly one notification when the process exits."
+    j.events.push(Event { at_ms: now, what: .WatchOff { suppressed, message } })
+}
+
+/// Looks for the patterns in a new piece of output.
+priv fn Job.look(mut j: Job, text: str, now: u64) {
+    if j.watch.off || j.watch.patterns.len() == 0 { return }
+    let first = ""
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        for p in j.watch.patterns {
+            if line.contains(p) {
+                if lines.len() == 0 { first = p.clone() }
+                lines.push(line.trim_end())
+                break
+            }
+        }
+    }
+    if lines.len() == 0 { return }
+    if now < j.watch.quiet_until {
+        j.watch.suppressed = j.watch.suppressed + lines.len()
+        if j.watch.struck { return }
+        j.watch.struck = true
+        j.watch.strikes = j.watch.strikes + 1
+        if j.watch.strikes >= WATCH_STRIKES {
+            let dropped = j.watch.suppressed
+            j.stop_watching(now, dropped, "$WATCH_STRIKES consecutive rate-limit windows triggered (min spacing ${WATCH_QUIET_MS / 1000}s). ")
+        }
+        return
+    }
+    if !j.watch.struck { j.watch.strikes = 0 }
+    j.watch.struck = false
+    j.watch.quiet_until = now + WATCH_QUIET_MS
+    j.watch.hits = j.watch.hits + 1
+    if lines.len() > 20 { lines.truncate(20) }
+    let output = std.text.join(lines, "\n")
+    if output.char_count() > 2000 { output = "${first_chars(output, 2000)}\n...(truncated)" }
+    let suppressed = j.watch.suppressed
+    j.watch.suppressed = 0
+    j.events.push(Event { at_ms: now, what: .Match { pattern: first, output, suppressed } })
+    if j.watch.hits >= WATCH_LIFETIME {
+        j.stop_watching(now, 0, "reached the lifetime cap of $WATCH_LIFETIME delivered matches. ")
+    }
+}
+
+/// The first `max` characters of `text`.
+pub fn first_chars(text: str, max: u64) -> str {
+    let seen = 0u64
+    for i in 0..text.len() {
+        if text.byte(i) & 0xC0 == 0x80 { continue }
+        if seen == max { return text[0..i].clone() }
+        seen = seen + 1
+    }
+    text.clone()
+}
+
+/// New bytes from the client: what a remote shell says before the command starts is not output.
+priv fn Job.take(mut j: Job, bytes: [u8], now: u64) {
+    let said = j.gate.pass(bytes)
+    if said.len() > 0 { j.heard(said.view_of(), now) }
+}
+
+priv fn Job.heard(mut j: Job, bytes: [u8], now: u64) {
+    for b in bytes { if b & 0xC0 != 0x80 { j.total = j.total + 1 } }
+    j.tail.push_bytes(bytes)
+    // A character takes up to four bytes.
+    let most = KEPT_OUTPUT * 4
+    if j.tail.len() > 2 * most {
+        let kept = std.bytes.Bytes.new()
+        kept.push_bytes(j.tail.view_of()[j.tail.len() - most..j.tail.len()])
+        j.tail = kept
+    }
+    j.look(std.text.from_utf8_lossy(bytes), now)
+}
+
+/// Reports what is new since the last report. A silent interval costs the agent nothing.
+priv fn Job.beat(mut j: Job, now: u64) {
+    if j.heartbeat == 0 || now - j.beat_at < j.heartbeat.saturating_mul(1000) { return }
+    j.beat_at = now
+    let fresh = j.total - j.beat_total
+    j.beat_total = j.total
+    if fresh == 0 { return }
+    j.beats = j.beats + 1
+    let output = j.output(std.num.min(fresh, 2000))
+    let omitted = fresh - std.num.min(fresh, output.char_count())
+    j.events.push(Event { at_ms: now, what: .Beat { seq: j.beats, elapsed: (now - j.started_ms) / 1000, output, omitted } })
+}
+
+priv fn Job.ended(mut j: Job, code: i64, now: u64) {
+    if j.kill_by is .Some(by) {
+        j.reason = "killed"
+        j.source = by.clone()
+        j.code = -15
+    } else { j.code = code }
+    j.exited = true
+    j.ended_ms = now
+    j.events.push(Event { at_ms: now, what: .Exit })
+}
+
+/// The running child: a plain one with its output in a pipe, or one on a terminal of its own.
+priv linear enum Child {
+    Piped { child: std.sys.IoChild },
+    OnTty { term: pty.Pty },
+}
+
+priv fn Child.pid(c: Child) -> u64 {
+    match c {
+        .Piped { child } => child.pid().to_u64(),
+        .OnTty { term } => term.process_id().raw().to_u64(),
+    }
+}
+
+/// What one turn of the loop found out.
+priv linear struct Step {
+    child: Child
+    /// `.None` when nothing came for a moment, `.Some(false)` at the end of the output.
+    got: Option<bool>
+    code: Option<i64>
+}
+
+/// What there is to type: keys, and whether the input ends after them.
+priv struct Input {
+    keys: std.bytes.Bytes
+    end: bool
+    /// Half a line is waiting in the terminal.
+    half: bool
+}
+
+priv fn heard_from(got: Result<u64, std.sys.IoError>) -> Option<bool> {
+    match got {
+        .Ok(n) => .Some(n > 0),
+        .Err(e) => if e.kind is .TimedOut { .None } else { .Some(false) },
+    }
+}
+
+/// Types what there is to type (only a terminal takes it), waits a moment for output and looks for the exit.
+priv fn Child.step(move c: Child, input: Input, mut into: std.bytes.Bytes) -> Step needs { pty.PtySys, std.os.Libc } {
+    match move c {
+        .Piped { child } => {
+            let got = heard_from(try child.read_stdout_within(mut into, SLICE_NS))
+            let code: Option<i64> = match child.try_wait() ?? .Some(.Unknown) {
+                .Some(e) => .Some(exit_number(e)),
+                .None => .None,
+            }
+            Step { child: .Piped { child: move child }, got, code }
+        },
+        .OnTty { term } => {
+            term.write_all(input.keys.view_of()) ?? ()
+            if input.end {
+                // After half a line the first one only hands that over; the second one is the end.
+                if input.half && (term.line_mode() is .CanonicalEcho | .CanonicalNoEcho) { term.write_all([4u8]) ?? () }
+                term.write_all([4u8]) ?? ()
+            }
+            let got = heard_from(try term.read_within(mut into, std.time.nanos(SLICE_NS)))
+            let code: Option<i64> = match term.try_wait() {
+                .Some(.Exited(n)) => .Some(n.to_i64()),
+                .Some(.Signaled(n)) => .Some(0 - n.to_i64()),
+                .Some(.Unknown) => .Some(-1),
+                .None => .None,
+            }
+            Step { child: .OnTty { term: move term }, got, code }
+        },
+    }
+}
+
+priv fn Child.drop(move c: Child, runs_on: bool) needs { std.sys.Process, pty.PtySys, std.os.Libc } {
+    match move c {
+        .Piped { child } => let_go(move child),
+        .OnTty { term } => {
+            let _ = if runs_on { pty.Pty.close(move term) } else { pty.Pty.kill_and_close(move term) }
+        },
+    }
+}
+
+/// What the thread takes along.
+priv linear struct Work {
+    job: std.sync.Shared<std.sync.Mutex<Job>>
+    child: Child
+}
+
+priv fn start_child(cmd: std.sys.Command, tty: bool) -> Child
+    needs { std.sys.Process, pty.PtySys } fails { std.sys.IoError }
+{
+    if !tty {
+        return .Piped { child: std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true
+        })? }
+    }
+    let env: Vec<(str, str)> = []
+    for line in cmd.env ?? [] {
+        let cut = line.find("=") ?? line.len()
+        if cut < line.len() { env.push((line[0..cut].clone(), line[cut + 1..line.len()].clone())) }
+    }
+    .OnTty { term: pty.Pty.spawn(cmd.program, cmd.args, pty.SpawnOptions {
+        cwd: cmd.cwd.clone(), env: .Clear(env), size: pty.WinSize.new(30u16, 120u16)
+    })? }
+}
+
+/// The thread of one process, until it ended or should be left alone. Hands the child back.
+priv fn attend(move work: Work) -> Child needs { pty.PtySys, std.os.Libc } {
+    let Work { job, child } = move work
+    defer std.sync.Shared.release_mutex(move job)
+    // The clock is a service too, so time counts from the start of the job.
+    let base = std.sync.Shared.with_mutex(job) { mut j => j.started_ms }
+    let from = std.perf.now_ns()
+    let now = base
+    let code: Option<i64> = .None
+    let heard = 0u64
+    let left = 0u64
+    let input = Input { keys: std.bytes.Bytes.new(), end: false, half: false }
+    loop {
+        let piece = std.bytes.Bytes.new()
+        let Step { child: same, got, code: found } = Child.step(move child, input, mut piece)
+        child = move same
+        now = base + (std.perf.now_ns() - from) / 1_000_000
+        if got is .Some(true) { heard = now }
+        let leave = std.sync.Shared.with_mutex(job) { mut j =>
+            if piece.len() > 0 { j.take(piece.view_of(), now) }
+            j.beat(now)
+            input = Input { keys: j.keys.clone(), end: j.end_input, half: j.typed.len() > 0 }
+            j.keys = std.bytes.Bytes.new()
+            j.end_input = false
+            j.leave
+        }
+        if leave { return child }
+        if code is .None {
+            if found is .Some(_) {
+                code = found
+                left = now
+                heard = now
+            }
+        } else if got is .Some(false) || now - heard > QUIET_MS || now - left > DRAIN_MS { break }
+    }
+    std.sync.Shared.with_mutex(job) { mut j =>
+        let rest = j.gate.rest()
+        if rest.len() > 0 { j.heard(rest.view_of(), now) }
+        j.ended(code ?? -1, now)
+    }
+    child
+}
+
+/// A job and the thread that attends it.
+pub linear struct Tracked {
+    priv id: str
+    priv job: std.sync.Shared<std.sync.Mutex<Job>>
+    priv thread: Option<std.sys.Thread<Child>>
+}
+
+pub fn no_jobs() -> std.sync.Mutex<Vec<Tracked>> { std.sync.Mutex.new(Vec.new_linear<Tracked>()) }
+
+/// Works on the job with this id, while its thread waits. Keep `f` short.
+pub fn with_job<R>(jobs: std.sync.Mutex<Vec<Tracked>>, id: str, f: (mut Job) -> R) -> Option<R> {
+    let found: Option<std.sync.Shared<std.sync.Mutex<Job>>> = jobs.with { mut all =>
+        for t in all.view_linear() { if t.id == id { return .Some(std.sync.Shared.share(t.job)) } }
+        .None
+    }
+    match move found {
+        .None => .None,
+        .Some(job) => {
+            defer std.sync.Shared.release_mutex(move job)
+            .Some(std.sync.Shared.with_mutex(job, f))
+        },
+    }
+}
+
+pub fn job_ids(jobs: std.sync.Mutex<Vec<Tracked>>) -> Vec<str> {
+    jobs.with { mut all =>
+        let out: Vec<str> = []
+        for t in all.view_linear() { out.push(t.id.clone()) }
+        out
+    }
+}
+
+/// Starts `cmd` and answers its process id.
+pub fn start_job(jobs: std.sync.Mutex<Vec<Tracked>>, move job: Job, sent: Sent) -> u64
+    needs { std.sys.Threads, std.sys.Process, pty.PtySys, std.os.Libc } fails { std.sys.IoError }
+{
+    job.stop = sent.stop.clone()
+    job.gate = Gate.new(sent.framed)
+    let child = start_child(sent.cmd, job.tty)?
+    let pid = child.pid()
+    job.pid = pid
+    let id = job.id.clone()
+    let shared = std.sync.Shared.new_mutex(move job)
+    let work = Work { job: std.sync.Shared.share(shared), child: move child }
+    match std.sys.Thread.spawn(move work, std.sys.Thread.Options { name: .Some("hermes-job") }, attend) {
+        .Ok(thread) => jobs.with { mut all => all.push_linear(Tracked { id: id.clone(), job: move shared, thread: .Some(move thread) }) },
+        .Err(std.sys.Thread.SpawnError { arg, error }) => {
+            let Work { job, child } = move arg
+            child.drop(false)
+            std.sync.Shared.release_mutex(move job)
+            std.sync.Shared.release_mutex(move shared)
+            fail error
+        },
+    }
+    pid
+}
+
+/// Starts `script` in a rented sandbox and answers its process id there.
+pub fn start_far_job(jobs: std.sync.Mutex<Vec<Tracked>>, move job: Job, cloud: Cloud, parent: str, script: str, login: bool) -> u64
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { Refused }
+{
+    let (errand, look) = send_errand(cloud, parent, script, login, 3)?
+    let now = wall_ms()
+    job.gate = Gate.new(false)
+    job.far = .Some(errand)
+    job.far_pid = look.pid
+    job.looked_ms = now
+    job.take(look.piece.view_of(), now)
+    if look.code is .Some(code) { job.ended(code, now) }
+    let id = job.id.clone()
+    let shared = std.sync.Shared.new_mutex(move job)
+    jobs.with { mut all => all.push_linear(Tracked { id: id.clone(), job: move shared, thread: .None }) }
+    look.pid
+}
+
+/// How long one caller has the looking for itself; after that it is taken for stuck.
+priv const LOOK_MS: u64 = 60_000
+
+/// Fetches what a process in a rented sandbox did since the last look, unless that was less than
+/// `pause_ms` ago. Waits up to `tenths` for its end. Does nothing for a process on this machine.
+pub fn catch_up(jobs: std.sync.Mutex<Vec<Tracked>>, id: str, pause_ms: u64, tenths: u64) needs { http.Client, std.sys.Clock } {
+    let begun = wall_ms()
+    let mine = with_job<Option<Errand>>(jobs, id, { mut j =>
+        let .Some(e) = j.far else { return .None }
+        if j.exited || begun < j.looked_ms.saturating_add(pause_ms) { return .None }
+        j.looked_ms = begun
+        .Some(e.clone())
+    }) ?? .None
+    let .Some(e) = mine else { return }
+    loop {
+        let from = e.have
+        let got = try e.look(tenths, if pause_ms > 0 { 1 } else { TRIES })
+        let gone = got is .Err(_) && e.cloud.is_off()
+        let now = wall_ms()
+        let on = with_job(jobs, id, { mut j =>
+            let .Some(at) = j.far else { return false }
+            // Someone else looked at the same time and was first.
+            if j.exited || at.have != from { return false }
+            j.looked_ms = now
+            match got {
+                .Ok(look) => {
+                    j.far = .Some(e.clone())
+                    if look.pid > 0 { j.far_pid = look.pid }
+                    if look.piece.len() > 0 { j.take(look.piece.view_of(), now) }
+                    j.beat(now)
+                    if look.code is .Some(code) { j.ended(code, now) }
+                    look.more
+                },
+                .Err(_) => {
+                    if gone { j.ended(-1, now) }
+                    false
+                },
+            }
+        }) ?? false
+        if !on || wall_ms() - begun > LOOK_MS { return }
+    }
+}
+
+/// Drops the record of a job that is over.
+pub fn forget_job(jobs: std.sync.Mutex<Vec<Tracked>>, id: str) needs { std.sys.Process, pty.PtySys, std.os.Libc } {
+    let gone = Vec.new_linear<Tracked>()
+    jobs.with { mut all =>
+        let rest = Vec.new_linear<Tracked>()
+        while (try all.pop_linear()) is .Ok(t) {
+            if t.id == id { gone.push_linear(move t) } else { rest.push_linear(move t) }
+        }
+        while (try rest.pop_linear()) is .Ok(t) { all.push_linear(move t) }
+        rest.drain_with(|move t| end_tracked(move t))
+    }
+    gone.drain_with(|move t| end_tracked(move t))
+}
+
+priv fn end_tracked(move t: Tracked) needs { std.sys.Process, pty.PtySys, std.os.Libc } {
+    let Tracked { id: _, job, thread } = move t
+    match move thread {
+        .Some(t) => std.sys.Thread.join(move t).drop(true),
+        .None => (),
+    }
+    std.sync.Shared.release_mutex(move job)
+}
+
+pub fn Job.type_keys(mut j: Job, data: str) { j.keys.push_str(data) }
+pub fn Job.finish_input(mut j: Job) { j.end_input = true }
+
+/// What became of a job that should end.
+@derive(Copy, Eq, Show)
+pub enum Outcome { Killed, WasOver, StillRuns }
+
+/// How long a killed job may take to report its end. A process stuck in the kernel never does.
+priv const REPORT_MS: u64 = 3000
+
+/// Ends the job with its whole family and waits until that is on record.
+pub fn end_job(jobs: std.sync.Mutex<Vec<Tracked>>, id: str, by: str, grace_ms: u64) -> Outcome
+    needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let far = with_job<Option<Errand>>(jobs, id, { mut j => if j.exited { .None } else { j.far.clone() } }) ?? .None
+    if far is .Some(e) {
+        let _ = with_job(jobs, id, { mut j => if j.kill_by is .None { j.kill_by = .Some(by.clone()) } })
+        e.stop()
+        return reported(jobs, id)
+    }
+    let pid = with_job(jobs, id, { mut j =>
+        if j.exited { return 0 }
+        if j.kill_by is .None { j.kill_by = .Some(by.clone()) }
+        j.pid
+    }) ?? 0
+    if pid == 0 { return .WasOver }
+    stop_there(with_job(jobs, id, { mut j => j.stop.clone() }) ?? .None)
+    kill_tree(pid, grace_ms)
+    reported(jobs, id)
+}
+
+/// Waits a moment for the end of a job that was told to end.
+priv fn reported(jobs: std.sync.Mutex<Vec<Tracked>>, id: str) -> Outcome needs { http.Client, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < REPORT_MS {
+        catch_up(jobs, id, 0, 5)
+        if with_job(jobs, id, { mut j => j.exited }) ?? true { return .Killed }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    with_job(jobs, id, { mut j =>
+        if j.exited { return Outcome.Killed }
+        j.kill_by = .None
+        Outcome.StillRuns
+    }) ?? .Killed
+}
+
+/// Ends every job, except those that should outlive the session.
+pub fn close_jobs(move jobs: std.sync.Mutex<Vec<Tracked>>)
+    needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, pty.PtySys, std.os.Libc }
+{
+    for id in job_ids(jobs) {
+        let stays = with_job(jobs, id, { mut j =>
+            j.leave = j.persist
+            j.persist
+        }) ?? true
+        // Its thread is joined below, so it must not wait for a process that does not end.
+        if !stays && end_job(jobs, id, "kill_all", 500) == .StillRuns { let _ = with_job(jobs, id, { mut j => j.leave = true }) }
+    }
+    std.sync.Mutex.into_inner(move jobs).drain_with(|move t| end_tracked(move t))
+}

@@ -1,0 +1,188 @@
+namespace hermes.store
+
+priv fn receipt_fields(columns: [bsqlite.ColSpec], row: bsqlite.OutRow) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    for i in 0..columns.len() {
+        let k = columns[i].name
+        match row.vals[i] {
+            .Int(n) => o.int(k,n),
+            .Real(n) => o.float(k,n),
+            .Text(_) => o.text(k,row.vals[i].as_str() ?? ""),
+            _ => o.null(k),
+        }
+    }
+    o
+}
+
+priv fn compact_result(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key="gateway.admission.result.v1.$id"
+    let reply=decode_result(meta_value(mut db,key)?)
+    let .Some(value)=reply.get_view("result") else { return }
+    if !value.is_object() { return }
+    let out=hermes.core.Obj.new()
+    hermes.core.each_field(value) { k,v =>
+        match k {
+            "messages" | "last_reasoning" | "tools" | "_turn_user_row" => {},
+            _ => out.put(k,v.clone()),
+        }
+    }
+    out.list("messages",[])
+    save_meta(mut db,key,encode_result(replace_field(reply,"result",.Some(hermes.core.Obj.done(move out)))))?
+}
+
+priv fn retire_receipts(mut db: bsqlite.Database, id: str) needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error } {
+    let arg=[bsqlite.OwnedVal.text(id)]
+    let admissions=db.query_params("SELECT * FROM session_admissions WHERE target_session_id=?",arg)?
+    let workers=db.query_params("SELECT * FROM worker_executions WHERE session_id=?",arg)?
+    let busy=db.query_params("""
+        SELECT status FROM session_admissions WHERE target_session_id=?1 AND (status!='terminal' OR outcome='steering')
+        UNION ALL SELECT status FROM worker_executions WHERE session_id=?1 AND status!='terminal'
+        """,arg)?
+    for row in busy.rows { if row.vals[0].as_str()==.Some("unknown") { fail Error.Invalid("unknown_execution") } }
+    if !busy.is_empty() { fail Error.Invalid("session_busy") }
+    for row in admissions.rows {
+        let o=receipt_fields(admissions.columns,row)
+        o.text("payload_json","{}")
+        o.text("lineage_json","[]")
+        o.float("retired_at",now())
+        let value=hermes.core.Obj.done(move o)
+        let aid=hermes.core.text_or(value,"admission_id","")
+        let identity=identity_key(hermes.core.text_or(value,"principal_id",""),id,hermes.core.text_or(value,"request_id",""))
+        compact_result(mut db,aid)?
+        save_meta(mut db,"gateway.terminal_admission.v1.$aid",value)?
+        save_meta(mut db,identity,.Str(aid))?
+    }
+    for row in workers.rows {
+        let o=receipt_fields(workers.columns,row)
+        let eid=row.vals[0].as_str() ?? ""
+        let worker_key=[bsqlite.OwnedVal.text(eid)]
+        let receipts=db.query_params("SELECT sequence,payload_digest,result_json FROM worker_receipts WHERE execution_id=? ORDER BY sequence",worker_key)?
+        let finish=hermes.agent.sha256_hex("{\"payload\":{\"operation\":\"execution.finish\",\"payload\":{}},\"target\":${std.json.encode(id)}}")
+        let items: Vec<std.json.Value> = []
+        for r in receipts.rows {
+            let item=receipt_fields(receipts.columns,r)
+            if r.vals[1].as_str()!=.Some(finish.clone()) { item.null("result_json") }
+            items.push(hermes.core.Obj.done(move item))
+        }
+        o.list("receipts",move items)
+        o.float("retired_at",now())
+        save_meta(mut db,"gateway.terminal_worker.v1.$eid",hermes.core.Obj.done(move o))?
+        let _=db.exec_params("DELETE FROM worker_receipts WHERE execution_id=?",worker_key)?
+    }
+    let _=db.exec_params("DELETE FROM worker_executions WHERE session_id=?",arg)?
+    let _=db.exec_params("DELETE FROM session_admissions WHERE target_session_id=?",arg)?
+    let _=db.exec_params("DELETE FROM gateway_routing WHERE json_valid(entry_json) AND json_extract(entry_json,'$.session_id')=?",arg)?
+    let _=db.exec_params("DELETE FROM state_meta WHERE key IN (?,?,?,?) OR (key GLOB 'gateway.api.conversation.v1.*' AND value=?)",
+        [bsqlite.OwnedVal.text("gateway.local_policy.v1:$id"),bsqlite.OwnedVal.text("gateway.api.binding.v1.$id"),
+         bsqlite.OwnedVal.text("gateway.queue_hold.v1.$id"),bsqlite.OwnedVal.text("gateway.deferred_pick.v1.$id"),bsqlite.OwnedVal.text(id)])?
+    let marker=hermes.core.Obj.new()
+    marker.float("retired_at",now())
+    marker.flag("own",true)
+    save_meta(mut db,"gateway.retired_session.v1.$id",hermes.core.Obj.done(move marker))?
+}
+
+priv fn deletion_set(mut db: bsqlite.Database, id: str, profile: str, protect_pinned: bool) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    let ids=lineage(mut db,id)?
+    let i=0u64
+    while i<ids.len() {
+        let sid=ids[i].clone()
+        i+=1
+        let key=bsqlite.OwnedVal.text(sid)
+        let rows=db.query_params("SELECT pinned,profile_name FROM sessions WHERE id=?",[key.clone()])?
+        if rows.is_empty() { fail Error.Invalid("not_found") }
+        if rows.rows[0].vals[1].as_str() is .Some(owner) && owner!=profile { fail Error.Invalid("not_found") }
+        if protect_pinned && rows.rows[0].vals[0].as_i64()==.Some(1) { fail Error.Invalid("session_pinned") }
+        if !db.query_params("""
+            SELECT 1 FROM session_turn_leases WHERE conversation_id=?1 AND expires_at>?2
+            UNION ALL SELECT 1 FROM compression_locks WHERE session_id=?1 AND expires_at>?2
+            """,[key.clone(),.Real(now())])?.is_empty() { return [] }
+        let children=db.query_params("SELECT id,model_config FROM sessions WHERE parent_session_id=?",[key])?
+        for child in children.rows {
+            let config=std.json.Value.parse(child.vals[1].as_str() ?? "") ?? .Null
+            if hermes.core.text_at(config,"_delegate_from").is_none() { continue }
+            for segment in lineage(mut db,child.vals[0].as_str() ?? "")? {
+                if !ids.contains(segment) { ids.push(segment.clone()) }
+            }
+        }
+    }
+    ids
+}
+
+priv fn drop_session(mut db: bsqlite.Database, id: str) needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error } {
+    retire_receipts(mut db,id)?
+    let arg=[bsqlite.OwnedVal.text(id)]
+    let _=db.exec_params("DELETE FROM messages WHERE session_id=?",arg)?
+    let _=db.exec_params("UPDATE sessions SET parent_session_id=NULL WHERE parent_session_id=?",arg)?
+    let _=db.exec_params("DELETE FROM sessions WHERE id=?",arg)?
+}
+
+/// Returns only committed deletions. The host can emit on_session_delete for these ids after the call.
+pub fn delete_sessions(mut db: bsqlite.Database, epoch: i64, profile: str, targets: [str], protect_pinned: bool = true, skip_leased: bool = false, sessions_dir: str = "")
+    -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error } {
+    let removed=db.transaction_immediate(|mut tx: bsqlite.Database| -> Vec<str> {
+        fence(mut tx,epoch)?
+        let deleted: Vec<str> = []
+        for id in targets {
+            if deleted.contains(id) { continue }
+            let ids=deletion_set(mut tx,id,profile,protect_pinned)?
+            if ids.is_empty() && !skip_leased { fail Error.Invalid("session_busy") }
+            for sid in ids {
+                drop_session(mut tx,sid)?
+                deleted.push(sid.clone())
+            }
+        }
+        deleted
+    })?
+    remove_session_files(sessions_dir,removed)
+    removed
+}
+
+pub fn sweep_empty(mut db: bsqlite.Database, epoch: i64, profile: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Vec<str> {
+        fence(mut tx,epoch)?
+        let rows=tx.query_params("""
+            SELECT id FROM sessions WHERE pinned=0 AND title IS NULL AND (profile_name IS NULL OR profile_name=?)
+              AND id NOT IN (SELECT session_id FROM messages)
+              AND id NOT IN (SELECT parent_session_id FROM sessions WHERE parent_session_id IS NOT NULL)
+              AND id NOT IN (SELECT target_session_id FROM session_admissions WHERE status!='terminal' OR outcome='steering')
+              AND id NOT IN (SELECT session_id FROM worker_executions WHERE status!='terminal')
+            """,[bsqlite.OwnedVal.text(profile)])?
+        let deleted: Vec<str> = []
+        for row in rows.rows {
+            let id=row.vals[0].as_str() ?? ""
+            if deletion_set(mut tx,id,profile,true)?.len()!=1 { continue }
+            drop_session(mut tx,id)?
+            let _=tx.exec_params("UPDATE state_meta SET value=json_set(value,'$.expires',json('true')) WHERE key=?",
+                [bsqlite.OwnedVal.text("gateway.retired_session.v1.$id")])?
+            deleted.push(id)
+        }
+        deleted
+    })?
+}
+
+/// Delete the reply and its request pointer together. An explicit deletion fence is permanent.
+pub fn prune_tombstones(mut tx: bsqlite.Database, stamp: f64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows=tx.query("""
+        SELECT key,value FROM state_meta WHERE key GLOB 'gateway.terminal_admission.v1.*'
+           OR key GLOB 'gateway.terminal_worker.v1.*' OR key GLOB 'gateway.retired_session.v1.*'
+        """)?
+    for row in rows.rows {
+        let key=row.vals[0].as_str() ?? continue
+        let v=std.json.Value.parse(row.vals[1].as_str() ?? "") ?? continue
+        if key.starts_with("gateway.retired_session.") && !(hermes.core.flag_at(v,"expires") ?? false) { continue }
+        let .Some(retired_at)=(hermes.core.at(v,"retired_at") ?? .Null).as_f64() else {
+            save_meta(mut tx,key,replace_field(v,"retired_at",.Some(std.json.Value.from_f64(stamp))))?
+            continue
+        }
+        if retired_at>=stamp-604800.0 { continue }
+        if key.starts_with("gateway.terminal_admission.") {
+            let id=hermes.core.text_at(v,"admission_id") ?? continue
+            let identity=identity_key(hermes.core.text_or(v,"principal_id",""),hermes.core.text_or(v,"target_session_id",""),hermes.core.text_or(v,"request_id",""))
+            let _=tx.exec_params("DELETE FROM state_meta WHERE key IN (?,?,?)",[bsqlite.OwnedVal.text("gateway.admission.result.v1.$id"),
+                bsqlite.OwnedVal.text(identity),bsqlite.OwnedVal.text("gateway.steer_evidence.v1.$id")])?
+        }
+        let _=tx.exec_params("DELETE FROM state_meta WHERE key=?",[row.vals[0].clone()])?
+    }
+}

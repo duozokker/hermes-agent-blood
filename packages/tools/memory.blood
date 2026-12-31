@@ -1,0 +1,760 @@
+namespace hermes.tools
+
+pub struct MemoryOptions {
+    pub backend: str = "local"
+    pub home: str
+    pub memory: bool = true
+    pub user: bool = true
+    pub limits: hermes.prompt.Limits = hermes.prompt.Limits {}
+    /// `memory.provider`, for the advice about a note that can never fit.
+    pub provider: str = ""
+    /// `memory.write_approval`: ask first, or keep the write until the user approves it with /memory.
+    pub approval: bool = false
+    /// Whether a person at this front can answer such a question now.
+    pub ask: bool = false
+    /// Set for a background review: nobody watches it, so it may add but only propose to change or delete.
+    pub review: bool = false
+    /// The notes that review was shown. It may not touch one that changed since.
+    pub seen: Option<Vec<str>> = .None
+}
+
+/// What one turn remembers between its calls.
+pub struct MemoryTries {
+    pub failures: u64 = 0
+    /// Masks shown for real values. They stay known after their note is gone: the model still has them.
+    pub hidden: Vec<str> = []
+}
+
+pub fn rejected(message: str) -> hermes.core.ToolOutput {
+    let o = hermes.core.Obj.new()
+    o.flag("success",false)
+    o.text("error",message)
+    reply(move o)
+}
+
+priv fn invalid_memory(message: str) -> hermes.core.ToolOutput {
+    let o = hermes.core.Obj.new()
+    o.text("error",message)
+    o.flag("success",false)
+    reply(move o)
+}
+
+@derive(Copy, Eq)
+priv enum Why { Other, NoMatch, OverBudget }
+
+priv struct Refused {
+    text: str
+    why: Why = .Other
+    extra: Vec<(str,std.json.Value)> = []
+    /// Counts against the turn's limit of failed attempts to make room.
+    counted: bool = false
+}
+
+priv struct Op {
+    act: str
+    content: str
+    old: str
+    pinned: Option<str>
+}
+
+priv struct Store {
+    kind: hermes.prompt.Target
+    target: str
+    limit: u64
+    provider: str
+    single: bool
+    hidden: Vec<str>
+}
+
+priv struct Draft {
+    rows: Vec<str>
+    message: str = ""
+    extra: Vec<(str,std.json.Value)> = []
+    /// Notes a remove named in full. Naming an oversized one shows its text was seen.
+    dropped: Vec<str> = []
+    matched: Vec<Option<str>> = []
+    /// Nothing changed, so nothing is written.
+    same: bool = false
+}
+
+priv const DROP_HINT: str = "To drop text inside an entry, patch a longer span that contains it; 'remove' deletes the whole entry."
+priv const NOTHING_APPLIED: str = " No operations were applied (batch is all-or-nothing)."
+priv const REPLACE_GONE: str = "'replace' is not available; use 'patch'. old_text is the exact span to change and content is its new text; the rest of the entry is kept. To rewrite a whole entry, set old_text to the whole entry. Nothing was written."
+
+priv fn plain_lines(text: str) -> str { text.replace("\r\n","\n").replace("\r","\n") }
+
+priv fn entries(raw: str) -> Vec<str> {
+    let rows: Vec<str> = []
+    for part in plain_lines(without_bom(raw)).split(hermes.prompt.SEPARATOR) {
+        let entry = part.trim()
+        if !entry.is_empty() && !rows.contains(entry) { rows.push(move entry) }
+    }
+    rows
+}
+
+priv fn size(rows: Vec<str>) -> u64 { std.text.char_count(std.text.join(rows,hermes.prompt.SEPARATOR)) }
+priv fn Store.usage(s: Store, rows: Vec<str>) -> str { "${grouped(size(rows))}/${grouped(s.limit)}" }
+
+priv fn threat(text: str) -> Option<str> {
+    let hits = hermes.prompt.threats(text,true)
+    if hits.is_empty() { return .None }
+    let id = hits[0]
+    if id.starts_with("invisible_unicode_") {
+        return .Some("Blocked: content contains invisible unicode character ${id.replace("invisible_unicode_","")} (possible injection).")
+    }
+    .Some("Blocked: content matches threat pattern '$id'. Content is injected into the system prompt and must not contain injection or exfiltration payloads.")
+}
+
+/// Rows whose join would not split back into the same rows.
+priv fn splits_wrong(rows: Vec<str>) -> bool {
+    let lines: Vec<str> = []
+    let bare: Vec<str> = []
+    for row in rows {
+        lines.push(plain_lines(row))
+        bare.push(plain_lines(row).trim())
+    }
+    for set in [lines, bare] {
+        if !set.is_empty() && std.text.join(set,hermes.prompt.SEPARATOR).split(hermes.prompt.SEPARATOR) != set { return true }
+    }
+    false
+}
+
+priv fn separator_check(rows: Vec<str>) fails { Refused } {
+    if splits_wrong(rows) { fail Refused { text: "A line containing only § is the memory entry separator. Use separate add operations or keep § inline. Nothing saved." } }
+}
+
+/// The rows as a reload would give them, and the copies that merged into an earlier equal one.
+priv fn settled(rows: Vec<str>) -> (Vec<str>,Vec<str>) {
+    let kept: Vec<str> = []
+    let merged: Vec<str> = []
+    for row in rows {
+        let text = plain_lines(row)
+        if kept.contains(text) { merged.push(move text) } else { kept.push(move text) }
+    }
+    (kept,merged)
+}
+
+/// Advice for a new note that is longer than the whole store: making room can never help it.
+priv fn Store.oversized(s: Store, before: Vec<str>, after: Vec<str>) -> Option<str> {
+    let long: Vec<str> = []
+    let rest: Vec<str> = []
+    for row in after {
+        let n = std.text.char_count(row)
+        if n > s.limit && !before.contains(row) { long.push(grouped(n)) } else { rest.push(row.clone()) }
+    }
+    if long.is_empty() { return .None }
+    let count = long.len()
+    for _ in 0..count { rest.push("") }
+    let taken = size(rest)
+    let one = count == 1
+    let space = if taken + count > s.limit {
+        "shortening alone cannot work. Even at one character per entry you need ${grouped(taken+count-s.limit)} more chars of space including separators."
+    } else {
+        "${grouped(s.limit-taken)} chars are free for ${if one { "the complete entry" } else { "those entries together" }}."
+    }
+    let skill = if s.kind == .User { "" } else { "If it is a reusable procedure or reference, keep the full text where it loads only when needed: create a skill with skill_manage, confirm it with skill_view, then add a short pointer entry here (e.g. 'Release checklist: see skill <name>'). Add the pointer only after the skill exists so memory never points at a missing note. Do not put personal facts in a skill. " }
+    let provider = s.provider.trim()
+    let advice = if " default builtin built-in none".split(" ").contains(std.text.ascii_lower_str(provider)) {
+        "`hermes memory setup` can add a memory provider that stores long notes outside the prompt."
+    } else { "Memory provider '$provider' is configured; if its tools are available in this session, they may hold the full text." }
+    .Some("${if one { "This entry is" } else { "These entries are" }} ${std.text.join(long," and ")} chars but the whole store holds ${grouped(s.limit)}, so no compaction can make ${if one { "it" } else { "them" }} fit. Nothing was saved and the text was not truncated. Shorten the proposed text. If you retry with the same other changes in place, $space $skill$advice")
+}
+
+priv fn Store.full(s: Store, rows: Vec<str>, text: str) -> Refused {
+    Refused { text: text.clone(), why: .OverBudget, counted: true, extra: [("current_entries",array(rows)),("usage",.Str(s.usage(rows)))] }
+}
+
+priv fn Store.add_overflow(s: Store, rows: Vec<str>, after: Vec<str>, content: str) -> Refused {
+    if s.oversized(rows,after) is .Some(text) {
+        return Refused { text, why: .OverBudget, counted: true, extra: [("usage",.Str(s.usage(rows)))] }
+    }
+    let over = grouped(size(after)-s.limit)
+    s.full(rows,"Memory at ${s.usage(rows)} chars; adding this entry (${std.text.char_count(content)} chars) would exceed the limit by $over chars. Retry as ONE 'operations' batch that removes or shortens (patch) stale entries from current_entries below to free at least $over chars AND adds this entry — the limit is checked only on the batch result.")
+}
+
+priv fn gone_note(entry: str) -> str {
+    "Entry changed since it was staged, so this write was not applied: '$entry' is no longer in memory as reviewed. Recreate the change against the current entry or reject it; the pending record has been preserved."
+}
+
+/// The one note `op` means. `removes` counts equal removes in the batch: notes that look the same go only together.
+priv fn choose(rows: Vec<str>, op: Op, removes: u64, batch: bool) -> u64 fails { Refused } {
+    if op.pinned is .Some(entry) {
+        for i in 0..rows.len() { if rows[i] == entry { return i } }
+        fail Refused { text: gone_note(entry) }
+    }
+    let old = op.old
+    let whole = quoted_whole(rows,old)
+    let same: Vec<str> = []
+    for i in whole { if !same.contains(rows[i]) { same.push(rows[i].clone()) } }
+    let plain = same.is_empty() || (same.len() == 1 && same[0] == old)
+    if !plain && same.len() != removes {
+        let n = same.len()
+        let one = n == 1
+        fail Refused { text: "$n saved ${if one { "entry looks" } else { "entries look" }} exactly like old_text once credentials are hidden, so nothing was changed. To delete ${if one { "it" } else { "all of them" }}, send one batch with exactly $n identical ${if one { "remove" } else { "removes" }} of that text. To change or keep only some, the user can tell them apart by editing the memory file." }
+    }
+    if removes > 1 && !whole.is_empty() { return whole[0] }
+    let hits = if whole.is_empty() { quoted_part(rows,old) } else { whole }
+    if hits.is_empty() {
+        let near = closest(rows,old)
+        let hint = if old.contains("§") { " old_text must come from ONE entry ('§' separates entries); use one op per entry." } else { "" }
+        let tail = if near.is_empty() { "." } else { " (closest_entries below)." }
+        let extra: Vec<(str,std.json.Value)> = []
+        if !near.is_empty() { extra.push(("closest_entries",array(near))) }
+        if !batch { extra.push(("current_entries",array(rows))) }
+        fail Refused { text: "No entry matched '$old'.$hint Retry the ${op.act} with old_text copied verbatim from the intended entry$tail", why: .NoMatch, extra, counted: true }
+    }
+    for i in hits {
+        if rows[i] == rows[hits[0]] { continue }
+        if batch { fail Refused { text: "'$old' matched multiple distinct entries -- be more specific." } }
+        let shown: Vec<str> = []
+        for k in quoted_part(rows,old) {
+            let text = hermes.prompt.mask_credentials(rows[k])
+            shown.push(if std.text.char_count(text) > 80 { "${first(text,80)}..." } else { text.clone() })
+        }
+        fail Refused { text: "Multiple entries matched '$old'. Be more specific.", extra: [("matches",array(shown))] }
+    }
+    hits[0]
+}
+
+/// The note after the edit. One span changes, or all of it when old_text is the whole note as the model reads it.
+priv fn patched(entry: str, op: Op, single: bool, hidden: Vec<str>) -> str fails { Refused } {
+    let old = op.old
+    let n = occurrences(entry,old)
+    if n > 1 { fail Refused { text: "'$old' appears $n times in the matched entry, and patch edits one span. Include more surrounding text so old_text occurs once." } }
+    let shown = hermes.prompt.mask_credentials(entry)
+    let whole = n == 0 && !entry.is_empty() && old.trim() == shown
+    if n == 0 && !whole {
+        if shown.contains(old) { fail Refused { text: "old_text covers a credential that is hidden here, so nothing was changed. Patch a smaller span that leaves it out, or set old_text to the whole entry as shown to replace all of it with text that has no hidden value." } }
+        fail Refused { text: "No exact match for old_text in the selected entry. Copy the exact span from the current entry, including spaces, line breaks and punctuation, then retry." }
+    }
+    let after = if whole { op.content.clone() } else { entry.replace(old,op.content) }
+    if single { after = plain_lines(after.trim()) }
+    if after == entry { fail Refused { text: "Patch is a no-op: '$old' -> '${op.content}' leaves the entry unchanged." } }
+    if mask_error(after,entry,hidden) is .Some(text) { fail Refused { text } }
+    if threat(after) is .Some(text) { fail Refused { text } }
+    after
+}
+
+/// One change as a top-level call: `{action, content?, old_text?}` without `operations`.
+priv fn Store.one(s: Store, rows: Vec<str>, op: Op) -> Draft fails { Refused } {
+    if op.act == "add" {
+        if rows.contains(op.content) { return Draft { rows: rows.clone(), message: "Entry already exists (no duplicate added).", extra: [("unchanged",.Bool(true))], same: true } }
+        if mask_error(op.content,"",s.hidden) is .Some(text) { fail Refused { text } }
+        let after = rows.clone()
+        after.push(op.content.clone())
+        if size(after) > s.limit { fail s.add_overflow(rows,after,op.content) }
+        return Draft { rows: after, message: "Entry added." }
+    }
+    let at = choose(rows,op,1,false)?
+    let before = rows[at].clone()
+    let after = rows.clone()
+    if op.act == "remove" {
+        let _ = after.try_remove(at)
+        return Draft { rows: after, message: "Entry removed.", extra: [("removed_entry",.Str(before))] }
+    }
+    let text = patched(before,op,true,s.hidden)?
+    after[at] = text.clone()
+    let (kept,merged) = settled(after)
+    let total = size(kept)
+    if total > s.limit {
+        fail s.full(rows,s.oversized(rows,kept) ?? "Patch would put memory at ${grouped(total)}/${grouped(s.limit)} chars. Shorten the new text, or 'remove' other stale or less important entries to make room (see current_entries below), then retry — all in this turn.")
+    }
+    let extra: Vec<(str,std.json.Value)> = [("patched_entry_before",.Str(before)),("patched_entry_after",.Str(text))]
+    if !merged.is_empty() { extra.push(("merged_entries",array(merged))) }
+    Draft { rows: kept, message: "Entry patched.", extra }
+}
+
+/// One step of a batch: the note it selected and the text a patch made of it.
+priv fn Store.step(s: Store, mut rows: Vec<str>, op: Op, removes: u64) -> (Option<str>,Option<str>) fails { Refused } {
+    match op.act {
+        "add" => {
+            if op.content.is_empty() { fail Refused { text: "content is required." } }
+            if !rows.contains(op.content) {
+                if mask_error(op.content,"",s.hidden) is .Some(text) { fail Refused { text } }
+                rows.push(op.content.clone())
+            }
+            return (.None,.None)
+        },
+        "patch" | "remove" => {},
+        _ => fail Refused { text: "unknown action. Use add, patch, or remove." },
+    }
+    if op.old.trim().is_empty() { fail Refused { text: "old_text is required." } }
+    if op.act == "patch" && op.content.trim().is_empty() {
+        fail Refused { text: "content is required — set this operation object's own 'content' to the new text for the old_text span. $DROP_HINT" }
+    }
+    let at = choose(rows,op,removes,true)?
+    let before = rows[at].clone()
+    if op.act == "remove" {
+        let _ = rows.try_remove(at)
+        return (.Some(before),.None)
+    }
+    let after = patched(before,op,s.single,s.hidden)?
+    rows[at] = after.clone()
+    (.Some(before),.Some(after))
+}
+
+priv fn Store.batch_error(s: Store, rows: Vec<str>, text: str, why: Why = .Other, near: Option<std.json.Value> = .None) -> Refused {
+    let extra: Vec<(str,std.json.Value)> = [("usage",.Str(s.usage(rows)))]
+    if near is .Some(list) { extra.push(("closest_entries",list.clone())) }
+    Refused { text: "$text$NOTHING_APPLIED", why, extra, counted: true }
+}
+
+/// All operations against the final size, or none. The notes come back untouched when one of them cannot be done.
+priv fn Store.batch(s: Store, rows: Vec<str>, ops: [Op]) -> Draft fails { Refused } {
+    let work = rows.clone()
+    let out = Draft { rows: [] }
+    let before = hermes.core.Obj.new()
+    let after = hermes.core.Obj.new()
+    let removed = hermes.core.Obj.new()
+    let unchanged: Vec<std.json.Value> = []
+    let only_removes = true
+    for i in 0..ops.len() {
+        let op = ops[i]
+        let n = i+1
+        if op.act != "remove" { only_removes = false }
+        if op.act == "add" && !op.content.is_empty() && work.contains(op.content) { unchanged.push(std.json.Value.from_u64(n)) }
+        let equal: u64 = 0
+        for k in i..ops.len() { if op.act == "remove" && ops[k].act == "remove" && ops[k].pinned.is_none() && ops[k].old == op.old { equal += 1 } }
+        let label = if op.act.is_empty() { "unknown" } else { op.act.clone() }
+        let (selected,made) = match (try s.step(mut work,op,std.num.max(equal,1))) {
+            .Ok(done) => done.clone(),
+            .Err(e) => {
+                let near: Option<std.json.Value> = .None
+                for (key,value) in e.extra { if key == "closest_entries" { near = .Some(value.clone()) } }
+                fail s.batch_error(rows,"Operation $n ($label): ${e.text}",e.why,near)
+            },
+        }
+        out.matched.push(selected.clone())
+        let .Some(entry) = selected else { continue }
+        if op.act == "remove" {
+            removed.text("$n",entry)
+            // A short old_text may select a note that other text was glued onto since the model read it.
+            if entry == op.old || op.pinned == .Some(entry.clone()) || hermes.prompt.mask_credentials(entry) == op.old { out.dropped.push(entry.clone()) }
+        }
+        if made is .Some(text) {
+            before.text("$n",entry)
+            after.text("$n",text)
+        }
+    }
+    if !rows.is_empty() && work.is_empty() {
+        // Notes that look the same can only go together, so that batch is as deliberate as a single remove.
+        let together = only_removes && ops.all({ op => op.old == ops[0].old }) && (ops.len() == 1 || quoted_whole(rows,ops[0].old).len() == rows.len())
+        if !together { fail s.batch_error(rows,"Refusing to empty ${s.kind.file()}: this batch would remove every entry from a previously non-empty store. Keep at least one entry — merge overlapping entries into a shorter one instead of removing the last one. To delete the final entry deliberately, remove it alone in a one-item batch.") }
+    }
+    let (kept,merged) = settled(work)
+    if lost_value(rows,kept) { fail s.batch_error(rows,"A new *** may replace a hidden credential. Patch only the surrounding text or omit the placeholder.") }
+    let total = size(kept)
+    if total > s.limit && !only_removes && !(ops.len() == 1 && kept == rows.clone()) {
+        if ops.len() == 1 && ops[0].act == "add" { fail s.add_overflow(rows,kept,ops[0].content) }
+        fail s.batch_error(rows,s.oversized(rows,kept) ?? "Applying all ${ops.len()} operations would put memory at ${grouped(total)}/${grouped(s.limit)} chars: free at least ${grouped(total-s.limit)} chars more. Add removes or shortening patches of other stale entries to the same batch, then retry.",.OverBudget)
+    }
+    if !unchanged.is_empty() { out.extra.push(("unchanged_operations",hermes.core.list(move unchanged))) }
+    let changes = hermes.core.Obj.done(move before)
+    if changes.len() > 0 {
+        out.extra.push(("patched_entries",move changes))
+        out.extra.push(("patched_entries_after",hermes.core.Obj.done(move after)))
+    }
+    let gone = hermes.core.Obj.done(move removed)
+    if gone.len() > 0 { out.extra.push(("removed_entries",move gone)) }
+    if !merged.is_empty() { out.extra.push(("merged_entries",array(merged))) }
+    out.rows = kept
+    out.message = "Applied ${ops.len()} operation(s)."
+    out
+}
+
+priv fn Store.plan(s: Store, rows: Vec<str>, ops: [Op], batch: bool) -> Draft fails { Refused } {
+    if batch { s.batch(rows,ops)? } else { s.one(rows,ops[0])? }
+}
+
+/// A copy of the file under a new name. The text says so when it could not be made.
+priv fn keep_copy(path: str, raw: str) -> (str,bool) needs { std.sys.Fs, std.sys.Clock } {
+    let stem = "$path.bak.${std.sys.Clock.wall().ns/1000000000}"
+    let name = stem.clone()
+    for n in 1..1000 {
+        match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name),.CreateNew,384)) {
+            .Ok(fd) => {
+                let done = (try std.sys.Fs.write_all(fd,std.bytes.of_str(raw))).is_ok()
+                std.sys.close_quiet(move fd)
+                return if done { (name,true) } else { ("$name (BACKUP FAILED — file unchanged on disk)",false) }
+            },
+            .Err(e) => {
+                if !(e.kind is .Exists) { break }
+                name = "$stem.$n"
+            },
+        }
+    }
+    ("$name (BACKUP FAILED — file unchanged on disk)",false)
+}
+
+priv fn Store.drift(s: Store, copy: str) -> Refused {
+    let file = s.kind.file()
+    Refused {
+        text: "Refusing to write $file: it holds an entry larger than the whole store's char limit, i.e. free-form text written without § delimiters (the patch tool, a shell append, a manual edit). Rewriting it would lose that text. A snapshot was saved to $copy. Resolve the drift first — either rewrite the file as a clean §-delimited list of entries, or move the extra content out — then retry. This guard exists to prevent silent data loss (issue #26045)."
+        extra: [("drift_backup",.Str(copy.clone())),("remediation",.Str("Open the .bak file, integrate the missing entries into the memory tool with one add op per entry via memory(target='${s.target}', operations=[{action: 'add', content: ...}]), then remove or rewrite the original file to a clean state."))]
+    }
+}
+
+priv fn Refused.output(e: Refused, mut tries: MemoryTries) -> hermes.core.ToolOutput {
+    if e.counted {
+        tries.failures += 1
+        if tries.failures > 3 {
+            let stop = hermes.core.Obj.new()
+            stop.flag("success",false)
+            stop.flag("done",true)
+            stop.text("error","Memory consolidation failed ${tries.failures} times this turn. Stop retrying memory calls — leave memory unchanged for now and continue with your reply to the user. The fact can be saved in a later turn.")
+            return reply(move stop)
+        }
+    }
+    let o = hermes.core.Obj.new()
+    o.flag("success",false)
+    o.text("error",e.text)
+    for (key,value) in e.extra { o.put(key,value.clone()) }
+    reply(move o)
+}
+
+priv fn Store.saved(s: Store, draft: Draft) -> hermes.core.ToolOutput {
+    let o = hermes.core.Obj.new()
+    let used = size(draft.rows)
+    let pct = if s.limit == 0 { 0 } else { std.num.min(100,used*100/s.limit) }
+    o.flag("success",true)
+    o.flag("done",true)
+    o.text("target",s.target)
+    o.text("usage","$pct% — ${grouped(used)}/${grouped(s.limit)} chars")
+    o.uint("entry_count",draft.rows.len())
+    o.text("message",draft.message)
+    for (key,value) in draft.extra { o.put(key,value.clone()) }
+    o.text("note","Write saved. This update is complete — do not repeat it.")
+    reply(move o)
+}
+
+/// `.Pinned` is the dry run before a write is put aside: it fails where the write would, and names each selected note.
+priv enum Change { Written(hermes.core.ToolOutput), Pinned(Vec<Option<str>>) }
+
+/// Runs with the file's lock held, on what is on disk now.
+priv fn Store.update(s: Store, path: str, ops: [Op], batch: bool, commit: bool, mut tries: MemoryTries) -> Change needs { std.sys.Fs, std.sys.Clock } {
+    let file = s.kind.file()
+    let unreadable = Refused { text: "Refusing to write $file: the file exists on disk but could not be read right now (temporarily locked by another program, a permission change, invalid/corrupt text encoding, or a filesystem error). Treating an unreadable file as empty and saving would wipe existing memory, so the write is refused. Nothing was changed — retry in a moment." }
+    let raw = ""
+    let exists = std.sys.Fs.exists(path) ?? return .Written(unreadable.output(mut tries))
+    if exists {
+        let st = std.sys.Fs.lstat(path) ?? return .Written(unreadable.output(mut tries))
+        if st.kind != .File { return .Written(unreadable.output(mut tries)) }
+        raw = std.sys.Fs.read_text(path) ?? return .Written(unreadable.output(mut tries))
+    }
+    let rows = entries(raw)
+    let live = s.clone()
+    for row in rows { for mask in hidden_masks(row) { if !tries.hidden.contains(mask) { tries.hidden.push(mask.clone()) } } }
+    live.hidden = tries.hidden.clone()
+    if !commit && !batch { return live.pin(rows,ops[0],mut tries) }
+    let long: Vec<str> = []
+    // A lone add only appends, so it cannot lose text that something else put in the file.
+    if commit && (batch || ops[0].act != "add") { for row in rows { if std.text.char_count(row) > s.limit { long.push(row.clone()) } } }
+    let draft = match (try live.plan(rows,ops,batch)) {
+        .Ok(d) => d.clone(),
+        .Err(e) => {
+            let answer = e.output(mut tries)
+            if !long.is_empty() && e.why == .OverBudget && tries.failures <= 3 { return .Written(s.drift(keep_copy(path,raw).0).output(mut tries)) }
+            return .Written(answer)
+        },
+    }
+    if !commit {
+        if splits_wrong(draft.rows) { return .Written(separator_refusal().output(mut tries)) }
+        return .Pinned(draft.matched)
+    }
+    if draft.same {
+        tries.failures = 0
+        return .Written(s.saved(draft))
+    }
+    if splits_wrong(draft.rows) { return .Written(separator_refusal().output(mut tries)) }
+    let copy = ""
+    if !long.is_empty() {
+        let named = long.all({ row => draft.dropped.contains(row) })
+        let grows = draft.rows.any({ row => !rows.contains(row) })
+        if grows && !named { return .Written(s.drift(keep_copy(path,raw).0).output(mut tries)) }
+        if long.any({ row => !draft.rows.contains(row) }) {
+            let (name,kept) = keep_copy(path,raw)
+            if !kept { return .Written(s.drift(name).output(mut tries)) }
+            copy = name
+            draft.extra.push(("drift_backup",.Str(copy.clone())))
+        }
+    }
+    // Other programs take no lock: look once more before writing over their text.
+    if !unchanged(path,if exists { .Some(raw.clone()) } else { .None }) {
+        let e = Refused { text: "Refusing to write $file: another program changed it, or it could not be read again, while this edit was being saved. The edit was not applied. Re-read the entry, then retry." }
+        if !copy.is_empty() { e.extra.push(("drift_backup",.Str(copy.clone()))) }
+        return .Written(e.output(mut tries))
+    }
+    let body = std.text.join(draft.rows,hermes.prompt.SEPARATOR)
+    if body != raw && (try save(path,body,384)).is_err() { return .Written(rejected("Failed to write memory file $path")) }
+    for row in draft.rows { for mask in hidden_masks(row) { if !tries.hidden.contains(mask) { tries.hidden.push(mask.clone()) } } }
+    tries.failures = 0
+    .Written(s.saved(draft))
+}
+
+priv fn separator_refusal() -> Refused { Refused { text: "A line containing only § is the memory entry separator. Use separate add operations or keep § inline. Nothing saved." } }
+
+/// Size is not checked here: a write approved earlier may have made room by then.
+priv fn Store.pin(s: Store, rows: Vec<str>, op: Op, mut tries: MemoryTries) -> Change {
+    let chosen = op.clone()
+    if op.act != "add" {
+        match (try choose(rows,op,1,false)) {
+            .Ok(at) => chosen.pinned = .Some(rows[at].clone()),
+            .Err(e) => return .Written(e.output(mut tries)),
+        }
+    }
+    let work = rows.clone()
+    if (try s.step(mut work,chosen,1)) is .Err(e) {
+        let named = e.clone()
+        named.text = "Memory: ${e.text}"
+        return .Written(named.output(mut tries))
+    }
+    if splits_wrong(settled(work).0) { return .Written(separator_refusal().output(mut tries)) }
+    .Pinned([chosen.pinned])
+}
+
+priv fn masked(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Str(s) => .Str(hermes.prompt.mask_credentials(s)),
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for item in items.view_of() { out.push(masked(item)) }
+            hermes.core.list(move out)
+        },
+        .Object { .. } => {
+            let out = hermes.core.Obj.new()
+            hermes.core.each_field(v) { k,x => out.put(k,masked(x)) }
+            hermes.core.Obj.done(move out)
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn read_op(op: std.json.Value, single: bool) -> Op {
+    let act = field(op,"action")
+    let content = field(op,"content")
+    if content.is_empty() { content = field(op,"new_text") }
+    let old = field(op,"old_text")
+    if act != "patch" {
+        content = content.trim()
+        old = old.trim()
+        if single { content = plain_lines(content) }
+    }
+    Op { act, content, old, pinned: hermes.core.text_at(op,"matched_entry") }
+}
+
+priv fn op_line(op: std.json.Value) -> str {
+    let act = hermes.core.text_or(op,"action","?")
+    let old = field(op,"old_text")
+    let content = field(op,"content")
+    if content.is_empty() { content = field(op,"new_text") }
+    if act == "remove" { return "- remove: $old" }
+    if act == "patch" { return "- patch span '$old' -> '$content' (rest of the entry is kept)" }
+    "- $act: $content"
+}
+
+/// The operations of a call or of a write that waits, and whether it is a batch.
+priv fn call_ops(args: std.json.Value) -> (Vec<std.json.Value>,bool) {
+    let ops = hermes.core.items_at(args,"operations")
+    if ops.is_empty() { return ([args.clone()],false) }
+    (ops,true)
+}
+
+priv fn target_problem(args: std.json.Value, options: MemoryOptions) -> Option<hermes.core.ToolOutput> {
+    let given = hermes.core.at(args,"target") ?? .Null
+    if given is .Null { return .Some(rejected("Missing required target. Retry with target='memory' or target='user' at the top level. For a batch, remove target from every operation; use separate calls for different stores. Nothing was written or staged.")) }
+    let target = field(args,"target")
+    if target != "memory" && target != "user" {
+        return .Some(rejected("Invalid memory target '${given.as_str() ?? given.encode()}'. Use 'memory' or 'user'."))
+    }
+    let ops = hermes.core.items_at(args,"operations")
+    for i in 0..ops.len() {
+        if hermes.core.text_or(ops[i],"target",target) != target {
+            return .Some(rejected("Operation ${i+1} names a different target than the one at the top level. One call writes one store: retry with separate calls for different stores. Nothing was written or staged."))
+        }
+    }
+    if (target == "user" && options.user) || (target == "memory" && options.memory) { return .None }
+    let o = hermes.core.Obj.new()
+    o.flag("success",false)
+    o.text("error","Built-in ${if target == "user" { "USER.md" } else { "MEMORY.md" }} writes are disabled in memory config.")
+    o.text("target",target)
+    .Some(reply(move o))
+}
+
+/// Opens the store a checked call names and runs it. `commit: false` only finds what it would change.
+priv fn write_notes(args: std.json.Value, options: MemoryOptions, commit: bool, mut tries: MemoryTries) -> Change
+    needs { std.sys.Fs, std.sys.Clock } {
+    let target = field(args,"target")
+    let kind: hermes.prompt.Target = if target == "user" { .User } else { .Memory }
+    let (raw,batch) = call_ops(args)
+    let ops: Vec<Op> = []
+    for op in raw { ops.push(read_op(op,raw.len() == 1)) }
+    if batch {
+        for i in 0..ops.len() {
+            if ops[i].act == "add" && threat(ops[i].content) is .Some(text) { return .Written(rejected("Operation ${i+1}: $text")) }
+        }
+    } else {
+        let op = ops[0]
+        if op.act == "add" {
+            if op.content.is_empty() { return .Written(rejected("Content cannot be empty.")) }
+            if threat(op.content) is .Some(text) { return .Written(rejected(text)) }
+        } else if op.old.trim().is_empty() { return .Written(rejected("old_text cannot be empty.")) }
+        else if op.act == "patch" && op.content.trim().is_empty() { return .Written(rejected("new_text cannot be empty. $DROP_HINT")) }
+    }
+    let s = Store { kind, target: target.clone(), limit: if target == "user" { options.limits.user } else { options.limits.memory }, provider: options.provider.clone(), single: ops.len() == 1, hidden: [] }
+    let dir = std.path.join(options.home,"memories")
+    let path = std.path.join(dir,kind.file())
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return .Written(rejected("Failed to create $dir")) }
+    std.sys.Fs.with_lock("$path.lock",.Exclusive, { => s.update(path,ops,batch,commit,mut tries) }) ?? .Written(rejected("Failed to lock $path"))
+}
+
+/// The notes as the model gets them when a call left out what it needs to pick one.
+priv fn inventory(options: MemoryOptions, target: str) -> Vec<str> needs { std.sys.Fs } {
+    entries(std.sys.Fs.read_text("${options.home}/memories/${if target == "user" { "USER.md" } else { "MEMORY.md" }}") ?? "")
+}
+
+priv fn incomplete(args: std.json.Value, options: MemoryOptions) -> Option<hermes.core.ToolOutput> needs { std.sys.Fs } {
+    let act = field(args,"action")
+    let content = if field(args,"content").is_empty() { field(args,"new_text") } else { field(args,"content") }
+    if act.is_empty() { return .Some(invalid_memory("Missing required parameter: 'operations', a list of {action: add/patch/remove, content?, old_text?} changes; a single change is a one-item list.")) }
+    if act == "replace" { return .Some(invalid_memory(REPLACE_GONE)) }
+    if act != "add" && act != "patch" && act != "remove" { return .Some(invalid_memory("Unknown action '$act'. Use: add, patch, remove")) }
+    if act == "add" {
+        if content.is_empty() { return .Some(invalid_memory("Content is required for 'add' action.")) }
+        return .None
+    }
+    if field(args,"old_text").is_empty() {
+        let target = field(args,"target")
+        let rows = inventory(options,target)
+        let limit = if target == "user" { options.limits.user } else { options.limits.memory }
+        let o = hermes.core.Obj.new()
+        o.flag("success",false)
+        o.text("error","'$act' needs old_text -- a short unique substring of the entry to $act. None was provided. Reissue the $act with old_text set to part of one of the current_entries below.")
+        o.put("current_entries",array(rows))
+        o.text("usage","${grouped(size(rows))}/${grouped(limit)}")
+        return .Some(reply(move o))
+    }
+    if act == "patch" && content.is_empty() { return .Some(invalid_memory("content (the new text for the old_text span) is required for 'patch' action. $DROP_HINT")) }
+    .None
+}
+
+/// The call as it is kept: the note each patch or remove selects now is written down with it.
+priv fn pinned(args: std.json.Value, chosen: [Option<str>]) -> std.json.Value {
+    let (ops,batch) = call_ops(args)
+    let out = hermes.core.Obj.new()
+    out.text("action",if batch { "batch" } else { field(args,"action") })
+    out.text("target",field(args,"target"))
+    if batch {
+        let rows: Vec<std.json.Value> = []
+        for i in 0..ops.len() {
+            let row = object(ops[i])
+            if chosen[i] is .Some(entry) { row.text("matched_entry",entry) }
+            rows.push(hermes.core.Obj.done(move row))
+        }
+        out.list("operations",move rows)
+    } else {
+        let content = hermes.core.text_at(args,"content") ?? ""
+        out.text("content",if content.is_empty() { field(args,"new_text") } else { content })
+        out.text("old_text",field(args,"old_text"))
+        if chosen[0] is .Some(entry) { out.text("matched_entry",entry) }
+    }
+    hermes.core.Obj.done(move out)
+}
+
+/// Whether the call may run now. `.Some` is the answer when it may not: refused, or put aside for the user.
+priv fn held(args: std.json.Value, ctx: hermes.core.ToolContext, options: MemoryOptions, mut tries: MemoryTries) -> Option<hermes.core.ToolOutput>
+    needs { std.sys.Fs, std.sys.Clock, hermes.core.Front } {
+    let (ops,batch) = call_ops(args)
+    let target = field(args,"target")
+    let edits = ops.any({ op => field(op,"action") != "add" })
+    if options.review && edits {
+        if options.seen is .Some(known) {
+            if write_notes(args,options,false,mut tries) is .Pinned(chosen) {
+                let live = inventory(options,target)
+                let kind: hermes.prompt.Target = if target == "user" { .User } else { .Memory }
+                for entry in chosen {
+                    let .Some(text) = entry else { continue }
+                    if live.contains(text) && !known.contains(text) && !known.contains(hermes.prompt.safe_entry(kind,text)) {
+                        return .Some(invalid_memory("This entry was changed after the conversation you are reviewing last saw it, so nothing was changed or staged and the newer text is kept. Leave it as it is."))
+                    }
+                }
+            }
+        }
+    } else if !options.approval { return .None }
+    let lines: Vec<str> = []
+    for op in ops { lines.push(op_line(op)) }
+    let label = if target == "user" { "user profile" } else { "memory" }
+    let act = field(ops[0],"action")
+    let old = field(ops[0],"old_text")
+    let content = if field(ops[0],"content").is_empty() { field(ops[0],"new_text") } else { field(ops[0],"content") }
+    let (summary,detail) = if batch { ("apply ${ops.len()} op(s) to $label",std.text.join(lines,"\n")) }
+        else if act == "add" { ("add to $label",content.clone()) }
+        else if act == "remove" { ("remove from $label",old.clone()) }
+        else { ("patch in $label","entry matching: $old\nspan '$old' becomes: $content (rest of the entry is kept)") }
+    let proposal = options.review && edits
+    if !proposal && options.ask && !options.review {
+        if hermes.core.Front.approve(detail,"memory","Save to memory: $summary") != .Deny { return .None }
+        return .Some(invalid_memory("Memory write denied by user. The change was not saved."))
+    }
+    let chosen = match write_notes(args,options,false,mut tries) {
+        .Pinned(found) => found.clone(),
+        .Written(answer) => return .Some(answer.clone()),
+    }
+    let queue = Waiting { home: options.home.clone(), subsystem: "memory" }
+    let what = if batch { "batch" } else { act.clone() }
+    let note = if proposal { first("background review consolidation ($what on $target): ${std.text.join(lines,"; ")}",200) } else { "$summary: ${first(detail,120)}" }
+    let .Some(id) = queue.stage(pinned(args,chosen),note,if options.review { "background_review" } else { "foreground" }) else {
+        if proposal { return .Some(invalid_memory("Background review may not delete memory entries ('patch'/'remove', including in a batch); 'add' is still available.")) }
+        return .Some(invalid_memory("Memory write needs approval and could not be put aside for it. Nothing was saved."))
+    }
+    let o = hermes.core.Obj.new()
+    o.flag("success",true)
+    o.flag("staged",true)
+    if proposal { o.flag("proposal_staged",true) }
+    o.text("pending_id",id)
+    let place = if "cron kanban webhook msgraph_webhook api_server".split(" ").contains(ctx.platform) {
+        "pending records live in ${queue.dir()} (review from an interactive CLI session with /memory pending)"
+    } else { "review with /memory pending" }
+    o.text("message",if proposal { "Background review may not delete memory entries unattended. The proposed $what was staged for your approval — review it with /memory pending (approve to apply, discard to drop)." }
+        else { "Staged for approval (memory.write_approval is on). Not yet saved — $place." })
+    .Some(reply(move o))
+}
+
+pub fn memory(args: std.json.Value, ctx: hermes.core.ToolContext, options: MemoryOptions, mut tries: MemoryTries) -> hermes.core.ToolOutput
+    needs { std.sys.Fs, std.sys.Clock, hermes.core.Front } {
+    if hermes.core.local_backend_error(options.backend) is .Some(why) { return rejected(why) }
+    if options.home.is_empty() || (!options.memory && !options.user) { return invalid_memory("Memory is not available. It may be disabled in config or this environment.") }
+    let answer = run_memory(args,ctx,options,mut tries)
+    // The reply quotes notes; the model may never read a credential back from it.
+    let shown = masked(std.json.Value.parse(answer.text) ?? return answer)
+    hermes.core.ToolOutput { text: wire(shown), is_error: answer.is_error }
+}
+
+priv fn run_memory(args: std.json.Value, ctx: hermes.core.ToolContext, options: MemoryOptions, mut tries: MemoryTries) -> hermes.core.ToolOutput
+    needs { std.sys.Fs, std.sys.Clock, hermes.core.Front } {
+    if target_problem(args,options) is .Some(answer) { return answer }
+    let given = hermes.core.at(args,"operations") ?? .Null
+    if given is .Str(s) { if !s.is_empty() { return invalid_memory("operations must be a list of {action, content?, old_text?} objects.") } }
+    if given is .Object { .. } { return invalid_memory("operations must be a list of {action, content?, old_text?} objects.") }
+    let (ops,batch) = call_ops(args)
+    if batch {
+        if ops.any({ op => field(op,"action") == "replace" }) { return invalid_memory(REPLACE_GONE) }
+    } else if incomplete(args,options) is .Some(answer) { return answer }
+    if held(args,ctx,options,mut tries) is .Some(answer) { return answer }
+    match write_notes(args,options,true,mut tries) { .Written(answer) => answer.clone(), .Pinned(_) => rejected("Nothing was written.") }
+}
+
+/// Runs a write the user approved, on exactly the notes it was reviewed against.
+pub fn apply_pending_memory(payload: std.json.Value, options: MemoryOptions) -> hermes.core.ToolOutput
+    needs { std.sys.Fs, std.sys.Clock } {
+    if target_problem(payload,options) is .Some(answer) { return answer }
+    let (ops,batch) = call_ops(payload)
+    for op in ops {
+        let act = field(op,"action")
+        if "patch remove replace".split(" ").contains(act) && field(op,"matched_entry").is_empty() {
+            return rejected("This destructive pending write predates entry pinning and cannot be verified; nothing was applied. Reject it and recreate the change.")
+        }
+        if !batch && act != "add" && act != "patch" && act != "remove" { return rejected("Unknown staged action '$act'.") }
+    }
+    let tries = MemoryTries {}
+    match write_notes(payload,options,true,mut tries) { .Written(answer) => answer.clone(), .Pinned(_) => rejected("Nothing was written.") }
+}

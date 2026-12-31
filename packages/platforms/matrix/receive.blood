@@ -1,0 +1,281 @@
+/// From a sync answer to events: what is news, who is meant, and which thread it belongs to.
+namespace hermes.platforms.matrix
+
+/// Messages this much older than the start are still new: clocks differ.
+priv const GRACE_MS: u64 = 5_000
+/// How long a voice message waits for the mention that belongs to it, and how many wait per sender.
+priv const PARK_MS: u64 = 120_000
+priv const MAX_PARKED: u64 = 4
+
+priv const ENCRYPTED: str = "This room is encrypted, and I cannot read encrypted messages: Matrix end-to-end encryption is not ported yet in this version of Hermes. Please write to me in a room without encryption."
+
+priv fn read_event(room: str, raw: std.json.Value) -> Event {
+    Event {
+        id: hermes.core.text_or(raw, "event_id", ""), room: room.clone(), sender: hermes.core.text_or(raw, "sender", ""),
+        kind: hermes.core.text_or(raw, "type", ""), at_ms: hermes.core.uint_at(raw, "origin_server_ts") ?? 0, content: hermes.core.at(raw, "content") ?? .Null,
+    }
+}
+
+priv fn same_user(a: str, b: str) -> bool { std.text.ascii_lower_str(a.trim()) == std.text.ascii_lower_str(b.trim()) }
+
+/// Senders that are never heard: the bot itself, bridges and other machinery (`@_…`), and whoever the
+/// settings name. A bridge would send every answer back as a new message.
+priv fn is_deaf_to(c: Config, own: str, sender: str) -> bool {
+    let name = localpart(sender)
+    if own.is_empty() || same_user(own, sender) || name.is_empty() || name.starts_with("_") { return true }
+    c.ignored_users.any({ pattern =>
+        match (try regex.Matcher.compile(pattern, regex.CompileOptions {})) { .Ok(m) => regex.is_match(m, sender), .Err(_) => false }
+    })
+}
+
+/// Counts a message dropped as too old. Three in a row with the same age, long after the start, mean
+/// that this machine's clock runs ahead; that is worth one warning.
+priv fn note_old(mut st: State, at_ms: u64, wall: u64) -> bool {
+    let age = st.started_ms - at_ms
+    if st.skew.has_warned || wall <= st.started_ms + 30_000 || age >= 86_400_000 { return false }
+    let is_alike = st.skew.drops > 0 && (if age > st.skew.skew_ms { age - st.skew.skew_ms } else { st.skew.skew_ms - age }) < 60_000
+    if is_alike { st.skew.drops += 1 } else { st.skew.drops = 1; st.skew.skew_ms = age }
+    st.skew.has_warned = st.skew.drops >= 3
+    st.skew.has_warned
+}
+
+/// Whether an event is worth a look: from somebody else, not handled yet, and not history.
+priv fn is_news(c: Config, mut st: State, e: Event, now: u64, wall: u64) -> bool needs { std.Log } {
+    if e.kind != "m.room.message" && e.kind != "m.reaction" && e.kind != "m.room.encrypted" { return false }
+    if e.id.is_empty() || is_deaf_to(c, st.own, e.sender) || st.seen.contains(e.id, now) { return false }
+    if e.at_ms == 0 || e.at_ms + GRACE_MS >= st.started_ms || st.exempt.contains(e.id) { return true }
+    st.skipped += 1
+    if note_old(mut st, e.at_ms, wall) {
+        std.Log.warn("Matrix: dropped 3 consecutive live events as 'too old' more than 30s after startup (skew ≈ ${st.skew.skew_ms / 1_000}s). The host system clock is likely set ahead of real time, which causes the startup grace filter to silently discard every incoming message. Run `timedatectl set-ntp true` (or sync NTP) and restart the bot.")
+    }
+    false
+}
+
+priv fn author_key(room: str, thread: Option<str>) -> str { "$room ${thread ?? ""}" }
+
+priv fn source_of(room: Room, e: Event, thread: Option<str>) -> hermes.platforms.kit.Source {
+    let colon: Option<u64> = try std.text.rfind(room.id, ":")
+    hermes.platforms.kit.Source {
+        platform: "matrix", chat_id: room.id.clone(), chat_name: .Some(room.title.clone()), chat_type: if room.is_dm() { .Dm } else { .Group },
+        user_id: .Some(e.sender.clone()), user_name: .Some(room.name_of(e.sender)), chat_topic: room.topic.clone(),
+        parent_chat_id: if thread is .Some(_) { .Some(room.id.clone()) } else { .None }, thread_id: thread.clone(), message_id: .Some(e.id.clone()),
+        scope_id: colon.map({ move at => room.id[at + 1..room.id.len()].clone() }),
+        // Notices are how bots talk. Anybody can send one, so this flag only ever narrows.
+        is_bot: hermes.core.text_or(e.content, "msgtype", "") == "m.notice",
+        // A direct chat has one session. With more than two people in it, or nobody knows how many, it is shared.
+        shared_session: room.is_dm() && (room.members ?? 3) > 2,
+    }
+}
+
+priv fn relates_to(content: std.json.Value) -> std.json.Value { hermes.core.at(content, "m.relates_to") ?? .Null }
+
+priv fn thread_of(content: std.json.Value) -> Option<str> {
+    let r = relates_to(content)
+    if hermes.core.text_or(r, "rel_type", "") == "m.thread" { hermes.core.text_at(r, "event_id") } else { .None }
+}
+
+priv fn replied_to(content: std.json.Value) -> Option<str> { hermes.core.text_at(hermes.core.at(relates_to(content), "m.in_reply_to") ?? .Null, "event_id") }
+
+priv enum Verdict { Drop, Park, Take { is_mentioned: bool } }
+
+/// Whether a message is for the bot. Direct chats always are; a room needs a mention, a command, a
+/// thread the bot is in, or to be one of the free rooms.
+priv fn judge(c: Config, room: Room, own: str, threads: Vec<str>, content: std.json.Value, was_claimed: bool) -> Verdict {
+    let body = hermes.core.text_or(content, "body", "")
+    let is_named = was_claimed || is_mentioned(own, body, content)
+    if room.is_dm() { return .Take(is_named) }
+    if !c.allowed_rooms.is_empty() && !c.allowed_rooms.contains(room.id) { return .Drop }
+    if is_named || c.free_rooms.contains(room.id) { return .Take(is_named) }
+    let is_ours = thread_of(content) is .Some(t) && threads.contains(t)
+    if is_ours { return if c.thread_require_mention { .Drop } else { .Take(false) } }
+    if !c.require_mention || body.starts_with("/") { return .Take(false) }
+    if hermes.core.text_or(content, "msgtype", "") == "m.audio" && is_voice(content) { .Park } else { .Drop }
+}
+
+/// The thread an answer goes to: the message's own, else a new one below it where the settings ask for that.
+priv fn answer_thread(c: Config, room: Room, e: Event, is_named: bool) -> Option<str> {
+    if thread_of(e.content) is .Some(t) { return .Some(t) }
+    let opens = if room.is_dm() { c.dm_auto_thread || (c.dm_mention_threads && is_named) }
+        else { c.session_scope == .Thread || (c.session_scope == .Auto && c.auto_thread) }
+    if opens { .Some(e.id.clone()) } else { .None }
+}
+
+/// The body as the agent reads it, and what it answers. The mention goes out of the reply only: the
+/// quote above it names its author the same way.
+priv fn read_body(c: Config, own: str, content: std.json.Value, is_named: bool) -> (str, str) {
+    let body = hermes.core.text_or(content, "body", "")
+    let formatted = hermes.core.text_or(content, "formatted_body", "")
+    let (quote, reply) = if replied_to(content) is .Some(_) { split_reply(body) } else { ("", body) }
+    if !is_named || !c.require_mention { return (quote, reply) }
+    let stripped = strip_mention(own, reply, formatted)
+    // A message that is only the bot's name keeps it, or nothing would be left to answer.
+    (quote, if stripped.is_empty() { strip_mention(own, reply, "") } else { stripped })
+}
+
+priv fn hand_over(mut st: State, messages: Vec<hermes.platforms.kit.Inbound>) needs { hermes.platforms.kit.Inbox } {
+    for m in messages { hermes.platforms.kit.Inbox.receive(.Message(m.clone())) }
+}
+
+/// Merges a text with its next pieces, or hands the message over. Whatever else the room has waiting goes first.
+priv fn dispatch(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, m: hermes.platforms.kit.Inbound) needs { hermes.platforms.kit.Inbox, std.sys.Clock } {
+    let now = now_ms()
+    let waits = m.kind == .Text && m.attachments.is_empty() && c.batch.delay_ms > 0
+    std.sync.Shared.with_mutex(s, { mut st =>
+        let user = m.source.user_id.clone() ?? ""
+        st.authors.set(m.message_id, user)
+        st.authors.set(author_key(m.source.chat_id, m.source.thread_id), user)
+        let earlier = st.batch.take_chat(m.source.chat_id, if waits { hermes.platforms.kit.batch_key(m.source) } else { "" })
+        hand_over(mut st, earlier)
+        if waits { st.batch.add_text(m, now, c.batch) } else { hand_over(mut st, [m.clone()]) }
+        st.chores.push((now, .Read { room: m.source.chat_id.clone(), event_id: m.message_id.clone() }))
+    })
+}
+
+priv fn park(mut st: State, e: Event, now: u64) {
+    st.parked = st.parked.filter({ p => p.until_ms > now })
+    let own = st.parked.filter({ p => p.event.room == e.room && p.event.sender == e.sender })
+    if own.len() >= MAX_PARKED { st.parked = st.parked.filter({ p => p.event.id != own[0].event.id }) }
+    st.parked.push(Parked { event: e.clone(), until_ms: now + PARK_MS })
+}
+
+/// The newest voice message that waits for this sender's mention. Older ones are given up.
+priv fn claim(mut st: State, room: str, sender: str, now: u64) -> Option<Event> {
+    let own = st.parked.filter({ p => p.until_ms > now && p.event.room == room && p.event.sender == sender })
+    if own.is_empty() { return .None }
+    st.parked = st.parked.filter({ p => !(p.event.room == room && p.event.sender == sender) })
+    .Some(own[own.len() - 1].event.clone())
+}
+
+priv fn is_file(msgtype: str) -> bool { msgtype == "m.image" || msgtype == "m.audio" || msgtype == "m.video" || msgtype == "m.file" }
+
+priv fn handle_message(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, e: Event, was_claimed: bool)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let msgtype = hermes.core.text_or(e.content, "msgtype", "")
+    let body = hermes.core.text_or(e.content, "body", "")
+    let has_file = is_file(msgtype)
+    let is_edit = hermes.core.text_or(relates_to(e.content), "rel_type", "") == "m.replace"
+    let is_text = msgtype == "m.text" || (msgtype == "m.notice" && c.process_notices)
+    if is_edit || !(has_file || (is_text && !body.is_empty())) { return }
+    // Only the server's own media are fetched: any other address could point into this network.
+    if has_file && !hermes.core.text_or(e.content, "url", "").starts_with("mxc://") { return }
+
+    let room = room_of(c, s, e.room)
+    if !(hermes.platforms.kit.Access.admits(source_of(room, e, thread_of(e.content))) ?? c.is_allowed(e.sender)) { return }
+    let (own, threads) = std.sync.Shared.with_mutex(s, { st => (st.own.clone(), st.threads.clone()) })
+    let now = now_ms()
+    if is_text && is_mentioned(own, body, e.content) && strip_mention(own, body, hermes.core.text_or(e.content, "formatted_body", "")).is_empty() {
+        // Some clients send the mention for a voice message as a message of its own.
+        if std.sync.Shared.with_mutex(s, { mut st => claim(mut st, e.room, e.sender, now) }) is .Some(voice) {
+            handle_message(c, s, voice, true)
+            std.sync.Shared.with_mutex(s, { mut st => st.chores.push((now, .Read { room: e.room.clone(), event_id: e.id.clone() })) })
+            return
+        }
+    }
+    let content = bang_content(c, e.content, has_file)
+    let is_named = match judge(c, room, own, threads, content, was_claimed) {
+        .Drop => return,
+        .Park => { std.sync.Shared.with_mutex(s, { mut st => park(mut st, e, now) }); return },
+        .Take(named) => named,
+    }
+    let thread = answer_thread(c, room, e, is_named)
+    if thread is .Some(t) { mark_thread(c, s, t) }
+    let (quote, words) = read_body(c, own, content, is_named)
+    let m = hermes.platforms.kit.Inbound {
+        source: source_of(room, e, thread), text: words, message_id: e.id.clone(), sent_at_ms: e.at_ms,
+    }
+    if replied_to(e.content) is .Some(id) {
+        let (text, author) = read_quote(quote)
+        m.reply = .Some(hermes.platforms.kit.Quote {
+            message_id: id, text, author_name: match author { .Some(a) => .Some(room.name_of(a)), .None => .None },
+            own: author is .Some(a) && same_user(a, own), author_id: author.clone(),
+        })
+    }
+    if has_file {
+        if is_file_name(msgtype, m.text) { m.text = "" }
+        fetch_into(c, s, e.content, msgtype, mut m)
+    } else {
+        // Behind a quote or a mention a command stands first only now.
+        m.text = bang_command(m.text, c.commands)
+        if m.text.starts_with("/") { m.kind = .Command }
+    }
+    if std.tasks.scope_cancelled() { return }
+    dispatch(c, s, m)
+}
+
+/// The content with `!command` as `/command`, so that a command at the start counts as one for the mention rule.
+priv fn bang_content(c: Config, content: std.json.Value, has_file: bool) -> std.json.Value {
+    let body = hermes.core.text_or(content, "body", "")
+    let changed = if has_file { body } else { bang_command(body, c.commands) }
+    if changed == body { return content.clone() }
+    let out = hermes.core.Obj.new()
+    hermes.core.each_field(content, { key, value => out.put(key, value.clone()) })
+    out.text("body", changed)
+    hermes.core.Obj.done(move out)
+}
+
+/// Says once per room that nobody here can read it.
+priv fn tell_encrypted(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, e: Event)
+    needs { hermes.platforms.kit.Access, http.Client, std.sys.Clock, std.sys.Random, std.Log }
+{
+    if std.sync.Shared.with_mutex(s, { st => st.told.contains(e.room) }) { return }
+    let source = source_of(room_of(c, s, e.room), e, .None)
+    if !(hermes.platforms.kit.Access.admits(source) ?? c.is_allowed(e.sender)) { return }
+    std.sync.Shared.with_mutex(s, { mut st => st.told.push(e.room.clone()) })
+    std.Log.warn("Matrix: ${e.room} is encrypted; end-to-end encryption is not ported yet, so its messages are not read.")
+    let _ = try post_event(c, s, e.room, "m.room.message", object([("msgtype", text_value("m.notice")), ("body", text_value(ENCRYPTED))]))
+}
+
+/// Handles the news of one room in order. What was cut off by `stop` is not marked and comes again.
+priv fn handle_room(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, events: Vec<Event>)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log }
+{
+    for e in events {
+        match e.kind {
+            "m.reaction" => handle_reaction(c, s, e),
+            "m.room.encrypted" => tell_encrypted(c, s, e),
+            _ => handle_message(c, s, e, false),
+        }
+        if std.tasks.scope_cancelled() { return }
+        let now = now_ms()
+        std.sync.Shared.with_mutex(s, { mut st => st.seen.add(e.id, now) })
+    }
+}
+
+/// Takes in one sync answer. The place to go on from moves only when everything in it is handled.
+priv fn absorb(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, data: std.json.Value)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log }
+{
+    let rooms = hermes.core.at(data, "rooms") ?? .Null
+    let (now, wall) = (now_ms(), hermes.platforms.kit.wall_ms())
+    let work: Vec<Vec<Event>> = []
+    hermes.core.each_field(hermes.core.at(rooms, "join") ?? .Null, { id, body =>
+        let raw = hermes.core.items_at(hermes.core.at(body, "timeline") ?? .Null, "events")
+        let state = hermes.core.items_at(hermes.core.at(body, "state") ?? .Null, "events")
+        let has_changed = !state.is_empty() || raw.any({ e => hermes.core.at(e, "state_key") is .Some(_) })
+        std.sync.Shared.with_mutex(s, { mut st =>
+            if !st.joined.contains(id) { st.joined.push(id.clone()) }
+            if has_changed { forget_room(mut st, id) }
+            let news: Vec<Event> = []
+            for r in raw { let e = read_event(id, r); if is_news(c, mut st, e, now, wall) { news.push(e) } }
+            if !news.is_empty() { work.push(news) }
+        })
+    })
+    // Rooms do not wait for each other's downloads.
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..work.len() { workers.push(fork { handle_room(c, s, work[i]) }) }
+        for w in move workers { std.tasks.Task.join_ok(move w) }
+    }
+    if std.tasks.scope_cancelled() { return }
+    let skipped = std.sync.Shared.with_mutex(s, { mut st => let n = st.skipped; st.skipped = 0; if wall <= st.started_ms + 30_000 { n } else { 0 } })
+    if skipped > 0 {
+        std.Log.warn("Matrix: initial sync skipped $skipped message(s) older than startup; ${if c.catch_up_s > 0 { "those outside catch_up_window_seconds (${c.catch_up_s}s), before the saved sync checkpoint, or over the replay cap were not delivered" } else { "any sent while the gateway was offline were not delivered; set platforms.matrix.extra.catch_up_window_seconds to answer them after a restart" }}")
+    }
+    take_invites(c, s, hermes.core.at(rooms, "invite") ?? .Null)
+    std.sync.Shared.with_mutex(s, { mut st =>
+        if hermes.core.text_at(data, "next_batch") is .Some(next) { st.since = .Some(next) }
+        st.exempt = []
+        save_cursor(c, st)
+    })
+}

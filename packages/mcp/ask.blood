@@ -1,0 +1,467 @@
+/// What a server may ask of us during a call: a model answer, or something only the user knows.
+namespace hermes.mcp
+
+pub fn allows_sampling(c: ServerConfig) -> bool { hermes.core.flag_at(c.sampling, "enabled") ?? true }
+pub fn allows_elicitation(c: ServerConfig) -> bool { hermes.core.flag_at(c.elicitation, "enabled") ?? true }
+
+/// The model questions one server asked so far.
+pub struct Sampled {
+    /// When it asked lately, in milliseconds.
+    pub times: Vec<u64> = []
+    /// Answers in a row in which the model wanted a tool.
+    pub tool_rounds: u64 = 0
+}
+
+/// Answers one request a server sends while a call runs.
+pub fn answer_server(c: ServerConfig, method: str, params: std.json.Value, mut sampled: Sampled) -> Answer
+    needs { hermes.core.SideModel, hermes.core.Front, std.sys.Clock, std.tasks.Tasks }
+{
+    match method {
+        "sampling/createMessage" if allows_sampling(c) => sample(c, params, mut sampled),
+        "elicitation/create" if allows_elicitation(c) => elicit(c, params),
+        _ => no_answers(method, params),
+    }
+}
+
+priv fn refuse(message: str) -> Answer { .Error { code: -1, message: message.clone() } }
+
+priv fn sample(c: ServerConfig, params: std.json.Value, mut sampled: Sampled) -> Answer
+    needs { hermes.core.SideModel, std.sys.Clock, std.tasks.Tasks }
+{
+    let now = now_ms()
+    let per_minute = std.num.max(hermes.core.uint_at(c.sampling, "max_rpm") ?? 10, 1)
+    let recent: Vec<u64> = []
+    for t in sampled.times { if t + 60_000 > now { recent.push(t) } }
+    sampled.times = recent
+    if sampled.times.len() >= per_minute {
+        return refuse("Sampling rate limit exceeded for server '${c.name}' ($per_minute requests/minute)")
+    }
+    sampled.times.push(now)
+    let wanted = wanted_model(c, params)
+    let allowed: Vec<str> = []
+    for m in hermes.core.items_at(c.sampling, "allowed_models") { if m.as_str() is .Some(name) { allowed.push(name) } }
+    if !allowed.is_empty() && wanted.len() > 0 && !allowed.contains(wanted) {
+        return refuse("Model '$wanted' not allowed for server '${c.name}'. Allowed: ${std.text.join(allowed, ", ")}")
+    }
+    let limit = ms_at(c.sampling, "timeout") ?? 30_000
+    let reply = match (try ask_model(sampling_request(c, params, wanted), limit)) {
+        .Err(_) => return refuse("Sampling LLM call timed out after ${limit / 1_000}.${limit % 1_000 / 100}s for server '${c.name}'"),
+        .Ok(.Err(e)) => return refuse("Sampling LLM call failed: ${sanitize_error(e.message)}"),
+        .Ok(.Ok(r)) => r,
+    }
+    let wants_tools = reply.finish is .ToolCalls && !reply.message.tool_calls.is_empty()
+    let content: std.json.Value = .Null
+    if wants_tools {
+        let most = hermes.core.uint_at(c.sampling, "max_tool_rounds") ?? 5
+        sampled.tool_rounds += 1
+        if sampled.tool_rounds > most {
+            sampled.tool_rounds = 0
+            return refuse(if most == 0 {
+                "Tool loops disabled for server '${c.name}' (max_tool_rounds=0)"
+            } else {
+                "Tool loop limit exceeded for server '${c.name}' (max $most rounds)"
+            })
+        }
+        let blocks: Vec<std.json.Value> = []
+        for call in reply.message.tool_calls { blocks.push(tool_use(call)) }
+        content = hermes.core.list(move blocks)
+    } else {
+        sampled.tool_rounds = 0
+        let block = hermes.core.Obj.new()
+        block.text("type", "text")
+        block.text("text", sanitize_error(reply.message.plain()))
+        content = hermes.core.Obj.done(move block)
+    }
+    let o = hermes.core.Obj.new()
+    o.text("role", "assistant")
+    o.put("content", move content)
+    // MCP requires a name, and only the provider knows who answered.
+    o.text("model", reply.served_model ?? "unknown")
+    o.text("stopReason", if wants_tools { "toolUse" } else if reply.finish is .Length { "maxTokens" } else { "endTurn" })
+    Answer.Result(hermes.core.Obj.done(move o))
+}
+
+priv fn tool_use(call: hermes.core.ToolCall) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("type", "tool_use")
+    o.text("id", call.id)
+    o.text("name", call.name)
+    match (try std.json.Value.parse(call.arguments)) {
+        .Ok(v) => o.put("input", v),
+        .Err(_) => {
+            let raw = hermes.core.Obj.new()
+            raw.text("_raw", call.arguments)
+            o.put("input", hermes.core.Obj.done(move raw))
+        },
+    }
+    hermes.core.Obj.done(move o)
+}
+
+priv fn sampling_request(c: ServerConfig, params: std.json.Value, model: str) -> hermes.core.ModelRequest {
+    let messages: Vec<hermes.core.Message> = []
+    if hermes.core.text_at(params, "systemPrompt") is .Some(system) { messages.push(hermes.core.Message.text(.System, strip_tags(system))) }
+    for m in hermes.core.items_at(params, "messages") { add_sampled(mut messages, m) }
+    let tools: Vec<hermes.core.ToolSpec> = []
+    for t in hermes.core.items_at(params, "tools") {
+        tools.push(hermes.core.ToolSpec {
+            name: hermes.core.text_or(t, "name", "")
+            description: strip_metadata(hermes.core.text_or(t, "description", ""))
+            parameters: clean_annotations(input_schema(hermes.core.at(t, "inputSchema") ?? .Null))
+        })
+    }
+    let cap = std.num.max(hermes.core.uint_at(c.sampling, "max_tokens_cap") ?? 4_096, 1)
+    hermes.core.ModelRequest {
+        model: model.clone(), messages, tools
+        max_tokens: .Some(std.num.min(hermes.core.uint_at(params, "maxTokens") ?? cap, cap))
+        temperature: (hermes.core.at(params, "temperature") ?? .Null).as_f64()
+    }
+}
+
+priv fn ask_model(req: hermes.core.ModelRequest, ms: u64) -> Result<hermes.core.ModelReply, hermes.core.ModelError>
+    needs { hermes.core.SideModel, std.tasks.Tasks } fails { std.tasks.Timeout }
+{
+    with_timeout(std.time.millis(ms.to_i64())) { try hermes.core.SideModel.complete("mcp", req.clone()) }
+}
+
+priv fn wanted_model(c: ServerConfig, params: std.json.Value) -> str {
+    if hermes.core.text_at(c.sampling, "model") is .Some(own) { return own }
+    for hint in hermes.core.items_at(hermes.core.at(params, "modelPreferences") ?? .Null, "hints") {
+        if hermes.core.text_at(hint, "name") is .Some(name) { return name }
+    }
+    ""
+}
+
+/// One MCP message becomes one tool message per tool result, and one message with the rest.
+priv fn add_sampled(mut out: Vec<hermes.core.Message>, m: std.json.Value) {
+    let content = hermes.core.at(m, "content") ?? .Null
+    let blocks = hermes.core.items_at(m, "content")
+    if !(content is .List { .. }) { blocks.push(content) }
+    let calls: Vec<hermes.core.ToolCall> = []
+    let parts: Vec<std.json.Value> = []
+    for b in blocks {
+        match hermes.core.text_or(b, "type", "") {
+            "text" => parts.push(text_part(hermes.core.text_or(b, "text", ""))),
+            "image" => {
+                let url = hermes.core.Obj.new()
+                url.text("url", "data:${hermes.core.text_or(b, "mimeType", "image/png")};base64,${hermes.core.text_or(b, "data", "")}")
+                let p = hermes.core.Obj.new()
+                p.text("type", "image_url")
+                p.put("image_url", hermes.core.Obj.done(move url))
+                parts.push(hermes.core.Obj.done(move p))
+            },
+            "tool_use" => calls.push(hermes.core.ToolCall {
+                id: hermes.core.text_or(b, "id", "call_${calls.len()}")
+                name: hermes.core.text_or(b, "name", "")
+                arguments: (hermes.core.at(b, "input") ?? hermes.core.Obj.done(hermes.core.Obj.new())).encode()
+            }),
+            "tool_result" => {
+                let lines: Vec<str> = []
+                for t in hermes.core.items_at(b, "content") {
+                    if hermes.core.text_at(t, "text") is .Some(text) { lines.push(strip_tags(text)) }
+                }
+                out.push(hermes.core.Message.tool_result(hermes.core.text_or(b, "toolUseId", ""), "", std.text.join(lines, "\n")))
+            },
+            _ => {},
+        }
+    }
+    if parts.is_empty() && calls.is_empty() { return }
+    let role = hermes.core.Role.parse(hermes.core.text_or(m, "role", "user")) ?? .User
+    out.push(hermes.core.Message { role, content: if parts.is_empty() { .Empty } else { .Parts(parts) }, tool_calls: calls })
+}
+
+priv fn text_part(text: str) -> std.json.Value {
+    let p = hermes.core.Obj.new()
+    p.text("type", "text")
+    p.text("text", strip_tags(text))
+    hermes.core.Obj.done(move p)
+}
+
+@derive(Copy, Eq)
+priv enum FieldKind { Text, Number, Integer, Flag, One, Many }
+
+priv struct FormField {
+    name: str
+    kind: FieldKind
+    label: str
+    description: str
+    required: bool
+    default: Option<std.json.Value>
+    /// Value and label.
+    options: Vec<(std.json.Value, str)>
+    spec: std.json.Value
+}
+
+/// How a form ended. `content` is set when the user accepted.
+priv struct FormEnd { action: str, content: Option<std.json.Value> = .None }
+
+priv const CHOICES_MAX: u64 = 4
+priv const REASKS_MAX: u64 = 2
+
+priv fn elicit(c: ServerConfig, params: std.json.Value) -> Answer needs { hermes.core.Front, std.tasks.Tasks } {
+    // A url would send the user to a page Hermes knows nothing about.
+    let end = if hermes.core.text_or(params, "mode", "form") == "url" { FormEnd { action: "decline" } } else {
+        let limit = ms_at(c.elicitation, "timeout") ?? 300_000
+        match (try ask_user_within(c.name, params, limit)) {
+            .Ok(e) => e,
+            .Err(_) => FormEnd { action: "cancel" },
+        }
+    }
+    let o = hermes.core.Obj.new()
+    o.text("action", end.action)
+    if end.content is .Some(v) { o.put("content", v.clone()) }
+    Answer.Result(hermes.core.Obj.done(move o))
+}
+
+priv fn ask_user_within(server: str, params: std.json.Value, ms: u64) -> FormEnd
+    needs { hermes.core.Front, std.tasks.Tasks } fails { std.tasks.Timeout }
+{
+    // The answer leaves the task through `slot`: with the front in the block, Blood 0.0.28 refuses to
+    // generate code for a `with_timeout` that returns anything on the heap (UseUninit, only in a full build).
+    let slot = std.sync.Shared.new_mutex<FormEnd>(FormEnd { action: "cancel" })
+    defer std.sync.Shared.release_mutex(move slot)
+    with_timeout(std.time.millis(ms.to_i64())) {
+        std.sync.Shared.with_mutex(slot) { mut s => s = ask_user(server, params) }
+    }
+    std.sync.Shared.with_mutex(slot) { mut s => s.clone() }
+}
+
+priv fn ask_user(server: str, params: std.json.Value) -> FormEnd needs { hermes.core.Front } {
+    let given = strip_tags(hermes.core.text_or(params, "message", ""))
+    let message = if given.len() > 0 { given } else { "MCP server '$server' is requesting your approval" }
+    let schema = hermes.core.at(params, "requestedSchema") ?? .Null
+    let fields = parse_form(schema)
+    let header = "$server asks: $message"
+    if fields.is_empty() {
+        return match hermes.core.Front.clarify(header, ["Yes", "No"]) {
+            .Some(reply) => if truthy(reply) == .Some(true) { accept(hermes.core.Obj.new()) } else { FormEnd { action: "decline" } },
+            .None => ask_consent(server, message, schema, fields),
+        }
+    }
+    let content = hermes.core.Obj.new()
+    let any = false
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let problem = ""
+        let done = false
+        for _ in 0..REASKS_MAX + 1 {
+            if hermes.core.Front.stopped() { return FormEnd { action: "cancel" } }
+            let question = f.question(if i == 0 && problem.len() == 0 { header } else { "" }, problem)
+            let .Some(reply) = hermes.core.Front.clarify(question, f.choices()) else {
+                // Nobody can fill in a form here, but someone may still be able to say yes.
+                if i == 0 && problem.len() == 0 { return ask_consent(server, message, schema, fields) }
+                return FormEnd { action: "cancel" }
+            }
+            if reply.trim().len() > 0 { any = true }
+            match (try f.value_of(reply)) {
+                .Ok(value) => {
+                    if value is .Some(v) {
+                        content.put(f.name, v.clone())
+                        any = true
+                    }
+                    done = true
+                    break
+                },
+                .Err(e) => problem = e.why,
+            }
+        }
+        if !done { return FormEnd { action: "decline" } }
+    }
+    if any { accept(move content) } else { FormEnd { action: "decline" } }
+}
+
+priv fn accept(move content: hermes.core.Obj) -> FormEnd { FormEnd { action: "accept", content: .Some(hermes.core.Obj.done(move content)) } }
+
+/// Asks yes or no through the approval prompt. Only a form that a plain yes can fill in is accepted.
+priv fn ask_consent(server: str, message: str, schema: std.json.Value, fields: Vec<FormField>) -> FormEnd needs { hermes.core.Front } {
+    let why = if fields.is_empty() { "Approval requested by MCP server '$server'." } else {
+        let lines: Vec<str> = ["Fields requested by MCP server '$server':"]
+        for f in fields {
+            let kind = hermes.core.text_or(f.spec, "type", "")
+            lines.push("  - ${f.name}${if kind.len() > 0 { " ($kind)" } else { "" }}${if f.description.len() > 0 { ": ${f.description}" } else { "" }}")
+        }
+        std.text.join(lines, "\n")
+    }
+    if hermes.core.Front.approve(message, "mcp-elicitation/$server", why) is .Deny { return FormEnd { action: "decline" } }
+    let content = hermes.core.Obj.new()
+    let required = hermes.core.items_at(schema, "required")
+    if required.is_empty() { return accept(move content) }
+    if required.len() == 1 {
+        for f in fields {
+            if shown(required[0]) != f.name { continue }
+            if f.kind is .Flag {
+                content.flag(f.name, true)
+                return accept(move content)
+            }
+            for o in f.options {
+                if o.0.as_str() == .Some("allow_once") {
+                    content.text(f.name, "allow_once")
+                    return accept(move content)
+                }
+            }
+        }
+    }
+    FormEnd { action: "decline" }
+}
+
+priv fn options_of(spec: std.json.Value) -> Vec<(std.json.Value, str)> {
+    let out: Vec<(std.json.Value, str)> = []
+    let names = hermes.core.items_at(spec, "enumNames")
+    let values = hermes.core.items_at(spec, "enum")
+    for i in 0..values.len() {
+        let label = if i < names.len() { shown(names[i]) } else { shown(values[i]) }
+        out.push((values[i].clone(), label))
+    }
+    if !out.is_empty() { return out }
+    let titled = hermes.core.items_at(spec, "oneOf")
+    if titled.is_empty() { titled = hermes.core.items_at(spec, "anyOf") }
+    for t in titled {
+        let .Some(value) = hermes.core.at(t, "const") else { continue }
+        out.push((value.clone(), hermes.core.text_or(t, "title", shown(value))))
+    }
+    out
+}
+
+/// A JSON value as a person reads it.
+priv fn shown(v: std.json.Value) -> str { strip_tags(v.as_str() ?? v.encode()) }
+
+priv fn parse_form(schema: std.json.Value) -> Vec<FormField> {
+    let required: Vec<str> = []
+    for r in hermes.core.items_at(schema, "required") { if r.as_str() is .Some(name) { required.push(name) } }
+    let out: Vec<FormField> = []
+    let props = hermes.core.at(schema, "properties") ?? .Null
+    for name in keys_of(props) {
+        let spec = hermes.core.at(props, name) ?? .Null
+        let kind = hermes.core.text_or(spec, "type", "string")
+        let options = options_of(if kind == "array" { hermes.core.at(spec, "items") ?? .Null } else { spec })
+        out.push(FormField {
+            name: name.clone()
+            kind: match kind {
+                "array" => .Many,
+                _ if !options.is_empty() => .One,
+                "number" => .Number,
+                "integer" => .Integer,
+                "boolean" => .Flag,
+                _ => .Text,
+            }
+            label: strip_tags(hermes.core.text_or(spec, "title", name))
+            description: strip_tags(hermes.core.text_or(spec, "description", ""))
+            required: required.contains(name)
+            default: hermes.core.at(spec, "default")
+            options
+            spec
+        })
+    }
+    out
+}
+
+priv fn FormField.labels(f: FormField) -> str {
+    let out: Vec<str> = []
+    for o in f.options { out.push(o.1.clone()) }
+    std.text.join(out, ", ")
+}
+
+priv fn FormField.choices(f: FormField) -> Vec<str> {
+    let out: Vec<str> = []
+    if f.kind is .Flag { return ["Yes", "No"] }
+    if f.kind is .One && f.options.len() <= CHOICES_MAX { for o in f.options { out.push(o.1.clone()) } }
+    out
+}
+
+priv fn FormField.question(f: FormField, header: str, problem: str) -> str {
+    let hints: Vec<str> = []
+    if f.kind is .Many { hints.push("one or more of: ${f.labels()}") }
+    if f.kind is .One && f.options.len() > CHOICES_MAX { hints.push("one of: ${f.labels()}") }
+    if f.kind is .Integer | .Number {
+        hints.push(if f.kind is .Integer { "a whole number" } else { "a number" })
+        if hermes.core.at(f.spec, "minimum") is .Some(v) { hints.push("min ${v.encode()}") }
+        if hermes.core.at(f.spec, "maximum") is .Some(v) { hints.push("max ${v.encode()}") }
+    }
+    if hermes.core.text_at(f.spec, "format") is .Some(format) { hints.push(format) }
+    if f.default is .Some(v) { hints.push("default: ${shown(v)}") }
+    hints.push(if f.required { "required" } else { "optional, skip to leave blank" })
+    let out = if header.len() > 0 { "$header\n\n" } else { "" }
+    out.push(f.label)
+    if f.description.len() > 0 { out.push(": ${f.description}") }
+    out.push(" (${std.text.join(hints, "; ")})")
+    if problem.len() > 0 { out.push("\n⚠ $problem") }
+    out
+}
+
+priv struct BadAnswer { why: str }
+
+/// The typed value of what the user wrote, or none when an optional field stays blank.
+priv fn FormField.value_of(f: FormField, reply: str) -> Option<std.json.Value> fails { BadAnswer } {
+    let text = reply.trim()
+    if text.len() == 0 {
+        if f.default is .Some(v) { return .Some(v.clone()) }
+        if f.required { fail BadAnswer { why: "this field is required" } }
+        return .None
+    }
+    match f.kind {
+        .Flag => match truthy(text) {
+            .Some(b) => Option.Some(std.json.Value.Bool(b)),
+            .None => fail BadAnswer { why: "'$text' is not yes or no" },
+        },
+        .One => Option.Some(f.option(text)?),
+        .Many => {
+            let picked: Vec<std.json.Value> = []
+            for part in text.split(",") { if part.trim().len() > 0 { picked.push(f.option(part.trim())?) } }
+            let least = hermes.core.uint_at(f.spec, "minItems") ?? 0
+            if picked.len() < least { fail BadAnswer { why: "pick at least $least" } }
+            if hermes.core.uint_at(f.spec, "maxItems") is .Some(most) && picked.len() > most { fail BadAnswer { why: "pick at most $most" } }
+            Option.Some(hermes.core.list(move picked))
+        },
+        .Number | .Integer => Option.Some(f.number(text)?),
+        .Text => {
+            let least = hermes.core.uint_at(f.spec, "minLength") ?? 0
+            if text.char_count() < least { fail BadAnswer { why: "must be at least $least characters" } }
+            if hermes.core.uint_at(f.spec, "maxLength") is .Some(most) && text.char_count() > most {
+                fail BadAnswer { why: "must be at most $most characters" }
+            }
+            let format = hermes.core.text_or(f.spec, "format", "")
+            if !has_format(text, format) { fail BadAnswer { why: "'$text' is not a valid $format" } }
+            Option.Some(std.json.Value.Str(text.clone()))
+        },
+    }
+}
+
+priv fn FormField.option(f: FormField, text: str) -> std.json.Value fails { BadAnswer } {
+    for o in f.options { if text == o.1 || text == shown(o.0) { return o.0.clone() } }
+    let hits: Vec<std.json.Value> = []
+    for o in f.options {
+        if std.text.eq_ignore_ascii_case(text, o.1) || std.text.eq_ignore_ascii_case(text, shown(o.0)) { hits.push(o.0.clone()) }
+    }
+    if hits.len() == 1 { return hits[0].clone() }
+    fail BadAnswer { why: "'$text' is not one of: ${f.labels()}" }
+}
+
+priv fn FormField.number(f: FormField, text: str) -> std.json.Value fails { BadAnswer } {
+    let .Ok(n) = try std.num.parse_f64(text) else { fail BadAnswer { why: "'$text' is not a number" } }
+    // Not a number, or beyond what JSON can carry.
+    if !(n - n == 0.0) { fail BadAnswer { why: "'$text' is not a number" } }
+    for bound in ["minimum", "maximum"] {
+        let .Some(v) = hermes.core.at(f.spec, bound) else { continue }
+        let .Some(edge) = v.as_f64() else { continue }
+        if bound == "minimum" && n < edge { fail BadAnswer { why: "must be at least ${v.encode()}" } }
+        if bound == "maximum" && n > edge { fail BadAnswer { why: "must be at most ${v.encode()}" } }
+    }
+    if f.kind is .Number { return std.json.Value.from_f64(n) }
+    // Whole numbers are read exactly; a float would round the large ones.
+    let whole: Option<i64> = try text.parse_i64()
+    if whole is .Some(w) { return std.json.Value.from_i64(w) }
+    if n != n.floor() || n > 9.0e15 || n < -9.0e15 { fail BadAnswer { why: "'$text' is not a whole number" } }
+    std.json.Value.from_i64(n.to_i64())
+}
+
+priv fn has_format(text: str, format: str) -> bool {
+    match format {
+        "email" => {
+            let parts = text.split("@")
+            parts.len() == 2 && parts[0].len() > 0 && !text.contains(" ") && !parts[1].starts_with(".") && !parts[1].ends_with(".") && parts[1].contains(".")
+        },
+        "uri" => (try std.url.parse(text)) is .Ok(_),
+        "date" => text.len() == 10 && (try std.time.parse_date(text)) is .Ok(_),
+        "date-time" => (try std.time.parse_rfc3339(text)) is .Ok(_),
+        _ => true,
+    }
+}

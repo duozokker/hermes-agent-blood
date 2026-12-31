@@ -1,0 +1,418 @@
+/// `output_schema`: the JSON a subagent's final answer has to be, how the subagent is told, and the check.
+///
+/// The check covers the keywords models write. `format` is ignored as upstream does; `unevaluated*`,
+/// `dependentSchemas`, `contains` and `$dynamicRef` are not applied.
+namespace hermes.agent
+
+/// The schema of a task, or what is wrong with it. `.None` inside `.Ok` means that none was asked for.
+priv fn read_schema(raw: Option<std.json.Value>) -> std.Result<Option<std.json.Value>, str> {
+    let schema: std.json.Value = match raw {
+        .None => return .Ok(.None),
+        .Some(v) if v.is_null() => return .Ok(.None),
+        // Models sometimes encode the schema twice.
+        .Some(.Str(s)) => match (try std.json.Value.parse(s)) {
+            .Err(_) => return .Err("output_schema must be a JSON Schema object, got a non-JSON string."),
+            .Ok(v) if !v.is_object() => return .Err("output_schema must be a JSON Schema object."),
+            .Ok(v) => v.clone(),
+        },
+        .Some(v) if !v.is_object() => return .Err("output_schema must be a JSON Schema object, got ${python_type(v)}."),
+        .Some(v) => v.clone(),
+    }
+    if schema_fault(schema) is .Some(why) { return .Err("output_schema is not a valid JSON Schema: $why") }
+    if points_outside(schema) {
+        return .Err(r##"output_schema must be self-contained: every "$ref"/"$dynamicRef" has to resolve inside it. Put shared definitions under "$defs" and reference them as "#/$defs/<name>"."##)
+    }
+    .Ok(.Some(schema))
+}
+
+priv fn python_type(v: std.json.Value) -> str {
+    if v.is_bool() { "bool" } else if v.is_number() { if v.as_i64() is .Some(_) { "int" } else { "float" } }
+    else if v.is_str() { "str" } else if v.is_array() { "list" } else { "dict" }
+}
+
+/// Mistakes that would make every answer fail: an unknown type name, or a keyword of the wrong shape.
+priv fn schema_fault(v: std.json.Value) -> Option<str> {
+    if v.is_bool() { return .None }
+    if !v.is_object() { return .Some("${shown(v)} is not of type 'object', 'boolean'") }
+    if hermes.core.at(v, "type") is .Some(t) {
+        let names: Vec<std.json.Value> = if t is .List(_) { hermes.core.items_at(v, "type") } else { [t.clone()] }
+        for n in names {
+            let known = within(["null", "boolean", "object", "array", "number", "integer", "string"], n.as_str() ?? "")
+            if !known { return .Some("${shown(t)} is not valid under any of the given schemas") }
+        }
+    }
+    if hermes.core.at(v, "required") is .Some(r) { if !r.is_array() { return .Some("${shown(r)} is not of type 'array'") } }
+    let found: Option<str> = .None
+    for name in ["properties", "patternProperties", "$$defs", "definitions"] {
+        if hermes.core.at(v, name) is .Some(group) {
+            if !group.is_object() { return .Some("${shown(group)} is not of type 'object'") }
+            hermes.core.each_field(group, { _k, sub => if found is .None { found = schema_fault(sub) } })
+        }
+    }
+    for name in ["items", "additionalProperties", "not", "if", "then", "else", "propertyNames"] {
+        if hermes.core.at(v, name) is .Some(sub) { if found is .None && !sub.is_array() { found = schema_fault(sub) } }
+    }
+    for name in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+        for sub in hermes.core.items_at(v, name) { if found is .None { found = schema_fault(sub) } }
+    }
+    found
+}
+
+priv fn points_outside(v: std.json.Value) -> bool {
+    for name in ["$$ref", "$$dynamicRef"] {
+        if hermes.core.text_at(v, name) is .Some(to) { if !to.starts_with("#") { return true } }
+    }
+    let out = false
+    match v {
+        .Object { .. } => hermes.core.each_field(v, { _k, sub => if points_outside(sub) { out = true } }),
+        .List { items } => for i in 0..items.len() { if points_outside(items[i]) { out = true } },
+        _ => {},
+    }
+    out
+}
+
+/// `context` with the contract below it.
+priv fn with_contract(context: str, schema: std.json.Value) -> str {
+    let block = "OUTPUT CONTRACT (machine-validated):\nYour FINAL response must be ONLY the JSON value that validates against this JSON Schema — no prose before or after it, no code fence, no explanation. Anything else costs a correction turn and, if it fails again, is handed to the caller unvalidated.\n${indented(schema, 0)}"
+    let base = context.trim_end()
+    if base.len() == 0 { block } else { "$base\n\n$block" }
+}
+
+/// JSON with an indent of two, as Python writes it.
+priv fn indented(v: std.json.Value, depth: u64) -> str {
+    let pad = "  ".repeat(depth + 1)
+    let rows: Vec<str> = []
+    match v {
+        .Object { .. } => hermes.core.each_field(v, { k, x => rows.push("$pad${std.json.Value.Str(k.clone()).encode()}: ${indented(x, depth + 1)}") }),
+        .List { items } => for i in 0..items.len() { rows.push("$pad${indented(items[i], depth + 1)}") },
+        _ => return v.encode(),
+    }
+    let (open, close) = if v.is_array() { ("[", "]") } else { ("{", "}") }
+    if rows.is_empty() { return "$open$close" }
+    "$open\n${std.text.join(rows, ",\n")}\n${"  ".repeat(depth)}$close"
+}
+
+priv struct Findings {
+    errors: Vec<str> = []
+    /// False when the schema itself could not be applied: asking the subagent again cannot help.
+    correctable: bool = true
+}
+
+priv fn check_answer(text: str, schema: std.json.Value) -> Findings {
+    let kind = hermes.core.text_or(schema, "type", "")
+    let openers = if kind == "object" { "{" } else if kind == "array" { "[" } else { "{[" }
+    let candidate = json_in(text, openers)
+    if candidate.trim().len() == 0 {
+        return Findings { errors: ["Response was empty — expected a JSON object matching the schema."] }
+    }
+    let .Ok(answer) = (try std.json.Value.parse(candidate)) else {
+        let said = candidate.trim()
+        // Python's words for the common case: an answer in prose.
+        let why = if said.starts_with("{") || said.starts_with("[") { clip_chars(said, 80) } else { "Expecting value: line 1 column 1 (char 0)" }
+        return Findings { errors: ["Response is not valid JSON: $why"] }
+    }
+    let found: Vec<str> = []
+    let lost: Option<str> = .None
+    judge(answer, schema, schema, "$", 0, mut found, mut lost)
+    if lost is .Some(to) {
+        return Findings { errors: ["output_schema has an unresolvable reference: ${clip_chars(to, 200)}"], correctable: false }
+    }
+    if found.len() > 10 { found.truncate(10) }
+    Findings { errors: found }
+}
+
+priv fn correction(errors: Vec<str>) -> str {
+    "Your previous final response was rejected by the output contract validator. Validation errors:\n- ${std.text.join(errors, "\n- ")}\n\nReply with ONLY the corrected JSON object matching the OUTPUT CONTRACT schema from your task context. No prose, no explanations."
+}
+
+// ---- Finding the JSON in a reply ----
+
+/// The answer without its code fence and the prose around it.
+priv fn json_in(text: str, openers: str) -> str {
+    let raw = text.trim()
+    if raw.starts_with("```") {
+        let from = raw.find("\n") ?? 0
+        raw = raw[from..].trim()
+        if raw.ends_with("```") { raw = raw[0..raw.len() - 3].trim() }
+    }
+    if (try std.json.Value.parse(raw)) is .Ok(_) { return raw }
+    let spans = json_spans(raw)
+    let wanted: Vec<str> = []
+    for s in spans { if openers.contains(s[0..1]) && s.len() > 2 { wanted.push(s.clone()) } }
+    // Two candidates are two answers: taking one would drop the other.
+    if wanted.len() == 1 { wanted[0].clone() } else if wanted.is_empty() && spans.len() == 1 { spans[0].clone() } else { raw }
+}
+
+/// Every complete object or list at the top level of a text, in order. Brackets that are not JSON are skipped.
+priv fn json_spans(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '{' || bytes[i] == '[' {
+            if closing(text, i) is .Some(end) {
+                let span = text[i..end].clone()
+                if (try std.json.Value.parse(span)) is .Ok(_) {
+                    out.push(span)
+                    i = end
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Where the bracket at `from` closes, strings respected.
+priv fn closing(text: str, from: u64) -> Option<u64> {
+    let bytes: [u8] = text
+    let depth: u64 = 0
+    let quoted = false
+    let i = from
+    while i < bytes.len() {
+        let b = bytes[i]
+        if quoted {
+            if b == '\\' { i += 1 } else if b == '"' { quoted = false }
+        } else if b == '"' { quoted = true }
+        else if b == '{' || b == '[' { depth += 1 }
+        else if b == '}' || b == ']' {
+            depth -= 1
+            if depth == 0 { return .Some(i + 1) }
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---- Judging a value ----
+
+/// A value the way Python prints it, which is how upstream words these errors.
+priv fn shown(v: std.json.Value) -> str {
+    match v {
+        .Null => "None",
+        .Bool(b) => if b { "True" } else { "False" },
+        .Str(s) => if s.contains("'") && !s.contains("\"") { "\"$s\"" } else { "'${s.replace("'", "\\'")}'" },
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() { out.push(shown(items[i])) }
+            "[${std.text.join(out, ", ")}]"
+        },
+        .Object { .. } => {
+            let out: Vec<str> = []
+            hermes.core.each_field(v, { k, x => out.push("'$k': ${shown(x)}") })
+            "{${std.text.join(out, ", ")}}"
+        },
+        _ => v.encode(),
+    }
+}
+
+priv fn is_kind(v: std.json.Value, kind: str) -> bool {
+    match kind {
+        "null" => v.is_null(),
+        "boolean" => v.is_bool(),
+        "string" => v.is_str(),
+        "array" => v.is_array(),
+        "object" => v.is_object(),
+        "number" => v.is_number(),
+        "integer" => match v.as_f64() { .Some(n) if v.is_number() => n == n.floor(), _ => false },
+        _ => false,
+    }
+}
+
+/// Equal as JSON: key order does not matter and `1` is `1.0`.
+priv fn same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_number() && b.is_number() { return a.as_f64() == b.as_f64() }
+    if a.is_array() && b.is_array() {
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() { if !same_json(a.at_view(i) ?? .Null, b.at_view(i) ?? .Null) { return false } }
+        return true
+    }
+    if a.is_object() && b.is_object() {
+        if a.len() != b.len() { return false }
+        let equal = true
+        hermes.core.each_field(a, { k, x =>
+            match hermes.core.at(b, k) { .Some(y) => if !same_json(x, y) { equal = false }, .None => equal = false }
+        })
+        return equal
+    }
+    a.encode() == b.encode()
+}
+
+priv fn pointed_at(root: std.json.Value, to: str) -> Option<std.json.Value> {
+    let here = root.clone()
+    if to == "#" { return .Some(here) }
+    if !to.starts_with("#/") { return .None }
+    for step in to[2..].clone().split("/") {
+        let name = step.replace("~1", "/").replace("~0", "~")
+        let next: Option<std.json.Value> = if here.is_array() {
+            let i = std.text.parse_u64(name) ?? here.len()
+            if i < here.len() { .Some((try here.at(i)).ok() ?? .Null) } else { .None }
+        } else { hermes.core.at(here, name) }
+        match next { .Some(x) => here = x.clone(), .None => return .None }
+    }
+    .Some(here)
+}
+
+priv fn accepts(v: std.json.Value, schema: std.json.Value, root: std.json.Value, depth: u64, mut lost: Option<str>) -> bool {
+    let inner: Vec<str> = []
+    judge(v, schema, root, "$", depth, mut inner, mut lost)
+    inner.is_empty()
+}
+
+/// Appends what is wrong with `v` to `out`. `lost` is set to a reference that leads nowhere.
+priv fn judge(v: std.json.Value, schema: std.json.Value, root: std.json.Value, path: str, depth: u64, mut out: Vec<str>, mut lost: Option<str>) {
+    if schema.as_bool() is .Some(allowed) {
+        if !allowed { out.push("$path: False schema does not allow ${shown(v)}") }
+        return
+    }
+    // A schema that refers to itself without consuming anything would never end.
+    if depth > 64 { return }
+    if hermes.core.text_at(schema, "$$ref") is .Some(to) {
+        match pointed_at(root, to) {
+            .Some(target) => judge(v, target, root, path, depth + 1, mut out, mut lost),
+            .None => lost = .Some(to),
+        }
+    }
+    if hermes.core.at(schema, "type") is .Some(t) {
+        let names: Vec<std.json.Value> = if t is .List(_) { hermes.core.items_at(schema, "type") } else { [t.clone()] }
+        let fits = false
+        let listed: Vec<str> = []
+        for n in names {
+            if is_kind(v, n.as_str() ?? "") { fits = true }
+            listed.push(shown(n))
+        }
+        if !fits { out.push("$path: ${shown(v)} is not of type ${std.text.join(listed, ", ")}") }
+    }
+    if hermes.core.at(schema, "enum") is .Some(options) {
+        let fits = false
+        for o in hermes.core.items_at(schema, "enum") { if same_json(o, v) { fits = true } }
+        if !fits { out.push("$path: ${shown(v)} is not one of ${shown(options)}") }
+    }
+    if hermes.core.at(schema, "const") is .Some(only) { if !same_json(only, v) { out.push("$path: ${shown(only)} was expected") } }
+    judge_choices(v, schema, root, path, depth, mut out, mut lost)
+    if v.is_number() { judge_number(v, schema, path, mut out) }
+    if v is .Str(s) { judge_text(s, schema, path, mut out) }
+    if v.is_array() { judge_list(v, schema, root, path, depth, mut out, mut lost) }
+    if v.is_object() { judge_object(v, schema, root, path, depth, mut out, mut lost) }
+}
+
+priv fn judge_choices(v: std.json.Value, schema: std.json.Value, root: std.json.Value, path: str, depth: u64, mut out: Vec<str>, mut lost: Option<str>) {
+    for sub in hermes.core.items_at(schema, "allOf") { judge(v, sub, root, path, depth + 1, mut out, mut lost) }
+    for name in ["anyOf", "oneOf"] {
+        let options = hermes.core.items_at(schema, name)
+        if options.is_empty() { continue }
+        let fits: Vec<str> = []
+        for sub in options { if accepts(v, sub, root, depth + 1, mut lost) { fits.push(shown(sub)) } }
+        if fits.is_empty() { out.push("$path: ${shown(v)} is not valid under any of the given schemas") }
+        if name == "oneOf" && fits.len() > 1 { out.push("$path: ${shown(v)} is valid under each of ${std.text.join(fits, ", ")}") }
+    }
+    if hermes.core.at(schema, "not") is .Some(sub) {
+        if accepts(v, sub, root, depth + 1, mut lost) { out.push("$path: ${shown(v)} should not be valid under ${shown(sub)}") }
+    }
+    if hermes.core.at(schema, "if") is .Some(sub) {
+        let branch = if accepts(v, sub, root, depth + 1, mut lost) { "then" } else { "else" }
+        if hermes.core.at(schema, branch) is .Some(next) { judge(v, next, root, path, depth + 1, mut out, mut lost) }
+    }
+}
+
+priv fn limit(schema: std.json.Value, name: str) -> Option<f64> {
+    match hermes.core.at(schema, name) { .Some(n) if n.is_number() => n.as_f64(), _ => .None }
+}
+
+priv fn bound(schema: std.json.Value, name: str) -> str { shown(hermes.core.at(schema, name) ?? .Null) }
+
+priv fn judge_number(v: std.json.Value, schema: std.json.Value, path: str, mut out: Vec<str>) {
+    let n = v.as_f64() ?? 0.0
+    if limit(schema, "minimum") is .Some(m) { if n < m { out.push("$path: ${shown(v)} is less than the minimum of ${bound(schema, "minimum")}") } }
+    if limit(schema, "maximum") is .Some(m) { if n > m { out.push("$path: ${shown(v)} is greater than the maximum of ${bound(schema, "maximum")}") } }
+    if limit(schema, "exclusiveMinimum") is .Some(m) {
+        if n <= m { out.push("$path: ${shown(v)} is less than or equal to the minimum of ${bound(schema, "exclusiveMinimum")}") }
+    }
+    if limit(schema, "exclusiveMaximum") is .Some(m) {
+        if n >= m { out.push("$path: ${shown(v)} is greater than or equal to the maximum of ${bound(schema, "exclusiveMaximum")}") }
+    }
+    if limit(schema, "multipleOf") is .Some(m) {
+        if m > 0.0 && n / m != (n / m).floor() { out.push("$path: ${shown(v)} is not a multiple of ${bound(schema, "multipleOf")}") }
+    }
+}
+
+/// `minimum` and `maximum` of a length, worded as upstream's validator words them.
+priv fn judge_size(size: u64, v: std.json.Value, schema: std.json.Value, names: (str, str), path: str, mut out: Vec<str>) {
+    if hermes.core.uint_at(schema, names.0) is .Some(least) {
+        if size < least { out.push(if size == 0 && least == 1 { "$path: ${shown(v)} should be non-empty" } else { "$path: ${shown(v)} is too short" }) }
+    }
+    if hermes.core.uint_at(schema, names.1) is .Some(most) {
+        if size > most { out.push(if most == 0 { "$path: ${shown(v)} is expected to be empty" } else { "$path: ${shown(v)} is too long" }) }
+    }
+}
+
+priv fn finds(pattern: str, text: str) -> bool {
+    match (try regex.compile_pcre(pattern)) { .Ok(m) => m.find_at(text, 0) is .Some(_), .Err(_) => true }
+}
+
+priv fn judge_text(s: str, schema: std.json.Value, path: str, mut out: Vec<str>) {
+    judge_size(std.text.char_count(s), .Str(s.clone()), schema, ("minLength", "maxLength"), path, mut out)
+    if hermes.core.text_at(schema, "pattern") is .Some(p) {
+        if !finds(p, s) { out.push("$path: ${shown(.Str(s.clone()))} does not match ${shown(.Str(p))}") }
+    }
+}
+
+priv fn judge_list(v: std.json.Value, schema: std.json.Value, root: std.json.Value, path: str, depth: u64, mut out: Vec<str>, mut lost: Option<str>) {
+    judge_size(v.len(), v, schema, ("minItems", "maxItems"), path, mut out)
+    let first = hermes.core.items_at(schema, "prefixItems")
+    let rest = hermes.core.at(schema, "items")
+    if rest is .Some(.List(_)) {
+        // The older spelling of `prefixItems`.
+        first = hermes.core.items_at(schema, "items")
+        rest = hermes.core.at(schema, "additionalItems")
+    }
+    for i in 0..v.len() {
+        let item = v.at_view(i) ?? .Null
+        if i < first.len() { judge(item, first[i], root, "$path[$i]", depth + 1, mut out, mut lost) }
+        else if rest is .Some(sub) { judge(item, sub, root, "$path[$i]", depth + 1, mut out, mut lost) }
+    }
+    if hermes.core.flag_at(schema, "uniqueItems") == .Some(true) {
+        let twice = false
+        for i in 0..v.len() { for j in 0..i { if same_json(v.at_view(i) ?? .Null, v.at_view(j) ?? .Null) { twice = true } } }
+        if twice { out.push("$path: ${shown(v)} has non-unique elements") }
+    }
+}
+
+priv fn judge_object(v: std.json.Value, schema: std.json.Value, root: std.json.Value, path: str, depth: u64, mut out: Vec<str>, mut lost: Option<str>) {
+    for r in hermes.core.items_at(schema, "required") {
+        if r is .Str(name) { if hermes.core.at(v, name) is .None { out.push("$path: ${shown(r)} is a required property") } }
+    }
+    if hermes.core.uint_at(schema, "minProperties") is .Some(least) {
+        if v.len() < least { out.push(if v.len() == 0 && least == 1 { "$path: {} should be non-empty" } else { "$path: ${shown(v)} does not have enough properties" }) }
+    }
+    if hermes.core.uint_at(schema, "maxProperties") is .Some(most) { if v.len() > most { out.push("$path: ${shown(v)} has too many properties") } }
+    let known = hermes.core.at(schema, "properties") ?? .Null
+    let patterns = hermes.core.at(schema, "patternProperties") ?? .Null
+    let others = hermes.core.at(schema, "additionalProperties")
+    let extra: Vec<str> = []
+    hermes.core.each_field(v, { k, x =>
+        let claimed = false
+        if hermes.core.at(known, k) is .Some(sub) {
+            claimed = true
+            judge(x, sub, root, "$path.$k", depth + 1, mut out, mut lost)
+        }
+        hermes.core.each_field(patterns, { p, sub =>
+            if finds(p, k) {
+                claimed = true
+                judge(x, sub, root, "$path.$k", depth + 1, mut out, mut lost)
+            }
+        })
+        if hermes.core.at(schema, "propertyNames") is .Some(sub) { judge(.Str(k.clone()), sub, root, path, depth + 1, mut out, mut lost) }
+        if !claimed {
+            match others {
+                .Some(.Bool(false)) => extra.push(shown(.Str(k.clone()))),
+                .Some(sub) => judge(x, sub, root, "$path.$k", depth + 1, mut out, mut lost),
+                .None => {},
+            }
+        }
+    })
+    if extra.len() > 0 {
+        out.push("$path: Additional properties are not allowed (${std.text.join(extra, ", ")} ${if extra.len() == 1 { "was" } else { "were" }} unexpected)")
+    }
+}

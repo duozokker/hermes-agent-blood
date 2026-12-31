@@ -1,0 +1,320 @@
+/// The `process_manage` tool: list, read, wait for, type into and end background processes.
+namespace hermes.terminal
+
+priv const PROCESS_DESCRIPTION: str = "Poll, wait on, send input to, or kill terminal(background=true) processes. Completed results remain retrievable by session_id when resuming their owning conversation (up to 7 days, newest 64 results per profile; rolling output tail). poll: status + new output. log: full output, paged. wait: block until exit or timeout (partial output on timeout). write vs submit: submit appends Enter — use it to answer prompts; write sends raw bytes, no newline. close: EOF stdin. kill: terminate. handoff (subagents only): transfer a running process you started to your parent agent, which then receives its completion; `data` = one sentence on its purpose. Subagent-owned processes are otherwise killed when the subagent finishes and their notifications never reach the parent."
+
+priv const PROCESS_PARAMETERS: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","poll","log","wait","kill","write","submit","close","handoff"]},"session_id":{"type":"string","description":"From terminal background output; any unique prefix works ('4dae' for proc_4dae56ca81f6). Required except for 'list'."},"data":{"type":"string","description":"Stdin text for write/submit; purpose sentence for handoff."},"timeout":{"type":"integer","description":"Max seconds for 'wait'.","minimum":1},"offset":{"type":"integer","description":"Log line offset (default: last 200)."},"acknowledge":{"type":"boolean","description":"'poll' on an exited process: you handled its result, so skip its notify_on_complete turn."},"limit":{"type":"integer","description":"Max log lines.","minimum":1}},"required":["action"]}"#
+
+pub fn process_spec() -> hermes.core.ToolSpec {
+    hermes.core.ToolSpec {
+        name: "process_manage", description: PROCESS_DESCRIPTION
+        parameters: std.json.Value.parse(PROCESS_PARAMETERS) ?? .Null
+    }
+}
+
+priv fn answer_status(status: str, error: str) -> hermes.core.ToolOutput {
+    let o = hermes.core.Obj.new()
+    o.text("status", status)
+    o.text("error", error)
+    failed(move o)
+}
+
+priv fn not_found(id: str) -> hermes.core.ToolOutput { answer_status("not_found", "No process with ID $id") }
+
+/// Whether the caller may see and touch the job. An id is a handle, not a permission.
+priv fn is_mine(j: Job, ctx: hermes.core.ToolContext) -> bool {
+    j.session == ctx.session_id || j.owner == (ctx.task_id ?? ctx.session_id)
+}
+
+/// The full id for an id or a unique start of one with at least four characters.
+priv fn resolve_id(jobs: std.sync.Mutex<Vec<Tracked>>, given: str, ctx: hermes.core.ToolContext) -> Option<str> {
+    let start = given.trim()
+    if !start.starts_with("proc_") { start = "proc_$start" }
+    let found: Vec<str> = []
+    for id in job_ids(jobs) {
+        if !(with_job(jobs, id, { mut j => is_mine(j, ctx) }) ?? false) { continue }
+        if id == start { return .Some(id.clone()) }
+        if start.len() >= 9 && id.starts_with(start) { found.push(id.clone()) }
+    }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+priv fn put_head(mut o: hermes.core.Obj, j: Job) needs { hermes.core.CommandGuard } {
+    o.text("session_id", j.id)
+    o.text("command", hermes.core.CommandGuard.redact(j.command))
+    o.text("status", if j.exited { "exited" } else { "running" })
+}
+
+/// A list and the search for notices look after processes in rented sandboxes no more often than this.
+pub const LISTED_MS: u64 = 5000
+
+priv fn listing(jobs: std.sync.Mutex<Vec<Tracked>>, ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput
+    needs { hermes.core.CommandGuard, std.sys.Clock }
+{
+    let rows: Vec<std.json.Value> = []
+    for id in job_ids(jobs) {
+        let .Some(j) = with_job(jobs, id, { mut j => j.clone() }) else { continue }
+        if !is_mine(j, ctx) { continue }
+        let o = hermes.core.Obj.new()
+        o.text("session_id", j.id)
+        o.text("command", first_chars(hermes.core.CommandGuard.redact(j.command), 200))
+        o.text("cwd", j.cwd)
+        o.uint("pid", j.shown_pid())
+        o.text("owner_task_id", j.owner)
+        let start = std.time.Timestamp { ns: j.started_ms.to_i64() * 1_000_000 }
+        let local = std.time.local(start) ?? std.time.at_offset(start, 0)
+        o.text("started_at", std.time.format_civil(local, "%Y-%m-%dT%H:%M:%S"))
+        o.uint("uptime_seconds", j.uptime())
+        o.text("status", if j.exited { "exited" } else { "running" })
+        o.text("output_preview", hermes.core.CommandGuard.redact(j.output(200)))
+        if j.owner != (ctx.task_id ?? ctx.session_id) { o.flag("session_scoped", true) }
+        if j.watch.patterns.len() > 0 && !j.watch.off {
+            o.list("watch_patterns", texts(j.watch.patterns))
+            o.flag("watch_hit", j.watch.hits > 0)
+        }
+        if j.notify { o.flag("notify_on_complete", true) }
+        if j.persist { o.flag("persist_on_release", true) }
+        if j.exited {
+            o.int("exit_code", j.code)
+            o.float("exited_at", j.ended_ms.to_f64() / 1000.0)
+            o.text("completion_reason", j.reason)
+        }
+        rows.push(hermes.core.Obj.done(move o))
+    }
+    let o = hermes.core.Obj.new()
+    o.list("processes", move rows)
+    answer(move o)
+}
+
+pub fn texts(items: [str]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in items { out.push(.Str(i.clone())) }
+    out
+}
+
+/// Whether an exit message can start a later turn of this caller.
+pub fn can_notify(ctx: hermes.core.ToolContext) -> bool needs { hermes.core.Settings } {
+    if ctx.depth > 0 || ctx.platform == "cron" || ctx.platform == "api_server" || ctx.platform == "kanban" { return false }
+    hermes.core.setting_text("display.background_process_notifications", "all") != "off"
+}
+
+priv fn stop_checking(id: str) -> str {
+    "The process is still running and has printed nothing new since your last check. Hermes has turned on notify_on_complete for it: when it exits, a message with its exit code and final output starts a new turn automatically, even after you end this turn. Do NOT call process_manage wait or poll on $id again, and do not sleep or loop to wait for it. If you have other work, do it now; otherwise end your turn with a one-line status and report the result when the completion message arrives."
+}
+
+/// Counts looks that found nothing new. After the second one the exit is announced instead, if it can
+/// be: answers whether that is so now.
+priv fn give_up_looking(jobs: std.sync.Mutex<Vec<Tracked>>, id: str, ctx: hermes.core.ToolContext) -> Option<bool> needs { hermes.core.Settings } {
+    if !hermes.core.setting_flag("terminal.process_wait_auto_notify", true) { return .None }
+    let looks = with_job(jobs, id, { mut j =>
+        j.idle_looks = if j.total == j.seen { j.idle_looks + 1 } else { 0 }
+        j.seen = j.total
+        j.idle_looks
+    }) ?? 0
+    if looks < 2 { return .None }
+    if !can_notify(ctx) { return .Some(false) }
+    let _ = with_job(jobs, id, { mut j => j.notify = true })
+    .Some(true)
+}
+
+priv fn poll(jobs: std.sync.Mutex<Vec<Tracked>>, id: str, acknowledge: bool, ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput
+    needs { hermes.core.CommandGuard, hermes.core.Settings, std.sys.Clock }
+{
+    let seen = with_job(jobs, id, { mut j =>
+        if j.exited {
+            j.polled = true
+            if acknowledge { j.consumed = true }
+        }
+        j.clone()
+    })
+    let .Some(j) = seen else { return not_found(id) }
+    let o = hermes.core.Obj.new()
+    put_head(mut o, j)
+    o.uint("pid", j.shown_pid())
+    o.uint("uptime_seconds", j.uptime())
+    o.text("output_preview", clean(j.output(1000)))
+    if j.exited { put_exit(mut o, j) }
+    else if give_up_looking(jobs, id, ctx) is .Some(told) {
+        if told {
+            o.flag("notify_on_complete", true)
+            o.text("note", stop_checking(id))
+        } else {
+            o.text("note", "The process is still running and has printed nothing new since your last poll. Polling again will not help: block on it with process_manage(action=\"wait\", session_id=\"$id\", timeout=120), or do other work first.")
+        }
+    }
+    answer(move o)
+}
+
+/// Where a line number points among `total` lines; below zero it counts from the end.
+priv fn line_at(n: i64, total: u64) -> u64 {
+    if n < 0 { total - std.num.min(total, n.unsigned_abs()) } else { std.num.min(total, n.to_u64()) }
+}
+
+/// The lines to show, as `from..to`. A negative `limit` leaves off that many lines at the end.
+priv fn page_of(offset: Option<i64>, limit: i64, total: u64) -> (u64, u64) {
+    if offset is .None && limit > 0 { return (total - std.num.min(total, limit.to_u64()), total) }
+    let first = offset ?? 0
+    let from = line_at(first, total)
+    let to = if limit >= 0 { std.num.min(total, from.saturating_add(limit.to_u64())) } else { line_at(first.saturating_add(limit), total) }
+    (from, std.num.max(from, to))
+}
+
+test "no offset and no limit leaves the log" {
+    let lowest = std.i64.MIN
+    let highest = std.i64.MAX
+    let cases: Vec<(Option<i64>, i64, u64, u64)> = [
+        (.None, 200, 0, 3), (.None, 2, 1, 3), (.None, 0, 0, 0), (.None, -1, 0, 2), (.Some(1), -1, 1, 1), (.Some(0), -1, 0, 2),
+        (.Some(1), highest, 1, 3), (.Some(-2), 1, 1, 2), (.Some(lowest), 200, 0, 3), (.Some(lowest), lowest, 0, 0),
+        (.Some(highest), highest, 3, 3), (.Some(1), lowest, 1, 1), (.Some(9), 5, 3, 3),
+    ]
+    for c in cases { assert page_of(c.0, c.1, 3) == (c.2, c.3) }
+}
+
+priv fn log(jobs: std.sync.Mutex<Vec<Tracked>>, id: str, offset: Option<i64>, limit: i64) -> hermes.core.ToolOutput needs { hermes.core.CommandGuard } {
+    let .Some(j) = with_job(jobs, id, { mut j => j.clone() }) else { return not_found(id) }
+    let text = clean(j.output(KEPT_OUTPUT))
+    let lines: Vec<str> = if text.len() == 0 { [] } else { text.split("\n") }
+    if text.ends_with("\n") { let _ = try lines.pop() }
+    let total = lines.len()
+    let (from, to) = page_of(offset, limit, total)
+    let page: Vec<str> = []
+    for i in from..to { page.push(lines[i].clone()) }
+    if j.exited && to == total && (total == 0 || page.len() > 0) { let _ = with_job(jobs, id, { mut j => j.consumed = true }) }
+    let o = hermes.core.Obj.new()
+    put_head(mut o, j)
+    o.text("output", std.text.join(page, "\n"))
+    o.uint("total_lines", total)
+    o.text("showing", "${page.len()} lines")
+    answer(move o)
+}
+
+/// Blocks until the process ends, the time is up or the user stops the turn.
+priv fn wait(jobs: std.sync.Mutex<Vec<Tracked>>, id: str, asked: Option<i64>, own: [EnvVar], ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput
+    needs { http.Client, hermes.core.CommandGuard, hermes.core.Settings, hermes.core.Front, std.sys.Clock }
+{
+    let most = setting_or_env(own, "TERMINAL_TIMEOUT", "terminal.timeout", 180)
+    let seconds = most
+    let clamped = ""
+    if asked is .Some(n) {
+        if n <= 0 { return answer_status("error", "timeout must be positive (got $n)") }
+        seconds = std.num.min(most, n.to_u64())
+        if n.to_u64() > most { clamped = "Requested wait of ${n}s was clamped to configured limit of ${most}s" }
+    }
+    let timer = std.time.Timer.start()
+    loop {
+        let .Some(j) = with_job(jobs, id, { mut j =>
+            if j.exited { j.consumed = true }
+            j.clone()
+        }) else { return not_found(id) }
+        let o = hermes.core.Obj.new()
+        if j.exited {
+            o.text("status", "exited")
+            o.text("command", hermes.core.CommandGuard.redact(j.command))
+            put_exit(mut o, j)
+            put_last_output(mut o, j)
+            if clamped.len() > 0 { o.text("timeout_note", clamped) }
+            return answer(move o)
+        }
+        let stopped = hermes.core.Front.stopped()
+        if stopped || timer.elapsed_ms() >= seconds.saturating_mul(1000) {
+            o.text("status", if stopped { "interrupted" } else { "timeout" })
+            o.text("command", hermes.core.CommandGuard.redact(j.command))
+            o.text("output", clean(j.output(1000)))
+            if stopped {
+                o.text("note", "User sent a new message -- wait interrupted")
+                if clamped.len() > 0 { o.text("timeout_note", clamped) }
+                return answer(move o)
+            }
+            o.flag("process_running", true)
+            let before = if clamped.len() > 0 { "$clamped. " } else { "" }
+            if give_up_looking(jobs, id, ctx) ?? false {
+                o.text("timeout_note", "$before${stop_checking(id)}")
+                o.flag("notify_on_complete", true)
+                return answer(move o)
+            }
+            let after = if !j.notify { " Poll again later or wait again for the result." }
+                else if can_notify(ctx) { " You will be notified on exit — do other work instead of waiting again." }
+                else { " No automatic update here; wait again if you need the result." }
+            o.text("timeout_note", "${before}Wait window of ${seconds}s elapsed — the process is still running. This is not an error. Uptime: ${j.uptime()}s.$after")
+            return answer(move o)
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+        catch_up(jobs, id, 0, PATIENCE)
+    }
+}
+
+/// How long a process may take to end by itself.
+pub fn grace() -> u64 needs { hermes.core.Settings } { hermes.core.setting_uint("terminal.daemon_term_grace_seconds", 2).saturating_mul(1000) }
+
+priv fn kill(jobs: std.sync.Mutex<Vec<Tracked>>, id: str) -> hermes.core.ToolOutput
+    needs { http.Client, hermes.core.CommandGuard, hermes.core.Settings, std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    let outcome = end_job(jobs, id, "process.kill", grace())
+    if outcome == .StillRuns {
+        let pid = with_job(jobs, id, { mut j => j.shown_pid() }) ?? 0
+        return answer_status("error", "Kill incomplete: 1 process(es) still alive ($pid); session running")
+    }
+    let .Some(j) = with_job(jobs, id, { mut j =>
+        j.consumed = true
+        j.clone()
+    }) else { return not_found(id) }
+    let o = hermes.core.Obj.new()
+    if outcome == .Killed && j.reason == "killed" {
+        o.text("status", "killed")
+        o.text("session_id", id)
+        o.text("completion_reason", j.reason)
+        o.text("termination_source", j.source)
+    } else {
+        o.text("status", "already_exited")
+        o.text("command", hermes.core.CommandGuard.redact(j.command))
+        put_exit(mut o, j)
+    }
+    put_last_output(mut o, j)
+    answer(move o)
+}
+
+pub fn int_at(args: std.json.Value, key: str) -> Option<i64> {
+    match hermes.core.at(args, key) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+/// One call of the tool.
+pub fn process_manage(jobs: std.sync.Mutex<Vec<Tracked>>, own: [EnvVar], args: std.json.Value, ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput
+    needs { http.Client, hermes.core.CommandGuard, hermes.core.Settings, hermes.core.Front, std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    let action = hermes.core.text_or(args, "action", "")
+    if action == "list" {
+        for id in job_ids(jobs) { if with_job(jobs, id, { mut j => is_mine(j, ctx) }) ?? false { catch_up(jobs, id, LISTED_MS, 0) } }
+        return listing(jobs, ctx)
+    }
+    if !(action is "poll" | "log" | "wait" | "kill" | "write" | "submit" | "close" | "handoff") {
+        return refusal("Unknown process action: $action. Use: list, poll, log, wait, kill, write, submit, close, handoff")
+    }
+    let given = match hermes.core.at(args, "session_id") {
+        .Some(.Str(s)) => s.clone(),
+        .Some(.Null) | .None => "",
+        // Some models send a number.
+        .Some(v) => v.encode(),
+    }
+    if given.len() == 0 { return refusal("session_id is required for $action") }
+    if action == "handoff" {
+        if ctx.depth == 0 {
+            return refusal("handoff is only available to a running subagent with a live parent; you are not one.")
+        }
+        return refusal("handoff is not ported yet: wait for the process or kill it, and report its result yourself.")
+    }
+    let .Some(id) = resolve_id(jobs, given, ctx) else { return not_found(given) }
+    if !(action is "poll" | "wait") { let _ = with_job(jobs, id, { mut j => j.idle_looks = 0 }) }
+    if action is "poll" | "log" | "wait" { catch_up(jobs, id, 0, 0) }
+    match action {
+        "poll" => poll(jobs, id, hermes.core.flag_at(args, "acknowledge") ?? false, ctx),
+        "log" => log(jobs, id, int_at(args, "offset"), int_at(args, "limit") ?? 200),
+        "wait" => wait(jobs, id, int_at(args, "timeout"), own, ctx),
+        "kill" => kill(jobs, id),
+        "write" => type_into(jobs, id, .Some(hermes.core.text_or(args, "data", ""))),
+        "submit" => type_into(jobs, id, .Some("${hermes.core.text_or(args, "data", "")}\r")),
+        _ => type_into(jobs, id, .None),
+    }
+}

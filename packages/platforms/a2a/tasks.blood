@@ -1,0 +1,219 @@
+namespace hermes.platforms.a2a
+
+pub struct Flight {
+    pub task: str
+    pub request: std.json.Value
+    pub stream: bool
+    pub wrap: bool
+    pub first: bool
+    pub last: u64
+}
+pub struct Store {
+    pub sockets: Map<i32,u64> = Map.new<i32,u64>()
+    pub port: u16 = 0
+    pub stopped: bool = false
+    pub tasks: Vec<Task> = []
+    pub callbacks: Vec<Task> = []
+    pub forwards: Vec<Forward> = []
+    pub flights: Map<u64,Flight> = Map.new<u64,Flight>()
+    pub requests: Vec<(str,u64)> = []
+    pub turns: Vec<(str,u64,u64)> = []
+    pub start: u64
+    pub counts: Map<str,u64> = Map.new<str,u64>()
+    pub latencies: Vec<u64> = []
+}
+pub shareable service State {
+    fn use_store(f: (mut Store) -> ());
+    fn port() -> u16;
+}
+priv fn create() -> std.sync.Shared<std.sync.Mutex<Store>> needs { std.sys.Clock } {
+    std.sync.Shared.new_mutex(Store { start:now() })
+}
+priv fn close(move mem: std.sync.Shared<std.sync.Mutex<Store>>) { std.sync.Shared.release_mutex<Store>(move mem) }
+pub layer State.Local: State needs { std.sys.Clock } {
+    let mem: std.sync.Shared<std.sync.Mutex<Store>> = create()
+    defer close(move mem)
+    fn use_store(f: (mut Store) -> ()) { std.sync.Shared.with_mutex(mem,{ mut store => f(mut store) }) }
+    fn port() -> u16 { std.sync.Shared.with_mutex(mem,{ mut store => store.port }) }
+}
+pub fn Store.count(mut s: Store,k: str) { s.counts.insert(k.clone(),(s.counts.get(k) ?? 0)+1) }
+pub fn Store.snapshot(s: Store) -> std.json.Value needs { std.sys.Clock } {
+    let o = hermes.core.Obj.new()
+    o.float("uptime_seconds",(now()-std.num.min(now(),s.start)).to_f64()/1000.0)
+    for k in ["inbound_total","outbound_total","streams_started","push_sent","push_failed","tasks_completed","tasks_failed","anti_loop_triggers","rate_limit_triggers"] { o.uint(k,s.counts.get(k) ?? 0) }
+    let sum: u64 = 0
+    for ms in s.latencies { sum += ms }
+    o.float("avg_latency_ms",sum.to_f64()/std.num.max(1,s.latencies.len()).to_f64())
+    hermes.core.Obj.done(move o)
+}
+pub fn Store.allow(mut s: Store,peer: str,limit: u64,at: u64) -> bool {
+    s.requests = s.requests.filter({ r => r.1+60000>=at })
+    if s.requests.filter({ r => r.0==peer }).len()>=std.num.max(1,limit) { s.count("rate_limit_triggers"); return false }
+    s.requests.push((peer.clone(),at))
+    true
+}
+priv fn Store.track(mut s: Store,ctx: str,at: u64) -> u64 {
+    let count: u64 = 1
+    s.turns = s.turns.filter({ r =>
+        if r.0==ctx && r.1+3600000>=at { count = r.2+1 }
+        r.0!=ctx && r.1+3600000>=at
+    })
+    s.turns.push((ctx.clone(),at,count))
+    count
+}
+pub fn Store.trim(mut s: Store) {
+    let n: u64 = 0
+    for t in s.tasks { if t.terminal() { n+=1 } }
+    if n<=500 { return }
+    s.tasks = s.tasks.filter({ t =>
+        if t.terminal() && n>500 { n-=1; false } else { true }
+    })
+}
+pub fn Store.submit(mut s: Store,c: Config,agent: str,peer: str,p: std.json.Value,route: Option<Agent> = .None) -> (Task,str) needs { std.sys.Clock,std.sys.Random,std.sys.Fs } {
+    let input = extract(p)
+    let ctx = text(field(p,"message"),"contextId")
+    if ctx.is_empty() { ctx = text(p,"contextId") }
+    let mid=if route.is_some() { text(field(p,"message"),"messageId") } else { "" }
+    if ctx.is_empty() && !mid.is_empty() && route is .Some(a) {
+        let scope="$agent\0${a.tenant}\0$peer\0$mid"
+        ctx="ctx-${hermes.core.clip(std.enc.hex_str(std.crypto.sha256(scope)),16)}"
+    }
+    if ctx.is_empty() { ctx = uid("ctx-",16) }
+    let t = Task { id:uid("task-",16),ctx:ctx.clone(),owner:c.owner(peer),peer:peer.clone(),agent:agent.clone(),created:stamp(),started:now() }
+    if t.id.is_empty() || ctx.is_empty() { return (t.clone(),"") }
+    let error = if input.is_empty() { "Empty task — nothing to do." } else { claim(c.home,ctx,t.owner,!c.peers.is_empty()) }
+    let retry=false
+    if error.is_empty() && route is .Some(a) {
+        t.forward_ms=a.timeout_ms
+        t.input_id=t.id.clone()
+        if !mid.is_empty() {
+            t.input_id="a2a-msg:${std.enc.hex_str(std.crypto.sha256("$ctx\0$mid"))}"
+            retry=s.tasks.any({ other => other.input_id==t.input_id }) || history(c.home,ctx).any({ row => text(row,"input_id")==t.input_id })
+        }
+    }
+    let max = std.num.clamp(c.turns,1,20)
+    if error.is_empty() && !retry && s.track(ctx,t.started)>max {
+        s.count("anti_loop_triggers")
+        error = "Anti-loop protection: context $ctx exceeded $max turns. Start a new context or increase A2A_MAX_PINGPONG_TURNS."
+    }
+    if !error.is_empty() {
+        t.state = "TASK_STATE_REJECTED"
+        t.reply = error.clone()
+    } else {
+        let cfg = field(field(p,"configuration"),"taskPushNotificationConfig")
+        t.push_url = text(cfg,"url",text(field(cfg,"pushNotificationConfig"),"url"))
+        if !t.push_url.is_empty() { t.config_id=uid("cfg-",12) }
+        audit(c.home,"inbound",peer,t.id,input)
+        if !retry {
+            persist(c.home,ctx,"user",input,t.id,if mid.is_empty() { "" } else { t.input_id.clone() })
+            s.count("inbound_total")
+        }
+        if route is .Some(a) { s.forwards.push(Forward { agent:a.clone(),task:t.clone(),framed:inbound(peer,input) }) }
+    }
+    s.tasks.push(t.clone())
+    s.trim()
+    (t.clone(),input.clone())
+}
+pub fn Store.finish(mut s: Store,home: str,id: str,state: str,reply: str) needs { std.sys.Clock,std.sys.Fs } {
+    let found=false
+    for t in mut s.tasks {
+        if t.id!=id || t.terminal() { continue }
+        found=true
+        t.state=state.clone()
+        t.reply=reply.clone()
+        let plain = reply.trim()
+        if state=="TASK_STATE_COMPLETED" && plain.lower().starts_with("[input_required]") {
+            t.state="TASK_STATE_INPUT_REQUIRED"
+            t.reply=plain[16..plain.len()].trim()
+        }
+        if !t.push_url.is_empty() { s.callbacks.push(t.clone()); t.push_url="" }
+        persist(home,t.ctx,"agent",t.reply,id)
+        audit(home,"outbound",t.peer,id,t.reply)
+        if state=="TASK_STATE_COMPLETED" {
+            let at = now()
+            s.latencies.push(at-std.num.min(at,t.started))
+            if s.latencies.len()>100 { s.latencies=s.latencies.slice(1,s.latencies.len()) }
+        }
+        break
+    }
+    if !found { return }
+    if state=="TASK_STATE_COMPLETED" { s.count("tasks_completed"); s.count("outbound_total") } else { s.count("tasks_failed") }
+    s.trim()
+}
+pub fn Store.sweep(mut s: Store,c: Config,at: u64) needs { std.sys.Clock,std.sys.Fs } {
+    let expired: Vec<(str,str)> = []
+    for t in s.tasks {
+        if t.terminal() { continue }
+        if t.forward_ms>0 && t.state=="TASK_STATE_WORKING" {
+            if at>t.started+t.forward_ms { expired.push((t.id.clone(),"[profile reply unverified; accepted work was not cancelled]")) }
+        } else if t.state=="TASK_STATE_WORKING" && at>t.started+c.timeout_ms {
+            expired.push((t.id.clone(),"[agent did not reply in time]"))
+        } else if t.state!="TASK_STATE_WORKING" && at>t.started+std.num.clamp(c.timeout_ms,300000,86400000) {
+            expired.push((t.id.clone(),"[task orphaned — no reply produced]"))
+        }
+    }
+    for (id,why) in expired { s.finish(c.home,id,"TASK_STATE_FAILED",why) }
+}
+priv fn Store.page(s: Store,p: std.json.Value,agent: str,owner: str) -> std.json.Value needs { std.sys.Clock,std.sys.Random } {
+    let ctx = text(p,"contextId")
+    let state = text(p,"status",text(p,"state"))
+    let offset = text(p,"pageToken").parse_u64() ?? hermes.core.uint_at(p,"pageToken") ?? 0
+    let size = std.num.clamp(hermes.core.uint_at(p,"pageSize") ?? 50,1,100)
+    let rows: Vec<std.json.Value> = []
+    let total: u64 = 0
+    for i in 0..s.tasks.len() {
+        let t = s.tasks[s.tasks.len()-i-1]
+        if t.owner!=owner || agent!=t.agent || (!ctx.is_empty() && ctx!=t.ctx) || (!state.is_empty() && state!=t.state) { continue }
+        if total>=offset && rows.len()<size { rows.push(t.render(hermes.core.flag_at(p,"includeArtifacts") ?? false)) }
+        total+=1
+    }
+    let next = if offset<total && total-offset>size { "${offset+size}" } else { "" }
+    obj([("tasks",hermes.core.list(move rows)),("nextPageToken",.Str(next.clone())),("pageSize",std.json.Value.from_u64(size)),("totalSize",std.json.Value.from_u64(total))])
+}
+pub fn operation(method: str) -> str {
+    match method {
+        "SendMessage"|"message/send" => "send",
+        "SendStreamingMessage"|"message/stream" => "stream",
+        "GetTask"|"tasks/get" => "get",
+        "ListTasks"|"tasks/list" => "list",
+        "CancelTask"|"tasks/cancel" => "cancel",
+        "SubscribeToTask"|"tasks/subscribe" => "subscribe",
+        "CreateTaskPushNotificationConfig"|"tasks/pushNotificationConfig/create"|"tasks/pushNotificationConfig/set"|"tasks/pushNotification/set" => "push-create",
+        "GetTaskPushNotificationConfig"|"tasks/pushNotificationConfig/get" => "push-get",
+        "ListTaskPushNotificationConfigs"|"tasks/pushNotificationConfig/list" => "push-list",
+        "DeleteTaskPushNotificationConfig"|"tasks/pushNotificationConfig/delete" => "push-delete",
+        _ => "",
+    }
+}
+pub fn Store.query(mut s: Store,op: str,id: std.json.Value,p: std.json.Value,agent: str,owner: str) -> std.json.Value needs { std.sys.Clock,std.sys.Random } {
+    if op=="list" { return envelope(id,s.page(p,agent,owner)) }
+    let key = text(p,"taskId")
+    let url = text(hermes.core.at(p,"pushNotificationConfig") ?? field(p,"config"),"url")
+    if op=="push-create" && (key.is_empty() || url.is_empty()) { return problem(id,-32602,"taskId and pushNotificationConfig.url required") }
+    if op.starts_with("push-") && key.is_empty() { return problem(id,-32602,"taskId required") }
+    if key.is_empty() { key=text(p,"id") }
+    let cid = text(p,"id",text(p,"configId"))
+    let missing = problem(id,-32001,"push config not found for task: $key")
+    let configs: Vec<std.json.Value> = []
+    for t in mut s.tasks {
+        if t.id!=key || t.owner!=owner || t.agent!=agent { continue }
+        if op=="cancel" {
+            if t.terminal() { return problem(id,-32002,"task $key already ${t.state}") }
+            t.state="TASK_STATE_CANCELED"
+            t.reply=""
+            s.turns=s.turns.filter({ r => r.0!=t.ctx })
+        }
+        if op=="push-create" { t.push_url=url.clone(); t.config_id=uid("cfg-",12); return envelope(id,t.config()) }
+        if op=="push-list" { if !t.push_url.is_empty() { configs.push(t.config()) }; break }
+        if op=="push-get" || op=="push-delete" {
+            if t.push_url.is_empty() || (!cid.is_empty() && t.config_id!=cid) { return missing.clone() }
+            if op=="push-get" { return envelope(id,t.config()) }
+            t.push_url=""; t.config_id=""
+            return envelope(id,obj([("deleted",.Bool(true))]))
+        }
+        return envelope(id,t.render())
+    }
+    if op=="push-list" { return envelope(id,obj([("configs",hermes.core.list(move configs)),("nextPageToken",.Str(""))])) }
+    if op=="push-get" || op=="push-delete" { return missing.clone() }
+    problem(id,-32001,"task not found: $key")
+}

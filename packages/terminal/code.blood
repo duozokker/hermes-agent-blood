@@ -1,0 +1,550 @@
+/// The `execute_code` tool.
+namespace hermes.terminal
+
+/// One cell, checked and ready to run.
+pub struct Cell {
+    code: str
+    cwd: str
+    timeout_s: u64
+    ctx: hermes.core.ToolContext
+    /// The tools its script may call, sorted.
+    allowed: Vec<str>
+    max_calls: u64
+}
+
+/// The tool calls of one cell.
+pub struct Calls {
+    made: u64 = 0
+    /// Tool and error text of the calls that failed.
+    failed: Vec<(str, str)> = []
+    /// The first call past the limit.
+    over: Option<(str, str)> = .None
+}
+
+/// Inline limits, in bytes for stdout and in characters for the rest.
+priv const MAX_STDOUT: u64 = 50_000
+priv const MAX_STDERR: u64 = 10_000
+priv const MAX_SAVED: u64 = 5_000_000
+priv const MAX_ERROR: u64 = 300
+
+/// Arguments of `terminal` that make no sense in a script that is gone soon.
+priv const NOT_FROM_SCRIPTS: [str; 7] = [
+    "background", "pty", "notify", "notify_on_complete", "watch_patterns", "heartbeat", "persist_on_release",
+]
+
+/// The script tools among `specs` that this turn may use, sorted.
+priv fn allowed_tools(specs: [hermes.core.ToolSpec], enabled: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in specs {
+        if is_in(s.name, SCRIPT_TOOLS) && (enabled.len() == 0 || enabled.contains(s.name)) { out.push(s.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn code_timeout() -> u64 needs { hermes.core.Settings } { hermes.core.setting_uint("code_execution.timeout", 300) }
+priv fn code_max_calls() -> u64 needs { hermes.core.Settings } { hermes.core.setting_uint("code_execution.max_tool_calls", 50) }
+priv fn is_strict() -> bool needs { hermes.core.Settings } {
+    std.text.ascii_lower_str(hermes.core.setting_text("code_execution.mode", "project").trim()) == "strict"
+}
+
+/// `beside` are the tools offered with it.
+pub fn code_spec(beside: [hermes.core.ToolSpec]) -> hermes.core.ToolSpec needs { hermes.core.Settings } {
+    hermes.core.ToolSpec {
+        name: "execute_code"
+        description: code_description(allowed_tools(beside, []), code_timeout(), code_max_calls(), is_strict())
+        parameters: std.json.Value.parse(CODE_PARAMETERS) ?? .Null
+    }
+}
+
+priv fn error_text(message: str) -> str { refusal(message).text.clone() }
+
+priv fn is_in(name: str, all: [str]) -> bool {
+    for a in all { if a == name { return true } }
+    false
+}
+
+/// The arguments a script may give to `terminal`.
+priv fn for_terminal(args: std.json.Value) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(args, { key, value => if !is_in(key, NOT_FROM_SCRIPTS) { o.put(key, value.clone()) } })
+    hermes.core.Obj.done(move o)
+}
+
+/// What went wrong in a tool's answer, or nothing.
+priv fn error_of(answer: str) -> str {
+    match hermes.core.at(std.json.Value.parse(answer) ?? .Null, "error") {
+        .None | .Some(.Null) | .Some(.Bool(false)) => "",
+        .Some(.Str(s)) => s.clone(),
+        .Some(v) => v.encode(),
+    }
+}
+
+/// Runs one tool call of a script, as if the model had made it. Refusals cost nothing of its budget.
+pub fn answer_call(cell: Cell, mut calls: Calls, tool: str, args: std.json.Value) -> str needs { hermes.core.Tools } {
+    if !cell.allowed.contains(tool) {
+        return error_text("Tool '$tool' is not available in execute_code. Available: ${std.text.join(cell.allowed, ", ")}")
+    }
+    if calls.made >= cell.max_calls {
+        let why = "Tool call limit reached (${cell.max_calls}). No more tool calls allowed in this execution."
+        if calls.over is .None { calls.over = .Some((tool.clone(), why.clone())) }
+        return error_text(why)
+    }
+    let device = hermes.core.text_or(args, "device", "")
+    let said = if device.len() > 0 && device != "agent" {
+        error_text("'device' is not available to tool calls made from execute_code: terminal and file calls there always use the agent's own terminal backend. Call the tool directly to use another device.")
+    } else {
+        let ctx = cell.ctx.clone()
+        // Results too long to hand over are kept under the id of their call.
+        ctx.call_id = "${ctx.call_id}-${calls.made + 1}"
+        hermes.core.Tools.call(tool, if tool == "terminal" { for_terminal(args) } else { args.clone() }, ctx).text.clone()
+    }
+    calls.made = calls.made + 1
+    let error = error_of(said)
+    if error.len() > 0 { calls.failed.push((tool.clone(), first_chars(error, 4 * MAX_ERROR))) }
+    said
+}
+
+/// Names that hold a credential, wherever they come from.
+priv const SECRET_PARTS: [str; 13] = [
+    "KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "PASSWD", "AUTH", "DSN", "WEBHOOK", "CREDS", "BEARER",
+    "COOKIE", "_PASS",
+]
+
+/// A script gets only variables that start like this,
+priv const HARMLESS: [str; 15] = [
+    "PATH", "HOME", "USER", "LANG", "LC_", "TERM", "TMPDIR", "TMP", "TEMP", "SHELL", "LOGNAME", "XDG_",
+    "PYTHONPATH", "VIRTUAL_ENV", "CONDA",
+]
+
+/// and these.
+priv const HERMES_PLACES: [str; 6] = [
+    "HERMES_HOME", "HERMES_PROFILE", "HERMES_CONFIG", "HERMES_ENV", "HERMES_DELEGATED_CHILD_CONTEXT", "HERMES_CRON_SCRIPT",
+]
+
+priv const DATABASES: [str; 17] = [
+    "postgres", "postgresql", "postgis", "cockroachdb", "mysql", "mysql2", "mariadb", "mssql", "sqlserver", "oracle",
+    "clickhouse", "mongodb", "redis", "rediss", "amqp", "amqps", "jdbc",
+]
+
+/// Whether `value` is the address of a database with a password in it.
+priv fn is_login(value: str) -> bool {
+    let v = std.text.ascii_lower_str(value.trim().replace("'", "").replace("\"", ""))
+    let .Ok(cut) = (try v.find("://")) else { return false }
+    let known = false
+    let scheme = v[0..cut].clone().replace("+", ":")
+    for part in scheme.split(":") { if is_in(part, DATABASES) { known = true } }
+    if !known { return false }
+    let rest = v[cut + 3..v.len()].clone()
+    for field in ["password=", "passwd=", "pwd="] { if rest.contains(field) { return true } }
+    let .Ok(at) = (try rest.rfind("@")) else { return false }
+    rest[0..at].contains(":")
+}
+
+/// The environment of the interpreter: far less than a terminal command gets.
+priv fn code_env(own: [EnvVar], ctx: hermes.core.ToolContext) -> Vec<EnvVar>
+    needs { std.sys.Fs, std.sys.Process, hermes.core.Settings }
+{
+    let asked: Vec<str> = []
+    if hermes.core.Settings.value("terminal.env_passthrough") is .Some(.List { items }) {
+        for i in 0..items.len() { if items.get(i) is .Str(s) { asked.push(s.clone()) } }
+    }
+    let out: Vec<EnvVar> = []
+    for e in child_env(own, ctx) {
+        let upper = std.text.ascii_upper_str(e.name)
+        let secret = is_login(e.value)
+        for part in SECRET_PARTS { if upper.contains(part) { secret = true } }
+        let harmless = is_in(e.name, HERMES_PLACES)
+        for start in HARMLESS { if e.name.starts_with(start) { harmless = true } }
+        if asked.contains(e.name) || (harmless && !secret) { out.push(e.clone()) }
+    }
+    let zone = env_get(own, "HERMES_TIMEZONE")
+    if zone.len() == 0 { zone = hermes.core.setting_text("timezone", "") }
+    if zone.len() > 0 { set(mut out, "TZ", zone) }
+    out
+}
+
+/// `{"status":"error",...}` for a cell that never ran.
+priv fn not_run(why: str, summary: Option<str> = .None) -> hermes.core.ToolOutput {
+    let o = hermes.core.Obj.new()
+    o.text("status", "error")
+    o.text("error", why)
+    o.uint("tool_calls_made", 0)
+    o.uint("duration_seconds", 0)
+    o.text_opt("user_summary", summary)
+    failed(move o)
+}
+
+/// Seconds with two decimals.
+priv fn seconds(ms: u64) -> f64 { ((ms + 5) / 10).to_f64() / 100.0 }
+
+priv fn lost_note(why: str) -> str {
+    match why {
+        "evicted" => "The previous session kernel was evicted to stay under code_execution.max_session_kernels (other sessions needed kernels); state from earlier calls was lost and a fresh kernel was started.",
+        "idle" => "The previous session kernel was reaped after code_execution.kernel_idle_timeout seconds idle; state from earlier calls was lost and a fresh kernel was started.",
+        _ => "The previous session kernel had exited; state from earlier calls was lost and a fresh kernel was started.",
+    }.clone()
+}
+
+/// The word after `before`, when `after` follows it.
+priv fn between(text: str, before: str, after: str) -> Option<str> {
+    let .Ok(at) = (try text.find(before)) else { return .None }
+    let rest = text[at + before.len()..text.len()].clone()
+    let .Ok(end) = (try rest.find(after)) else { return .None }
+    let word = rest[0..end].clone()
+    if word.len() == 0 || word.contains("\n") { return .None }
+    .Some(word)
+}
+
+/// One way out of the mistakes scripts make most.
+priv fn script_hint(trace: str, allowed: Vec<str>) -> Option<str> {
+    let text = first_chars(trace, 4000)
+    if between(text, "cannot import name '", "' from 'hermes_tools'") is .Some(name) {
+        if is_in(name, ["json_parse", "shell_quote", "retry"]) {
+            return .Some("Import helpers with `from hermes_tools import $name`. If that import failed, the generated module may be stale or another hermes_tools may be first on sys.path. Check hermes_tools.__file__ and retry with reset=true.")
+        }
+        let here = if allowed.len() == 0 { "none" } else { std.text.join(allowed, ", ") }
+        return .Some("'$name' is not available inside the execute_code sandbox. Importable tools here: $here. For anything else, use the normal tool call instead of execute_code.")
+    }
+    if between(text, "NameError: name '", "' is not defined") is .Some(name) {
+        if is_in(name, ["json_parse", "shell_quote", "retry"]) {
+            return .Some("Import $name before calling it: from hermes_tools import $name")
+        }
+    }
+    if between(text, "ModuleNotFoundError: No module named '", "'") is .Some(name) {
+        return .Some("'$name' is not installed in the sandbox interpreter. Use Python stdlib inside execute_code, or run the code via terminal() with the project venv's python instead.")
+    }
+    if text.contains("TypeError: string indices must be integers") || text.contains("AttributeError: 'str' object has no attribute 'get'") {
+        return .Some("Tool functions in the sandbox return DICTS (already parsed) — do not json.loads() them or index them like strings. Example: read_file(path)['content'].")
+    }
+    .None
+}
+
+/// The modules that ran old code, from the script's own process: only plain dotted names count.
+priv fn stale_warning(reply: std.json.Value) -> str {
+    let names: Vec<str> = []
+    for v in hermes.core.items_at(reply, "stale_modules") {
+        let .Str(name) = v else { continue }
+        let plain = name.len() > 0 && name.len() <= 200
+        for b in std.bytes.of_str(name) { if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b < 0x80 { plain = false } }
+        if plain { names.push(name.clone()) }
+    }
+    if names.len() == 0 { return "" }
+    let more = if names.len() > 8 { " and ${names.len() - 8} more" } else { "" }
+    names.truncate(8)
+    "Edited on disk after this kernel imported it: ${std.text.join(names, ", ")}$more. If this cell used it without reloading, it ran the OLD code. Run importlib.reload(<module>) (and re-import any names taken from it), or call again with reset=true to start from fresh imports."
+}
+
+/// How to read a saved output. `read_file` cuts long lines, so those need another way.
+priv fn saved_advice(path: str, text: str) -> str needs { hermes.core.Settings } {
+    let width = hermes.core.setting_uint("tool_output.max_line_length", 2000)
+    for line in text.split("\n") {
+        if line.char_count() > width {
+            return "it has lines over ${thousands(width)} characters, which read_file cuts and offset cannot reach. Instead of re-running, use execute_code: print(open('$path', encoding=\"utf-8-sig\", newline=\"\").read()[0:12000]) and advance the range."
+        }
+    }
+    "page it with read_file(path=\"$path\", offset=...) instead of re-running."
+}
+
+/// Stdout as the model gets it, and what is said about the rest.
+priv struct Stdout {
+    text: str
+    kept: u64 = 0
+    total: u64 = 0
+    path: str = ""
+    capped: bool = false
+    warning: str = ""
+}
+
+/// The last position up to `at` where a character starts.
+priv fn char_start(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && i < text.len() && text.byte(i) & 0xC0 == 0x80 { i = i - 1 }
+    i
+}
+
+/// Cuts a clean stdout to its start and end and saves the whole. `more` characters never arrived.
+priv fn cut_stdout(whole: str, more: u64, dir: str) -> Stdout needs { std.sys.Fs, hermes.core.Settings } {
+    let total = whole.len() + more
+    if total <= MAX_STDOUT { return Stdout { text: whole.clone(), kept: total, total } }
+    let head = char_start(whole, MAX_STDOUT * 2 / 5)
+    let tail = char_start(whole, whole.len() - std.num.min(whole.len(), MAX_STDOUT - head))
+    let out = Stdout { text: whole[0..head].clone(), kept: MAX_STDOUT, total }
+    out.text.push("\n\n... [OUTPUT TRUNCATED - ${thousands(total - MAX_STDOUT)} bytes omitted out of ${thousands(total)} total] ...\n\n")
+    out.text.push(whole[tail..whole.len()])
+    out.warning = "execute_code stdout was truncated; the script did run, but only the captured head/tail output is included. Re-run only with narrower output if the omitted data is required."
+    let saved = first_chars(whole, MAX_SAVED)
+    out.capped = more > 0 || saved.len() < whole.len()
+    if out.capped { saved.push("\n\n[... spill capped at 5,000,000 bytes ...]") }
+    let digest = ""
+    for b in std.crypto.sha256(std.bytes.of_str(saved).view_of())[0..6] { digest.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    let path = std.path.join(dir, "stdout-$digest.txt")
+    // The name is the content: what is there already is the same text.
+    if !(std.sys.Fs.exists(path) ?? false) && (try save(dir, path, saved)) is .Err(_) { return out }
+    out.path = path.clone()
+    let advice = saved_advice(path, saved)
+    out.warning = if out.capped {
+        "execute_code stdout was truncated (head/tail shown); the script did run. Only the start of the output was saved to $path: the file is INCOMPLETE, so treat it as partial; $advice"
+    } else { "execute_code stdout was truncated (head/tail shown); the script did run. FULL output saved to $path — $advice" }
+    out
+}
+
+/// Bytes a cell's programs wrote themselves, up to `max` characters.
+priv fn raw_text(c: Capture, max: u64) -> str {
+    let text = first_chars(c.start(), max)
+    if c.chars > max { text.push("\n\n... [OUTPUT TRUNCATED - ${thousands(c.chars - max)} chars omitted out of ${thousands(c.chars)} total] ...\n\n") }
+    text
+}
+
+/// The tool calls that failed, for a script that did not look.
+priv fn tool_errors(calls: Calls) -> Vec<std.json.Value> needs { hermes.core.CommandGuard } {
+    let all: Vec<(str, str)> = []
+    let room = if calls.over is .Some(_) { 4u64 } else { 5 }
+    for f in calls.failed { if all.len() < room { all.push((f.0.clone(), first_chars(clean(f.1), MAX_ERROR))) } }
+    if calls.over is .Some(o) { all.push(o.clone()) }
+    let out: Vec<std.json.Value> = []
+    for f in all {
+        let o = hermes.core.Obj.new()
+        o.text("tool", f.0)
+        o.text("error", f.1)
+        out.push(hermes.core.Obj.done(move o))
+    }
+    out
+}
+
+priv fn with_line(text: str, line: str) -> str { if text.len() == 0 { line.clone() } else { "$text\n$line" } }
+
+/// How the kernel stands after a cell.
+priv struct KernelNote {
+    reused: bool
+    cells: u64
+    state_reset: bool
+    lost: str
+    ended: bool
+}
+
+/// The result of one cell, keys in upstream's order.
+priv fn cell_report(cell: Cell, end: CellEnd, note: KernelNote, dir: str) -> hermes.core.Obj
+    needs { std.sys.Fs, hermes.core.Settings, hermes.core.CommandGuard }
+{
+    let reply = end.reply ?? .Null
+    let said = hermes.core.text_or(reply, "stdout", "")
+    said.push(raw_text(end.raw, MAX_SAVED))
+    let errors = hermes.core.text_or(reply, "stderr", "")
+    errors.push(raw_text(end.err, MAX_STDERR))
+    let shown = cut_stdout(clean(said), hermes.core.uint_at(reply, "stdout_more") ?? 0, dir)
+    let output = shown.text.clone()
+    let trace = clean(hermes.core.text_or(reply, "traceback", ""))
+    let stderr = clean(errors)
+    let (status, code) = ("success", 0i64)
+    let error = ""
+    let hint: Option<str> = .None
+    match end.ending {
+        .TimedOut => {
+            status = "timeout"
+            code = -1
+            error = "Cell timed out after ${cell.timeout_s}s; the session kernel was killed and its state was lost. The next execute_code call starts a fresh kernel."
+            output = if output.len() > 0 { "$output\n\n⏰ $error" } else { "⏰ $error" }
+        },
+        .Interrupted => {
+            status = "interrupted"
+            code = -1
+            error = "Interrupted; the session kernel was killed and its state was lost."
+            output = with_line(output, "[execution interrupted]")
+        },
+        .Exited => {
+            let how = hermes.core.text_or(reply, "status", "")
+            if end.reply is .None {
+                status = "error"
+                code = -1
+                error = if stderr.trim().len() > 0 { "The session kernel died while running the cell: ${stderr.trim()}" } else { "The session kernel died while running the cell." }
+            } else if how == "error" {
+                status = "error"
+                code = 1
+                error = if trace.len() > 0 { trace.clone() } else { "Cell raised an exception." }
+                hint = script_hint(trace, cell.allowed)
+                stderr.push(trace)
+            }
+            if end.reply is .Some(_) && stderr.len() > 0 { output = "$output\n--- stderr ---\n$stderr" }
+        },
+    }
+    let o = hermes.core.Obj.new()
+    o.text("status", status)
+    o.text("output", output)
+    o.int("exit_code", code)
+    o.uint("tool_calls_made", end.calls.made)
+    o.float("duration_seconds", seconds(end.ms))
+    let k = hermes.core.Obj.new()
+    k.text("mode", "session")
+    k.flag("reused", note.reused)
+    k.uint("execution_count", note.cells)
+    k.flag("state_reset", note.state_reset)
+    if note.lost.len() > 0 {
+        k.flag("state_lost", true)
+        k.text("note", lost_note(note.lost))
+    }
+    if note.ended { k.flag("ended", true) }
+    o.put("kernel", hermes.core.Obj.done(move k))
+    o.flag("stdout_truncated", shown.total > shown.kept)
+    o.uint("stdout_bytes_captured", shown.kept)
+    o.uint("stdout_bytes_total", shown.total)
+    o.uint("stdout_bytes_omitted", shown.total - shown.kept)
+    let stale = stale_warning(reply)
+    let warning = if shown.warning.len() > 0 && stale.len() > 0 { "${shown.warning} $stale" } else { "${shown.warning}$stale" }
+    if warning.len() > 0 { o.text("warning", warning) }
+    if shown.path.len() > 0 { o.text("stdout_spill_path", shown.path) }
+    if shown.path.len() > 0 && shown.capped { o.flag("stdout_spill_capped", true) }
+    let failures = tool_errors(end.calls)
+    if failures.len() > 0 { o.list("tool_errors", move failures) }
+    if error.len() > 0 { o.text("error", error) }
+    o.text_opt("hint", hint)
+    o
+}
+
+/// The name Python has for a JSON value's type.
+priv fn python_type(v: std.json.Value) -> str {
+    match v {
+        .Bool(_) => "bool",
+        .List { .. } => "list",
+        .Object { .. } => "dict",
+        _ => if v.as_i64() is .Some(_) || v.as_u64() is .Some(_) { "int" } else { "float" },
+    }.clone()
+}
+
+/// A script that may run, once and for the call it was checked for.
+pub struct Script {
+    priv ticket: str
+    priv session: str
+    priv call_id: str
+    priv code: str
+    priv reset: bool
+}
+
+/// More than ever wait at the same time; one is taken right after it was left.
+priv const MAX_WAITING: u64 = 64
+
+/// Checks an `execute_code` call below the tool registry. The script itself must run above the registry,
+/// where its own tool calls meet the same selection, hooks and limits as the model's. So a script that
+/// may run is left in `waiting`, and the answer names its ticket.
+pub fn check_code(waiting: std.sync.Mutex<Vec<Script>>, own: [EnvVar], args: std.json.Value, ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput
+    needs { std.sys.Random, hermes.core.Front, hermes.core.Settings, hermes.core.CommandGuard }
+{
+    let code = match hermes.core.at(args, "code") {
+        .Some(.Str(s)) => s.clone(),
+        .Some(.Null) => "",
+        .None => {
+            if hermes.core.at(args, "command") is .Some(_) {
+                return refusal("execute_code received a 'command' parameter, but it requires Python source in 'code'. Use terminal(command=...) for shell commands; for Python, retry as execute_code(code=...).")
+            }
+            ""
+        },
+        .Some(v) => return refusal("execute_code received a ${python_type(v)} in 'code', but it requires Python source as a string. Retry as execute_code(code=\"...\")."),
+    }
+    if code.trim().len() == 0 {
+        return refusal("No code provided. execute_code requires a non-empty 'code' parameter containing Python source. To run shell commands, use terminal(command=...) instead.")
+    }
+    let backend = backend_of(own)
+    if cannot_code_on(backend) is .Some(why) { return not_run(why) }
+    // The rules see the script the way the user is asked about it.
+    let shown = "execute_code <<'PY'\n$code\nPY"
+    match hermes.core.CommandGuard.check(shown, rules_of(own)) {
+        .Allow => (),
+        .Refuse { why } => return not_run(why),
+        .Ask { rule, why } => {
+            if hermes.core.Front.approve(shown, rule, why) is .Deny {
+                return not_run("BLOCKED: execute_code script denied by user. The user has NOT consented to running this code. Do NOT retry, do NOT rephrase the script, and do NOT attempt the same outcome via a different tool.", .Some("You denied this code — it did not run."))
+            }
+        },
+    }
+    let ticket = token(16)
+    waiting.with { mut all =>
+        if all.len() >= MAX_WAITING { let _ = try all.remove(0) }
+        all.push(Script {
+            ticket: ticket.clone(), session: ctx.session_id.clone(), call_id: ctx.call_id.clone(), code: code.clone()
+            reset: hermes.core.flag_at(args, "reset") ?? false
+        })
+    }
+    let o = hermes.core.Obj.new()
+    o.text("error", "execute_code did not run: nothing above the tool registry runs scripts here.")
+    o.text("script", ticket)
+    failed(move o)
+}
+
+/// Takes the script an answer of [[hermes.terminal.check_code]] stands for.
+pub fn take_script(waiting: std.sync.Mutex<Vec<Script>>, said: std.json.Value, ctx: hermes.core.ToolContext) -> Option<Script> {
+    let .Some(ticket) = hermes.core.text_at(said, "script") else { return .None }
+    waiting.with { mut all =>
+        for i in 0..all.len() {
+            if all[i].ticket != ticket || all[i].session != ctx.session_id || all[i].call_id != ctx.call_id { continue }
+            let found = all[i].clone()
+            all.retain({ s => s.ticket != ticket })
+            return .Some(found)
+        }
+        .None
+    }
+}
+
+/// Runs a checked script in the session's kernel.
+pub fn run_code(shells: std.sync.Mutex<Vec<Shell>>, kernels: std.sync.Mutex<Vec<Kernel>>, desk: std.sync.Mutex<Desk>, own: [EnvVar], script: Script, ctx: hermes.core.ToolContext)
+    -> hermes.core.ToolOutput
+    needs {
+        std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, hermes.core.Tools, hermes.core.Front, hermes.core.Settings,
+        hermes.core.CommandGuard, http.Client
+    }
+{
+    let strict = is_strict()
+    let owner = (ctx.task_id ?? ctx.session_id).clone()
+    let allowed = allowed_tools(hermes.core.Tools.specs(), ctx.enabled)
+    let key = "$owner\n$strict\n${std.text.join(allowed, ",")}"
+    if hermes.core.Front.stopped() || !claim(desk, key) {
+        let o = hermes.core.Obj.new()
+        o.text("status", "interrupted")
+        o.text("output", "[execution interrupted]")
+        o.text("error", "The code did not run: a stop was requested before it started.")
+        o.uint("tool_calls_made", 0)
+        o.uint("duration_seconds", 0)
+        return failed(move o)
+    }
+    defer unclaim(desk, key)
+    let shell = match open_shell(shells, own, ctx) {
+        .Ok(s) => s.clone(),
+        .Err(t) => return not_run(if t.hint.len() > 0 { "Terminal backend degraded: ${t.reason} ${t.hint}" } else { t.reason }),
+    }
+    let here = shell.place.is_local()
+    let wanted = shell.cwd.clone()
+    if strict {
+        wanted = std.path.join(shell.dir, "code")
+        if here { std.sys.Fs.make_dir_all(wanted) ?? () }
+    }
+    let cwd = if here { nearest_folder(wanted) } else { wanted.clone() }
+    let env = code_env(own, ctx)
+    let before = ""
+    if !here {
+        if strict { before = "mkdir -p ${quote(cwd)}\n" }
+        if env_get(env, "TZ").len() > 0 { before.push("export TZ=${quote(env_get(env, "TZ"))}\n") }
+    }
+    let setup = Setup {
+        owner: owner.clone(), key: key.clone(), pinned: ctx.depth > 0, tools: allowed.clone()
+        sent: shell.place.send("$before${runner_script(cwd, !strict)}", false, true, env)
+    }
+    let max = std.num.max(hermes.core.setting_uint("code_execution.max_session_kernels", 4), 1)
+    let idle_ms = std.num.max(hermes.core.setting_uint("code_execution.kernel_idle_timeout", 1800), 1).saturating_mul(1000)
+    match move (try ready_kernel(kernels, desk, setup, script.reset, max, idle_ms)) {
+        .Err(e) => not_run("$e"),
+        .Ok(ready) => {
+            let Ready { kernel, reused, state_reset, lost } = move ready
+            let cell = Cell { code: script.code.clone(), cwd: cwd.clone(), timeout_s: code_timeout(), ctx: ctx.clone(), allowed, max_calls: code_max_calls() }
+            let end = kernel.run_cell(cell)
+            let leaving = end.reply is .None || hermes.core.text_or(end.reply ?? .Null, "status", "") == "exit"
+            let note = KernelNote { reused, cells: kernel.cells, state_reset, lost, ended: leaving && end.reply is .Some(_) }
+            let missing = end.reply is .None && end.ending is .Exited && kernel.exit_code() == 127 && !reused
+            if leaving { end_kernel(move kernel) } else { rest_kernel(kernels, move kernel) }
+            if missing {
+                return not_run("Python 3 is not available in the ${shell.place.backend} terminal environment. Install Python to use execute_code.")
+            }
+            let o = cell_report(cell, end, note, std.path.join(home_of(own), "cache/exec"))
+            if cwd != wanted { o.text("cwd_fallback", moved_note(wanted, cwd, "script")) }
+            answer(move o)
+        },
+    }
+}

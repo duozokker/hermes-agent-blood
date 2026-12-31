@@ -1,0 +1,198 @@
+namespace hermes.llm
+
+pub fn coding_overload(r: ResolvedRoute, e: hermes.core.ModelError) -> bool {
+    let text = std.text.ascii_lower_str(e.message)
+    e.status == 429 && route_host(r.route.base_url) == "api.z.ai" && r.route.base_url.contains("/api/coding/paas/v4") &&
+        std.text.ascii_lower_str(r.model).contains("glm-5.2") && (text.contains("1305") || text.contains("temporarily overloaded"))
+}
+
+pub fn retry_delay(r: ResolvedRoute, e: hermes.core.ModelError, attempt: u64, base: u64, hint: u64, seed: u64, attended: bool) -> u64 {
+    if hint == 0 && coding_overload(r,e) && attempt > 3 {
+        let delay = std.num.min(attempt-3,4)*30000
+        return delay+seed%(delay/5+1)
+    }
+    if attended && attempt == 1 && e.status >= 500 && e.status < 600 && e.status != 503 && e.status != 529 {
+        let page = std.json.Value.parse(e.message) ?? .Null
+        if (hermes.core.flag_at(page,"cloudflare_error") ?? false) &&
+           (e.retry_after_ms.is_none() || e.retry_after_ms == retry_after_ms("",e.message,std.time.Timestamp { ns:0 })) { return 500+seed%250 }
+    }
+    if hint > 0 { std.num.min(hint,600000) } else { backoff_ms(attempt,base,seed) }
+}
+
+pub fn repair_request(mut request: hermes.core.ModelRequest, e: hermes.core.ModelError, reason: str) -> bool needs { hermes.core.Front } {
+    let changed = false
+    let text = std.text.ascii_lower_str(e.message)
+    if reason == "image_corrupt" || reason == "image_too_large" || (e.status == 400 && text.contains("image") && text.contains("not support")) {
+        for i in 0..request.messages.len() {
+            if request.messages[i].content is .Parts(parts) {
+                let kept: Vec<std.json.Value> = []
+                for p in parts {
+                    let kind = hermes.core.text_or(p,"type","")
+                    if kind == "image" || kind == "image_url" || kind == "input_image" { changed = true }
+                    else { kept.push(p.clone()) }
+                }
+                request.messages[i].content = .Parts(move kept)
+            }
+        }
+        if changed { hermes.core.Front.emit(.Notice("⚠️  Provider rejected a corrupted image — stripped images from the retry payload and retrying...")) }
+    } else if reason == "thinking_signature" || reason == "invalid_encrypted_content" || (e.status == 400 && text.contains("reasoning_content")) {
+        for i in 0..request.messages.len() {
+            let msg = request.messages[i].clone()
+            if msg.reasoning.is_some() { msg.reasoning = .None; changed = true }
+            let kept: Vec<(str,std.json.Value)> = []
+            for (name,value) in msg.carry {
+                match name {
+                    "reasoning_content" | "reasoning_details" | "reasoning_items" | "thinking_blocks" | "encrypted_content" => changed = true,
+                    _ => kept.push((name.clone(),value.clone())),
+                }
+            }
+            msg.carry = move kept
+            request.messages[i] = move msg
+        }
+    } else if reason == "reasoning_configuration" || reason == "reasoning_mandatory" {
+        if reason == "reasoning_mandatory" && (request.effort.is_none() || request.effort == .Some("none")) {
+            request.effort = .Some("low")
+            changed = true
+        } else if reason == "reasoning_configuration" && request.effort.is_some() {
+            request.effort = .None
+            changed = true
+        }
+    } else if (e.status == 400 || e.status == 429) && (text.contains("fast") || text.contains("service_tier")) {
+        let keep: Vec<(str,std.json.Value)> = []
+        for (k,v) in request.extra {
+            if k == "speed" || k == "service_tier" { changed = true }
+            else { keep.push((k.clone(),v.clone())) }
+        }
+        request.extra = move keep
+    }
+    changed
+}
+
+pub fn recovery_delay(cycle: u64, retry_after: Option<u64>, seed: u64) -> u64 {
+    if retry_after is .Some(ms) { return std.num.min(ms,120000) }
+    let base: u64 = match cycle { 1 => 15000, 2 => 30000, _ => 60000 }
+    base+seed%(base/5+1)
+}
+
+pub fn add_usage(mut total: hermes.core.Usage, u: hermes.core.Usage) {
+    total.input += u.input
+    total.output += u.output
+    total.reasoning += u.reasoning
+    total.cache_read += u.cache_read
+    total.cache_write += u.cache_write
+}
+
+pub fn recover_turn(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: [ResolvedRoute], request: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply
+    needs { OutageStore, std.sys.Fs, std.sys.Process, Wire, hermes.core.Settings, std.sys.Clock, hermes.core.Front } fails { hermes.core.ModelError }
+{
+    // The main limit includes the first call. Auxiliary transient_retries counts additional calls.
+    let retries = hermes.core.setting_uint("agent.api_max_retries",3).saturating_sub(1)
+    let progress = SendProgress {}
+    let cycles = hermes.core.setting_uint("agent.auto_recovery_cycles",5)
+    let guard = hermes.core.setting_flag("agent.empty_response_guard.enabled",true)
+    let req = request.clone()
+    let cycle: u64 = 0
+    let since = 0.0
+    let empty: u64 = 0
+    let start: u64 = 0
+    let large = false
+    let zero = false
+    let continuation: u64 = 0
+    let delivered = false
+    let partial = ""
+    let total = hermes.core.Usage {}
+    loop {
+        progress.last = start
+        let outcome = try send_from(cache,routes,start,req,retries,"",mut progress,{ d =>
+            delivered = true
+            on(d)
+        })
+        if progress.last >= routes.len() { fail progress.failure(hermes.core.ModelError { kind:.ModelNotFound, message:"No LLM provider configured" }) }
+        let route = routes[progress.last].clone()
+        if route.model == "" { route.model = req.model.clone() }
+        match outcome {
+            .Err(e) => {
+                let transient = e.kind == .Overloaded || e.kind == .Timeout || e.kind == .ServerError || e.kind == .Network
+                if e.kind == .Cancelled { let _ = outage_step(route,cycles,.Stop) }
+                if delivered || !transient || e.retry_forbidden || cycles == 0 { fail progress.report(e) }
+                let charge = outage_step(route,cycles,.Charge)
+                if charge is .Some(record) {
+                    if record.reason != "" {
+                        hermes.core.Front.emit(.Notice(refusal_notice(record)))
+                        fail progress.report(e)
+                    }
+                    cycles = record.total
+                    cycle = record.total-record.left-1
+                }
+                if cycle >= cycles {
+                    hermes.core.Front.emit(.Notice(exhausted_notice(since,cycles)))
+                    fail progress.report(e)
+                }
+                if cycle == 0 { since = outage_now() }
+                cycle += 1
+                let ms = recovery_delay(cycle,e.retry_after_ms,std.sys.Clock.now())
+                if charge is .Some(record) {
+                    ms = std.num.min(ms,(std.num.clamp(record.deadline-outage_now()-1.0,0.0,3600.0)*1000.0).to_u64())
+                }
+                let seconds = std.text.fmt_f64_fixed_ties_even(ms.to_f64()/1000.0,0)
+                hermes.core.Front.emit(.Notice("⏳ Provider temporarily unavailable — retrying automatically in ${seconds}s (cycle $cycle/$cycles); press Esc to stop"))
+                if (try wait_ms(ms)) is .Err(stopped) {
+                    let _ = outage_step(route,cycles,.Stop)
+                    fail progress.failure(stopped)
+                }
+                if charge is .Some(record) && outage_step(route,cycles,.Recheck(record.id.clone())) is .Some(refusal) {
+                    hermes.core.Front.emit(.Notice(refusal_notice(refusal)))
+                    fail progress.report(e)
+                }
+                // The loop reports the final attempt only. A later success discards the whole trace.
+                progress.attempt(e,e.tries,retries+1)
+                progress.tries = 0
+            },
+            .Ok(reply) => {
+                let index = progress.last
+                let _ = outage_step(route,cycles,.Recovered)
+                if index != start { empty = 0; large = false; zero = false }
+                start = index
+                let u = reply.usage
+                let prompt = u.input+u.cache_read+u.cache_write
+                add_usage(mut total,u)
+                let text = reply.message.plain()
+                if !delivered && text.trim() == "" && reply.finish == .Stop && reply.message.tool_calls.is_empty() {
+                    let is_zero = u.output == 0 && u.reasoning == 0 && reply.message.reasoning.is_none()
+                    large = large || prompt >= 50000
+                    let limit: u64 = if guard && large { 1 } else { 3 }
+                    if empty < limit && !(guard && zero && is_zero) {
+                        zero = is_zero
+                        empty += 1
+                        continue
+                    }
+                    if start+1 < routes.len() {
+                        hermes.core.Front.emit(.Status("⚠️ Model returning empty responses — switching to fallback provider..."))
+                        start += 1
+                        empty = 0
+                        large = false
+                        zero = false
+                        continue
+                    }
+                }
+                if reply.finish == .Length && !text.is_empty() && reply.message.tool_calls.is_empty() && continuation < 4 {
+                    let window = context_length(routes[start].provider,routes[start].model,routes[start].route.base_url,.Null)
+                    if prompt > 0 && window.saturating_sub(prompt) < 512 {
+                        hermes.core.Front.emit(.Notice("Response truncated (finish_reason='length') - the prompt filled the context window ($prompt/$window tokens)"))
+                    } else {
+                        continuation += 1
+                        partial.push(text)
+                        req.messages.push(reply.message.clone())
+                        req.messages.push(hermes.core.Message.text(.User,"[System: Your previous response was truncated by the output length limit. Continue exactly where you left off. Do not restart or repeat prior text. Finish the answer directly.]"))
+                        hermes.core.Front.emit(.Status("↻ Requesting continuation ($continuation/4)..."))
+                        continue
+                    }
+                }
+                let result = reply.clone()
+                result.usage = total
+                if !partial.is_empty() { partial.push(text); result.message.content = .Text(move partial) }
+                return result
+            },
+        }
+    }
+}

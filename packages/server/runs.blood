@@ -1,0 +1,363 @@
+/// `/v1/runs`: turns that go on without a connection. A client starts one, asks how it is, follows its
+/// events, steers it, stops it and answers what it asks. A streamed chat can be asked about, stopped and
+/// answered the same way, by its own id.
+namespace hermes.server
+
+/// Events kept for clients that come late or come back.
+priv const BACKLOG: u64 = 1000
+/// Seconds after its start that a run's events are kept, unless someone is still reading them.
+priv const EVENT_SECONDS: f64 = 300.0
+/// Seconds after its end that a run can be asked about.
+priv const STATE_SECONDS: f64 = 3600.0
+priv const PREVIEW_BYTES: u64 = 500
+priv const RUN_ENDS: [str; 4] = ["completed", "failed", "cancelled", "interrupted"]
+priv const CHOICES: [str; 4] = ["always", "deny", "once", "session"]
+
+/// What there is to say about a run, kept after its turn is over.
+pub struct Run {
+    /// The id of its turn, too.
+    pub id: str
+    pub session_id: str
+    pub model: str
+    /// Unix seconds.
+    pub created_at: f64
+    pub updated_at: f64
+    pub status: str = "queued"
+    pub last_event: str = ""
+    /// The question it waits with.
+    pub approval: Option<std.json.Value> = .None
+    /// The fields its end added.
+    pub outcome: std.json.Value = .Null
+    /// The model part of the outcome.
+    pub runtime: std.json.Value = .Null
+    /// Whether its events can be followed. A streamed chat sends its own.
+    pub has_events: bool = false
+    pub frames: Vec<(u64, str)> = []
+    pub next_seq: u64 = 0
+    /// `Idempotency-Key`, and a digest of what was sent with it.
+    pub key: str = ""
+    pub digest: str = ""
+}
+
+pub fn Run.is_over(r: Run) -> bool { is_one_of(r.status, RUN_ENDS) }
+
+pub fn Run.body(r: Run) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("object", "hermes.run")
+    o.text("run_id", r.id)
+    o.text("status", r.status)
+    o.float("updated_at", r.updated_at)
+    o.float("created_at", r.created_at)
+    o.text("session_id", r.session_id)
+    o.text("model", r.model)
+    if !r.last_event.is_empty() { o.text("last_event", r.last_event) }
+    if r.approval is .Some(a) { o.put("approval", a.clone()) }
+    hermes.core.each_field(r.outcome) { key, v => o.put(key, v.clone()) }
+    hermes.core.Obj.done(move o)
+}
+
+priv fn run_event(id: str, name: str, fields: std.json.Value, now: f64) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    o.text("event", name)
+    o.text("run_id", id)
+    o.float("timestamp", now)
+    hermes.core.each_field(fields) { key, v => o.put(key, v.clone()) }
+    o
+}
+
+/// Notes that something happened and tells whoever follows the run.
+pub fn Run.say(mut r: Run, name: str, fields: std.json.Value, now: f64) {
+    r.last_event = name.clone()
+    r.updated_at = now
+    if !r.has_events { return }
+    let o = run_event(r.id, name, fields, now)
+    o.uint("seq", r.next_seq)
+    r.frames.push((r.next_seq, "id: ${r.next_seq}\ndata: ${hermes.core.Obj.encode(move o)}\n\n"))
+    r.next_seq += 1
+    if r.frames.len() > BACKLOG { let _ = try r.frames.remove(0) }
+}
+
+/// `shown` is a tool's output without its secrets.
+pub fn Run.note(mut r: Run, event: hermes.core.Event, shown: str, now: f64) {
+    let o = hermes.core.Obj.new()
+    match event {
+        .Text { value } => {
+            if value.is_empty() { return }
+            o.text("delta", value)
+            r.say("message.delta", hermes.core.Obj.done(move o), now)
+        },
+        .ToolStarted { call_id, name, arguments } => {
+            o.text("tool", name)
+            o.text("preview", tool_label(name, arguments))
+            if !call_id.is_empty() { o.text("tool_call_id", call_id) }
+            r.say("tool.started", hermes.core.Obj.done(move o), now)
+        },
+        .ToolFinished { call_id, name, output: _, is_error, ms } => {
+            o.text("tool", name)
+            o.float("duration", ms.to_f64() / 1000.0)
+            o.flag("error", is_error)
+            if !call_id.is_empty() { o.text("tool_call_id", call_id) }
+            o.text("preview", if shown.len() > PREVIEW_BYTES { "${hermes.core.clip(shown, PREVIEW_BYTES - 3)}..." } else { shown.clone() })
+            r.say("tool.completed", hermes.core.Obj.done(move o), now)
+        },
+        _ => {},
+    }
+}
+
+/// How a turn ended: the run's status, and the flags every end carries.
+priv fn run_end(r: hermes.core.TurnReport) -> (str, std.json.Value) {
+    let v = judge(r)
+    let o = hermes.core.Obj.new()
+    o.flag("completed", v.completed)
+    o.flag("partial", v.partial)
+    o.flag("interrupted", r.ending == .Interrupted)
+    if !v.completed && !r.reason.is_empty() { o.text("turn_exit_reason", r.reason) }
+    (if v.completed { "completed" } else if r.ending == .Interrupted { "cancelled" } else { "failed" }, hermes.core.Obj.done(move o))
+}
+
+priv fn run_usage(u: hermes.core.Usage) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(responses_usage(u)) { key, v => o.put(key, v.clone()) }
+    o.uint("cache_read_tokens", u.cache_read)
+    o.uint("cache_write_tokens", u.cache_write)
+    hermes.core.Obj.done(move o)
+}
+
+/// Ends the run. `closing` means the server is what stopped it.
+pub fn Run.finish(mut r: Run, report: hermes.core.TurnReport, closing: bool, now: f64) {
+    if r.is_over() { return }
+    let (status, flags) = run_end(report)
+    let o = hermes.core.Obj.new()
+    if closing && status == "cancelled" {
+        status = "interrupted"
+        flags = .Null
+        o.text("error", "Gateway shutdown interrupted the run.")
+    } else if report.ending == .Failed && report.text.is_empty() {
+        o.text("error", if report.error.is_empty() { "agent run failed" } else { report.error })
+    } else if status != "cancelled" {
+        o.text("output", report.text)
+        o.put("usage", run_usage(report.usage))
+        if !(r.runtime is .Null) { o.put("runtime", r.runtime.clone()) }
+    }
+    hermes.core.each_field(flags) { key, v => o.put(key, v.clone()) }
+    let fields = hermes.core.Obj.done(move o)
+    r.status = status.clone()
+    r.approval = .None
+    r.outcome = fields.clone()
+    r.say("run.$status", fields, now)
+}
+
+/// A client that follows a run.
+pub struct Watch {
+    number: u64
+    request_id: u64
+    run_id: str
+    /// The next event it has not had.
+    next: u64
+    out: str
+    sent_at: u64 = 0
+    ended: bool = false
+}
+
+priv fn next_after(seq: str) -> u64 {
+    let n: Option<u64> = try std.text.parse_u64(seq.trim())
+    match n { .Some(n) => n + 1, .None => 0 }
+}
+
+/// Opens a watch on the events after `last`, the last one the client says it has. The first bytes are a
+/// comment: some clients wait for one before they count the stream as open.
+pub fn Run.watch(r: Run, number: u64, request_id: u64, last: Option<str>, now: f64) -> Watch {
+    let next: u64 = match last { .Some(text) => next_after(text), .None => 0 }
+    let out = ": open\n\n"
+    if !r.frames.is_empty() && r.frames[0].0 > next {
+        let o = hermes.core.Obj.new()
+        o.uint("oldest_retained_seq", r.frames[0].0)
+        if last is .Some(_) { o.int("requested_seq", next.to_i64() - 1) }
+        push_event(mut out, "", hermes.core.Obj.done(run_event(r.id, "replay.truncated", hermes.core.Obj.done(move o), now)))
+        next = r.frames[0].0
+    }
+    Watch { number, request_id, run_id: r.id.clone(), next, out }
+}
+
+/// Puts what is new since the last time into the watch.
+pub fn Watch.catch_up(mut w: Watch, r: Run) {
+    if w.ended { return }
+    // The events went past a client this slow; it comes back with the last one it had.
+    if !r.frames.is_empty() && r.frames[0].0 > w.next { w.ended = true; return }
+    for (seq, frame) in r.frames {
+        if seq < w.next { continue }
+        w.out.push(frame)
+        w.next = seq + 1
+    }
+    if r.is_over() || !r.has_events {
+        w.out.push(": stream closed\n\n")
+        w.ended = true
+    }
+}
+
+// ---- requests
+
+priv fn run_missing(id: str) -> Refused { refuse(404, "Run not found: $id", "run_not_found") }
+
+priv fn json_body(req: http.Request) -> std.json.Value fails { Refused } {
+    body_object(req) catch { _ => fail refuse(400, "Invalid JSON") }
+}
+
+pub fn run_answer(site: ApiSite, hub: Hub, route: str, meta: http.RequestMeta, req: http.Request) -> http.Outcome
+    needs { Shelf, std.sys.Clock, std.sys.Random } fails { Refused }
+{
+    if route == "POST /v1/runs" { return .Reply(start_run(site, hub, req)?) }
+    let id = req.param(0) ?? ""
+    let .Some(run) = hub.run_state(id) else { fail run_missing(id) }
+    match route {
+        "GET /v1/runs/{run_id}" => .Reply(json_reply(200, run.body())),
+        "GET /v1/runs/{run_id}/events" => {
+            let last: Option<str> = match req.header("Last-Event-ID") { .Some(seq) => .Some(seq), .None => hermes.core.text_at(query_of(req), "last_seq") }
+            let .Some(number) = hub.follow(id, meta.request_id, last) else { fail run_missing(id) }
+            .Pull { head: stream_head("", ""), flight: http.FlightId.new(number) }
+        },
+        "POST /v1/runs/{run_id}/stop" => .Reply(match hub.stop_run(id) {
+            .Some(body) => json_reply(200, body),
+            .None => fail refuse(409, "Run is not active in this gateway process: $id", "run_not_active"),
+        }),
+        "POST /v1/runs/{run_id}/cancel" => .Reply(match hub.withdraw(id) {
+            .Some(body) => json_reply(200, body),
+            .None => fail refuse(409, "Run is not queued (${run.status}): $id", "run_not_cancellable"),
+        }),
+        "POST /v1/runs/{run_id}/steer" => .Reply(steer_run(hub, run, req)?),
+        "POST /v1/runs/{run_id}/approval" => .Reply(answer_run(hub, id, req)?),
+        other => .Reply(not_ported(other)),
+    }
+}
+
+/// The checked `Idempotency-Key`; empty without one.
+priv fn idempotency_key(req: http.Request) -> str fails { Refused } {
+    let key = (req.header("Idempotency-Key") ?? "").trim()
+    let bad = key.len() > 255
+    for i in 0..key.len() { if key.byte(i) < 33 || key.byte(i) > 126 { bad = true } }
+    if bad { fail refuse(400, "Idempotency-Key must be 1-255 visible ASCII characters", "invalid_idempotency_key") }
+    key
+}
+
+priv fn accepted(id: str, status: str, key: str, replayed: bool, delivery: str) -> http.Response {
+    let o = hermes.core.Obj.new()
+    o.text("run_id", id)
+    o.text("status", status)
+    o.flag("replayed", replayed)
+    if !delivery.is_empty() { o.text("delivery", delivery) }
+    let r = json_reply(202, hermes.core.Obj.done(move o))
+    if replayed { r = r.with_header("Idempotency-Replayed", "true") }
+    if key.is_empty() { r } else { r.with_header("X-Hermes-Session-Key", key) }
+}
+
+priv fn start_run(site: ApiSite, hub: Hub, req: http.Request) -> http.Response needs { Shelf, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let key = session_key(req)?
+    let body = json_body(req)?
+    let once = idempotency_key(req)?
+    let raw = hermes.core.at(body, "input") ?? .Null
+    let is_empty = match raw { .Str(s) => s.is_empty(), .List(items) => items.len() == 0, _ => true }
+    if is_empty { fail refuse(400, "Missing 'input' field") }
+    let messages = read_input(raw)?
+    let .Ok(last) = try messages.pop() else { fail refuse(400, "No user message found in input") }
+    let content = read_content(hermes.core.at(last, "content") ?? .Null, "input")?
+    if !is_visible(content) { fail refuse(400, "No user message found in input") }
+    let if_busy = match hermes.core.at(body, "if_busy") { .None | .Some(.Null) => "", .Some(.Str(s)) => s.clone(), _ => "?" }
+    if !is_one_of(if_busy, ["", "queue", "steer", "interrupt"]) { fail refuse(400, "'if_busy' must be one of: queue, steer, interrupt", "invalid_if_busy") }
+    if if_busy == "steer" || if_busy == "interrupt" { return not_ported("'if_busy': '$if_busy'") }
+    check_author(body)?
+    let system = hermes.core.text_at(body, "instructions")
+    let session_id = scalar_text(body, "session_id")
+    let history: Vec<std.json.Value> = match hermes.core.at(body, "conversation_history") {
+        .Some(.List(items)) if items.len() == 0 => [],
+        .Some(h) if !(h is .Null) => read_history(h)?,
+        _ => [],
+    }
+    let previous = clean_text(body, "previous_response_id")
+    if history.is_empty() && !previous.is_empty() && Shelf.get(previous) is .Some(stored) {
+        history = hermes.core.items_at(stored, "conversation_history")
+        if session_id.is_empty() { session_id = hermes.core.text_or(stored, "session_id", "") }
+        if system is .None { system = hermes.core.text_at(stored, "instructions") }
+    }
+    if history.is_empty() { history = messages.clone() }
+    let id = new_id("run_", 32)
+    if session_id.is_empty() { session_id = if key.is_empty() { id.clone() } else { keyed_session(key) } }
+    if is_path_unsafe(session_id) || session_id.len() > MAX_SESSION_HEADER { fail refuse(400, "Invalid session ID", "invalid_session_id") }
+    let past: Vec<hermes.core.Message> = []
+    for h in history { if hermes.core.Message.from_json(h) is .Some(m) { past.push(m.clone()) } }
+    let pick = select_model(site, body, true)
+    let turn = hermes.core.TurnRequest {
+        turn_id: id.clone(), session_id: session_id.clone(), text: content_text(content), platform: "api_server"
+        model: pick.model.clone(), provider: pick.provider.clone(), effort: pick.effort.clone()
+        content: if content is .Parts(_) { .Some(content.clone()) } else { .None }
+        system: system ?? ""
+        // Without a conversation of its own the run goes on with the stored one.
+        history: if past.is_empty() && previous.is_empty() { .None } else { .Some(past) }
+    }
+    let now = unix_now()
+    let run = Run {
+        id: id.clone(), session_id, model: first_text([clean_text(body, "model"), site.model.clone()]), created_at: now, updated_at: now
+        runtime: runtime_body(pick.model, pick.provider, pick.source, pick.asked, pick.provider, ""), has_events: true, key: once.clone()
+        digest: if once.is_empty() { "" } else { std.enc.hex_str(std.crypto.sha256("$key\0${body.encode()}")) }
+    }
+    match hub.submit(turn, run, site.max_runs) {
+        .Taken => accepted(id, "started", key, false, if if_busy.is_empty() { "" } else { "queued" }),
+        .Known { id: first, status } => accepted(first, status, key, true, ""),
+        .OtherPayload => fail refuse(409, "Idempotency-Key was already used with a different request payload", "idempotency_key_conflict"),
+        .Refused(admission) => not_admitted(admission, site.max_runs),
+    }
+}
+
+/// The conversation a session key stands for when the client names none.
+pub fn keyed_session(key: str) -> str { "api-${std.enc.hex_str(std.crypto.sha256("key\0$key"))[0..16]}" }
+
+/// `author` labels who spoke, for memory. It is checked here and otherwise not used yet.
+priv fn check_author(body: std.json.Value) fails { Refused } {
+    match hermes.core.at(body, "author") {
+        .None | .Some(.Null) | .Some(.Object { .. }) => {},
+        _ => fail refuse(400, "author must be an object", "invalid_author"),
+    }
+}
+
+priv fn steer_run(hub: Hub, run: Run, req: http.Request) -> http.Response needs { std.sys.Clock } fails { Refused } {
+    let closed = refuse(409, "Run is not currently accepting steer input: ${run.id}", "run_not_accepting_steer")
+    if run.status != "running" { fail closed }
+    let body = body_object(req)?
+    let text = ""
+    for key in ["input", "message", "text"] {
+        if text.is_empty() && hermes.core.at(body, key) is .Some(v) { text = flat_text(v).trim() }
+    }
+    if text.is_empty() { fail refuse(400, "Missing non-empty steer text; expected 'input', 'message', or 'text'.", "invalid_steer_input") }
+    if !hub.steer(run.id, text) { fail closed }
+    let o = hermes.core.Obj.new()
+    o.text("object", "hermes.run.steer")
+    o.text("run_id", run.id)
+    o.flag("accepted", true)
+    json_reply(200, hermes.core.Obj.done(move o))
+}
+
+priv fn answer_run(hub: Hub, id: str, req: http.Request) -> http.Response needs { std.sys.Clock } fails { Refused } {
+    let body = json_body(req)?
+    let request_id = ""
+    if hermes.core.at(body, "request_id") is .Some(v) && !(v is .Null) {
+        request_id = (v.as_str() ?? "").trim()
+        if request_id.is_empty() || request_id.len() > 256 { fail refuse(400, "Approval request_id is invalid.", "invalid_approval_request") }
+    }
+    let choice = std.text.ascii_lower_str(clean_text(body, "choice"))
+    if is_one_of(choice, ["approve", "approved", "allow"]) { choice = "once" }
+    if !is_one_of(choice, CHOICES) {
+        fail refuse(400, "Invalid approval choice; expected one of: always, deny, once, session", "invalid_approval_choice")
+    }
+    let approval: hermes.core.Approval = match choice { "once" => .Once, "session" => .Session, "always" => .Always, _ => .Deny }
+    let all = wants(body, "all", false) || wants(body, "resolve_all", false)
+    let .Some(resolved) = hub.answer(id, approval, choice, request_id, all) else {
+        fail refuse(409, "Run has no active approval session: $id", "approval_not_active")
+    }
+    if resolved == 0 { fail refuse(409, "Run has no pending approval: $id", "approval_not_pending") }
+    let o = hermes.core.Obj.new()
+    o.text("object", "hermes.run.approval_response")
+    o.text("run_id", id)
+    o.text("choice", choice)
+    if !request_id.is_empty() { o.text("request_id", request_id) }
+    o.uint("resolved", resolved)
+    json_reply(200, hermes.core.Obj.done(move o))
+}

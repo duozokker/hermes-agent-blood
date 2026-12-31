@@ -1,0 +1,151 @@
+namespace hermes.store
+
+test "backup captures committed WAL frames and verifies a repaired copy" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("admin")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(),"state.db")
+        let target = std.path.join(tmp.path(),"copy.db")
+        let db = open(path)?
+        defer bsqlite.Database.close(move db)
+        create(mut db,NewSession { id: "s" })?
+        let _ = append_batch(mut db,"s",[hermes.core.Message.text(.User,"vivid")])?
+        let health = doctor(mut db)?
+        assert health.intact && health.writable && health.search
+        assert db.query("SELECT key FROM state_meta WHERE key='doctor.probe'")?.is_empty()
+        backup(path,target)?
+        let copy = bsqlite.Database.open(target)?
+        defer bsqlite.Database.close(move copy)
+        assert copy.query("SELECT id FROM messages WHERE content='vivid'")?.len() == 1
+        let repaired = std.path.join(tmp.path(),"repaired.db")
+        backup(path,repaired,true)?
+        let fixed = open(repaired)?
+        defer bsqlite.Database.close(move fixed)
+        assert search(mut fixed,Search { query: "vivid" })?.len() == 1
+        let bad = std.path.join(tmp.path(),"bad")
+        std.sys.write_text(bad,std.text.repeat("x",100))?
+        let result: Option<()> = try verify(bad)
+        assert result.is_none()
+    }
+}
+
+test "repair checks a snapshot, refuses contention and preserves its pre-repair backup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("repair")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"state.db")
+        {
+            let db=open(path)?
+            defer bsqlite.Database.close(move db)
+            create(mut db,NewSession { id:"s" })?
+            let _=append_batch(mut db,"s",[hermes.core.Message.text(.User,"still here")])?
+            let _=db.exec("INSERT INTO state_meta(key,value) VALUES('fts_stale','1')")?
+        }
+        let check=repair(path,true)?
+        assert !check.repaired && check.strategy=="rebuild_fts"
+        for suffix in [".repair.lock",".fts_rebuild.lock"] {
+            std.sys.Fs.with_lock("$path$suffix",.Exclusive) {
+                let refused: Option<Repair> = try repair(path,false,true,0)
+                assert refused.is_none()
+            }?
+        }
+        let result=repair(path)?
+        assert result.repaired
+        let saved=result.backup_path ?? fail Error.Invalid("missing backup")
+        verify(saved)?
+        let before=open(saved,.Reader)?
+        defer bsqlite.Database.close(move before)
+        assert !doctor(mut before,true)?.search
+        let health=diagnose(path)?
+        assert health.intact && health.search && health.writable
+        let db=open(path,.Reader)?
+        defer bsqlite.Database.close(move db)
+        assert search(mut db,Search { query:"still" })?.len()==1
+        assert !repair(path)?.repaired
+    }
+}
+
+test "offline mode conversion rejects a live handle and restore keeps the highest authority epoch" {
+    provide { std.sys.Host } {
+        let tmp=std.r#test.TempDir.with_prefix("restore")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"state.db")
+        let image=std.path.join(tmp.path(),"before.db")
+        {
+            let db=open(path)?
+            defer bsqlite.Database.close(move db)
+            create(mut db,NewSession { id:"s" })?
+            let _=begin_epoch(mut db,"original")?
+            let _=append_batch(mut db,"s",[hermes.core.Message.text(.User,"before")])?
+            backup(path,image)?
+            let _=append_batch(mut db,"s",[hermes.core.Message.text(.User,"after")])?
+            assert begin_epoch(mut db,"new owner")?==2
+            let blocked: Option<(str,str)> = try set_journal_mode(path,"delete",true)
+            assert blocked.is_none()
+            let nope: Option<()> = try restore(image,path)
+            assert nope.is_none()
+        }
+        let (initial,converted)=set_journal_mode(path,"delete")?
+        assert initial=="wal" && converted=="delete"
+        let (rollback,again)=set_journal_mode(path,"wal")?
+        assert rollback=="delete" && again=="wal"
+        std.sys.Fs.with_lock(std.path.join(tmp.path(),"gateway.lock"),.Exclusive) {
+            let blocked: Option<()> = try restore(image,path)
+            assert blocked.is_none()
+        }?
+        let before=std.sys.Fs.read(image)?
+        restore(image,path)?
+        assert before==std.sys.Fs.read(image)?
+        let db=open(path)?
+        defer bsqlite.Database.close(move db)
+        let rows=transcript(mut db,"s",.Active,0)?
+        assert rows.len()==1 && rows[0].plain()=="before"
+        assert begin_epoch(mut db,"resumed")?==3
+    }
+}
+
+test "backup verification checks btree integrity through 2 GiB and requires SQLite magic above it" {
+    provide { std.sys.Host } {
+        let tmp=std.r#test.TempDir.with_prefix("verify")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"copy.db")
+        std.sys.write_text(path,"short")?
+        let short: Option<()> = try verify(path)
+        assert short.is_none()
+        let original=std.path.join(tmp.path(),"state.db")
+        let image=std.path.join(tmp.path(),"image.db")
+        let offset={
+            let db=open(original)?
+            defer bsqlite.Database.close(move db)
+            backup(original,image)?
+            let root=db.query("SELECT rootpage FROM sqlite_master WHERE name='sessions'")?.rows[0].vals[0].as_i64() ?? 0
+            let page=db.query("PRAGMA page_size")?.rows[0].vals[0].as_i64() ?? 0
+            assert root>1 && page>0
+            ((root-1)*page).to_u64()
+        }
+        {
+            let fd=std.sys.Fs.open(image,.ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            // Advertise a free page without a freelist trunk. The magic and schema still parse.
+            assert std.sys.Fs.write_at(fd,36,[0u8,0u8,0u8,1u8])?==4
+        }
+        let broken: Option<()> = try verify(image)
+        assert broken.is_none()
+        {
+            let fd=std.sys.Fs.open(image,.ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert std.sys.Fs.write_at(fd,36,[0u8,0u8,0u8,0u8])?==4
+            assert std.sys.Fs.write_at(fd,offset,[0u8])?==1
+        }
+        let corrupt: Option<()> = try verify(image)
+        assert corrupt.is_none()
+        for file in [path.clone(),image.clone()] {
+            let fd=std.sys.Fs.open(file,.ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd,2147483649)?
+        }
+        let invalid: Option<()> = try verify(path)
+        assert invalid.is_none()
+        verify(image)?
+    }
+}

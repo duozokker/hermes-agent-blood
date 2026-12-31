@@ -1,0 +1,375 @@
+/// `POST /v1/chat/completions`: one turn answered in the OpenAI chat shape, whole or streamed.
+namespace hermes.server
+
+/// How a finished turn reads on the wire.
+priv struct Verdict {
+    finish: str
+    completed: bool
+    partial: bool
+    failed: bool
+}
+
+priv fn judge(r: hermes.core.TurnReport) -> Verdict {
+    if r.ending == .Interrupted { return Verdict { finish: "cancelled", completed: false, partial: false, failed: false } }
+    if r.reason == "max_turns" { return Verdict { finish: "length", completed: false, partial: false, failed: false } }
+    if r.reason == "truncated" { return Verdict { finish: "length", completed: false, partial: true, failed: false } }
+    if r.ending == .Failed { return Verdict { finish: "error", completed: false, partial: false, failed: true } }
+    Verdict { finish: "stop", completed: true, partial: false, failed: false }
+}
+
+priv fn chat_usage(u: hermes.core.Usage) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.uint("prompt_tokens", u.input)
+    o.uint("completion_tokens", u.output)
+    o.uint("total_tokens", u.input + u.output)
+    hermes.core.Obj.done(move o)
+}
+
+priv fn hermes_extras(r: hermes.core.TurnReport, v: Verdict) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    o.flag("completed", v.completed)
+    o.flag("partial", v.partial)
+    o.flag("failed", v.failed)
+    if r.error.is_empty() { o.null("error") } else { o.text("error", r.error) }
+    o.text("error_code", if r.reason == "max_turns" { "iteration_budget_exhausted" } else if v.finish == "length" { "output_truncated" } else { "agent_error" })
+    o
+}
+
+priv fn model_missing(model: str) -> ApiError {
+    ApiError {
+        message: "The model '$model' does not exist or is not available on this Hermes deployment."
+        param: "model"
+        code: "model_not_found"
+    }
+}
+
+/// The state of one streamed completion.
+pub struct ChatFlow {
+    pub id: str
+    pub model: str
+    pub created: u64
+    /// The model the client chose, when it did.
+    pub selection: str = ""
+    pub tool_progress: bool = true
+    priv open_calls: Vec<str> = []
+    priv content_sent: bool = false
+}
+
+priv fn ChatFlow.chunk(f: ChatFlow, move delta: hermes.core.Obj, finish: str) -> hermes.core.Obj {
+    let choice = hermes.core.Obj.new()
+    choice.uint("index", 0)
+    choice.put("delta", hermes.core.Obj.done(move delta))
+    if finish.is_empty() { choice.null("finish_reason") } else { choice.text("finish_reason", finish) }
+    let o = hermes.core.Obj.new()
+    o.text("id", f.id)
+    o.text("object", "chat.completion.chunk")
+    o.uint("created", f.created)
+    o.text("model", f.model)
+    o.list("choices", [hermes.core.Obj.done(move choice)])
+    o
+}
+
+priv fn ChatFlow.send(f: ChatFlow, key: str, value: str, mut out: str) {
+    let delta = hermes.core.Obj.new()
+    delta.text(key, value)
+    push_event(mut out, "", hermes.core.Obj.done(f.chunk(move delta, "")))
+}
+
+pub fn ChatFlow.begin(f: ChatFlow, mut out: str) { f.send("role", "assistant", mut out) }
+
+pub fn ChatFlow.show(mut f: ChatFlow, event: hermes.core.Event, mut out: str) {
+    match event {
+        .Text { value } => {
+            if value.is_empty() { return }
+            f.content_sent = true
+            f.send("content", value, mut out)
+        },
+        .Reasoning { value } => if !value.is_empty() { f.send("reasoning_content", value, mut out) },
+        .ToolStarted { call_id, name, arguments } => {
+            if call_id.is_empty() || name.starts_with("_") || !f.tool_progress { return }
+            f.open_calls.push(call_id.clone())
+            let o = hermes.core.Obj.new()
+            o.text("tool", name)
+            o.text("emoji", "⚡")
+            o.text("label", tool_label(name, arguments))
+            o.text("toolCallId", call_id)
+            o.text("status", "running")
+            push_event(mut out, "hermes.tool.progress", hermes.core.Obj.done(move o))
+        },
+        .ToolFinished { call_id, name, output: _, is_error: _, ms: _ } => {
+            if !f.open_calls.any({ c => c == call_id }) { return }
+            f.open_calls.retain({ c => c != call_id })
+            let o = hermes.core.Obj.new()
+            o.text("tool", name)
+            o.text("toolCallId", call_id)
+            o.text("status", "completed")
+            push_event(mut out, "hermes.tool.progress", hermes.core.Obj.done(move o))
+        },
+        .Notice { value } => push_status("warn", value, mut out),
+        .Status { value } => push_status("lifecycle", value, mut out),
+        _ => {},
+    }
+}
+
+priv fn push_status(kind: str, text: str, mut out: str) {
+    if text.trim().is_empty() { return }
+    let o = hermes.core.Obj.new()
+    o.text("kind", kind)
+    o.text("text", text.trim())
+    push_event(mut out, "hermes.status", hermes.core.Obj.done(move o))
+}
+
+pub fn ChatFlow.end(mut f: ChatFlow, r: hermes.core.TurnReport, mut out: str) {
+    let v = judge(r)
+    if !f.content_sent && !r.text.is_empty() { f.send("content", r.text, mut out) }
+    let last = f.chunk(hermes.core.Obj.new(), v.finish)
+    last.put("usage", chat_usage(r.usage))
+    if !v.completed {
+        if r.reason == "model_not_found" && !f.selection.is_empty() {
+            last.put("error", hermes.core.at(model_missing(f.selection).body(), "error") ?? .Null)
+        } else if !r.error.is_empty() {
+            let e = hermes.core.Obj.new()
+            e.text("message", r.error)
+            e.text("type", "agent_error")
+            last.put("error", hermes.core.Obj.done(move e))
+        }
+        let extras = hermes_extras(r, v)
+        extras.flag("content_streamed", f.content_sent)
+        last.put("hermes", hermes.core.Obj.done(move extras))
+    }
+    push_event(mut out, "", hermes.core.Obj.done(move last))
+    out.push("data: [DONE]\n\n")
+}
+
+/// The argument that says what a call does, on one line, else the tool's name.
+pub fn tool_label(name: str, arguments: str) -> str {
+    let args = std.json.Value.parse(arguments) catch { _ => return name.clone() }
+    let first = match name {
+        "web_extract" => "urls",
+        "read_file" | "write_file" | "patch" => "path",
+        "search_files" => "pattern",
+        "browser_navigate" => "url",
+        "browser_click" => "ref",
+        "vision_analyze" => "question",
+        "skills_list" => "category",
+        "cronjob_manage" => "action",
+        _ => "",
+    }
+    for key in [first, "query", "text", "command", "path", "name", "prompt", "code", "goal"] {
+        if key.is_empty() { continue }
+        let .Some(value) = hermes.core.at(args, key) else { continue }
+        let shown = if value is .List(items) && items.len() > 0 { items[0].as_str() ?? "" } else { value.as_str() ?? value.encode() }
+        let line = one_line(shown)
+        return if line.is_empty() { name.clone() } else { line }
+    }
+    name.clone()
+}
+
+priv fn one_line(text: str) -> str {
+    let words: Vec<str> = []
+    for w in text.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    std.text.join(words, " ")
+}
+
+/// A session id that stays the same for one conversation of a client that sends no id: its opening
+/// decides, and the session key keeps people who open alike apart.
+pub fn derived_session_id(system: str, first_user: str, session_key: str) -> str {
+    let seed = if session_key.is_empty() { "" } else { "key\0$session_key\0" }
+    seed.push(system)
+    seed.push("\n")
+    seed.push(first_user)
+    "api-${std.enc.hex_str(std.crypto.sha256(seed))[0..16]}"
+}
+
+/// What a request asked to run on.
+pub struct Selection {
+    pub model: str = ""
+    pub provider: str = ""
+    pub effort: Option<str> = .None
+    /// The name early stream frames carry.
+    pub label: str = ""
+    /// Set when the client really chose the model.
+    pub chosen: str = ""
+    /// The name the client asked for, and what decided the model: `global`, `model_routes` or `raw_request`.
+    pub asked: str = ""
+    pub source: str = "global"
+}
+
+priv const EFFORTS: [str; 9] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+
+/// `bare` honours a model without a provider.
+pub fn select_model(site: ApiSite, body: std.json.Value, bare: bool) -> Selection {
+    let asked = clean_text(body, "model")
+    let provider = clean_text(body, "provider")
+    let out = Selection { provider: provider.clone(), label: site.model.clone(), asked: asked.clone() }
+    let options = hermes.core.at(body, "model_options") ?? .Null
+    let effort = clean_text(options, "reasoning_effort")
+    if hermes.core.at(options, "reasoning") is .Some(r) {
+        if effort.is_empty() { effort = clean_text(r, "effort") }
+        if hermes.core.flag_at(r, "enabled") == .Some(false) { effort = "none" }
+    }
+    effort = std.text.ascii_lower_str(effort)
+    for e in EFFORTS { if e == effort { out.effort = .Some(effort.clone()) } }
+    if asked.is_empty() || asked == site.model { return out }
+    if hermes.core.at(site.routes, asked) is .Some(route) {
+        out.model = clean_text(route, "model")
+        out.source = "model_routes"
+        if provider.is_empty() { out.provider = clean_text(route, "provider") }
+    } else if bare || !provider.is_empty() {
+        out.model = asked
+        out.source = "raw_request"
+    }
+    if !out.model.is_empty() {
+        out.label = out.model.clone()
+        out.chosen = out.model.clone()
+    }
+    out
+}
+
+/// The `X-Hermes-Session-Key` header, checked; empty when there is none.
+pub fn session_key(req: http.Request) -> str fails { Refused } {
+    let key = (req.header("X-Hermes-Session-Key") ?? "").trim()
+    if key.contains("\0") || key.contains("\r") || key.contains("\n") { fail invalid("Invalid session key") }
+    if key.len() > MAX_SESSION_HEADER { fail invalid("Session key too long") }
+    key
+}
+
+/// Whether an id could leave the folder it is used in as a file name.
+pub fn is_path_unsafe(id: str) -> bool {
+    id.contains("/") || id.contains("\\") || id.contains("..") || id.contains("\0") || id.contains("\r") || id.contains("\n")
+        || (id.len() > 1 && id.byte(1) == 58u8)
+}
+
+pub fn new_id(prefix: str, hex: u64) -> str needs { std.sys.Random } {
+    let id = std.Uuid.v4() catch { _ => return "${prefix}0" }
+    "$prefix${id.text().replace("-", "")[0..hex]}"
+}
+
+/// Unix seconds with their fraction, as run and session events carry them.
+pub fn unix_now() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0 }
+
+pub fn unix_seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+/// The answer for a turn that was not admitted.
+pub fn not_admitted(a: Admission, limit: u64) -> http.Response {
+    let e = match a {
+        .Draining => ApiError { message: "Gateway is draining existing work; retry shortly.", kind: "server_error", code: "gateway_draining" },
+        _ => ApiError { message: "Too many concurrent runs (max $limit)", kind: "rate_limit_error", code: "rate_limit_exceeded" },
+    }
+    e.reply(if a is .Draining { 503 } else { 429 }).with_header("Retry-After", "1")
+}
+
+/// The head of a server-sent event stream.
+pub fn stream_head(session_id: str, key: str) -> http.ResponseHead {
+    let h = http.ResponseHead.new(200)
+    let _ = try h.headers.set("Content-Type", "text/event-stream")
+    let _ = try h.headers.set("Cache-Control", "no-cache")
+    let _ = try h.headers.set("X-Accel-Buffering", "no")
+    let _ = try h.headers.set("X-Hermes-Session-Id", session_id)
+    if !key.is_empty() { let _ = try h.headers.set("X-Hermes-Session-Key", key) }
+    h
+}
+
+pub fn chat_completions(site: ApiSite, hub: Hub, meta: http.RequestMeta, req: http.Request) -> http.Outcome
+    needs { hermes.core.Turns, hermes.core.CommandGuard, Shelf, std.sys.Clock, std.sys.Random }
+    fails { Refused }
+{
+    let body = body_object(req)?
+    let items = hermes.core.items_at(body, "messages")
+    if items.is_empty() { fail invalid("Missing or invalid 'messages' field") }
+    let input = read_messages(items)?
+    let .Ok(last) = try input.messages.pop() else { fail invalid("No user message found in messages") }
+    if !is_visible(last.content) { fail invalid("No user message found in messages") }
+    let key = session_key(req)?
+    let given = (req.header("X-Hermes-Session-Id") ?? "").trim()
+    let session_id = given.clone()
+    let history: Option<Vec<hermes.core.Message>> = .None
+    if given.is_empty() {
+        let first = content_text(last.content)
+        for i in 0..input.messages.len() {
+            if input.messages[i].role == .User { first = content_text(input.messages[i].content); break }
+        }
+        session_id = derived_session_id(input.system, first, key)
+        history = .Some(input.messages.clone())
+    } else {
+        if is_path_unsafe(given) { fail invalid("Invalid session ID") }
+        if given.len() > MAX_SESSION_HEADER { fail invalid("Session ID too long") }
+    }
+    let is_stream = wants(body, "stream", false)
+    let once = ticket(site, req, "chat", body, key)
+    match hub.earlier(once, is_stream, meta.request_id)? {
+        .Nothing => {},
+        .Running { number, session_id } => return .Pull { head: stream_head(session_id, key), flight: http.FlightId.new(number) },
+        .Done(s) => return .Reply(if is_stream { s.stream(key) } else {
+            completion(s.id, s.created, Selection { label: s.model.clone(), chosen: s.selection.clone() }, s.session_id, key, s.report(), s.tale())
+        }),
+    }
+    let pick = select_model(site, body, site.direct_models)
+    let id = new_id("chatcmpl-", 29)
+    let created = unix_seconds()
+    let turn = hermes.core.TurnRequest {
+        turn_id: id.clone(), session_id: session_id.clone(), text: content_text(last.content), platform: "api_server"
+        model: pick.model.clone(), provider: pick.provider.clone(), effort: pick.effort.clone()
+        content: if last.content is .Parts(_) { .Some(last.content.clone()) } else { .None }
+        system: input.system.clone(), history
+    }
+    let flow = Flow.Chat(ChatFlow { id: id.clone(), model: pick.label.clone(), created, selection: pick.chosen.clone(), tool_progress: site.tool_progress })
+    if is_stream {
+        let admission = hub.start(turn, meta.request_id, flow, site.max_runs, once)
+        let .Admitted(number) = admission else {
+            hub.give_up(once)
+            return .Reply(not_admitted(admission, site.max_runs))
+        }
+        return .Pull { head: stream_head(session_id, key), flight: http.FlightId.new(number) }
+    }
+    match hub.run(turn, meta.request_id, site.max_runs, flow, once) {
+        .Ok((report, tale)) => .Reply(completion(id, created, pick, session_id, key, report, tale)),
+        .Err(admission) => {
+            hub.give_up(once)
+            .Reply(not_admitted(admission, site.max_runs))
+        },
+    }
+}
+
+priv fn completion(id: str, created: u64, pick: Selection, session_id: str, key: str, r: hermes.core.TurnReport, tale: Tale) -> http.Response {
+    let v = judge(r)
+    let answer: http.Response = if r.reason == "model_not_found" && !pick.chosen.is_empty() {
+        model_missing(pick.chosen).reply(404)
+    } else if r.text.is_empty() && (v.failed || v.partial) {
+        let e = hermes.core.Obj.new()
+        e.text("message", if r.error.is_empty() { "Agent run did not produce a response." } else { r.error })
+        e.text("type", "server_error")
+        e.null("param")
+        e.text("code", "agent_incomplete")
+        let h = hermes.core.Obj.new()
+        h.flag("completed", v.completed)
+        h.flag("partial", v.partial)
+        h.flag("failed", v.failed)
+        e.put("hermes", hermes.core.Obj.done(move h))
+        json_reply(502, wrap("error", hermes.core.Obj.done(move e)))
+    } else {
+        let message = hermes.core.Obj.new()
+        message.text("role", "assistant")
+        message.text("content", r.text)
+        if !tale.reasoning.trim().is_empty() { message.text("reasoning_content", tale.reasoning) }
+        let choice = hermes.core.Obj.new()
+        choice.uint("index", 0)
+        choice.put("message", hermes.core.Obj.done(move message))
+        choice.text("finish_reason", v.finish)
+        let o = hermes.core.Obj.new()
+        o.text("id", id)
+        o.text("object", "chat.completion")
+        o.uint("created", created)
+        o.text("model", pick.label)
+        o.list("choices", [hermes.core.Obj.done(move choice)])
+        o.put("usage", chat_usage(r.usage))
+        if !v.completed { o.put("hermes", hermes.core.Obj.done(hermes_extras(r, v))) }
+        json_reply(200, hermes.core.Obj.done(move o))
+    }
+    if !v.completed {
+        answer = answer.with_header("X-Hermes-Completed", "false").with_header("X-Hermes-Partial", if v.partial { "true" } else { "false" })
+        if !r.error.is_empty() { answer = answer.with_header("X-Hermes-Error", hermes.core.clip(one_line(r.error), 200)) }
+    }
+    answer = answer.with_header("X-Hermes-Session-Id", session_id)
+    if key.is_empty() { answer } else { answer.with_header("X-Hermes-Session-Key", key) }
+}

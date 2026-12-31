@@ -1,0 +1,176 @@
+namespace hermes.store
+
+@derive(Show)
+pub enum Error {
+    Version { found: i64 },
+    Invalid { message: str },
+    Conflict { title: str, holder: str },
+    TooLarge { count: i64 },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Version(n) if n < 35 => "state.db version $n is too old. Open it once with upstream Hermes to upgrade to version 35.",
+        .Version(n) => "state.db version $n is newer than supported version 35.",
+        .Invalid(message) => message.clone(),
+        .Conflict { title, holder } => "Title '$title' is already in use by session $holder",
+        .TooLarge(n) => "Cannot resume a session with $n messages.",
+    }
+}
+
+pub fn now() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_f64() / 1000000000.0
+}
+
+pub fn uuid() -> str needs { std.sys.Random } fails { bsqlite.Error } {
+    let id = std.Uuid.v4() catch { _ => fail bsqlite.Error.Io }
+    id.text()
+}
+
+pub fn real(v: bsqlite.OwnedVal) -> f64 {
+    v.as_f64() ?? (v.as_i64() ?? 0).to_f64()
+}
+
+pub fn optional_real(n: Option<f64>) -> bsqlite.OwnedVal {
+    match n { .Some(x) => .Real(x), .None => .Null }
+}
+
+pub fn nullable(s: Option<str>) -> bsqlite.OwnedVal {
+    match s {
+        .Some(v) => bsqlite.OwnedVal.text(v),
+        .None => .Null,
+    }
+}
+
+pub fn uninitialized(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    if db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'")?.is_empty() {
+        if db.query("SELECT name FROM sqlite_master LIMIT 1")?.is_empty() { return true }
+        fail bsqlite.Error.InvalidHeader
+    }
+    let rows = db.query("SELECT version FROM schema_version LIMIT 1")?
+    if rows.is_empty() { fail bsqlite.Error.InvalidHeader }
+    let v = rows.rows[0].vals[0].as_i64() ?? -1
+    if v != 35 { fail Error.Version(v) }
+    false
+}
+
+@derive(Copy, Eq)
+pub enum Access { Writer, Reader }
+
+priv fn connect(path: str, access: Access) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    if access==.Reader { bsqlite.Database.open(path)? } else { bsqlite.Database.open_rw(path)? }
+}
+
+/// Admin probes use Reader for read-only access. Only Writer may create or initialize.
+pub fn open(path: str, access: Access = .Writer, database: std.json.Value = .Null) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Error } {
+    if access==.Reader { return open_image(path,access,database)? }
+    if (try std.sys.Fs.stat(path)) is .Ok(file) {
+        if !(file.kind is .File) { fail bsqlite.Error.InvalidHeader }
+        if file.len>0 {
+            return open_image(path,access,database) catch {
+                bsqlite.Error.InvalidHeader => open_locked(path,database)?,
+                _ => ?,
+            }
+        }
+    }
+    open_locked(path,database)?
+}
+
+priv fn open_locked(path: str, database: std.json.Value) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Error } {
+    // Hold the quarantine lock until a competing creator can see a complete header.
+    let lock=maintenance_lock("$path.quarantine.lock",5000) catch { _ => fail bsqlite.Error.Busy }
+    defer std.sys.Fs.close_quiet(move lock)
+    quarantine_zeroed(path) catch { _ => fail bsqlite.Error.Io }
+    open_image(path,.Writer,database)?
+}
+
+priv fn quarantine_zeroed(path: str) needs { std.sys.Fs,std.sys.Random } fails { std.sys.IoError,bsqlite.Error } {
+    if !std.sys.Fs.exists(path)? { return }
+    let file=std.sys.Fs.stat(path)?
+    if !(file.kind is .File) { fail bsqlite.Error.InvalidHeader }
+    if !holders(path,true)?.is_empty() { return }
+    if file.len>0 {
+        let fd=std.sys.Fs.open(path,.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let header=std.bytes.Bytes.new()
+        if std.sys.Fs.read_at(fd,0,100,mut header)?!=std.num.min(file.len,100) { fail bsqlite.Error.Io }
+        for byte in header.view_of() { if byte!=0 { return } }
+    }
+    let backup="$path.zeroed-${uuid()?}.bak"
+    for suffix in ["-wal","-shm","-journal",""] {
+        if std.sys.Fs.exists("$path$suffix")? { std.sys.Fs.rename("$path$suffix","$backup$suffix")? }
+    }
+}
+
+priv fn open_image(path: str, access: Access, database: std.json.Value) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Error } {
+    if access==.Writer {
+        match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)) {
+            .Ok(fd) => std.sys.Fs.close(move fd) catch { _ => fail bsqlite.Error.Io },
+            .Err(e) => if !(e.kind is .Exists) { fail bsqlite.Error.Io },
+        }
+    }
+    let timer = std.time.Timer.start()
+    let patience = if access==.Reader { 500u64 } else { 20000u64 }
+    let db = loop {
+        let handle = connect(path,access) catch {
+            e => {
+                if e is .Unsupported { fail Error.Invalid("This state.db uses SQLite features not ported yet. Open it with upstream Hermes.") }
+                if !(e is .Busy) || timer.elapsed_ms() >= patience { fail e }
+                std.sys.Clock.sleep(std.time.millis(50))
+                continue
+            }
+        }
+        break move handle
+    }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(if access==.Reader { 5 } else { 1 }))
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db.seed_random()?
+    let fresh = uninitialized(mut db)?
+    if access==.Reader {
+        if fresh { fail bsqlite.Error.InvalidHeader }
+        apply_pragmas(mut db,database)?
+        return move db
+    }
+    let _ = db.exec("PRAGMA foreign_keys=ON")?
+    configure_journal(mut db,path,database)?
+    apply_pragmas(mut db,database)?
+    if fresh {
+        db.transaction_immediate(|mut tx: bsqlite.Database| {
+            if uninitialized(mut tx)? {
+                let _ = tx.exec(SCHEMA)?
+                let _ = tx.exec("INSERT INTO schema_version VALUES (35)")?
+                let timestamp = std.time.format_rfc3339(std.sys.Clock.wall()).replace("Z", "+00:00")
+                let _ = tx.exec_params("INSERT INTO state_meta(key,value) VALUES ('store_instance_id',?),('store_created_at_utc',?),('message_uid_backfill','1'),('legacy_refusal_repair','1')",
+                    [bsqlite.OwnedVal.text(uuid()?), bsqlite.OwnedVal.text(timestamp)])?
+            }
+        })?
+    }
+    if !fresh { repair_titles(mut db)? }
+    stamp_generation(mut db)?
+    move db
+}
+
+/// Mint once per file. A competing opener uses the winning token.
+priv fn stamp_generation(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let query="SELECT value FROM state_meta WHERE key='db_file_generation'"
+    let rows=db.query(query)?
+    if rows.is_empty() {
+        let _=db.exec_params("INSERT OR IGNORE INTO state_meta(key,value) VALUES('db_file_generation',?)",
+            [bsqlite.OwnedVal.text(uuid()?.replace("-",""))])?
+        rows=db.query(query)?
+    }
+    if rows.is_empty() || db.query("PRAGMA application_id")?.rows[0].vals[0].as_i64()!=.Some(0) { return }
+    let token=rows.rows[0].vals[0].as_str() ?? ""
+    if token.len()<8 { return }
+    let number=0i64
+    for i in 0..8u64 {
+        let c=token.byte(i).to_i64()
+        if c>=48 && c<=57 { number=number*16+c-48 }
+        else if c>=97 && c<=102 { number=number*16+c-87 }
+        else { return }
+    }
+    let app=std.num.max(1,number%2147483648)
+    let _=db.exec("PRAGMA application_id=$app")?
+    let _=try db.query("PRAGMA wal_checkpoint(PASSIVE)")
+}

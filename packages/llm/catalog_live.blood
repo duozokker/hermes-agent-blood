@@ -1,0 +1,207 @@
+namespace hermes.llm
+
+/// An endpoint may expose a different catalog to each account.
+pub struct ModelCatalog {
+    priv memo: Vec<(str,u64,std.json.Value)> = []
+    priv blocked: Vec<(str,u64)> = []
+}
+
+pub fn ModelCatalog.new() -> ModelCatalog { ModelCatalog {} }
+
+priv fn memo_key(r: Route, identity: str) -> str {
+    let url = clean_url(r.base_url)
+    let key = if identity != "" { identity.clone() } else if r.api_key == "" { "" } else { "sha256:${hermes.core.clip(std.enc.hex_str(std.crypto.sha256(r.api_key)),16)}" }
+    if !r.headers.is_empty() {
+        let pairs: Vec<str> = []
+        for (k,v) in r.headers { pairs.push("('$k', '$v')") }
+        pairs.sort()
+        key.push("|h:sha256:${hermes.core.clip(std.enc.hex_str(std.crypto.sha256("[${std.text.join(pairs,", ")}]")),16)}")
+    }
+    if key == "" { url } else { "$url [$key]" }
+}
+
+priv fn cache_age(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(info) = try std.sys.Fs.stat(path) else { return std.u64.MAX }
+    let now = std.sys.Clock.wall().ns
+    if info.modified.ns > now || info.modified.ns < 0 { return std.u64.MAX }
+    (now-info.modified.ns).to_u64()/1000000000
+}
+
+pub fn read_object(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    std.json.Value.parse(std.text.strip_prefix(text,"\u{feff}") ?? text.clone()) ?? .Null
+}
+
+priv fn save_endpoint(path: str, key: str, models: std.json.Value, now: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.lock_path_within(path,std.time.millis(1000))?
+    defer std.sys.Fs.Lock.release(move lock)
+    let out = hermes.core.Obj.new()
+    hermes.core.each_field(read_object(path)) { k,row =>
+        let at = (hermes.core.at(row,"at") ?? .Null).as_f64() ?? 0.0
+        if at+300.0 > now.to_f64() && k != key { out.put(k,row.clone()) }
+    }
+    let row = hermes.core.Obj.new()
+    row.uint("at",now)
+    row.put("models",models.clone())
+    out.put(key,hermes.core.Obj.done(move row))
+    private_write(path,hermes.core.Obj.encode(move out))?
+}
+
+priv fn metadata(payload: std.json.Value, router: bool) -> std.json.Value {
+    let out = hermes.core.Obj.new()
+    let aliases: Vec<str> = []
+    for row in hermes.core.items_at(payload,"data") {
+        let id = hermes.core.text_or(row,"id","")
+        if id == "" { continue }
+        let m = hermes.core.Obj.new()
+        m.text("id",id)
+        m.text("name",hermes.core.text_or(row,"name",id))
+        if router {
+            m.uint("context_length",hermes.core.uint_at(row,"context_length") ?? 128000)
+            m.uint("max_completion_tokens",hermes.core.uint_at(hermes.core.at(row,"top_provider") ?? .Null,"max_completion_tokens") ?? 4096)
+        } else {
+            for field in ["context_length","context_window","context_size","max_context_length","max_position_embeddings",
+                          "max_model_len","max_input_tokens","max_sequence_length","max_seq_len","n_ctx_train","n_ctx","ctx_size"] {
+                if hermes.core.uint_at(row,field) is .Some(n) && n > 0 { m.uint("context_length",n); break }
+            }
+            for field in ["max_completion_tokens","max_output_tokens","max_tokens"] {
+                if hermes.core.uint_at(row,field) is .Some(n) && n > 0 { m.uint("max_completion_tokens",n); break }
+            }
+        }
+        if hermes.core.at(row,"pricing") is .Some(p) { m.put("pricing",p.clone()) }
+        let entry = hermes.core.Obj.done(move m)
+        for key in [id.clone(),if router { hermes.core.text_or(row,"canonical_slug","") } else { "" }] {
+            if key == "" { continue }
+            out.put(key,entry.clone())
+            aliases.push(key.clone())
+            if (try key.split_once("/")) is .Ok(pair) && !aliases.contains(pair.after) {
+                out.put(pair.after,entry.clone())
+                aliases.push(pair.after.clone())
+            }
+        }
+    }
+    hermes.core.Obj.done(move out)
+}
+
+priv fn model_get(url: str, route: Route, mode: ApiMode) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { connect_ms:5000, total_ms:15000, idle_ms:10000 })
+    if route.api_key != "" {
+        if mode == .AnthropicMessages && !anthropic_oauth(route.api_key) {
+            req = req.with_header("x-api-key",route.api_key)?
+        } else { req = req.with_header("Authorization","Bearer ${route.api_key}")? }
+    }
+    if mode == .AnthropicMessages { req = req.with_header("anthropic-version","2023-06-01")? }
+    for (name,value) in route.headers { req = req.with_header(name,value)? }
+    req
+}
+
+pub fn ModelCatalog.models(mut c: ModelCatalog, home: str, target: ResolvedRoute, refresh: bool = false) -> std.json.Value
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { hermes.core.ModelError }
+{
+    let r = target.route.clone()
+    let base = clean_url(r.base_url)
+    let host = route_host(base)
+    let router = host == "openrouter.ai" && base == "https://openrouter.ai/api/v1"
+    if router { r.api_key = ""; r.headers.clear() }
+    let source_id = if !router && target.command is .Some(source) { source.identity.clone() } else { "" }
+    let key = memo_key(r,source_id)
+    let dir = std.path.join(home,"cache")
+    let path = std.path.join(dir,if router { "openrouter_model_metadata.json" } else { "endpoint_model_metadata.json" })
+    let now = std.sys.Clock.wall().ns.to_u64()/1000000000
+    let disk = !r.is_local() && !base.contains("@") && !base.contains("?") && !base.contains("#")
+    let stale: std.json.Value = .Null
+    if !refresh {
+        for (k,end,models) in c.memo { if k == key && end > now { return models.clone() } }
+    }
+    if disk {
+        let cache = read_object(path)
+        if router {
+            stale = cache.clone()
+            if !refresh && cache is .Object { .. } && cache_age(path) < 3600 { return cache }
+        } else if !refresh {
+            let item = hermes.core.at(cache,key) ?? .Null
+            let at = (hermes.core.at(item,"at") ?? .Null).as_f64() ?? 0.0
+            if at+300.0 > now.to_f64() && hermes.core.at(item,"models") is .Some(rows) { return rows.clone() }
+        }
+    }
+    for (h,end) in c.blocked { if h == host && end > now { return stale } }
+    if !router && target.command is .Some(source) {
+        let cmd = source.clone()
+        r.api_key = cmd.get()?
+    }
+    let other = std.text.strip_suffix(base,"/v1") ?? "$base/v1"
+    let suffix = if host == "nano-gpt.com" { "?detailed=true" } else { "" }
+    for prefix in [base.clone(),other] {
+        let .Ok(req) = try model_get("$prefix/models$suffix",r,target.mode) else { break }
+        let reply = match (try http.Client.execute(req)) {
+            .Ok(result) => result.clone(),
+            .Err(e) => {
+                if e is .Request { kind:.Timeout { phase:.Connect }, .. } { c.blocked.push((host.clone(),now+30)); break }
+                if router { break }
+                continue
+            },
+        }
+        if reply.status == 401 || reply.status == 403 { break }
+        let payload = std.json.Value.parse(reply.text() ?? "") ?? .Null
+        if reply.is_ok() && hermes.core.at(payload,"data") is .Some(.List { .. }) {
+            let models = metadata(payload,router)
+            if disk && !hermes.core.items_at(payload,"data").is_empty() {
+                if !(std.sys.Fs.exists(dir) ?? false) { std.sys.Fs.create_dir_mode(dir,448) ?? () }
+                if router { private_write(path,models.encode()) ?? () }
+                else { save_endpoint(path,key,models,now) ?? () }
+            }
+            let keep: Vec<(str,u64,std.json.Value)> = []
+            for (k,end,m) in c.memo { if end > now && k != key { keep.push((k.clone(),end,m.clone())) } }
+            keep.push((key.clone(),now+if router { 3600 } else { 300 },models.clone()))
+            c.memo = move keep
+            return models
+        }
+        if router { break }
+    }
+    stale
+}
+
+/// A stale registry remains usable by pickers while their caller schedules a refresh.
+pub struct Registry {
+    pub data: std.json.Value
+    pub stale: bool
+}
+
+pub fn models_dev(home: str, refresh: bool = false) -> Registry
+    needs { std.sys.Fs, std.sys.Clock, http.Client, hermes.core.Settings }
+{
+    let path = std.path.join(home,"models_dev_cache.json")
+    let validator = std.path.join(home,"models_dev_cache.etag")
+    let cache = read_object(path)
+    let valid = cache is .Object { keys, .. } && keys.len() > 0
+    if valid && !refresh { return Registry { data:cache, stale:cache_age(path) >= 14400 } }
+    if !valid && (std.sys.Fs.exists(path) ?? false) { std.sys.Fs.rename(path,"$path.corrupt") ?? () }
+    let url = hermes.core.setting_text("models_dev.url","https://models.dev/api.json")
+    let req = http.ClientRequest.get(if url.trim() == "" { "https://models.dev/api.json" } else { url })
+        .with_max_response_bytes(67108864)
+    let etag = if valid { (std.sys.Fs.read_text(validator) ?? "").trim() } else { "" }
+    if etag != "" { req.headers.set("If-None-Match",etag) ?? () }
+    if (try http.Client.execute(req)) is .Ok(response) {
+        if response.status == 304 && etag != "" {
+            std.sys.Fs.set_times(path,.Omit,.Now) ?? ()
+            return Registry { data:cache, stale:false }
+        }
+        if response.is_ok() {
+            let payload = std.json.Value.parse(response.text() ?? "") ?? .Null
+            if payload is .Object { keys, .. } && keys.len() > 0 {
+                if (try private_write(path,payload.encode())) is .Ok(_) {
+                    private_write(validator,response.header("etag") ?? "") ?? ()
+                }
+                return Registry { data:payload, stale:false }
+            }
+        }
+    }
+    Registry { data:if valid { cache } else { .Null }, stale:true }
+}
+
+pub fn registry_entry(data: std.json.Value, id: str, model: str) -> std.json.Value {
+    let source = match id { "openai-api" | "openai-codex" => "openai", "gemini" => "google", _ => id.clone() }
+    let group = hermes.core.at(data,source) ?? .Null
+    let models = hermes.core.at(group,"models") ?? .Null
+    hermes.core.at(models,model) ?? hermes.core.at(models,std.text.strip_prefix(model,"$source/") ?? model.clone()) ?? .Null
+}

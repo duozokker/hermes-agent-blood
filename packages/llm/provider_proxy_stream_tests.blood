@@ -1,0 +1,95 @@
+namespace hermes.llm
+
+test "proxy appends DONE only after terminal SSE events without errors or an existing sentinel" {
+    let finish = "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\r\n\r\n"
+    for (wire,append) in [(finish.clone(),true),("${finish}data: [DONE]\n\n",false),
+        ("data: {\"lastOne\":true}\n\n",true),("data: {\"lastOne\":\ndata: 1}\n\n",true),
+        ("data: {\"lastOne\":\"true\"}",true),("data: {\"choices\":[{\"finish_reason\":null}]}\n\n",false),
+        ("${finish}data: {\"error\":{}}\n\n",false),("${finish}data: bad\n\n",false),
+        ("data: {\"choices\":[{\"finish_reason\":\"provider_error\"}]}\n\n",false)] {
+        let tracker = ProxySse {}
+        let bytes = std.bytes.of_str(wire)
+        for i in 0..bytes.len() { tracker.feed(bytes[i..i+1]) }
+        assert tracker.append_done() == append
+    }
+}
+
+/// A buffering proxy cannot pass this handshake. The upstream waits for confirmation
+/// that the caller saw the first event before sending its terminal event.
+priv fn slow_upstream(listener: std.os.Fd, seen: std.sync.Shared<std.sync.Mutex<bool>>) -> bool
+    needs { std.sys.Net,std.sys.Clock,std.sys.Poll } fails { std.sys.IoError }
+{
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token { raw:1 },std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poll,mut events,.Some(5000000000))?
+    if events.is_empty() { return false }
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let request = std.bytes.Bytes.new()
+    while !(request.to_str() ?? "").contains("\"stream\":true") {
+        if std.sys.Net.recv(peer,mut request)? == 0 { return false }
+    }
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Test: forwarded\r\nSet-Cookie: private=1\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(peer,"${head}data: {\"first\":true}\n\n")?
+    let early = false
+    for _i in 0..300 {
+        if std.sync.Shared.with_mutex<bool,bool>(seen,{ mut flag => flag }) { early = true; break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sys.Net.send(peer,"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n")?
+    early
+}
+
+priv fn proxy_client(port: u16, seen: std.sync.Shared<std.sync.Mutex<bool>>) -> bool needs { http.Client } {
+    let req = http.ClientRequest.post("http://127.0.0.1:$port/v1/chat/completions")
+        .with_text_body(r#"{"stream":true}"#).with_timeout(http.ClientTimeout { connect_ms:2000,idle_ms:5000,total_ms:8000 })
+    req.headers.set("Authorization","Bearer fake-local") ?? return false
+    let response = http.Client.open(req) ?? return false
+    let (status,headers,body) = http.OpenedResponse.into_parts(move response)
+    defer http.Client.close_body_quiet(move body)
+    if status != 200 || headers.get("x-test") != .Some("forwarded") || headers.contains("set-cookie") { return false }
+    let result = std.bytes.Bytes.new()
+    loop {
+        let chunk = http.Client.read_body(mut body,4096) ?? return false
+        result.push_bytes(chunk.data)
+        if (result.to_str() ?? "").contains("\"first\":true") {
+            std.sync.Shared.with_mutex<bool,()>(seen,{ mut flag => flag = true })
+        }
+        if chunk.done { break () }
+    }
+    (result.to_str() ?? "") == "data: {\"first\":true}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+}
+
+test "proxy relays the first SSE event before clean upstream EOF on loopback" {
+    provide { std.sys.Host,std.tasks.PoolTasks,http.DnsLookup,tls.Disabled,hermes.core.Front.Silent } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let grant = std.json.Value.parse(r#"{"access_token":"fake-token","refresh_token":"fake-refresh"}"#)?
+        save_device_login(d.path(),"nous",grant)?
+        let upstream = http.listen(0)?
+        defer std.sys.Net.close_quiet(move upstream)
+        let port = std.sys.Net.local_port(upstream)?
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let local = std.sys.Net.local_port(listener)?
+        let site = ProxySite { home:d.path(),token:"fake-local",base_url:"http://127.0.0.1:$port/v1" }
+        let seen = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move seen)
+        let options = http.ClientReactorConfig { allow_http:true,allow_private_ips:true }
+        let ok = scope {
+            let client = fork {
+                provide { http.Client.Reactor(options.clone()) } { proxy_client(local,seen) }
+            }
+            let server = fork {
+                provide { http.Client.Reactor(options.clone()) } { serve_proxy_on(listener,site) ?? () }
+            }
+            defer std.tasks.Task.cancel(move server)
+            let early = slow_upstream(upstream,seen) ?? false
+            let complete = client.join_ok()
+            early && complete
+        }
+        assert ok
+    }
+}

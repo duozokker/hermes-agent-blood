@@ -1,0 +1,356 @@
+/// `<home>/cache/scratch`, the folder for temporary files, and the hourly pass that empties it.
+namespace hermes.config
+
+priv const TEMP_VARS: [str; 3] = ["TMPDIR", "TMP", "TEMP"]
+priv const STAMP: str = ".last_prune"
+priv const STUCK: str = ".prune_stuck.json"
+priv const HOUR: i64 = 3600000000000
+/// A write dated further ahead than a day is no write: no clock is that wrong. Less can be a wrong time zone.
+priv const SKEW: i64 = 86400000000000
+
+/// The scratch folder of a home, made when missing.
+pub fn scratch_dir(home: str) -> str needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    let dir = std.path.join(home, "cache/scratch")
+    make_dir(dir)?
+    secure_dir(dir, home)
+    dir
+}
+
+/// What to set so that a process of `home` puts its temporary files into the scratch folder. `None` when the
+/// user chose a folder; one that Hermes set for another home is replaced.
+pub fn scratch_env(home: str) -> Option<std.sys.EnvPatch> needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    let ours = std.sys.Env.var("HERMES_SCRATCH_DIR") ?? ""
+    for name in TEMP_VARS {
+        let value = (std.sys.Env.var(name) ?? "").trim()
+        if value.len() > 0 && value != ours { return .None }
+    }
+    let dir = scratch_dir(home)?
+    let patch = std.sys.EnvPatch.new()
+    for name in ["HERMES_SCRATCH_DIR", "TMPDIR", "TMP", "TEMP"] {
+        patch = patch.set(name, dir) catch { _ => fail ConfigError.of("The scratch folder has an impossible path: $dir") }
+    }
+    .Some(patch)
+}
+
+/// The folder for Unix sockets. Their paths may have about 100 bytes, and programs append half of that.
+pub fn socket_dir(temp: str) -> str needs { std.sys.Fs } {
+    if std.os.target() is .MacOs || (temp.len() > 50 && is_folder("/tmp")) { "/tmp" } else { temp.clone() }
+}
+
+/// `seconds` is how long the program may run; 0 for no limit.
+priv fn command_of(program: str, args: [str], seconds: u64) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, seconds * 1000000000)
+    cmd
+}
+
+/// The first argument of the process that `start_prune` starts. `app/` hands such a start to `run_prune`
+/// before anything else.
+pub const PRUNE_COMMAND: str = "--prune-scratch"
+
+/// Starts a pass in a process of its own when the last one is an hour ago; true when it did.
+pub fn start_prune(dir: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let stamp = std.path.join(dir, STAMP)
+    if (try std.sys.Fs.stat(stamp)) is .Ok(st) && std.sys.Clock.wall().ns - st.modified.ns < HOUR { return false }
+    (try {
+        std.sys.Fs.write(stamp, [])?
+        let known: Vec<str> = []
+        for p in ancestry(std.sys.Process.pid().to_u64()) { known.push("${p.pid}:${p.ticks}") }
+        // The process in between ends at once, so the pass is never a dead child of a gateway that stays up.
+        let cmd = command_of(std.sys.Process.self_path()?, [PRUNE_COMMAND, "start", dir.clone(), std.text.join(known, ",")], 2)
+        std.sys.Process.run_status(cmd)?.status is .Code(0)
+    }) is .Ok(true)
+}
+
+/// Runs what `start_prune` started: `start <dir> <processes>`, then `run <dir> <processes>`.
+pub fn run_prune(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if args.len() != 4 { return 2 }
+    if args[1] == "run" {
+        let known: Vec<(u64, u64)> = []
+        for part in args[3].split(",") {
+            let at = part.find(":") ?? return 2
+            known.push((std.num.parse_u64(part[..at]) ?? return 2, std.num.parse_u64(part[at + 1..]) ?? return 2))
+        }
+        prune_scratch(args[2], known)
+        return 0
+    }
+    let child = try {
+        let cmd = command_of(std.sys.Process.self_path()?, [PRUNE_COMMAND, "run", args[2].clone(), args[3].clone()], 0)
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+        })?
+    }
+    match child {
+        .Ok(c) => match std.sys.IoChild.detach(move c) {
+            .Ok(_) => 0,
+            .Err(std.sys.IoDetachError { child: left, .. }) => { std.sys.IoChild.abort(move left); 1 },
+        },
+        .Err(_) => 1,
+    }
+}
+
+/// Deletes the entries of a scratch folder in which nothing was written for a day, and gives their number.
+/// A process that works in such an entry is stopped first. The entry stays when Hermes started the process,
+/// or when it is one of `known`, the pid and start of those that led to this pass.
+pub fn prune_scratch(dir: str, known: Vec<(u64, u64)>) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let since = std.sys.Clock.wall().ns - 24 * HOUR
+    let stuck = stuck_names(dir)
+    let idle: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? return 0 {
+        if e.name == STAMP || e.name.starts_with(STUCK) || stuck.contains(e.name) { continue }
+        match written(std.path.join(dir, e.name), since) {
+            .Idle(_) => idle.push(e.name.clone()),
+            .Refused(at) => remember_stuck(dir, e.name, at),
+            .Recent | .Unknown => {},
+        }
+    }
+    let going = stop_processes(dir, idle, known) catch {
+        e => { note(dir, "scratch prune: process check failed (${io_text(e)}), nothing deleted this pass"); return 0 },
+    }
+    let repos: Vec<str> = []
+    let removed: u64 = 0
+    for name in going {
+        let path = std.path.join(dir, name)
+        find_repos(path, 0, mut repos)
+        // The processes had time to write since the first look.
+        match written(path, since) {
+            .Idle(size) => if remove_entry(dir, name) {
+                note(dir, "scratch prune: removed ${quoted(path)} ($size bytes)")
+                removed += 1
+            },
+            .Recent => note(dir, "scratch prune: rescued ${quoted(path)} — touched since selection, kept"),
+            _ => if is_gone(path) {
+                note(dir, "scratch prune: entry ${quoted(path)} vanished since selection")
+            } else {
+                note(dir, "scratch prune: kept ${quoted(path)} — activity re-scan failed, left untouched")
+            },
+        }
+    }
+    for repo in repos { let _ = try std.sys.Process.run_status(command_of("git", ["-C", repo.clone(), "worktree", "prune"], 15)) }
+    removed
+}
+
+priv fn remove_entry(dir: str, name: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let path = std.path.join(dir, name)
+    try {
+        if is_link(path) || !is_folder(path) { std.sys.Fs.remove(path)? } else { std.sys.Fs.remove_tree(path)? }
+        true
+    } catch {
+        e => {
+            if is_refusal(e) {
+                remember_stuck(dir, name, if e.path.starts_with(path) && !is_folder(e.path) { std.path.parent(e.path) ?? path } else { e.path })
+            } else {
+                note(dir, "scratch prune: could not remove ${quoted(path)}: ${io_text(e)}")
+            }
+            false
+        },
+    }
+}
+
+priv fn is_gone(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Err(e) && e.kind is .NotFound }
+
+priv fn is_refusal(e: std.sys.IoError) -> bool { e.kind is .Denied || e.kind is .NotPermitted }
+
+priv enum Written {
+    /// Nothing was written since; the size of all files.
+    Idle(u64),
+    Recent,
+    /// This folder may not be read.
+    Refused(str),
+    Unknown,
+}
+
+/// Whether anything at or below `path` was written since. Links are not followed. A file with a second name does
+/// not count: git touches the packs that a local clone shares.
+priv fn written(path: str, since: i64) -> Written needs { std.sys.Fs, std.sys.Clock } {
+    let latest = std.sys.Clock.wall().ns + SKEW
+    let todo: Vec<str> = [path.clone()]
+    let size: u64 = 0
+    let is_top = true
+    while todo.len() > 0 {
+        let at = todo.pop() ?? break
+        let st = std.sys.Fs.stat(at) catch { e => return if is_refusal(e) { .Refused(std.path.parent(at) ?? at) } else { .Unknown } }
+        size += st.len
+        if st.modified.ns >= since && st.modified.ns <= latest && (is_top || !(st.kind is .File && st.nlink > 1)) { return .Recent }
+        is_top = false
+        if !(st.kind is .Dir) { continue }
+        // A name that is not UTF-8 fails here, and the entry stays.
+        for e in std.sys.Fs.list(at) catch { e => return if is_refusal(e) { .Refused(at) } else { .Unknown } } {
+            todo.push(std.path.join(at, e.name))
+        }
+    }
+    .Idle(size)
+}
+
+/// Stops the processes of this user that work in an entry of `idle` or in one that is gone already. Gives the
+/// entries that may go now.
+priv fn stop_processes(dir: str, idle: Vec<str>, known: Vec<(u64, u64)>) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(dir)?
+    let ours = ancestry(std.sys.Process.pid().to_u64())
+    let started = registered(std.path.parent(std.path.parent(dir) ?? dir) ?? dir)
+    let kept: Vec<str> = []
+    let found: Vec<(Running, str, str)> = []
+    for pid in own_pids()? {
+        let cwd = std.sys.Fs.read_link("/proc/$pid/cwd") ?? continue
+        if !cwd.starts_with("$root/") { continue }
+        if cwd.ends_with(" (deleted)") { cwd = cwd[..cwd.len() - 10].clone() }
+        let below = cwd[root.len() + 1..]
+        let entry = below[..below.find("/") ?? below.len()].clone()
+        if !idle.contains(entry) && !is_gone(std.path.join(root, entry)) { continue }
+        let p = running(pid) ?? continue
+        let line = ancestry(pid)
+        if ours.contains(p) || known.contains((p.pid, p.ticks)) || line.any({ a => a.pid != 1 && started.contains(a.pid) }) || started.contains(pid) {
+            if idle.contains(entry) && !kept.contains(entry) {
+                note(dir, "scratch prune: kept ${quoted(std.path.join(dir, entry))} — live Hermes process pid=$pid (${quoted(p.name)}) works inside")
+                kept.push(entry)
+            }
+        } else {
+            found.push((p, entry, cwd))
+        }
+    }
+    let told: Vec<Running> = []
+    for (p, entry, cwd) in found {
+        if kept.contains(entry) || (try std.sys.Process.kill(p.pid, std.os.SIGTERM)) is .Err { continue }
+        note(dir, "scratch prune: sent TERM pid=${p.pid} name=${quoted(p.name)} cwd=${quoted(cwd)}")
+        told.push(p.clone())
+    }
+    for _ in 0..30 {
+        if !told.any({ p => still_runs(p) }) { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    for p in told {
+        if still_runs(p) && (try std.sys.Process.kill(p.pid, std.sys.SIGKILL)) is .Ok {
+            note(dir, "scratch prune: sent KILL pid=${p.pid} (still running after TERM)")
+        }
+    }
+    let out: Vec<str> = []
+    for name in idle { if !kept.contains(name) { out.push(name.clone()) } }
+    out
+}
+
+/// A pid that another process has by now is not the one that was told to stop.
+priv fn still_runs(p: Running) -> bool needs { std.sys.Fs } {
+    running(p.pid) is .Some(now) && now.ticks == p.ticks && !now.is_zombie
+}
+
+/// The live processes Hermes wrote down for a home: its own long-lived ones and what the terminal tool started.
+priv fn registered(home: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    let root = layout_root(home)
+    for e in read_list(std.path.join(root, "spawn-ledger.json")) {
+        let pid = hermes.core.uint_at(e, "pid") ?? continue
+        let boot_id = hermes.core.text_at(e, "boot_id")
+        // A helper whose parent is gone belongs to nobody.
+        if hermes.core.text_or(e, "purpose", "") == "mcp-helper" && hermes.core.uint_at(e, "spawner_pid") is .Some(parent)
+            && !is_same_process(parent, number_at(e, "spawner_create"), number_at(e, "spawner_boot"), boot_id) { continue }
+        if is_same_process(pid, number_at(e, "create_time"), number_at(e, "boot_start"), boot_id) { out.push(pid) }
+    }
+    for base in [home.clone(), root] {
+        for e in read_list(std.path.join(base, "processes.json")) {
+            let pid = hermes.core.uint_at(e, "pid") ?? continue
+            let p = running(pid) ?? continue
+            if hermes.core.text_or(e, "pid_scope", "host") == "host" && (hermes.core.uint_at(e, "host_start_time") ?? p.ticks) == p.ticks { out.push(pid) }
+        }
+    }
+    out
+}
+
+priv fn number_at(v: std.json.Value, key: str) -> Option<f64> { (hermes.core.at(v, key) ?? .Null).as_f64() }
+
+priv fn read_list(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let v = std.json.Value.parse(read_regular(path) ?? return []) ?? return []
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { out.push(v.at(i) ?? continue) }
+    out
+}
+
+/// The repositories that have a worktree in here: its `.git` is a file that names `<repo>/.git/worktrees/<name>`.
+priv fn find_repos(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let path = std.path.join(dir, e.name)
+        if e.name == ".git" && e.kind is .File {
+            let line = (read_regular(path) ?? continue).trim()
+            let at = line.find("/.git/worktrees/") ?? continue
+            if !line.starts_with("gitdir:") { continue }
+            let repo = line[7..at].trim()
+            if !out.contains(repo) { out.push(repo) }
+        } else if e.kind is .Dir && depth < 4 && !["node_modules", ".venv", "venv"].any({ n => n == e.name }) {
+            find_repos(path, depth + 1, mut out)
+        }
+    }
+}
+
+/// The entries this user may not delete, such as what a container wrote as root. Each is told once and then
+/// left alone until it changed, the folder that refused changed, or a week went by.
+priv fn stuck_names(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<str> = []
+    let now = std.sys.Clock.wall().ns
+    let uid = std.num.parse_u64(effective_uid() ?? "") ?? return out
+    hermes.core.each_field(read_json(std.path.join(dir, STUCK))) { name, rec =>
+        let told = ((number_at(rec, "since") ?? 0.0) * 1000000000.0).to_i64()
+        let mark = entry_mark(std.path.join(dir, name)) ?? return
+        if hermes.core.uint_at(rec, "uid") == .Some(uid) && now - told < 7 * 24 * HOUR
+            && hermes.core.at(rec, "fp") == .Some(mark)
+            && hermes.core.items_at(rec, "blockers").any({ b => still_refuses(b.as_str() ?? "", told) }) { out.push(name.clone()) }
+    }
+    out
+}
+
+priv fn still_refuses(dir: str, told: i64) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(dir)) { .Ok(st) => st.changed.ns <= told, .Err(e) => is_refusal(e) }
+}
+
+priv fn entry_mark(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return .None
+    .Some(hermes.core.list([std.json.Value.from_u64(st.inode), std.json.Value.from_i64(st.modified.ns), std.json.Value.from_i64(st.changed.ns)]))
+}
+
+priv fn remember_stuck(dir: str, name: str, refused: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let path = std.path.join(dir, name)
+    let file = std.path.join(dir, STUCK)
+    let uid = std.num.parse_u64(effective_uid() ?? "") ?? return
+    let rec = hermes.core.Obj.new()
+    rec.put("fp", entry_mark(path) ?? return)
+    rec.float("since", std.sys.Clock.wall().ns.to_f64() / 1000000000.0)
+    rec.uint("uid", uid)
+    rec.list("blockers", [.Str(refused.clone())])
+    let entry = rec.done()
+    let _done: Option<()> = try with_file_lock(file) { write_json(file, with_field(read_json(file), name, entry))? }
+    let docker = if std.sys.which("docker", .BinaryOnly) is .Some {
+        "  (or without sudo: docker run --rm -v ${std.os.shell_quote("$dir:/s")} alpine rm -rf ${std.os.shell_quote("/s/$name")})"
+    } else { "" }
+    note(dir, "scratch prune: cannot remove ${quoted(path)}: it holds files this user (uid $uid) may not read or delete, usually root-owned output of a Docker container; skipping it until that is fixed (re-checked weekly). Remove it with: sudo rm -rf ${std.os.shell_quote(path)}$docker")
+}
+
+/// One line in `logs/scratch-prune.log` of the home.
+priv fn note(dir: str, text: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let logs = std.path.join(std.path.parent(std.path.parent(dir) ?? dir) ?? dir, "logs")
+    let file = LogFile { name: "scratch-prune.log", level: .Info, max_bytes: 5 * 1024 * 1024, keep: 3, component: "" }
+    let path = std.path.join(logs, file.name)
+    let done: Option<()> = try { make_dir(logs)?; append_line(path, "${log_time()} $text\n", file, false)? }
+    if done is .None { warn("$text\n") }
+}
+
+/// A name as Python prints it: in quotes, with control characters written out, so it can not forge a line.
+priv fn quoted(text: str) -> str {
+    let mark = if text.contains("'") && !text.contains("\"") { '"' } else { '\'' }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(mark)
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\\' => out.push_str("\\\\"),
+            _ if c < 32 || c == 127 => out.push_str("\\x${HEX[(c >> 4u8).to_u64()]}${HEX[(c & 15u8).to_u64()]}"),
+            _ if c == mark => { out.push_byte('\\'); out.push_byte(c) },
+            _ => out.push_byte(c),
+        }
+    }
+    out.push_byte(mark)
+    out.into_str_lossy()
+}
+
+priv const HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]

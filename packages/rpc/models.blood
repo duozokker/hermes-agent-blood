@@ -1,0 +1,493 @@
+/// `model.options`: the providers someone can choose from, with their models and the current choice.
+namespace hermes.rpc
+
+/// How many of a vendor's newest models a router's row shows before a search.
+priv const FEATURED_PER_VENDOR: u64 = 5
+priv const ROUTERS: [str; 5] = ["openrouter", "ai-gateway", "kilocode", "huggingface", "novita"]
+
+/// `home` is the profile's Hermes home and `env` its environment, where the keys are. The http client
+/// must reach local addresses, because a user's own endpoint often is one.
+pub layer ModelMethods(h: Host, home: str, env: std.sys.EnvMap): hermes.core.HostMethods
+    needs {
+        hermes.core.HostMethods, hermes.core.Settings, http.Client, std.tasks.Tasks
+        std.sys.Fs, std.sys.Process, std.sys.Clock
+    }
+{
+    fn call(method: str, params: std.json.Value) -> hermes.core.MethodReply {
+        if method != "model.options" { return hermes.core.HostMethods.call(method, params) }
+        if hermes.core.flag_at(params, "picker_usage") == .Some(true) {
+            let why = not_ported("model.options with picker_usage")
+            return .Refused { code: why.code, message: why.message, data: why.data }
+        }
+        let chosen = hermes.llm.configured_model()
+        if h.card(session_id_of(params)) is .Some(card) {
+            if !card.model.is_empty() { chosen.model = card.model.clone() }
+            if !card.provider.is_empty() { chosen.provider = card.provider.clone() }
+        }
+        provide { std.sys.Env.Fixed(env.clone()) } { .Done { result: model_options(home, env, chosen, params) } }
+    }
+}
+
+priv struct ModelRow {
+    slug: str
+    name: str
+    current: bool
+    /// An endpoint from the user's config.
+    own: bool = false
+    url: str = ""
+    models: Vec<str> = []
+    source: str
+    aliases: Vec<str> = []
+    signed_in: bool = true
+    warning: str = ""
+    /// Whether to ask the provider itself, and as which provider.
+    ask: Option<hermes.llm.RouteOptions> = .None
+}
+
+/// A normal open answers from the config, the disk cache and the known models, so that a provider that hangs
+/// holds up nothing; only the user's own endpoint in use is asked. `refresh` asks everyone.
+priv fn model_options(home: str, env: std.sys.EnvMap, chosen: hermes.llm.RouteOptions, params: std.json.Value) -> std.json.Value
+    needs {
+        hermes.core.Settings, http.Client, std.tasks.Tasks
+        std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+    }
+{
+    let refresh = hermes.core.flag_at(params, "refresh") ?? false
+    let auth = hermes.llm.load_auth(home) ?? .Null
+    let now = chosen.clone()
+    now.provider = current_provider(chosen, auth)
+    let data = std.json.Value.parse(PICKER_DATA) ?? .Null
+    let everything = hermes.core.flag_at(params, "include_unconfigured") ?? false
+    let only_chosen = hermes.core.flag_at(params, "explicit_only") ?? false
+    let hidden = hidden_providers()
+
+    let rows: Vec<ModelRow> = []
+    for p in hermes.core.items_at(data, "providers") {
+        let (slug, name) = (item_text(p, 0), item_text(p, 1))
+        if hidden.contains(slug) || !hermes.core.setting_flag("providers.$slug.enabled", true) { continue }
+        let row = ModelRow { slug: slug.clone(), name, current: slug == now.provider, source: "canonical" }
+        // LM Studio runs on this machine and usually takes no key.
+        let is_in = hermes.llm.auth_status(slug, auth).starts_with("$slug: logged in") || (slug == "lmstudio" && row.current)
+        if is_in {
+            row.ask = .Some(hermes.llm.RouteOptions { provider: slug.clone() })
+            row.models = names_at(hermes.core.at(data, "models") ?? .Null, slug)
+            rows.push(row)
+        } else if row.current && (everything || only_chosen) {
+            rows.push(signed_out(row, now.model))
+        } else if everything && !has_own_entry(slug) {
+            rows.push(signed_out(row, ""))
+        }
+    }
+    own_rows(mut rows, now, hidden)
+
+    let cache = hermes.llm.read_object(cache_path(home))
+    let prints: Vec<str> = []
+    let questions: Vec<Option<hermes.llm.RouteOptions>> = []
+    for r in rows {
+        let print = if r.ask is .Some(o) { route_print(o, auth) } else { "" }
+        let goes = refresh || (r.current && (r.own || r.slug == "lmstudio"))
+        questions.push(if goes && !print.is_empty() { r.ask.clone() } else { .None })
+        prints.push(print)
+    }
+    let answers = std.tasks.par_map(questions, { q => live_models(home, env, q, auth) })
+    for i in 0..rows.len() {
+        if rows[i].ask is .None { continue }
+        let live = answers[i].clone()
+        if !live.is_empty() { cache = with_cached(cache, rows[i].slug, prints[i], live) }
+        let seen = if live.is_empty() { cached_models(cache, rows[i].slug, prints[i]) } else { live }
+        if !seen.is_empty() { rows[i].models = known_first(rows[i].models, seen) }
+    }
+    if refresh { save_cache(home, cache) }
+
+    let registry = if refresh { hermes.llm.models_dev(home, true).data } else { hermes.llm.read_object(std.path.join(home, "models_dev_cache.json")) }
+    let out: Vec<std.json.Value> = []
+    for r in ordered(rows) { out.push(row_json(r, now.model, registry)) }
+    let o = hermes.core.Obj.new()
+    o.list("providers", out)
+    o.text("model", now.model)
+    o.text("provider", now.provider)
+    hermes.core.Obj.done(move o)
+}
+
+priv fn item_text(v: std.json.Value, i: u64) -> str {
+    match v { .List { items } => if i < items.len() { items[i].as_str() ?? "" } else { "" }, _ => "" }
+}
+
+/// The provider in use by the name its row has. Without one in the config it is the one a turn would take.
+priv fn current_provider(chosen: hermes.llm.RouteOptions, auth: std.json.Value) -> str
+    needs { hermes.core.Settings, std.sys.Env, std.sys.Clock }
+{
+    let raw = std.text.ascii_lower_str(chosen.provider.trim())
+    if raw.is_empty() || raw == "auto" {
+        return match (try hermes.llm.resolve_route(chosen, auth)) { .Ok(r) => r.provider.clone(), .Err(_) => "" }
+    }
+    let own = hermes.core.at(hermes.core.Settings.value("providers") ?? .Null, raw) ?? .Null
+    if raw == "openai" || !entry_url(own).is_empty() { return raw }
+    match hermes.llm.provider(raw) { .Some(p) => p.id.clone(), .None => raw }
+}
+
+/// Whether the config gives the provider an address of its own, which makes it the user's row.
+priv fn has_own_entry(slug: str) -> bool needs { hermes.core.Settings } {
+    !entry_url(hermes.core.at(hermes.core.Settings.value("providers") ?? .Null, slug) ?? .Null).is_empty()
+}
+
+priv fn hidden_providers() -> Vec<str> needs { hermes.core.Settings } {
+    let out: Vec<str> = []
+    for v in hermes.core.items_at(hermes.core.Settings.value("model_catalog") ?? .Null, "excluded_providers") {
+        let name = std.text.ascii_lower_str((v.as_str() ?? "").trim())
+        if name.is_empty() { continue }
+        if hermes.llm.provider(name) is .Some(p) { out.push(p.id.clone()) }
+        out.push(name)
+    }
+    out
+}
+
+priv fn has_row(rows: [ModelRow], slug: str) -> bool {
+    for r in rows { if r.slug == slug || r.aliases.contains(slug) { return true } }
+    false
+}
+
+/// A provider without credentials: empty, or with the saved model when it is the one in use.
+priv fn signed_out(row: ModelRow, model: str) -> ModelRow {
+    let r = row.clone()
+    let (kind, key) = auth_hint(row.slug)
+    r.signed_in = false
+    if row.current {
+        r.source = "configured-current"
+        if !model.is_empty() { r.models = [model.clone()] }
+        r.warning = if kind == "api_key" && !key.is_empty() { "Configured provider missing usable credentials; paste $key to reactivate. Showing the saved model only." }
+            else { "Configured provider is not authenticated; run `hermes model` to reactivate. Showing the saved model only." }
+    } else {
+        r.warning = if kind == "api_key" && !key.is_empty() { "paste $key to activate" } else { "run `hermes model` to configure ($kind)" }
+    }
+    r
+}
+
+/// How a provider signs in, and the variable its key goes to.
+priv fn auth_hint(slug: str) -> (str, str) {
+    match hermes.llm.provider(slug) {
+        .Some(p) => (p.auth_type.clone(), if p.key_env.is_empty() { "" } else { p.key_env[0].clone() }),
+        .None => ("api_key", ""),
+    }
+}
+
+// ---- endpoints from the user's config
+
+priv fn entry_url(entry: std.json.Value) -> str {
+    for key in ["base_url", "url", "api"] {
+        if hermes.core.text_at(entry, key) is .Some(u) && !u.trim().is_empty() { return hermes.llm.clean_url(u) }
+    }
+    ""
+}
+
+priv fn same_url(a: str, b: str) -> bool {
+    !a.is_empty() && std.text.ascii_lower_str(hermes.llm.clean_url(a)) == std.text.ascii_lower_str(hermes.llm.clean_url(b))
+}
+
+/// What identifies the entry's credential, without its value going anywhere.
+priv fn entry_key(entry: std.json.Value) -> str {
+    for key in ["key_cmd", "api_key", "key_env", "api_key_env"] {
+        if hermes.core.text_at(entry, key) is .Some(v) && !v.trim().is_empty() { return "$key:${v.trim()}" }
+    }
+    ""
+}
+
+priv fn may_ask(entry: std.json.Value) -> bool {
+    match hermes.core.at(entry, "discover_models") {
+        .Some(.Bool(b)) => b,
+        .Some(.Str(s)) => !is_listed(["false", "no", "0"], std.text.ascii_lower_str(s)),
+        _ => true,
+    }
+}
+
+/// The selected model, then the ids under `models`. A list of them is all there is; a map only describes some.
+priv fn entry_models(entry: std.json.Value, mut out: Vec<str>) -> bool {
+    for key in ["default_model", "model"] {
+        if hermes.core.text_at(entry, key) is .Some(m) && !m.trim().is_empty() { add_name(mut out, m.trim()); break }
+    }
+    let listed = hermes.core.at(entry, "models") ?? .Null
+    match listed {
+        .Str(one) => { add_name(mut out, one); !one.is_empty() },
+        .List { items } => {
+            for i in 0..items.len() { add_name(mut out, items[i].as_str() ?? hermes.core.text_or(items[i], "id", hermes.core.text_or(items[i], "name", ""))) }
+            items.len() > 0
+        },
+        _ => {
+            hermes.core.each_field(listed) { k, _ => if !k.starts_with("__") { add_name(mut out, k) } }
+            false
+        },
+    }
+}
+
+priv fn add_name(mut out: Vec<str>, name: str) { if !name.is_empty() && !out.contains(name) { out.push(name.clone()) } }
+
+priv fn custom_slug(name: str) -> str {
+    let id = std.text.ascii_lower_str(name.trim()).replace(" ", "-")
+    if id.starts_with("custom:") { id } else { "custom:$id" }
+}
+
+/// Every name a config may use for the endpoint.
+priv fn custom_aliases(name: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in [name.clone(), key.clone()] {
+        let id = std.text.ascii_lower_str(raw.trim())
+        if id.is_empty() { continue }
+        let dashed = id.replace(" ", "-")
+        for a in [id.clone(), dashed.clone(), custom_slug(dashed)] { add_name(mut out, a) }
+    }
+    out.sort()
+    out
+}
+
+/// `Ollama — llama4` and `Ollama — qwen3` are one Ollama.
+priv fn before_dash(name: str) -> str {
+    for sep in ["—", " - "] { if (try name.split_once(sep)) is .Ok(p) { return p.before.trim() } }
+    name.trim()
+}
+
+priv fn is_in_use(now: hermes.llm.RouteOptions, slug: str, aliases: [str], url: str) -> bool {
+    slug == now.provider || is_listed(aliases, now.provider) || (now.provider == "custom" && same_url(url, now.base_url))
+}
+
+/// Adds the rows of `providers:`, of a bare `custom` endpoint and of `custom_providers:`.
+priv fn own_rows(mut rows: Vec<ModelRow>, now: hermes.llm.RouteOptions, hidden: [str]) needs { hermes.core.Settings } {
+    let blocks: Vec<(str, std.json.Value)> = []
+    hermes.core.each_field(hermes.core.Settings.value("providers") ?? .Null) { k, v => if v.is_object() { blocks.push((k.clone(), v.clone())) } }
+    for (key, entry) in blocks {
+        let slug = std.text.ascii_lower_str(key)
+        if hermes.core.flag_at(entry, "enabled") == .Some(false) || has_row(rows, slug) || is_listed(hidden, slug) { continue }
+        let models: Vec<str> = []
+        let pinned = entry_models(entry, mut models)
+        let url = entry_url(entry)
+        if url.is_empty() { continue }
+        let name = hermes.core.text_or(entry, "name", key)
+        let aliases = custom_aliases(name, key)
+        let asks = may_ask(entry) && (!pinned || !entry_key(entry).is_empty())
+        rows.push(ModelRow {
+            slug: key.clone(), name: before_dash(name), current: is_in_use(now, slug, aliases, url), own: true, url, models, source: "user-config", aliases
+            ask: if asks { .Some(hermes.llm.RouteOptions { provider: slug.clone() }) } else { .None }
+        })
+    }
+    let listed = hermes.core.items_at(one("all", hermes.core.Settings.value("custom_providers") ?? .Null), "all")
+    let saved = hermes.llm.configured_model()
+    if saved.provider == "custom" && !saved.base_url.is_empty() && !has_row(rows, "custom") {
+        let named = false
+        for e in listed { if same_url(entry_url(e), saved.base_url) { named = true } }
+        for r in rows { if same_url(r.url, saved.base_url) { named = true } }
+        if !named {
+            rows.push(ModelRow {
+                slug: "custom", name: "Custom endpoint", current: now.provider == "custom", own: true, url: hermes.llm.clean_url(saved.base_url)
+                models: if saved.model.is_empty() { [] } else { [saved.model.clone()] }, source: "model-config"
+                ask: .Some(hermes.llm.RouteOptions { provider: "custom" })
+            })
+        }
+    }
+    let groups: Vec<(str, ModelRow)> = []
+    for entry in listed {
+        let raw = hermes.core.text_or(entry, "name", "").trim()
+        let url = entry_url(entry)
+        if raw.is_empty() || url.is_empty() { continue }
+        let name = before_dash(raw)
+        let same = "$url|${entry_key(entry)}|${std.text.ascii_lower_str(name)}"
+        let models: Vec<str> = []
+        let pinned = entry_models(entry, mut models)
+        let asks = may_ask(entry) && (!pinned || !entry_key(entry).is_empty())
+        let at: Option<u64> = .None
+        for i in 0..groups.len() { if groups[i].0 == same { at = .Some(i) } }
+        if at is .Some(i) {
+            for m in models { add_name(mut groups[i].1.models, m) }
+            for a in custom_aliases(raw, "") { add_name(mut groups[i].1.aliases, a) }
+            if !asks { groups[i].1.ask = .None }
+            continue
+        }
+        groups.push((same, ModelRow {
+            slug: custom_slug(name), name, current: false, own: true, url, models, source: "user-config", aliases: custom_aliases(raw, "")
+            ask: if asks { .Some(hermes.llm.RouteOptions { provider: custom_slug(raw) }) } else { .None }
+        }))
+    }
+    for (_, g) in groups {
+        let row = g.clone()
+        if has_row(rows, row.slug) || is_listed(hidden, row.slug) { continue }
+        row.current = is_in_use(now, row.slug, row.aliases, row.url)
+        rows.push(row)
+    }
+}
+
+// ---- what a provider has
+
+/// The models a provider answers with; nothing when it was not asked or did not answer.
+priv fn live_models(home: str, env: std.sys.EnvMap, opts: Option<hermes.llm.RouteOptions>, auth: std.json.Value) -> Vec<str>
+    needs { hermes.core.Settings, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let .Some(o) = opts else { return [] }
+    let out: Vec<str> = []
+    if o.provider == "nous" || o.provider == "openrouter" {
+        // Their full lists are hundreds long; the picker shows the published selection.
+        if hermes.llm.curated_models(home, o.provider, true) is .List { items } {
+            for i in 0..items.len() { add_name(mut out, hermes.core.text_or(items[i], "id", "")) }
+        }
+        return out
+    }
+    let catalog = hermes.llm.ModelCatalog.new()
+    provide { std.sys.Env.Fixed(env.clone()) } {
+        for m in (try hermes.llm.model_choices(mut catalog, home, o, auth, true)).ok() ?? [] { add_name(mut out, m) }
+    }
+    out
+}
+
+/// Known models keep their order and come first; what the provider no longer has goes.
+priv fn known_first(known: [str], live: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in known { if is_listed(live, m) { out.push(m.clone()) } }
+    for m in live { add_name(mut out, m) }
+    out
+}
+
+priv fn cache_path(home: str) -> str { std.path.join(home, "provider_models_cache.json") }
+
+/// Changes with the endpoint and the key, so a list never outlives the account it came from. A sign-in
+/// renews its token by itself, so there only the endpoint counts. Empty when there is no way to ask.
+priv fn route_print(o: hermes.llm.RouteOptions, auth: std.json.Value) -> str needs { hermes.core.Settings, std.sys.Env, std.sys.Clock } {
+    let .Ok(r) = try hermes.llm.resolve_route(o, auth) else { return "" }
+    let (kind, _) = auth_hint(o.provider)
+    let secret = if kind == "api_key" { r.route.api_key.clone() } else { "" }
+    std.enc.hex_str(std.crypto.sha256("${r.route.base_url}\n$secret"))[0..16].clone()
+}
+
+priv fn cached_models(cache: std.json.Value, slug: str, print: str) -> Vec<str> {
+    let entry = hermes.core.at(cache, slug) ?? .Null
+    if print.is_empty() || hermes.core.text_or(entry, "fp", "") != print { return [] }
+    names_at(entry, "models")
+}
+
+priv fn with_cached(cache: std.json.Value, slug: str, print: str, models: [str]) -> std.json.Value needs { std.sys.Clock } {
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(cache) { k, v => if k != slug { o.put(k, v.clone()) } }
+    let entry = hermes.core.Obj.new()
+    entry.text("fp", print)
+    entry.float("at", unix_now())
+    entry.put("models", words(models))
+    o.put(slug, hermes.core.Obj.done(move entry))
+    hermes.core.Obj.done(move o)
+}
+
+/// A cache that cannot be written is only slower.
+priv fn save_cache(home: str, cache: std.json.Value) needs { std.sys.Fs } {
+    if cache.is_object() { std.sys.Fs.write_atomic(cache_path(home), std.bytes.of_str(cache.encode())) ?? () }
+}
+
+// ---- the rows on the wire
+
+/// Upstream's order of providers, then the user's own: the one in use first, then the largest.
+priv fn ordered(rows: [ModelRow]) -> Vec<ModelRow> {
+    let out: Vec<ModelRow> = []
+    for r in rows { if !r.own { out.push(r.clone()) } }
+    let own: Vec<ModelRow> = []
+    for r in rows { if r.own { own.push(r.clone()) } }
+    own.sort_by({ a, b => if a.current && !b.current { .Less } else if b.current && !a.current { .Greater } else { b.models.len().cmp(a.models.len()) } })
+    for r in own { out.push(r.clone()) }
+    out
+}
+
+priv fn row_json(r: ModelRow, model: str, registry: std.json.Value) -> std.json.Value needs { hermes.core.Settings } {
+    let models: Vec<str> = []
+    if r.current && r.signed_in { add_name(mut models, if r.models.contains(model) { "" } else { model }) }
+    for m in r.models { if !makes_pictures(m) && std.text.split_whitespace(m).len() == 1 { add_name(mut models, m) } }
+    let o = hermes.core.Obj.new()
+    o.text("slug", r.slug)
+    o.text("name", r.name)
+    o.put("models", words(models))
+    o.uint("total_models", models.len())
+    o.flag("is_current", r.current)
+    o.flag("is_user_defined", r.own)
+    o.text("source", r.source)
+    if !r.url.is_empty() { o.text("api_url", r.url) }
+    if !r.aliases.is_empty() { o.put("aliases", words(r.aliases)) }
+    o.flag("authenticated", r.signed_in)
+    if !r.signed_in {
+        let (kind, key) = auth_hint(r.slug)
+        o.text("auth_type", kind)
+        o.text("key_env", key)
+        o.text("warning", r.warning)
+    }
+    let caps = hermes.core.Obj.new()
+    for m in models { caps.put(m, abilities(r, m, registry)) }
+    o.put("capabilities", hermes.core.Obj.done(move caps))
+    o.put("featured_models", words(if r.own { Vec.new<str>() } else { featured(models, r.slug, registry) }))
+    hermes.core.Obj.done(move o)
+}
+
+priv fn abilities(r: ModelRow, model: str, registry: std.json.Value) -> std.json.Value needs { hermes.core.Settings } {
+    let o = hermes.core.Obj.new()
+    let reasons = hermes.core.flag_at(hermes.llm.model_metadata(registry, r.slug, model), "reasoning") ?? true
+    o.flag("fast", has_fast_mode(r, model))
+    o.flag("reasoning", reasons)
+    if reasons {
+        if (r.slug == "openai-api" || r.slug == "openai-codex") && bare_id(model) == "gpt-6.3-astra" { o.flag("persistent_reasoning", true) }
+        if hermes.llm.route_efforts(r.slug, r.url, model) is .Some(levels) { o.put("reasoning_efforts", words(levels)) }
+        match hermes.core.at(hermes.core.Settings.value("agent.reasoning_overrides") ?? .Null, model) {
+            .Some(.Str(level)) => o.text("configured_effort", level),
+            .Some(.Bool(false)) => o.text("configured_effort", "none"),
+            _ => (),
+        }
+    }
+    hermes.core.Obj.done(move o)
+}
+
+priv fn bare_id(model: str) -> str {
+    let id = std.text.ascii_lower_str(model)
+    match (try id.split_once("/")) { .Ok(p) => p.after.clone(), .Err(_) => id }
+}
+
+/// Only the maker's own endpoint sells the faster tier.
+priv fn has_fast_mode(r: ModelRow, model: str) -> bool {
+    let id = bare_id(model)
+    match r.slug {
+        "anthropic" => {
+            let dashed = id.replace(".", "-")
+            dashed.starts_with("claude-opus-4-8") || dashed.starts_with("claude-opus-5")
+        },
+        "xai" => id.starts_with("grok-4.6"),
+        "openai-api" | "openai-codex" => {
+            let known = false
+            for start in ["gpt-", "o1", "o3", "o4"] { if id.starts_with(start) { known = true } }
+            known && !id.contains("codex")
+        },
+        _ => false,
+    }
+}
+
+/// Names of image and video generators; a chat cannot run on them.
+priv fn makes_pictures(model: str) -> bool {
+    let id = std.text.ascii_lower_str(model)
+    if id.contains("stable-diffusion") { return true }
+    for sep in ["/", "_", "."] { id = id.replace(sep, "-") }
+    for part in id.split("-") { if is_listed(["image", "video", "sdxl", "flux"], part) { return true } }
+    false
+}
+
+/// The newest models of each vendor on a router, in the row's order. Nothing when it has only one vendor.
+priv fn featured(models: [str], slug: str, registry: std.json.Value) -> Vec<str> {
+    if !is_listed(ROUTERS, slug) { return [] }
+    let vendors: Vec<(str, Vec<(str, u64)>)> = []
+    for i in 0..models.len() {
+        let .Ok(p) = try models[i].split_once("/") else { return [] }
+        let info = hermes.llm.registry_entry(registry, slug, models[i])
+        if info is .Null { info = hermes.llm.registry_entry(registry, "openrouter", models[i]) }
+        let dated = (hermes.core.text_or(info, "release_date", ""), i)
+        let known = false
+        for v in 0..vendors.len() { if vendors[v].0 == p.before { vendors[v].1.push(dated.clone()); known = true } }
+        if !known { vendors.push((p.before.clone(), [dated.clone()])) }
+    }
+    if vendors.len() < 2 { return [] }
+    let keep: Vec<u64> = []
+    for (_, all) in vendors {
+        let newest = all.clone()
+        newest.sort_by({ a, b => if a.0 != b.0 { std.text.cmp(b.0, a.0) } else { a.1.cmp(b.1) } })
+        for k in 0..std.num.min(newest.len(), FEATURED_PER_VENDOR) { keep.push(newest[k].1) }
+    }
+    keep.sort()
+    let out: Vec<str> = []
+    for i in keep { out.push(models[i].clone()) }
+    out
+}

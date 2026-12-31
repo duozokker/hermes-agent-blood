@@ -1,0 +1,148 @@
+namespace hermes.kanban
+
+pub struct Access {
+    pub board: Board
+    pub worker: Option<Lease> = .None
+    pub profile: str = "default"
+    pub enabled: bool = false
+    pub origin: Option<Destination> = .None
+    pub auto_subscribe: bool = true
+}
+
+pub layer BoardTools(access: Access): hermes.core.Tools needs { std.sys.Fs,std.sys.Clock,std.sys.Random,http.Client,hermes.net.Targets,Checks } {
+    fn specs() -> Vec<hermes.core.ToolSpec> { hermes.kanban.specs(access.worker.is_some(),access.enabled) }
+    fn call(name: str,args: std.json.Value,ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput {
+        if ctx.depth>0 { return hermes.core.ToolOutput.error("delegated children cannot use kanban tools") }
+        let db=open(access.board.db) catch { _ => return hermes.core.ToolOutput.error("cannot open kanban database") }
+        defer bsqlite.Database.close(move db)
+        let result=call_board(mut db,access,name,args) catch {
+            Refused { message,.. } => return hermes.core.ToolOutput.error(message),
+            _ => return hermes.core.ToolOutput.error("kanban database error"),
+        }
+        hermes.core.ToolOutput { text:result.encode() }
+    }
+}
+
+pub fn required(args: std.json.Value,key: str) -> str fails { Refused } {
+    let v=field(args,key).trim()
+    if v.is_empty() { fail Refused { message:"$key is required" } }
+    move v
+}
+
+pub fn schedule(args: std.json.Value) -> std.json.Value fails { Refused } {
+    let reason=field(args,"reason")
+    let until=field(args,"until").trim()
+    if until.is_empty() && reason.contains("SCHEDULED_UNTIL") {
+        let marker=reason.split("SCHEDULED_UNTIL")[1].trim()
+        if !marker.starts_with("=") && !marker.starts_with(":") { fail Refused { message:"invalid SCHEDULED_UNTIL marker" } }
+        until=marker[1..marker.len()].trim().split(" ")[0].clone()
+        if until.is_empty() { fail Refused { message:"invalid SCHEDULED_UNTIL marker" } }
+    }
+    let obj=select_fields(args,["reason"])
+    if !until.is_empty() {
+        if until.len()==10 { until.push("T00:00:00Z") }
+        if until.len()==16 { until.push(":00Z") }
+        if until.len()==19 { until.push("Z") }
+        let stamp=std.time.parse_rfc3339(until) catch { _ => fail Refused { message:"invalid scheduled deadline '$until'" } }
+        obj.int("scheduled_until",stamp.ns/1000000000)
+    }
+    hermes.core.Obj.done(move obj)
+}
+
+pub fn tool(mut db: bsqlite.Database,a: Access,name: str,args: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,Checks } fails { bsqlite.Error,Refused } {
+    if !a.enabled && a.worker.is_none() || a.worker.is_some() && (name=="kanban_list" || name=="kanban_unblock") {
+        fail Refused { message:"$name is not enabled for this session" }
+    }
+    let board_name=field(args,"board")
+    if !board_name.is_empty() && board_name!=a.board.slug { fail Refused { message:"board mismatch" } }
+    let own=match a.worker { .Some(w) => w.id.clone(),.None => "" }
+    if a.worker is .Some(w) && !owns(w,task(mut db,own)?) { fail Refused { message:"stale worker claim" } }
+    let id=hermes.core.text_or(args,"task_id",own)
+    let out=hermes.core.Obj.new()
+    out.flag("ok",true)
+    if name=="kanban_show" { return show(mut db,id)? }
+    if name=="kanban_list" { return list_tool(mut db,args)? }
+    if name=="kanban_create" {
+        let _ = required(args,"assignee")?
+        let obj=copy_fields(args)
+        obj.text("created_by",a.profile)
+        if !own.is_empty() {
+            obj.text("creator_task_id",own)
+            if field(args,"tenant").is_empty() {
+                obj.text_opt("tenant",hermes.core.text_at(task(mut db,own)?,"tenant"))
+            }
+        }
+        let created=create_on_board(mut db,a.board,a.profile,hermes.core.Obj.done(move obj))?
+        let t=task(mut db,created)?
+        out.text("task_id",created)
+        for k in ["status","workspace_kind","workspace_path","project_id"] { out.put(k,hermes.core.at(t,k) ?? .Null) }
+        let subscribed = false
+        if a.auto_subscribe && a.origin is .Some(origin) && !origin.platform.is_empty() && !origin.chat.is_empty() {
+            let d = origin.clone()
+            d.id = created.clone()
+            subscribed = subscribe(mut db,d) ?? false
+        }
+        out.flag("subscribed",subscribed)
+    } else if name=="kanban_link" {
+        let parent=required(args,"parent_id")?
+        let child=required(args,"child_id")?
+        let before=task(mut db,child)?
+        let run=match a.worker { .Some(w) if owns(w,before) => w.run,_ => 0 }
+        let gated=link(mut db,parent,child,false,run)?
+        out.text("parent_id",parent)
+        out.text("child_id",child)
+        out.flag("gated",gated)
+        if gated { out.text("gated_by",parent) }
+    } else {
+        if id.is_empty() { fail Refused { message:"task_id is required" } }
+        out.text("task_id",id)
+        let t=task(mut db,id)?
+        if name=="kanban_comment" {
+            let _ = required(args,"task_id")?
+            out.int("comment_id",comment(mut db,id,a.profile,required(args,"body")?)?)
+        } else if name=="kanban_attachments" {
+            out.list("attachments",rows(mut db,"SELECT id,filename,content_type,size,uploaded_by,stored_path,created_at FROM task_attachments WHERE task_id=? ORDER BY created_at,id",[sql(id)])?)
+        } else {
+            if a.worker is .Some(w) && !owns(w,t) { fail Refused { message:"worker does not own this run" } }
+            if name=="kanban_attach" {
+                let content=required(args,"content_base64")?
+                let bytes=std.enc.base64_decode_vec(content,.Standard) catch { _ => fail Refused { message:"content_base64 is not valid base64" } }
+                out.int("attachment_id",attach(mut db,a.board,id,required(args,"filename")?,bytes.view_of(),field(args,"content_type"),"agent")?)
+                out.uint("size",bytes.len())
+            } else if name=="kanban_heartbeat" {
+                if !heartbeat(mut db,lease(t),field(args,"note"))? { fail Refused { message:"could not heartbeat $id (unknown id or not running)" } }
+            } else {
+                let target=match name {
+                    "kanban_complete" => "done",
+                    "kanban_schedule" => "scheduled",
+                    "kanban_request_review" => { let _ = required(args,"summary")?
+                        "review" },
+                    "kanban_block" => { let _ = required(args,"reason")?
+                        "blocked" },
+                    "kanban_request_changes" => {
+                        let _ = required(args,"reason")?
+                        if field(previous(mut db,id,"claimed",number(t,"current_run_id"))?,"source_status")!="review" { fail Refused { message:"invalid review state" } }
+                        "ready"
+                    },
+                    "kanban_unblock" => {
+                        if field(t,"status")!="blocked" && field(t,"status")!="scheduled" { fail Refused { message:"could not unblock $id (not blocked, held for a person, or unknown)" } }
+                        "ready"
+                    },
+                    _ => fail Refused { message:"$name not ported yet" },
+                }
+                let files = !hermes.core.items_at(args,"artifacts").is_empty() ||
+                    !hermes.core.items_at(hermes.core.at(args,"metadata") ?? .Null,"artifacts").is_empty()
+                let params=if target=="scheduled" { schedule(args)? } else { args.clone() }
+                let proof: Option<Acceptance> = if target=="done" { prepare_acceptance(mut db,id,params,a.worker)? } else { .None }
+                let status = if files && (target=="done" || target=="review") {
+                    handoff_files(mut db,a.board,t,target,params,a.worker,proof)?
+                } else { transition(mut db,id,target,params,a.worker,proof)? }
+                out.text("status",status)
+                out.put("run_id",hermes.core.at(t,"current_run_id") ?? .Null)
+                if status=="done" { cleanup(mut db,a.board,id)? }
+            }
+        }
+    }
+    hermes.core.Obj.done(move out)
+}

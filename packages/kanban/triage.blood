@@ -1,0 +1,207 @@
+namespace hermes.kanban
+
+/// The host chooses its configured auxiliary model for task, with no board tools.
+pub service Auxiliary {
+    fn ask(task: str,request: hermes.core.ModelRequest,timeout_seconds: u64) -> (str,str) fails { Refused };
+}
+
+priv fn ask(task: str,system: str,user: str,tokens: u64,seconds: u64) -> (str,str) needs { Auxiliary } fails { Refused } {
+    let req=hermes.core.ModelRequest { model:"",temperature:.Some(if task=="kanban_estimator" { 0.0 } else { 0.3 }),max_tokens:.Some(tokens),
+        messages:[hermes.core.Message.text(.System,system),hermes.core.Message.text(.User,user)] }
+    Auxiliary.ask(task,req,seconds)?
+}
+
+priv fn parse_reply(raw: str) -> std.json.Value {
+    let start=raw.find("{") ?? return .Null
+    let end=raw.rfind("}") ?? return .Null
+    if end<=start { return .Null }
+    std.json.Value.parse(raw[start..end+1].clone()) ?? .Null
+}
+
+priv fn failed(reason: str) -> std.json.Value {
+    let obj=hermes.core.Obj.new()
+    obj.flag("ok",false)
+    obj.text("reason",reason)
+    hermes.core.Obj.done(move obj)
+}
+
+pub fn estimate(input: std.json.Value) -> std.json.Value needs { Auxiliary } {
+    let title=hermes.core.clip(field(input,"title").trim(),400)
+    if title.is_empty() { return failed("a title is required to estimate") }
+    let body=hermes.core.clip(field(input,"body").trim(),4000)
+    if body.is_empty() { body="(none)" }
+    let (text,model)=ask("kanban_estimator",ESTIMATE,"Title: $title\n\nDescription:\n$body",300,60) catch {
+        Refused { message,.. } => return failed(message),
+    }
+    let parsed=parse_reply(text)
+    if !(parsed is .Object { .. }) || parsed.encode()=="{}" { return failed("could not parse an estimate from the model") }
+    let obj=hermes.core.Obj.new()
+    obj.flag("ok",true)
+    obj.int("est_tokens",std.num.parse_i64(field(parsed,"est_tokens")) ?? number(parsed,"est_tokens"))
+    let size=std.text.ascii_upper_str(field(parsed,"complexity").trim())
+    if size=="S" || size=="M" || size=="L" { obj.text("complexity",size) } else { obj.null("complexity") }
+    let note=field(parsed,"rationale").trim()
+    if note.is_empty() { obj.null("rationale") } else { obj.text("rationale",note) }
+    if model.is_empty() { obj.null("model") } else { obj.text("model",model) }
+    hermes.core.Obj.done(move obj)
+}
+
+pub struct Routing {
+    pub profiles: Vec<(str,str)> = []
+    pub fallback: str = "default"
+    pub orchestrator: str = "default"
+    pub auto_promote: bool = true
+    pub specify_tokens: u64 = 6000
+}
+
+priv fn routed(r: Routing,child: std.json.Value) -> str {
+    let name=field(child,"assignee").trim()
+    for profile in r.profiles { if profile.0==name { return name.clone() } }
+    r.fallback.clone()
+}
+
+priv fn fanout(mut tx: bsqlite.Database,root: std.json.Value,parsed: std.json.Value,r: Routing) -> Vec<str>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error,Refused } {
+    let id=field(root,"id")
+    let children=hermes.core.items_at(parsed,"tasks")
+    if children.is_empty() { fail Refused { message:"decomposer returned fanout=true with empty tasks list" } }
+    if !tx.query_params("SELECT id FROM task_events WHERE task_id=? AND kind='decomposed'",[sql(id)])?.is_empty() {
+        fail Refused { message:"task already decomposed or moved out of triage" }
+    }
+    // Insert in topological order while returning ids in model order.
+    let ids=Vec.filled<str>(children.len(),"")
+    let left=children.len()
+    while left>0 {
+        let before=left
+        for i in 0..children.len() {
+            if !ids[i].is_empty() { continue }
+            let child=children[i]
+            let parents: Vec<std.json.Value> = []
+            let waiting=false
+            for index in hermes.core.items_at(child,"parents") {
+                let .Some(n)=index.as_u64() else { continue }
+                if n>=ids.len() || n==i { continue }
+                if ids[n].is_empty() { waiting=true
+                    break }
+                parents.push(.Str(ids[n].clone()))
+            }
+            if waiting { continue }
+            let obj=select_fields(root,["workspace_kind","tenant","session_id"])
+            if field(root,"workspace_kind")=="dir" { obj.text_opt("workspace_path",hermes.core.text_at(root,"workspace_path")) }
+            obj.text("created_by",r.orchestrator)
+            obj.text("creator_task_id",id)
+            obj.text("assignee",routed(r,child))
+            obj.text("title",hermes.core.clip(required(child,"title")?,200))
+            obj.text("body",field(child,"body").trim())
+            obj.list("parents",move parents)
+            let cid=insert_task(mut tx,hermes.core.Obj.done(move obj))?
+            if !r.auto_promote { let _ = tx.exec_params("UPDATE tasks SET status='todo' WHERE id=?",[sql(cid)])? }
+            let _ = tx.exec_params("INSERT INTO task_links(parent_id,child_id) VALUES(?,?)",[sql(cid),sql(id)])?
+            ids[i]=cid.clone()
+            left-=1
+        }
+        if left==before { fail Refused { message:"DB rejected graph: cycle in child dependencies" } }
+    }
+    let _ = tx.exec_params("UPDATE tasks SET status='todo',assignee=? WHERE id=?",[sql(r.orchestrator),sql(id)])?
+    let names=std.text.join(ids,", ")
+    let _ = insert_comment(mut tx,id,r.orchestrator,"Decomposed into $names. Root will wake when all children complete.")?
+    let payload=hermes.core.Obj.new()
+    payload.put("child_ids",std.json.Value.parse(std.json.encode(ids)) ?? .Null)
+    payload.text("root_assignee",r.orchestrator)
+    event(mut tx,id,"decomposed",hermes.core.Obj.done(move payload))?
+    move ids
+}
+
+pub fn triage(mut db: bsqlite.Database,id: str,r: Routing,decompose: bool,automatic: bool = false) -> Vec<str>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,Auxiliary } fails { bsqlite.Error,Refused } {
+    let t=task(mut db,id)?
+    if field(t,"status")!="triage" { fail Refused { message:"task is not in triage" } }
+    let title=hermes.core.clip(field(t,"title"),400)
+    let body=hermes.core.text_or(t,"body","(no body)")
+    let (text,_model)=if decompose {
+        let roster=""
+        for p in r.profiles { roster.push("  - ${p.0}: ${p.1}\n") }
+        let user="Task id: $id\nTitle: $title\nBody:\n$body\n\nAvailable profiles (assignees you may pick from):\n$roster\nDefault assignee (used when no profile fits a task): ${r.fallback}\n"
+        ask("kanban_decomposer",DECOMPOSE,user,4000,180)?
+    } else {
+        ask("triage_specifier",SPECIFY,"Task id: $id\nCurrent title: $title\nCurrent body:\n$body\n",std.num.max(1500,r.specify_tokens),120)?
+    }
+    let parsed=parse_reply(text)
+    if parsed is .Null {
+        if decompose { fail Refused { message:"LLM returned malformed JSON" } }
+        if text.trim().is_empty() { fail Refused { message:"LLM returned an empty response" } }
+        parsed=envelope("body",.Str(text.trim()))
+    }
+    write_txn(mut db,|mut tx: bsqlite.Database| -> Vec<str> {
+        let current=task(mut tx,id)?
+        if loop_held(mut tx,id)? {
+            if automatic { fail Refused { message:"held for a person after repeated blocks" } }
+            let _ = tx.exec_params("UPDATE tasks SET block_kind=NULL,block_recurrences=0 WHERE id=?",[sql(id)])?
+            event(mut tx,id,"triage_escalation_recovered",.Null)?
+        }
+        if field(current,"status")!="triage" { fail Refused { message:"task moved out of triage before promotion" } }
+        if decompose && (hermes.core.flag_at(parsed,"fanout") ?? false) { return fanout(mut tx,current,parsed,r)? }
+        let new_title=field(parsed,"title").trim()
+        let new_body=field(parsed,"body").trim()
+        if new_title.is_empty() && new_body.is_empty() { fail Refused { message:"LLM response missing title and body" } }
+        let user=if decompose { routed(r,parsed) } else { "" }
+        let _ = tx.exec_params("""
+            UPDATE tasks SET title=coalesce(?,title),body=coalesce(?,body),assignee=coalesce(assignee,?),status='todo' WHERE id=?
+            """,[nullable(new_title),nullable(new_body),nullable(user),sql(id)])?
+        event(mut tx,id,"specified",.Null)?
+        []
+    })?
+}
+
+pub layer Auxiliary.None: Auxiliary {
+    fn ask(_task: str,_request: hermes.core.ModelRequest,_timeout_seconds: u64) -> (str,str) fails { Refused } {
+        fail Refused { message:"kanban auxiliary model is not configured" }
+    }
+}
+
+// Order by event id. A synthetic unblock or promotion must not release a human hold.
+pub fn loop_held(mut db: bsqlite.Database,id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let events=rows(mut db,"""
+        SELECT kind,payload,payload IS NULL AS missing FROM task_events WHERE task_id=? AND kind IN
+        ('block_loop_detected','triage_escalation_recovered','unblocked','status','promoted_manual','completed',
+         'review_requested','decomposed','dependency_wait','reclaimed') ORDER BY id DESC
+        """,[sql(id)])?
+    for e in events {
+        let p=hermes.core.at(e,"payload") ?? .Null
+        let kind=field(e,"kind")
+        if kind=="block_loop_detected" { return true }
+        if kind=="unblocked" && number(e,"missing")==1 { return false }
+        if kind=="triage_escalation_recovered" || kind=="promoted_manual" || kind=="completed" || kind=="review_requested" { return false }
+        if !(p is .Object { .. }) || (hermes.core.flag_at(p,"automatic") ?? false) { continue }
+        let release=match kind {
+            "status" => hermes.core.text_at(p,"status").is_some() && field(p,"reason")!="ancestor_reopened",
+            "decomposed" => !hermes.core.items_at(p,"child_ids").is_empty(),
+            "dependency_wait" => field(p,"kind")=="dependency",
+            "reclaimed" => hermes.core.flag_at(p,"manual") ?? false,
+            _ => hermes.core.at(p,"deadline").is_none(),
+        }
+        if release { return false }
+    }
+    false
+}
+
+pub fn candidates(mut db: bsqlite.Database,tenant: str = "") -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids: Vec<str> = []
+    for t in rows(mut db,"SELECT id,tenant FROM tasks WHERE status='triage' ORDER BY created_at,id",[])? {
+        let id=field(t,"id")
+        if !tenant.is_empty() && field(t,"tenant")!=tenant { continue }
+        if !loop_held(mut db,id)? { ids.push(id.clone()) }
+    }
+    move ids
+}
+
+pub fn auto_decompose(mut db: bsqlite.Database,r: Routing,limit: u64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,Auxiliary } fails { bsqlite.Error } {
+    if limit==0 { return }
+    let count:u64=0
+    for id in candidates(mut db)? {
+        if count>=limit { break }
+        count+=1
+        let _ = triage(mut db,id,r,true,true) catch { Refused { .. } => continue,e => fail e }
+    }
+}

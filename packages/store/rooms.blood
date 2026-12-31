@@ -1,0 +1,308 @@
+namespace hermes.store
+
+pub const ROOM_PROTOCOL: i64 = 2
+
+priv const ROOMS: str = """
+    CREATE TABLE IF NOT EXISTS hosted_rooms (
+            room_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            members_json TEXT NOT NULL,
+            authority_gateway_id TEXT NOT NULL,
+            authority_epoch INTEGER NOT NULL DEFAULT 1 CHECK (authority_epoch >= 1),
+            next_seq INTEGER NOT NULL DEFAULT 1 CHECK (next_seq >= 1),
+            event_bytes INTEGER NOT NULL DEFAULT 0 CHECK (event_bytes >= 0),
+            revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            disbanded_at REAL
+        );
+    CREATE TABLE IF NOT EXISTS hosted_room_events (
+            room_id TEXT NOT NULL,
+            seq INTEGER NOT NULL CHECK (seq >= 1),
+            event_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            actor_json TEXT NOT NULL,
+            authority_epoch INTEGER CHECK (authority_epoch IS NULL OR authority_epoch >= 1),
+            payload_json TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            PRIMARY KEY (room_id, seq),
+            UNIQUE (room_id, event_id),
+            FOREIGN KEY (room_id) REFERENCES hosted_rooms(room_id)
+        );
+    CREATE TABLE IF NOT EXISTS hosted_room_retired_ids (
+            room_id TEXT PRIMARY KEY,
+            retired_at REAL NOT NULL
+        );
+    CREATE INDEX IF NOT EXISTS idx_hosted_room_events_cursor ON hosted_room_events(room_id,seq);
+    CREATE INDEX IF NOT EXISTS idx_hosted_room_events_kind ON hosted_room_events(room_id,kind,seq);
+    """
+
+pub fn room_key(value: str, label: str) -> str fails { Error } {
+    let key = value.trim()
+    if key.is_empty() || key.len()>128 { fail Error.Invalid("invalid $label") }
+    for (i,c) in key.char_indices() {
+        if (c>='0' && c<='9') || (c>='a' && c<='z') || (c>='A' && c<='Z') { continue }
+        if i==0 || !".:_-".contains(std.text.from_scalar(c)) { fail Error.Invalid("invalid $label") }
+    }
+    key
+}
+
+/// The caller chooses the profile or shared hosted-room database.
+pub fn create_room(mut db: bsqlite.Database, room: str, name: str, members: std.json.Value, gateway: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        insert_room(mut tx,room,name,members,gateway,true)?
+    })?
+}
+
+/// Promotion must create a new room, even an identical existing room is a conflict.
+pub fn create_room_tx(mut tx: bsqlite.Database, room: str, name: str, members: std.json.Value, gateway: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    insert_room(mut tx,room,name,members,gateway,false)?
+}
+
+priv fn insert_room(mut tx: bsqlite.Database, room: str, name: str, members: std.json.Value, gateway: str, retry: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    let id = room_key(room,"room_id")?
+    let owner = room_key(gateway,"authority_gateway_id")?
+    let label = name.trim()
+    if label.is_empty() || std.text.char_count(label)>200 { fail Error.Invalid("invalid room name") }
+    if !members.is_array() || members.len()>128 { fail Error.Invalid("invalid members") }
+    for i in 0..members.len() {
+        if members.at_view(i) is .Some(m) && !m.is_object() { fail Error.Invalid("each room member must be an object") }
+    }
+    let body = hermes.agent.canonical(members)
+    if body.len()>131072 { fail Error.Invalid("members is too large") }
+    let _ = tx.exec(ROOMS)?
+    let old = tx.query_params("SELECT name,members_json,authority_gateway_id,disbanded_at FROM hosted_rooms WHERE room_id=?",[bsqlite.OwnedVal.text(id)])?
+    if !old.is_empty() {
+        let v = old.rows[0].vals
+        if !retry || !v[3].is_null() || v[0].as_str()!=.Some(label.clone()) || v[1].as_str()!=.Some(body.clone()) || v[2].as_str()!=.Some(owner.clone()) {
+            fail Error.Invalid("room_id already exists with different state")
+        }
+        return
+    }
+    if !tx.query_params("SELECT 1 FROM hosted_room_retired_ids WHERE room_id=?",[bsqlite.OwnedVal.text(id)])?.is_empty() {
+        fail Error.Invalid("room_id belongs to a disbanded room")
+    }
+    if (tx.query("SELECT count(*) FROM hosted_rooms WHERE disbanded_at IS NULL")?.rows[0].vals[0].as_i64() ?? 0)>=256 {
+        fail Error.Invalid("Too many active Group Chats")
+    }
+    let _ = tx.exec_params("""
+        INSERT INTO hosted_rooms(room_id,name,members_json,authority_gateway_id,created_at,updated_at)
+        VALUES(?1,?2,?3,?4,?5,?5)
+        """,[bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(label),bsqlite.OwnedVal.text(body),bsqlite.OwnedVal.text(owner),.Real(now())])?
+}
+
+pub struct RoomEvent {
+    pub id: str
+    pub kind: str
+    pub actor: std.json.Value
+    pub payload: std.json.Value
+    pub gateway: str
+    pub epoch: i64
+    pub expected_seq: Option<i64> = .None
+}
+
+priv fn actor_json(actor: std.json.Value, kind: str) -> str fails { Error } {
+    let role = hermes.core.text_or(actor,"kind","")
+    let required = match kind {
+        "message.user" => "user",
+        "message.member" => "member",
+        "member.unavailable" | "room.activity" | "room.assignment" | "room.continued" | "room.routed" |
+        "room.stop_requested" | "turn.deferred" | "turn.reassigned" | "turn.cancelled" | "turn.failed" |
+        "turn.settled" | "turn.started" | "turn.tools" => "gateway",
+        "authority.claimed" | "authority.lost" | "room.context_set" | "room.created" | "room.disbanded" |
+        "room.members_changed" | "room.renamed" | "room.workspace_set" => "system",
+        _ => fail Error.Invalid("invalid event kind"),
+    }
+    if role!=required { fail Error.Invalid("actor kind '$role' cannot append '$kind'") }
+    let out = hermes.core.Obj.new()
+    out.text("kind",role)
+    out.text("id",room_key(hermes.core.text_or(actor,"id",""),"actor.id")?)
+    let unknown = false
+    hermes.core.each_field(actor) { k,_ =>
+        if k!="kind" && k!="id" && k!="display_name" && k!="profile" && k!="connection_id" { unknown=true }
+    }
+    if unknown { fail Error.Invalid("unknown actor fields") }
+    for k in ["display_name","profile","connection_id"] {
+        if actor.get_view(k) is .Some(v) && !v.is_null() {
+            let text = (v.as_str() ?? fail Error.Invalid("actor.$k must be a string")).trim()
+            let max_chars: u64 = if k=="display_name" { 200 } else { 128 }
+            if std.text.char_count(text)>max_chars { fail Error.Invalid("actor.$k is too long") }
+            if !text.is_empty() { out.text(k,text) }
+        }
+    }
+    hermes.agent.canonical(hermes.core.Obj.done(move out))
+}
+
+/// Retry an event by id even if the room has moved on since the first commit.
+pub fn append_event(mut db: bsqlite.Database, room: str, event: RoomEvent) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    if event.kind=="message.user" || event.kind=="message.member" {
+        if event.payload.get_view("attachments") is .Some(items) && (!items.is_array() || items.len()>0) {
+            fail Error.Invalid("hosted room attachments not ported yet")
+        }
+    }
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> i64 {
+        append_event_tx(mut tx,room,event)?
+    })?
+}
+
+/// The caller verifies attachment manifests in this same transaction.
+pub fn append_event_tx(mut tx: bsqlite.Database, room: str, event: RoomEvent) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    let id = room_key(room,"room_id")?
+    let key = room_key(event.id,"event_id")?
+    let owner = room_key(event.gateway,"authority_gateway_id")?
+    let actor = actor_json(event.actor,event.kind)?
+    if !event.payload.is_object() { fail Error.Invalid("payload must be an object") }
+    let payload = hermes.agent.canonical(event.payload)
+    if payload.len()>262144 { fail Error.Invalid("payload is too large") }
+    let old = tx.query_params("""
+        SELECT seq,kind,actor_json,authority_epoch,payload_json FROM hosted_room_events WHERE room_id=? AND event_id=?
+        """,[bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(key)])?
+    if !old.is_empty() {
+        let v = old.rows[0].vals
+        if v[1].as_str()!=.Some(event.kind.clone()) || v[2].as_str()!=.Some(actor.clone()) ||
+            v[3].as_i64()!=.Some(event.epoch) || v[4].as_str()!=.Some(payload.clone()) {
+            fail Error.Invalid("event_id already exists with different content")
+        }
+        return v[0].as_i64() ?? 0
+    }
+    let rows = tx.query_params("""
+        SELECT next_seq,event_bytes FROM hosted_rooms WHERE room_id=? AND disbanded_at IS NULL
+          AND authority_gateway_id=? AND authority_epoch=?
+        """,[bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(owner),.Int(event.epoch)])?
+    if rows.is_empty() { fail Error.Invalid("stale hosted room authority") }
+    let seq = rows.rows[0].vals[0].as_i64() ?? 0
+    if event.expected_seq is .Some(cursor) && cursor!=seq-1 { fail Error.Invalid("room changed before event publication") }
+    let control = match event.kind {
+        "authority.claimed" | "authority.lost" | "room.disbanded" | "room.stop_requested" => true,
+        _ => false,
+    }
+    let reserve: i64 = if control { 1048576 } else { 0 }
+    let bytes = (key.len()+event.kind.len()+actor.len()+payload.len()).to_i64()
+    if seq > (if control { 50064 } else { 50000 }) {
+        fail Error.Invalid("This Group Chat reached its history limit. Start a new Group Chat to continue.")
+    }
+    if (rows.rows[0].vals[1].as_i64() ?? 0)+bytes>268435456+reserve {
+        fail Error.Invalid("This Group Chat reached its storage limit. Start a new Group Chat to continue.")
+    }
+    let capacity=16777216+reserve-bytes
+    if gateway_bytes(mut tx)? > capacity {
+        let _=prune_disbanded_tx(mut tx,.None,capacity)?
+        if gateway_bytes(mut tx)? > capacity { fail Error.Invalid("Group Chat storage is full on this host. Delete an old Group Chat and try again.") }
+    }
+    let stamp = now()
+    let _ = tx.exec_params("""
+        INSERT INTO hosted_room_events(room_id,seq,event_id,kind,actor_json,authority_epoch,payload_json,created_at)
+        VALUES(?,?,?,?,?,?,?,?)
+        """,[bsqlite.OwnedVal.text(id),.Int(seq),bsqlite.OwnedVal.text(key),bsqlite.OwnedVal.text(event.kind),
+            bsqlite.OwnedVal.text(actor),.Int(event.epoch),bsqlite.OwnedVal.text(payload),.Real(stamp)])?
+    if tx.exec_params("""
+        UPDATE hosted_rooms SET next_seq=next_seq+1,event_bytes=event_bytes+?,updated_at=? WHERE room_id=? AND next_seq=?
+        """,[bsqlite.OwnedVal.Int(bytes),.Real(stamp),bsqlite.OwnedVal.text(id),.Int(seq)])? != 1 {
+        fail Error.Invalid("hosted room sequence advance lost its write fence")
+    }
+    seq
+}
+
+priv fn log_page(move events: Vec<std.json.Value>, cursor: i64, latest: i64, gateway: str, epoch: i64) -> std.json.Value {
+    let auth = hermes.core.Obj.new()
+    auth.text("gateway_id",gateway)
+    auth.int("epoch",epoch)
+    let o = hermes.core.Obj.new()
+    o.put("authority",hermes.core.Obj.done(move auth))
+    o.int("latest_seq",latest)
+    o.int("cursor",cursor)
+    o.flag("has_more",cursor<latest)
+    o.list("events",move events)
+    hermes.core.Obj.done(move o)
+}
+
+pub fn room_log(mut db: bsqlite.Database, room: str, since: i64 = 0, limit: i64 = 100, include_disbanded: bool = false) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    if since<0 || limit<1 || limit>500 { fail Error.Invalid("invalid log cursor or limit") }
+    db.transaction(|mut tx: bsqlite.Database| -> std.json.Value {
+        let info = tx.query_params("""
+            SELECT next_seq,authority_gateway_id,authority_epoch FROM hosted_rooms WHERE room_id=? AND (disbanded_at IS NULL OR ?)
+            """,[bsqlite.OwnedVal.text(room),bsqlite.OwnedVal.bool(include_disbanded)])?
+        if info.is_empty() { fail Error.Invalid("Unknown room $room") }
+        let latest = (info.rows[0].vals[0].as_i64() ?? 1)-1
+        let owner = info.rows[0].vals[1].as_str() ?? ""
+        let epoch = info.rows[0].vals[2].as_i64() ?? 0
+        if since>latest { fail Error.Invalid("since_seq is ahead of the hosted room log") }
+        let events: Vec<std.json.Value> = []
+        let cursor = since
+        let bytes: u64 = 0
+        while cursor<latest && events.len().to_i64()<limit {
+            let rows = tx.query_params("""
+                SELECT seq,event_id,kind,actor_json,authority_epoch,payload_json,created_at
+                FROM hosted_room_events WHERE room_id=? AND seq>? ORDER BY seq LIMIT min(8,?)
+                """,[bsqlite.OwnedVal.text(room),.Int(cursor),.Int(limit-events.len().to_i64())])?
+            if rows.is_empty() { fail Error.Invalid("Missing room event") }
+            for row in rows.rows {
+                let v = row.vals
+                let seq = v[0].as_i64() ?? 0
+                if seq!=cursor+1 { fail Error.Invalid("Missing room event") }
+                let item = hermes.core.Obj.new()
+                item.int("seq",seq)
+                item.text("room_id",room)
+                item.text("event_id",v[1].as_str() ?? "")
+                item.text("kind",v[2].as_str() ?? "")
+                item.put("actor",std.json.Value.parse(v[3].as_str() ?? "") ?? fail Error.Invalid("Invalid actor"))
+                if v[4].as_i64() is .Some(n) { item.int("authority_epoch",n) } else { item.null("authority_epoch") }
+                item.put("payload",std.json.Value.parse(v[5].as_str() ?? "") ?? fail Error.Invalid("Invalid payload"))
+                item.float("created_at",real(v[6]))
+                item.flag("idempotent",false)
+                let value = hermes.core.Obj.done(move item)
+                if !events.is_empty() { bytes+=1 }
+                bytes+=value.encode().len()
+                if bytes+log_page([],seq,latest,owner,epoch).encode().len()>2097152 {
+                    return log_page(move events,cursor,latest,owner,epoch)
+                }
+                events.push(move value)
+                cursor=seq
+            }
+        }
+        log_page(move events,cursor,latest,owner,epoch)
+    })?
+}
+
+priv fn gateway_bytes(mut tx: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    tx.query("SELECT sum(event_bytes) FROM hosted_rooms")?.rows[0].vals[0].as_i64() ?? 0
+}
+
+/// Pass the disband timestamp for routine retention. A capacity check only evicts enough old rooms for its event.
+pub fn prune_disbanded_tx(mut tx: bsqlite.Database, stamp: Option<f64>, capacity: i64 = 16777216)
+    -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let used=gateway_bytes(mut tx)?
+    let old=tx.query("""
+        SELECT room_id,event_bytes,disbanded_at FROM hosted_rooms WHERE disbanded_at IS NOT NULL
+        ORDER BY disbanded_at,room_id
+        """)?
+    let excess=tx.query("""
+        SELECT room_id FROM hosted_rooms WHERE disbanded_at IS NOT NULL
+        ORDER BY disbanded_at DESC,room_id LIMIT -1 OFFSET 512
+        """)?
+    let over_count=Set.new<str>()
+    for row in excess.rows { over_count.insert(row.vals[0].as_str() ?? "") }
+    let ids: Vec<bsqlite.OwnedVal> = []
+    for row in old.rows {
+        let v=row.vals
+        let expired=stamp.is_some() && real(v[2])<=(stamp ?? 0.0)-7776000.0
+        if used<=capacity && !expired && !over_count.contains(v[0].as_str() ?? "") { continue }
+        used-=v[1].as_i64() ?? 0
+        ids.push(v[0].clone())
+    }
+    if ids.is_empty() { return 0 }
+    let filter="room_id IN (${std.text.repeat("?,",ids.len()-1)}?)"
+    let _=tx.exec_params("""
+        INSERT OR IGNORE INTO hosted_room_retired_ids(room_id,retired_at)
+        SELECT room_id,disbanded_at FROM hosted_rooms WHERE $filter AND disbanded_at IS NOT NULL
+        """,ids)?
+    for table in ["hosted_room_policy_transcript_state","hosted_room_policy_transcript","hosted_room_policy_publications",
+        "hosted_room_policy_watermarks","hosted_room_policy_events","hosted_room_policy_threads","hosted_room_policy_cursors",
+        "hosted_room_driver_tasks","hosted_room_driver_leases","hosted_room_remote_runs","hosted_room_links",
+        "hosted_room_peer_reservations","hosted_room_events","hosted_rooms"] {
+        if !tx.query_params("SELECT name FROM sqlite_master WHERE type='table' AND name=?",[bsqlite.OwnedVal.text(table)])?.is_empty() {
+            let _=tx.exec_params("DELETE FROM $table WHERE $filter",ids)?
+        }
+    }
+    ids.len()
+}

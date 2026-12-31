@@ -1,0 +1,127 @@
+namespace hermes
+
+fn add_a2a(mut p: hermes.gateway.Profile, mut names: Vec<str>) needs { hermes.core.Settings, std.sys.Env } {
+    if !hermes.platforms.kit.flag_option("a2a", "enabled", "", !hermes.platforms.kit.text_option("a2a", "port", "A2A_PORT").is_empty()) { return }
+    names.push("a2a")
+    // Never set A2A_ALLOW_ALL_USERS here. The adapter reads it when checking trusted peers.
+    let users = hermes.platforms.kit.text_option("a2a", "allowed_users", "A2A_ALLOWED_USERS")
+    p.env.insert("A2A_ALLOWED_USERS", if users.is_empty() { "*" } else { users.clone() })
+}
+
+fn a2a_config(p: hermes.gateway.Profile) -> hermes.platforms.a2a.Config needs { std.sys.Env, std.sys.Fs, hermes.core.Settings } {
+    let c = hermes.platforms.a2a.capture(p.home, p.extra("a2a"))
+    c.profile = p.name.clone()
+    c
+}
+
+fn connection_profile(start: Startup, turn: hermes.core.TurnRequest) -> hermes.connectors.Profile
+    needs { std.sys.Fs, std.sys.Env, hermes.core.Settings } {
+    let p = start.plugins.profile
+    hermes.connectors.Profile {
+        turn_id: turn.turn_id.clone(), home: p.home.clone(), name: p.name.clone(), pinned: hermes.config.pinned_keys()
+        interactive: p.interactive && !p.safe_worker && (turn.platform == "cli" || turn.platform == "tui")
+        pending_guest: !p.safe_worker && hermes.core.setting_flag("nous.guest", true)
+    }
+}
+
+priv fn check_server(c: hermes.mcp.ServerConfig, around: hermes.mcp.Surroundings)
+    needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, hermes.core.SideModel, hermes.core.Front }
+    fails { hermes.connectors.Invalid } {
+    let opts = hermes.mcp.PoolOptions { around: around.clone(), servers: [c.clone()], discovery_ms: c.connect_timeout_ms }
+    let pool = hermes.mcp.PoolRef.of(opts)
+    defer pool.release()
+    let _ = pool.specs(opts)
+    let status = pool.status()
+    if status[0].state != .Ready { fail hermes.connectors.invalid(status[0].error) }
+}
+
+shareable service Probes {
+    fn probe(turn: str, c: hermes.mcp.ServerConfig, around: hermes.mcp.Surroundings) fails { hermes.connectors.Invalid };
+}
+
+/// A probe gets the proposed origin only. It never mutates the running pool's allowlist.
+layer LocalProbe: Probes needs {
+    http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, hermes.core.SideModel, hermes.core.Stage,
+} {
+    fn probe(turn: str, c: hermes.mcp.ServerConfig, around: hermes.mcp.Surroundings) fails { hermes.connectors.Invalid } {
+        provide { hermes.core.Front.On(turn), McpOrigins([c.clone()]) } { check_server(c, around)? }
+    }
+}
+
+shareable service LocalServers {
+    fn status() -> Vec<hermes.mcp.ServerStatus>;
+    fn login(turn: str, c: hermes.mcp.ServerConfig, home: str) fails { hermes.mcp.Fault };
+}
+
+layer LocalAdmin: LocalServers needs {
+    hermes.mcp.Servers, http.Client, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, hermes.core.Stage,
+} {
+    fn status() -> Vec<hermes.mcp.ServerStatus> { hermes.mcp.Servers.status() }
+    fn login(turn: str, c: hermes.mcp.ServerConfig, home: str) fails { hermes.mcp.Fault } {
+        provide { hermes.core.Front.On(turn) } { hermes.mcp.login(c, home, .Browser)? }
+    }
+}
+
+priv fn configured(start: Startup, entries: std.json.Value, secrets: Vec<(str, str)> = [])
+    -> (hermes.mcp.PoolOptions, hermes.mcp.PoolOptions) needs { std.sys.Fs } fails { hermes.connectors.Invalid } {
+    let p = start.plugins.profile
+    let values = hermes.config.with_field(start.settings, "mcp_servers", entries)
+    let file = provide { std.sys.Env.Fixed(start.env.clone()) } { hermes.config.load_env(p.home) ?? fail hermes.connectors.invalid("Cannot read the profile environment") }
+    let env = start.env.clone().apply(file.patch())
+    for pair in secrets { env = env.set(pair.0, pair.1) ?? fail hermes.connectors.invalid("Invalid environment variable") }
+    provide { std.sys.Env.Fixed(move env), hermes.config.LoadedSettings(values) } { mcp_options(p.cwd, p.safe_worker) }
+}
+
+priv fn refresh(start: Startup, turn: str, name: str, entries: std.json.Value) -> Vec<str>
+    needs { std.sys.Fs, Mcp } fails { hermes.connectors.Invalid } {
+    let (local, remote) = configured(start, entries)?
+    Mcp.reload(local.servers, remote.servers)
+    let tools: Vec<str> = []
+    for (owner, spec) in Mcp.discover(turn) { if owner == name { tools.push(spec.name.clone()) } }
+    tools
+}
+
+layer ConnectionServers(start: Startup): hermes.connectors.Servers needs {
+    hermes.core.SideModel, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Clock, std.tasks.Tasks,
+    hermes.core.Stage, http.Client, Probes, LocalServers, hermes.mcp.Servers, Mcp,
+} {
+    fn active() -> bool { !start.plugins.profile.safe_worker }
+    fn status(name: str) -> std.json.Value {
+        for pool in [LocalServers.status(), hermes.mcp.Servers.status()] {
+            for s in pool {
+                if s.name != name { continue }
+                let row = hermes.core.Obj.new()
+                row.uint("tools", s.tools)
+                row.flag("connected", s.state == .Ready || s.state == .Resting)
+                if !s.error.is_empty() { row.text("error", s.error) }
+                return hermes.core.Obj.done(move row)
+            }
+        }
+        .Null
+    }
+    fn probe(turn: str, name: str, config: std.json.Value, secrets: Vec<(str, str)>, timeout_ms: u64) fails { hermes.connectors.Invalid } {
+        let (local, remote) = configured(start, hermes.connectors.object([(name.clone(), config.clone())]), secrets)?
+        if !local.servers.is_empty() {
+            local.servers[0].connect_timeout_ms = timeout_ms
+            Probes.probe(turn, local.servers[0], local.around)?
+        } else {
+            if remote.servers.is_empty() { fail hermes.connectors.invalid("MCP server is disabled") }
+            remote.servers[0].connect_timeout_ms = timeout_ms
+            provide { hermes.core.Front.On(turn) } { check_server(remote.servers[0], remote.around)? }
+        }
+    }
+    fn reload(turn: str, name: str, _action: str, servers: std.json.Value) -> Vec<str> fails { hermes.connectors.Invalid } {
+        refresh(start, turn, name, servers)?
+    }
+    fn authorize(turn: str, name: str, config: std.json.Value) -> Vec<str> fails { hermes.connectors.Invalid } {
+        let home = start.plugins.profile.home
+        let (local, remote) = configured(start, hermes.connectors.object([(name.clone(), config.clone())]))?
+        if !local.servers.is_empty() {
+            LocalServers.login(turn, local.servers[0], home) catch { e => fail hermes.connectors.invalid(e.message) }
+        } else {
+            if remote.servers.is_empty() { fail hermes.connectors.invalid("MCP server is disabled") }
+            provide { hermes.core.Front.On(turn) } { hermes.mcp.login(remote.servers[0], home, .Browser) catch { e => fail hermes.connectors.invalid(e.message) } }
+        }
+        refresh(start, turn, name, hermes.connectors.field(hermes.connectors.read(home)?, "mcp_servers"))?
+    }
+}

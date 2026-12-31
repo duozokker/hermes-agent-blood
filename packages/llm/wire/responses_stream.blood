@@ -1,0 +1,496 @@
+/// Reads a Responses stream from its raw events. The finished items are the answer; the deltas are
+/// for the screen, and fill in what a server leaves out of the items.
+namespace hermes.llm.wire
+
+priv struct Held {
+    index: Option<u64>
+    /// Arrival order, for servers that send no index.
+    order: u64
+    item: std.json.Value
+}
+
+priv struct OpenItem {
+    id: str
+    index: Option<u64>
+    order: u64
+    phase: str
+    /// A tool call: its item as announced and its arguments so far.
+    call: Option<std.json.Value> = .None
+    arguments: str = ""
+    place: u64 = 0
+    blanks: BlankWatch = BlankWatch.new()
+}
+
+pub struct ResponsesStream {
+    issuer: str
+    model: str
+    /// Tool names on the wire and what they stand for.
+    names: Vec<(str, str)>
+    priv speech: Speech = Speech.new()
+    priv citations: CitationScrubber = CitationScrubber.new()
+    priv items: Vec<Held> = []
+    priv open: Vec<OpenItem> = []
+    priv order: u64 = 0
+    priv calls: u64 = 0
+    priv phase: str = ""
+    priv text: str = ""
+    /// Text whose item is not finished.
+    priv unsettled: str = ""
+    priv is_new_message: bool = false
+    priv is_answer_open: bool = false
+    priv saw_answer: bool = false
+    priv saw_end: bool = false
+    priv is_completed: bool = false
+    priv status: str = "completed"
+    priv reason: str = ""
+    priv error: std.json.Value = .Null
+    priv usage: std.json.Value = .Null
+    priv served: Option<str> = .None
+    priv summary: Option<u64> = .None
+}
+
+pub fn ResponsesStream.new(t: ResponsesTarget, names: Vec<(str, str)>) -> ResponsesStream {
+    ResponsesStream { issuer: t.issuer.clone(), model: t.model.clone(), names: names.clone() }
+}
+
+/// Whether the server marked the end of its answer.
+pub fn ResponsesStream.has_ended(s: ResponsesStream) -> bool { s.saw_end }
+
+priv fn kind_in(v: std.json.Value) -> str { hermes.core.text_or(v, "type", "") }
+priv fn is_call(v: std.json.Value) -> bool { kind_in(v).contains("function_call") }
+priv fn phase_of(item: std.json.Value) -> str { std.text.ascii_lower_str(hermes.core.text_or(item, "phase", "").trim()) }
+priv fn is_aside(phase: str) -> bool { phase == "commentary" || phase == "analysis" }
+
+priv fn ResponsesStream.real_name(s: ResponsesStream, name: str) -> str {
+    for n in s.names { if n.0 == name { return n.1.clone() } }
+    name.clone()
+}
+
+/// The open item an event speaks of: by its id, else by its index.
+priv fn ResponsesStream.find(s: ResponsesStream, id: str, index: Option<u64>) -> Option<u64> {
+    for i in 0..s.open.len() { if !id.is_empty() && s.open[i].id == id { return .Some(i) } }
+    if index is .None { return .None }
+    for i in 0..s.open.len() { if s.open[i].index == index { return .Some(i) } }
+    .None
+}
+
+priv fn ResponsesStream.added(mut s: ResponsesStream, v: std.json.Value, on: hermes.core.Delta -> bool) -> Flow {
+    let item = hermes.core.at(v, "item") ?? .Null
+    let is_message = kind_in(item) == "message"
+    s.phase = if is_message { phase_of(item) } else { "" }
+    if is_message {
+        s.is_new_message = true
+        if !is_aside(s.phase) {
+            s.saw_answer = true
+            s.is_answer_open = true
+        }
+    }
+    let o = OpenItem { id: hermes.core.text_or(item, "id", ""), index: hermes.core.uint_at(v, "output_index"), order: s.order, phase: s.phase.clone() }
+    s.order += 1
+    let go = true
+    if is_call(item) {
+        o.call = .Some(item.clone())
+        o.arguments = hermes.core.text_or(item, "arguments", "")
+        o.place = s.calls
+        s.calls += 1
+        go = s.speech.quiet(on)
+            && on(.Tool { index: o.place, name: .Some(s.real_name(hermes.core.text_or(item, "name", ""))), arguments: o.arguments.clone() })
+    }
+    s.open.push(o)
+    if go { .Go } else { .Stopped }
+}
+
+priv fn ResponsesStream.phase_at(s: ResponsesStream, v: std.json.Value) -> str {
+    let id = hermes.core.text_or(v, "item_id", "")
+    match s.find(id, .None) { .Some(i) => s.open[i].phase.clone(), .None => s.phase.clone() }
+}
+
+priv fn ResponsesStream.said(mut s: ResponsesStream, v: std.json.Value, on: hermes.core.Delta -> bool) -> Flow {
+    let piece = hermes.core.text_or(v, "delta", "")
+    if piece.is_empty() { return .Go }
+    if is_aside(s.phase_at(v)) { return s.speech.think(piece, on) }
+    if s.is_new_message && !s.text.is_empty() { piece = "\n\n$piece" }
+    s.is_new_message = false
+    s.is_answer_open = true
+    s.text.push(piece)
+    s.unsettled.push(piece)
+    s.speech.say(s.citations.feed(piece), on)
+}
+
+priv fn ResponsesStream.argued(mut s: ResponsesStream, v: std.json.Value, on: hermes.core.Delta -> bool) -> Flow fails { hermes.core.ModelError } {
+    let .Some(i) = s.find(hermes.core.text_or(v, "item_id", ""), hermes.core.uint_at(v, "output_index")) else { return .Go }
+    if s.open[i].call is .None { return .Go }
+    let whole = hermes.core.text_or(v, "arguments", "")
+    if kind_in(v).ends_with(".done") {
+        if !whole.trim().is_empty() { s.open[i].arguments = whole }
+        return .Go
+    }
+    let piece = hermes.core.text_or(v, "delta", "")
+    s.open[i].arguments.push(piece)
+    if s.open[i].blanks.feed(piece) { fail malformed("The arguments of a tool call turned into endless whitespace") }
+    if on(.Tool { index: s.open[i].place, name: .None, arguments: piece }) { .Go } else { .Stopped }
+}
+
+priv fn ResponsesStream.done(mut s: ResponsesStream, v: std.json.Value) {
+    let .Some(item) = hermes.core.at(v, "item") else { return () }
+    if item.is_null() { return () }
+    let index = hermes.core.uint_at(v, "output_index")
+    let place = s.find(hermes.core.text_or(item, "id", ""), index)
+    // A call is known by its call id first: some servers rename the item when it is done.
+    let call_id = hermes.core.text_or(item, "call_id", "")
+    if is_call(item) && !call_id.is_empty() {
+        for i in 0..s.open.len() {
+            if s.open[i].call is .Some(c) && hermes.core.text_or(c, "call_id", "") == call_id { place = .Some(i) }
+        }
+    }
+    let order = s.order
+    if place is .Some(i) {
+        order = s.open[i].order
+        if index is .None { index = s.open[i].index }
+        if is_call(item) && hermes.core.text_or(item, "arguments", "").trim().is_empty() { item = with(item, "arguments", .Str(s.open[i].arguments.clone())) }
+        let _ = try s.open.remove(i)
+    } else { s.order += 1 }
+    if kind_in(item) == "message" && !is_aside(phase_of(item)) {
+        s.is_answer_open = false
+        s.unsettled = ""
+    }
+    s.items.push(Held { index, order, item })
+}
+
+priv fn ResponsesStream.ended(mut s: ResponsesStream, kind: str, response: std.json.Value) {
+    s.saw_end = true
+    s.is_completed = kind == "completed"
+    s.status = std.text.ascii_lower_str(hermes.core.text_or(response, "status", kind))
+    s.usage = hermes.core.at(response, "usage") ?? .Null
+    s.error = hermes.core.at(response, "error") ?? .Null
+    s.served = hermes.core.text_at(response, "model")
+    s.reason = std.text.ascii_lower_str(hermes.core.text_or(hermes.core.at(response, "incomplete_details") ?? .Null, "reason", ""))
+    // Some relays send only the last event.
+    if s.items.is_empty() && s.open.is_empty() && s.text.is_empty() {
+        let fallback = hermes.core.text_or(response,"output_text","")
+        if !fallback.trim().is_empty() { s.text = fallback }
+        for x in hermes.core.items_at(response, "output") {
+            s.items.push(Held { index: .Some(s.order), order: s.order, item: x.clone() })
+            s.order += 1
+        }
+    }
+}
+
+/// Takes one `data:` payload: an event, or the whole response from a server that does not stream.
+pub fn ResponsesStream.feed(mut s: ResponsesStream, data: str, on: hermes.core.Delta -> bool) -> Flow fails { hermes.core.ModelError } {
+    if data.trim().is_empty() { return .Go }
+    if data.trim() == "[DONE]" { return .Done }
+    let .Ok(v) = try std.json.Value.parse(data) else {
+        fail malformed("The provider sent a stream chunk that is not JSON: ${hermes.core.clip(data, 200)}")
+    }
+    let kind = kind_in(v)
+    match kind {
+        "error" => {
+            let nested = hermes.core.at(v,"error") ?? .Null
+            let err = hermes.llm.stream_failure(v)
+            let param = hermes.core.text_at(v,"param") ?? hermes.core.text_or(nested,"param","")
+            if !param.is_empty() { err.message.push(" (param: $param)") }
+            fail err
+        },
+        "response.output_item.added" => return s.added(v, on),
+        "response.output_item.done" => s.done(v),
+        "response.completed" | "response.incomplete" | "response.failed" | "response.cancelled" => {
+            s.ended(kind[9..].clone(), hermes.core.at(v, "response") ?? .Null)
+            return .Done
+        },
+        "response.output_text.done" => if !is_aside(s.phase_at(v)) { s.is_answer_open = false },
+        "response.refusal.delta" => {
+            s.text.push(hermes.core.text_or(v, "delta", ""))
+            s.unsettled.push(hermes.core.text_or(v, "delta", ""))
+        },
+        _ => {
+            if kind.contains("output_text.delta") { return s.said(v, on) }
+            if kind.contains("function_call") { return s.argued(v, on)? }
+            if kind.contains("reasoning") && kind.contains("delta") {
+                let piece = hermes.core.text_or(v, "delta", "")
+                let part = hermes.core.uint_at(v, "summary_index")
+                let is_next = part is .Some(_) && s.summary is .Some(_) && part != s.summary
+                if part is .Some(_) { s.summary = part }
+                return s.speech.think(if is_next && !piece.is_empty() { "\n\n$piece" } else { piece }, on)
+            }
+            if hermes.core.text_or(v, "object", "") == "response" {
+                s.ended(hermes.core.text_or(v, "status", "completed"), v)
+                return .Done
+            }
+            if kind.is_empty() && hermes.core.at(v, "error") is .Some(e) && !e.is_null() { fail hermes.llm.stream_failure(v) }
+        },
+    }
+    .Go
+}
+
+priv fn as_message(text: str) -> std.json.Value {
+    let p = typed("output_text")
+    p.text("text", text)
+    let o = typed("message")
+    o.text("role", "assistant")
+    o.text("status", "completed")
+    o.list("content", [hermes.core.Obj.done(move p)])
+    hermes.core.Obj.done(move o)
+}
+
+/// The items of the answer in order, with calls that were announced but never closed, and text
+/// that arrived only as deltas.
+priv fn ResponsesStream.output(s: ResponsesStream, is_cut: bool) -> Vec<std.json.Value> {
+    let held: Vec<Held> = []
+    for h in s.items { held.push(Held { index: h.index, order: h.order, item: h.item.clone() }) }
+    if s.is_completed {
+        for o in s.open {
+            let .Some(c) = o.call else { continue }
+            held.push(Held { index: o.index, order: o.order, item: with(with(c, "arguments", .Str(o.arguments.clone())), "status", .Str("completed")) })
+        }
+        let has_all = true
+        for h in held { if h.index is .None { has_all = false } }
+        let keys: Vec<(u64, u64)> = []
+        for i in 0..held.len() { keys.push((if has_all { held[i].index ?? 0 } else { held[i].order }, i)) }
+        keys.sort()
+        let sorted_items: Vec<Held> = []
+        for k in keys { sorted_items.push(Held { index: held[k.1].index, order: held[k.1].order, item: held[k.1].item.clone() }) }
+        held = sorted_items
+    }
+    let out: Vec<std.json.Value> = []
+    let has_answer = false
+    let has_call = s.calls > 0
+    for h in held {
+        if kind_in(h.item) == "message" && !is_aside(phase_of(h.item)) { has_answer = true }
+        if is_call(h.item) { has_call = true }
+        out.push(h.item.clone())
+    }
+    let is_missing = (out.is_empty() && !has_call) || (s.saw_end && s.saw_answer && !has_answer)
+    if !s.text.is_empty() && is_missing {
+        let all: Vec<std.json.Value> = []
+        let is_placed = false
+        for x in out {
+            if is_call(x) && !is_placed {
+                all.push(as_message(s.text))
+                is_placed = true
+            }
+            all.push(x.clone())
+        }
+        if !is_placed { all.push(as_message(s.text)) }
+        return all
+    }
+    if is_cut && !s.unsettled.is_empty() { out.push(as_message(s.unsettled)) }
+    out
+}
+
+priv fn summary_of(item: std.json.Value) -> str {
+    let out = ""
+    for p in hermes.core.items_at(item, "summary") {
+        let t = hermes.core.text_or(p, "text", "")
+        if t.is_empty() { continue }
+        if !out.is_empty() { out.push("\n") }
+        out.push(t)
+    }
+    if out.is_empty() { hermes.core.text_or(item, "text", "").trim().clone() } else { out.trim().clone() }
+}
+
+/// Sealed reasoning as it is stored: with who made it, so it is never sent to anybody else.
+priv fn ResponsesStream.sealed(s: ResponsesStream, item: std.json.Value, at: u64) -> Option<std.json.Value> {
+    let blob = hermes.core.text_or(item, "encrypted_content", "")
+    let id = hermes.core.text_or(item, "id", "")
+    let is_checkpoint = kind_in(item) == "compaction"
+    if blob.trim().is_empty() || (!is_checkpoint && id.starts_with("rs_tmp_")) { return .None }
+    let o = typed(kind_in(item))
+    o.text("encrypted_content", blob)
+    o.text("_issuer_kind", s.issuer)
+    if !s.model.is_empty() { o.text("_issuer_model", s.model) }
+    if !is_checkpoint {
+        if !id.is_empty() { o.text("id", id) }
+        let parts: Vec<std.json.Value> = []
+        for p in hermes.core.items_at(item, "summary") {
+            let t = typed("summary_text")
+            t.text("text", hermes.core.text_or(p, "text", ""))
+            parts.push(hermes.core.Obj.done(move t))
+        }
+        o.list("summary", parts)
+    }
+    o.uint("_codex_output_index", at)
+    .Some(hermes.core.Obj.done(move o))
+}
+
+/// A message item as it is stored, with its text.
+priv fn stored_message(item: std.json.Value, at: u64) -> (std.json.Value, str) {
+    let parts: Vec<std.json.Value> = []
+    let text = ""
+    for p in hermes.core.items_at(item, "content") {
+        let raw = match kind_in(p) {
+            "refusal" => hermes.core.text_or(p, "refusal", ""),
+            "output_text" | "text" => hermes.core.text_or(p, "text", ""),
+            _ => continue,
+        }
+        let clean = strip_citations(raw)
+        text.push(clean)
+        let t = typed("output_text")
+        t.text("text", clean)
+        parts.push(hermes.core.Obj.done(move t))
+    }
+    let o = typed("message")
+    o.text("role", "assistant")
+    o.text("status", message_status(hermes.core.text_or(item, "status", "")))
+    o.list("content", parts)
+    let id = hermes.core.text_or(item, "id", "")
+    if !id.is_empty() { o.text("id", id) }
+    if !phase_of(item).is_empty() { o.text("phase", phase_of(item)) }
+    o.uint("_codex_output_index", at)
+    (hermes.core.Obj.done(move o), text)
+}
+
+priv const SERVER_CALLS: [str; 8] = ["web_search_call", "file_search_call", "code_interpreter_call", "image_generation_call",
+    "computer_call", "local_shell_call", "mcp_call", "clock_call"]
+
+/// What the items of an answer add up to.
+priv struct Scan {
+    said: Vec<str> = []
+    thought: Vec<str> = []
+    calls: Vec<hermes.core.ToolCall> = []
+    sealed: Vec<std.json.Value> = []
+    messages: Vec<std.json.Value> = []
+    has_unfinished: bool = false
+    has_aside: bool = false
+    has_final: bool = false
+    has_reasoning: bool = false
+    has_broken_call: bool = false
+}
+
+priv fn ResponsesStream.scan(s: ResponsesStream, output: Vec<std.json.Value>) -> Scan {
+    let r = Scan {}
+    for at in 0..output.len() {
+        let item = output[at].clone()
+        let kind = kind_in(item)
+        let is_open = one_of(std.text.ascii_lower_str(hermes.core.text_or(item, "status", "")), ["queued", "in_progress", "incomplete"])
+        if is_open && !one_of(kind, SERVER_CALLS) { r.has_unfinished = true }
+        match kind {
+            "message" => {
+                let phase = phase_of(item)
+                if is_aside(phase) { r.has_aside = true }
+                if one_of(phase, ["final_answer", "final"]) { r.has_final = true }
+                let (stored, text) = stored_message(item, at)
+                if text.is_empty() { continue }
+                if !text.trim().is_empty() { if is_aside(phase) { r.thought.push(text.trim().clone()) } else { r.said.push(text.trim().clone()) } }
+                r.messages.push(stored)
+            },
+            "reasoning_deadline" | "current_time_reminder" | "clock_call" | "clock_call_output" => {
+                if timing_item(item) is .Some(clock) && !s.model.is_empty() {
+                    clock.text("_issuer_kind",s.issuer)
+                    clock.text("_issuer_model",s.model)
+                    clock.uint("_codex_output_index",at)
+                    r.sealed.push(hermes.core.Obj.done(move clock))
+                }
+            },
+            "reasoning" | "compaction" => {
+                if kind == "reasoning" {
+                    r.has_reasoning = true
+                    let t = summary_of(item)
+                    if !t.is_empty() { r.thought.push(t) }
+                }
+                if s.sealed(item, at) is .Some(x) { r.sealed.push(x) }
+            },
+            "function_call" | "custom_tool_call" => {
+                if is_open && kind == "function_call" { continue }
+                let raw = hermes.core.at(item, if kind == "function_call" { "arguments" } else { "input" }) ?? .Null
+                let name = s.real_name(hermes.core.text_or(item, "name", ""))
+                let done = settle(raw.as_str() ?? raw.encode(), name, true)
+                if done.is_cut { r.has_broken_call = true }
+                let id = hermes.core.text_or(item, "call_id", "").trim().clone()
+                if id.is_empty() { id = call_digest(name, done.arguments, r.calls.len()) }
+                let item_id = hermes.core.text_or(item, "id", "")
+                r.calls.push(hermes.core.ToolCall {
+                    id: id.clone(), name, arguments: done.arguments.clone()
+                    carry: [
+                        ("call_id", .Str(id.clone())), ("_codex_output_index", std.json.Value.from_u64(at)),
+                        ("response_item_id", .Str(if item_id.starts_with("fc_") { item_id } else { "fc_${std.text.trim_matches(id, " ").replace("call_", "")}" })),
+                    ]
+                })
+            },
+            _ => {},
+        }
+    }
+    r
+}
+
+/// The finished reply. `is_strict` says this endpoint is known to mark the end of its answers, so
+/// one without the mark was cut off.
+pub fn ResponsesStream.finish(move s: ResponsesStream, is_strict: bool, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+    if s.speech.say(s.citations.flush(), on) == .Stopped { fail hermes.llm.stopped() }
+    s.speech.end()
+    let _ = s.speech.release(on)
+    if one_of(s.status, ["failed", "cancelled"]) { fail response_failure(s.error, s.status) }
+    let was_cut = !s.saw_end && s.is_answer_open && s.saw_answer && !s.text.is_empty() && s.calls == 0
+    let is_cut = s.speech.is_runaway || (was_cut && is_strict)
+    let output = s.output(is_cut)
+    if output.is_empty() && !s.saw_end { fail malformed("Codex Responses stream did not emit a terminal response") }
+    let is_filtered = s.status == "incomplete" && s.reason == "content_filter"
+    let is_late = s.status == "incomplete" && s.reason == "reasoning_deadline_exceeded"
+    if output.is_empty() && !is_filtered && !is_late { fail malformed("Responses API returned no output items") }
+
+    let r = s.scan(output)
+    let text = std.text.join(r.said, "\n\n").trim().clone()
+    if text.is_empty() && (r.has_final || !r.has_aside) { text = strip_citations(s.text).trim().clone() }
+    let thoughts = std.text.join(r.thought, "\n\n").trim().clone()
+    let is_leak = !text.is_empty() && r.calls.is_empty() && is_leaked_call(text)
+    if is_leak { text = "" }
+    // Grok sometimes puts its answer into the reasoning, behind a tag.
+    if s.issuer == "xai_responses" && text.is_empty() && r.calls.is_empty() {
+        if (try thoughts.rsplit_once("<response>")).ok() is .Some(p) {
+            let answer = match (try p.after.split_once("</response>")) { .Ok(q) => q.before.trim().clone(), .Err(_) => p.after.trim().clone() }
+            if !answer.is_empty() {
+                text = answer
+                thoughts = p.before.trim().clone()
+            }
+        }
+    }
+    let has_thought = r.has_reasoning || !thoughts.is_empty()
+    // These two report success for answers that stop after thinking.
+    let is_trusted = s.status == "completed" && !one_of(s.issuer, ["codex_backend", "xai_responses"])
+    let is_pending = one_of(s.status, ["queued", "in_progress"]) || r.has_unfinished
+        || ((s.status == "incomplete" || r.has_aside) && !r.has_final) || (has_thought && text.is_empty() && !is_trusted)
+    let finish: hermes.core.Finish = if is_late { .ReasoningDeadlineExceeded }
+        else if is_cut || r.has_broken_call { .Length }
+        else if !r.calls.is_empty() { .ToolCalls }
+        else if is_filtered { .ContentFilter }
+        else if is_leak || is_pending { .Length }
+        else { .Stop }
+    let carry: Vec<(str, std.json.Value)> = []
+    if !r.sealed.is_empty() { carry.push(("codex_reasoning_items", hermes.core.list(r.sealed.clone()))) }
+    if !r.messages.is_empty() && !is_leak { carry.push(("codex_message_items", hermes.core.list(r.messages.clone()))) }
+    if thoughts.is_empty() { thoughts = s.speech.thoughts.trim().clone() }
+    let input = hermes.core.at(s.usage, "input_tokens_details") ?? .Null
+    let output_details = hermes.core.at(s.usage, "output_tokens_details") ?? .Null
+    hermes.core.ModelReply {
+        message: hermes.core.Message {
+            role: .Assistant
+            content: if text.is_empty() { .Empty } else { .Text(text) }
+            tool_calls: if finish == .ToolCalls { r.calls.clone() } else { [] }
+            reasoning: if thoughts.is_empty() { .None } else { .Some(thoughts) }
+            carry
+        }
+        finish
+        usage: hermes.core.Usage {
+            input: hermes.core.uint_at(s.usage, "input_tokens") ?? 0
+            output: hermes.core.uint_at(s.usage, "output_tokens") ?? 0
+            cache_read: hermes.core.uint_at(input, "cached_tokens") ?? 0
+            cache_write: hermes.core.uint_at(input, "cache_write_tokens") ?? 0
+            reasoning: hermes.core.uint_at(output_details, "reasoning_tokens") ?? 0
+        }
+        served_model: s.served.clone()
+    }
+}
+
+/// A response that failed after it had begun, in upstream's words.
+priv fn response_failure(error: std.json.Value, status: str) -> hermes.core.ModelError {
+    let o = hermes.core.Obj.new()
+    o.put("error", error.clone())
+    let e = hermes.llm.stream_failure(hermes.core.Obj.done(move o))
+    let code = hermes.core.text_or(error, "code", "").trim().clone()
+    let message = hermes.core.text_or(error, "message", "").trim().clone()
+    let text = if !code.is_empty() && !message.is_empty() { "$code: $message" }
+        else if !message.is_empty() { message }
+        else if !code.is_empty() { code }
+        else { "Responses API returned status '$status'" }
+    hermes.core.ModelError { kind: e.kind, status: e.status, message: text }
+}

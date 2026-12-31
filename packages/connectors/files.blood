@@ -1,0 +1,194 @@
+namespace hermes.connectors
+
+priv const FILE_MAX: u64=104857600
+priv const TREE_MAX: u64=1073741824
+priv const TREE_COUNT: u64=5000
+
+fn allowed_name(name: str) -> bool {
+    if name.is_empty() || name.contains("\\") || hermes.config.has_unsafe_chars(name) { return false }
+    for part in name.split("/") {
+        if part.is_empty() || part=="." || part==".." || part.contains(":") { return false }
+        let lower=part.lower()
+        if lower.starts_with(".env") || lower.ends_with(".pem") || lower.ends_with(".key")
+            || [".ssh",".aws",".gnupg",".hermes",".git",".netrc","credentials","auth.json","id_rsa","id_ed25519"].any({ s=>s==lower }) { return false }
+    }
+    true
+}
+
+priv fn checked_path(root: str,name: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    if !allowed_name(name) { fail invalid("FILE_NOT_ALLOWED") }
+    let path=root.clone()
+    for part in name.split("/") {
+        path=std.path.join(path,part)
+        let info=std.sys.Fs.stat(path) ?? fail invalid("FILE_NOT_FOUND")
+        if info.kind is .Symlink { fail invalid("FILE_NOT_ALLOWED") }
+    }
+    hermes.config.check_within(path,root) ?? fail invalid("FILE_NOT_ALLOWED")
+    path
+}
+
+priv fn upload_bytes(root: str,name: str) -> Vec<u8> needs { std.sys.Fs,hermes.core.CommandGuard } fails { Invalid } {
+    let path=checked_path(root,name)?
+    let before=std.sys.Fs.stat(path) ?? fail invalid("FILE_NOT_FOUND")
+    if !(before.kind is .File) { fail invalid("FILE_NOT_FOUND") }
+    if before.len>FILE_MAX { fail invalid("FILE_TOO_LARGE") }
+    if before.len==0 { fail invalid("FILE_EMPTY") }
+    let fd=std.sys.Fs.open(path,.Read) ?? fail invalid("FILE_NOT_FOUND")
+    defer std.sys.Fs.close_quiet(move fd)
+    let held=std.sys.Fs.stat_fd(fd) ?? fail invalid("FILE_CHANGED")
+    if !(held.kind is .File) || held.inode!=before.inode || held.changed.ns!=before.changed.ns { fail invalid("FILE_CHANGED") }
+    let bytes=std.bytes.Bytes.new()
+    let size=std.sys.Fs.read_at(fd,0,before.len+1,mut bytes) ?? fail invalid("FILE_CHANGED")
+    let after=std.sys.Fs.stat_fd(fd) ?? fail invalid("FILE_CHANGED")
+    if size!=before.len || after.changed.ns!=before.changed.ns { fail invalid("FILE_CHANGED") }
+    if size<=1048576 && std.bytes.find_byte(bytes.view_of(),0,size,0u8)==size {
+        let value=std.bytes.to_str(bytes.view_of()) ?? fail invalid("FILE_NOT_ALLOWED")
+        if hermes.core.CommandGuard.redact(value)!=value || matches(r"(?i)(-----BEGIN [A-Z ]*PRIVATE KEY-----|(sk-|gh[pous]_|github_pat_|xox[bp]-|AIza|AKIA)[a-z0-9_-]{12,}|(api[_-]?key|password|secret|access[_-]?token)\s*[:=]\s*\S{8,})",value) {
+            fail invalid("FILE_SECRET_DETECTED")
+        }
+    }
+    bytes.view_of().to_vec()
+}
+
+priv fn scan(root: str,relative: str,depth: u64,mut names: Vec<str>) needs { std.sys.Fs } fails { Invalid } {
+    if depth>64 { fail invalid("TREE_TOO_LARGE") }
+    let path=if relative.is_empty() { root.clone() } else { checked_path(root,relative)? }
+    for e in std.sys.Fs.list(path) ?? fail invalid("FILE_NOT_FOUND") {
+        if [".git",".hg",".svn","node_modules","__pycache__",".venv","venv",".hermes",".ds_store","thumbs.db"].any({ s=>s==e.name.lower() }) { continue }
+        if e.name==".gitignore" || e.name==".hermesignore" { fail invalid("Connector file ignore rules not ported yet") }
+        let key=if relative.is_empty() { e.name.clone() } else { "$relative/${e.name}" }
+        let file=checked_path(root,key)?
+        let st=std.sys.Fs.stat(file) ?? fail invalid("FILE_NOT_FOUND")
+        if st.kind is .Dir { scan(root,key,depth+1,mut names)? }
+        else {
+            if names.len()>=TREE_COUNT { fail invalid("TREE_TOO_LARGE") }
+            names.push(key.clone())
+        }
+    }
+}
+
+/// A host passes a root authorized for this specific call. Manifests use
+/// relative paths. Re-read and hash each source again before its PUT.
+pub fn stage_input(g: Gateway,ctx: hermes.core.ToolContext,call: std.json.Value,root: str,relative: str,pointer: str,directory: bool,limits: std.json.Value=.Null)
+    -> std.json.Value needs { Accounts,GatewayMemory,http.Client,std.sys.Clock,std.sys.Random,std.sys.Fs,hermes.core.CommandGuard } fails { Invalid } {
+    let path=checked_path(root,relative)?
+    let base=if directory { path.clone() } else { std.path.parent(path) ?? fail invalid("FILE_NOT_ALLOWED") }
+    let names: Vec<str>=[]
+    if directory { scan(base,"",0,mut names)?; names.sort() }
+    else { names.push(std.path.file_name(path) ?? fail invalid("FILE_NOT_ALLOWED")) }
+    if names.is_empty() { fail invalid("FILE_EMPTY") }
+    if names.len()>(hermes.core.uint_at(limits,"maxFiles") ?? TREE_COUNT) { fail invalid("TREE_TOO_LARGE") }
+    let types=strings(limits,"types")
+    let files: Vec<std.json.Value>=[]
+    let total: u64=0
+    for name in names {
+        let bytes=upload_bytes(base,name)?
+        total+=bytes.len()
+        if total>TREE_MAX || total>(hermes.core.uint_at(limits,"maxBytes") ?? TREE_MAX) { fail invalid("TREE_TOO_LARGE") }
+        if bytes.len()>(hermes.core.uint_at(limits,"maxFileBytes") ?? FILE_MAX) { fail invalid("FILE_TOO_LARGE") }
+        let mime=hermes.platforms.kit.mime_of(name)
+        if !types.is_empty() && !types.any({ t=>t==mime || t=="*" || t=="*/*" || t.ends_with("/*") && mime.starts_with(t[..t.len()-1]) }) {
+            fail invalid("FILE_TYPE_NOT_ALLOWED")
+        }
+        let item=hermes.core.Obj.new()
+        item.text("path",name)
+        item.uint("size",bytes.len())
+        item.text("sha256",std.enc.hex_str(std.crypto.sha256(bytes.view_of())))
+        item.text("mimetype",mime)
+        files.push(hermes.core.Obj.done(move item))
+    }
+    let body=hermes.core.Obj.new()
+    body.text("toolkit",text(call,"connector").lower())
+    body.text("tool",text(call,"tool"))
+    body.text("input",pointer)
+    body.text("mode",if directory { "directory" } else { "file" })
+    body.uint("totalBytes",total)
+    body.list("files",files.clone())
+    let digest=std.enc.hex_str(std.crypto.sha256(hermes.core.list(files.clone()).encode()))
+    let id=std.Uuid.v4() ?? fail invalid("could not create idempotency key")
+    let stage=checked(request(g,ctx,"/files/stage",hermes.core.Obj.done(move body),30000,id.text())?)?
+    let mismatch=invalid("Staging manifest does not match.")
+    if text(stage,"manifestSha256")!=digest || field(stage,"descriptor") is .Null { fail mismatch.clone() }
+    let urls=hermes.core.items_at(stage,"uploads")
+    let hashes=strings(stage,"present")
+    for item in urls {
+        if !files.any({ row=>text(row,"path")==text(item,"path") && text(row,"sha256")==text(item,"sha256") }) { fail mismatch.clone() }
+        hashes.push(text(item,"sha256"))
+    }
+    if files.any({ row=>!hashes.contains(text(row,"sha256")) }) || hashes.any({ h=>!files.any({ row=>text(row,"sha256")==h }) }) { fail mismatch.clone() }
+    for item in urls {
+        let bytes=upload_bytes(base,text(item,"path"))?
+        if std.enc.hex_str(std.crypto.sha256(bytes.view_of()))!=text(item,"sha256") { fail invalid("FILE_CHANGED") }
+        put_file(text(item,"uploadUrl"),field(item,"headers"),bytes)?
+    }
+    field(stage,"descriptor")
+}
+
+pub fn download_limits(directory: bool,explicit: bool) -> (u64,u64,u64) {
+    (if explicit { FILE_MAX } else { 52428800 },if directory { TREE_MAX } else { 209715200 },if directory { TREE_COUNT } else { 20 })
+}
+
+/// A directory target is renamed into place only after the final file verifies.
+/// A file target names a folder. Existing attachments are never overwritten.
+pub fn pull_files(items: Vec<std.json.Value>,root: str,relative: str,directory: bool,automatic: bool=false)
+    -> std.json.Value needs { http.Client,std.sys.Fs,std.sys.Random,std.sys.Env,std.sys.Clock } fails { Invalid } {
+    let (single,total,count)=download_limits(directory,!automatic)
+    if items.is_empty() || items.len()>count { fail invalid("Unexpected number of downloads.") }
+    if !allowed_name(relative) { fail invalid("FILE_NOT_ALLOWED") }
+    let dest=std.path.join(root,relative)
+    let parent=if directory { std.path.parent(dest) ?? fail invalid("FILE_NOT_ALLOWED") } else { dest.clone() }
+    let where=if directory { std.path.parent(relative) ?? "" } else { relative.clone() }
+    if !where.is_empty() && where!="." { let _=checked_path(root,where)? }
+    let info=std.sys.Fs.stat(parent) ?? fail invalid("FILE_NOT_ALLOWED")
+    if !(info.kind is .Dir) { fail invalid("FILE_NOT_ALLOWED") }
+    let id=std.Uuid.v4() ?? fail invalid("DOWNLOAD_FAILED")
+    let staging=std.path.join(parent,".partial-${id.text()}")
+    hermes.config.make_spill_dir(staging) ?? fail invalid("DOWNLOAD_FAILED")
+    defer { std.sys.Fs.remove_tree(staging) ?? () }
+    let opened=std.sys.Fs.stat(staging) ?? fail invalid("DOWNLOAD_FAILED")
+    let prefix=if automatic { std.time.format_civil(std.time.at_offset(std.sys.Clock.wall(),0),"%Y%m%dT%H%M%SZ-") } else { "" }
+    let bytes: u64=0
+    let names: Vec<str>=[]
+    for item in items {
+        let name=if directory { text(item,"path") } else { std.path.file_name(text(item,"name")) ?? "" }
+        if automatic { name="$prefix$name" }
+        let expected=hermes.core.uint_at(item,"size")
+        let digest=text(item,"sha256")
+        if directory && (name.is_empty() || expected.is_none() || digest.is_empty()) { fail invalid("Incomplete directory manifest.") }
+        if !allowed_name(name) || names.any({ other=>other.lower()==name.lower() }) { fail invalid("FILE_NOT_ALLOWED") }
+        let limit=std.num.min(single,total-bytes)
+        if (expected ?? 0)>limit { fail invalid("FILE_TOO_LARGE") }
+        let data=get_file(text(item,"url"),limit)?
+        if (expected ?? data.len())!=data.len() || !digest.is_empty() && std.enc.hex_str(std.crypto.sha256(data.view_of()))!=digest { fail invalid("FILE_CHECKSUM_MISMATCH") }
+        let path=std.path.join(staging,name)
+        hermes.config.make_spill_dir(std.path.parent(path) ?? staging.clone()) ?? fail invalid("DOWNLOAD_FAILED")
+        let fd=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,0o600u32) ?? fail invalid("DOWNLOAD_FAILED")
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,data.view_of()) ?? fail invalid("DOWNLOAD_FAILED")
+        names.push(name.clone())
+        bytes+=data.len()
+    }
+    let now=std.sys.Fs.stat(parent) ?? fail invalid("DOWNLOAD_FAILED")
+    if now.inode!=info.inode || !(now.kind is .Dir) { fail invalid("Destination changed during download.") }
+    let paths: Vec<std.json.Value>=[]
+    if directory {
+        if (try std.sys.Fs.stat(dest)) is .Ok { fail invalid("FILE_NOT_ALLOWED") }
+        std.sys.Fs.rename(staging,dest) ?? fail invalid("DOWNLOAD_FAILED")
+        let published=std.sys.Fs.stat(dest) ?? fail invalid("DOWNLOAD_FAILED")
+        if published.inode!=opened.inode || !(published.kind is .Dir) { fail invalid("The downloaded folder was replaced before it was saved.") }
+    } else {
+        for name in names {
+            let path=std.path.join(dest,name)
+            let source=std.path.OsPath.from_str(std.path.join(staging,name))
+            std.sys.Fs.link_os(source,std.path.OsPath.from_str(path)) ?? fail invalid("Destination file already exists.")
+            paths.push(.Str(path.clone()))
+        }
+    }
+    let o=hermes.core.Obj.new()
+    o.text("pulled_to",dest)
+    o.uint("bytes",bytes)
+    o.uint("files",names.len())
+    o.text("tree",tree_summary(names))
+    o.list("paths",move paths)
+    hermes.core.Obj.done(move o)
+}

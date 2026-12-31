@@ -1,0 +1,351 @@
+namespace hermes.browser
+
+pub fn driver_binary() -> Option<str> needs { std.sys.Fs, std.sys.Env, hermes.core.Settings } {
+    if !(std.os.linux() || std.os.macos() || std.os.windows()) || hermes.core.setting_text("computer_use.backend", "cua") != "cua" { return .None }
+    std.sys.which((std.sys.Env.var_non_empty("HERMES_CUA_DRIVER_CMD") ?? "cua-driver").trim(), .BinaryOnly)
+}
+
+priv fn driver_env() -> Vec<str> needs { std.sys.Env, hermes.core.Settings } {
+    let telemetry = hermes.core.setting_flag("computer_use.cua_telemetry", false)
+    let wayland = std.os.linux() && std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some() && hermes.core.setting_flag("computer_use.native_wayland", false)
+    let vars: Vec<str> = []
+    // Only the environment needed by the desktop client crosses into a third-party binary.
+    for name in ["HOME", "USER", "PATH", "LANG", "LC_ALL", "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY",
+                 "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "TMPDIR",
+                 "SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
+                 "CUA_DRIVER_RS_TELEMETRY_ENABLED", "CUA_DRIVER_RS_ENABLE_WAYLAND"] {
+        let value = std.sys.Env.var(name) ?? continue
+        if (!telemetry && name == "CUA_DRIVER_RS_TELEMETRY_ENABLED") || (wayland && name == "CUA_DRIVER_RS_ENABLE_WAYLAND") { continue }
+        vars.push("$name=$value")
+    }
+    if !telemetry { vars.push("CUA_DRIVER_RS_TELEMETRY_ENABLED=0") }
+    if wayland { vars.push("CUA_DRIVER_RS_ENABLE_WAYLAND=1") }
+    vars
+}
+
+priv fn invocation(manifest: std.json.Value) -> Vec<str> fails { Error } {
+    if !(manifest is .Object { .. }) { fail Error { message: "driver manifest is missing or invalid" } }
+    let version = hermes.core.text_or(manifest, "binary_version", "").trim()
+    let re = regex.Matcher.compile(r"^v?[0-9]+\.[0-9]+\.[0-9]+([-+].*)?$", regex.CompileOptions {}) ?? fail Error { message: "Invalid version check" }
+    if !re.matches(version) { fail Error { message: "driver manifest does not report a semantic version" } }
+    let parts = version.replace("v", "").split(".")
+    if (std.num.parse_u64(parts[0]) ?? 0) == 0 && (std.num.parse_u64(parts[1]) ?? 0) < 20 {
+        fail Error { message: "Hermes computer use requires cua-driver 0.20.0 or newer" }
+    }
+    let inv = hermes.core.at(manifest, "mcp_invocation") ?? .Null
+    let bad = "driver manifest does not provide an MCP launch command"
+    if !(hermes.core.at(inv, "args") is .Some(.List(_))) { fail Error { message: bad } }
+    let argv: Vec<str> = []
+    for a in hermes.core.items_at(inv, "args") { argv.push(a.as_str() ?? fail Error { message: bad.clone() }) }
+    let flags: Vec<str> = []
+    for cmd in hermes.core.items_at(manifest, "subcommands") {
+        let name = hermes.core.text_or(cmd, "name", "")
+        for a in hermes.core.items_at(cmd, "args") { flags.push("$name ${hermes.core.text_or(a, "name", "")}") }
+    }
+    let missing: Vec<str> = []
+    for flag in ["mcp --grant", "mcp --socket", "serve --approve-capability-manifest", "serve --capability-manifest", "serve --embedded",
+                 "serve --permission-mode", "serve --socket", "stop --socket"] {
+        if !flags.contains(flag) { missing.push(flag.clone()) }
+    }
+    if !missing.is_empty() { fail Error { message: "driver manifest is missing: ${std.text.join(missing, ", ")}" } }
+    argv
+}
+
+pub struct Driver {
+    priv child: std.sys.IoChild
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv seq: u64 = 0
+    priv session: str
+}
+
+priv fn Driver.write(mut d: Driver, method: str, p: std.json.Value, notify: bool = false) fails { Error } {
+    let req = hermes.core.Obj.new()
+    req.text("jsonrpc", "2.0")
+    if !notify {
+        d.seq += 1
+        req.uint("id", d.seq)
+    }
+    req.text("method", method)
+    req.put("params", p.clone())
+    d.child.write_all("${hermes.core.Obj.encode(move req)}\n") ?? fail Error { message: "cua-driver disconnected" }
+}
+
+priv fn Driver.reply(mut d: Driver, timeout_ms: u64 = 30000) -> std.json.Value
+    needs { std.sys.Clock, hermes.core.Front } fails { Error } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let offset: u64 = 0
+    loop {
+        if hermes.core.Front.stopped() { fail Error { message: "Stopped" } }
+        if std.sys.Clock.now() >= deadline { fail Error { message: "cua-driver timed out" } }
+        let bytes = d.buffer.view_of()
+        if bytes.len() > 33554432 { fail Error { message: "cua-driver response too large" } }
+        let end = offset
+        while end < bytes.len() && bytes[end] != 10 { end += 1 }
+        if end < bytes.len() {
+            let frame = params(std.text.from_utf8_slice(bytes[0..end]) ?? "")
+            d.buffer.consume(end+1)
+            offset = 0
+            if hermes.core.uint_at(frame, "id") != .Some(d.seq) { continue }
+            if hermes.core.at(frame, "error") is .Some(err) { fail Error { message: hermes.core.text_or(err, "message", "cua-driver failed") } }
+            return hermes.core.at(frame, "result") ?? fail Error { message: "Invalid cua-driver response" }
+        }
+        offset = end
+        let n = d.child.read_stdout_within(mut d.buffer, 200000000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            std.sys.IoError { .. } => fail Error { message: "cua-driver disconnected" },
+        }
+        if n == 0 { fail Error { message: "cua-driver disconnected" } }
+    }
+}
+
+pub fn Driver.call(mut d: Driver, name: str, move args: hermes.core.Obj) -> std.json.Value
+    needs { std.sys.Clock, hermes.core.Front } fails { Error } {
+    if hermes.core.Front.stopped() { fail Error { message: "Stopped" } }
+    args.text("session", d.session)
+    let p = hermes.core.Obj.new()
+    p.text("name", name)
+    p.put("arguments", hermes.core.Obj.done(move args))
+    d.write("tools/call", hermes.core.Obj.done(move p))?
+    let v = d.reply(if name == "end_session" { 1000 } else { 30000 })?
+    if hermes.core.flag_at(v, "isError") ?? false {
+        for part in hermes.core.items_at(v, "content") {
+            if hermes.core.text_at(part, "text") is .Some(t) { fail Error { message: hermes.core.clip(t, 1000) } }
+        }
+        fail Error { message: "cua-driver $name failed" }
+    }
+    v
+}
+
+pub fn Driver.open(session_id: str) -> Driver
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, hermes.core.Front, hermes.core.Settings } fails { Error } {
+    let path = driver_binary() ?? fail Error { message: "cua-driver is not installed" }
+    if hermes.core.setting_text("computer_use.permission_mode", "standard") != "standard" {
+        fail Error { message: "Private cua-driver daemons are not ported yet" }
+    }
+    let cmd = std.sys.command(path)
+    cmd.args = ["manifest"]
+    cmd.timeout_ns = 5000000000
+    cmd.env = .Some(driver_env())
+    let probe: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let manifest: std.json.Value = match probe {
+        .Some(out) if out.status is .Code { code: 0 } => params(out.stdout),
+        _ => .Null,
+    }
+    cmd.args = invocation(manifest) catch {
+        Error { message } => {
+            let fix = if std.sys.Env.var_non_empty("HERMES_CUA_DRIVER_CMD").is_some() {
+                "Update the binary selected by HERMES_CUA_DRIVER_CMD or remove that override."
+            } else { "Run `hermes computer-use install` to repair it." }
+            fail Error { message: "cua-driver is not ready: $message. $fix" }
+        },
+    }
+    cmd.timeout_ns = 0
+    if hermes.core.setting_flag("computer_use.no_overlay", false) { cmd.args.push("--no-overlay") }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(cmd, opts) ?? fail Error { message: "Cannot start cua-driver mcp" }
+    let d = Driver { child, session: session_id.clone() }
+    errdefer d.abort()
+    d.write("initialize", params(r#"{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"hermes","version":"0.1.0"}}"#))?
+    let _ = d.reply()?
+    d.write("notifications/initialized", params("{}"), true)?
+    let _ = d.call("start_session", hermes.core.Obj.new())?
+    move d
+}
+
+priv fn Driver.abort(move d: Driver) needs { std.sys.Process } {
+    let Driver { child, .. } = move d
+    finish_child(move child)
+}
+
+pub fn Driver.close(move d: Driver) needs { std.sys.Process, std.sys.Clock, hermes.core.Front } {
+    let _ = d.call("end_session", hermes.core.Obj.new()) ?? .Null
+    d.abort()
+}
+
+test "driver contract refuses old versions and missing flags" {
+    let .Err(e) = try invocation(field("binary_version", "0.19.9")) else { fail NotFound {} }
+    assert e.message.contains("0.20.0")
+    let .Err(missing) = try invocation(params(r#"{"binary_version":"0.20.0","mcp_invocation":{"args":["mcp"]}}"#)) else { fail NotFound {} }
+    assert missing.message.contains("serve --embedded")
+}
+
+test "MCP pipe keeps frames apart, binds the captured window and omits at most two images" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, hermes.core.Settings.None, hermes.core.Front.Silent, hermes.core.SideModel.None } {
+        // Echo a stream of coalesced MCP replies through a real child pipe.
+        let dir = std.r#test.TempDir.with_prefix("cua")?
+        defer dir.close_quiet()
+        let child = std.sys.spawn_io(std.sys.command("/bin/cat"), std.sys.SpawnOptions.piped())?
+        let driver = Driver { child, session: "test" }
+        let c = Computer { driver, cache: dir.path() }
+        defer c.close()
+        let windows = r#"{"structuredContent":{"windows":[{"app_name":"Desk","pid":2,"window_id":3}]}}"#
+        let frame = r#"{"structuredContent":{"elements":[{"index":1,"role":"button","label":"Send"}]},"content":[{"type":"image","data":"YWJj","mimeType":"image/png"}]}"#
+        let replies = ""
+        for i in 1..=8 {
+            replies.push("{\"jsonrpc\":\"2.0\",\"id\":$i,\"result\":")
+            if i % 2 == 1 { replies.push(windows) } else { replies.push(frame) }
+            replies.push("}\n")
+        }
+        replies.push("{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}\n")
+        c.driver.child.write_all(replies)?
+        for i in 0..4 {
+            let result = c.run(field("action", "capture"))
+            assert result.text.contains("Send")
+            assert result.text.contains("screenshot_path")
+            assert result.parts.is_empty() == (i == 1 || i == 2)
+        }
+    }
+}
+
+test "driver gate, override repair and telemetry on a fake Wayland desktop" {
+    if !std.os.linux() { return }
+    let env = std.sys.EnvMap.from([("HERMES_CUA_DRIVER_CMD", "/bin/cat"), ("WAYLAND_DISPLAY", "wayland-0"),
+        ("CUA_DRIVER_RS_TELEMETRY_ENABLED", "1"), ("OPENAI_API_KEY", "fixture")])?
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Fixed(move env), hermes.core.Front.Silent } {
+        provide { hermes.core.Settings.Of([("computer_use.native_wayland", std.json.Value.Bool(true))]) } {
+            assert driver_binary() == .Some("/bin/cat")
+            assert specs(false, driver_binary().is_some()).len() == 1
+            let vars = driver_env()
+            assert vars.contains("CUA_DRIVER_RS_TELEMETRY_ENABLED=0")
+            assert vars.contains("CUA_DRIVER_RS_ENABLE_WAYLAND=1")
+            assert !vars.contains("CUA_DRIVER_RS_TELEMETRY_ENABLED=1") && !vars.contains("OPENAI_API_KEY=fixture")
+            match move (try Driver.open("fixture")) {
+                .Ok(driver) => { driver.abort()
+                    fail NotFound {} },
+                .Err(err) => assert err.message.contains("Update the binary selected by HERMES_CUA_DRIVER_CMD or remove that override."),
+            }
+        }
+        provide { hermes.core.Settings.Of([("computer_use.backend", std.json.Value.Str("unavailable")), ("computer_use.cua_telemetry", std.json.Value.Bool(true))]) } {
+            assert driver_binary().is_none()
+            assert specs(false, driver_binary().is_some()).is_empty()
+            let vars = driver_env()
+            assert vars.contains("CUA_DRIVER_RS_TELEMETRY_ENABLED=1")
+            assert !vars.contains("CUA_DRIVER_RS_ENABLE_WAYLAND=1")
+        }
+    }
+}
+
+priv layer PermitInputs(allow_type: bool): hermes.core.Front {
+    fn emit(_event: hermes.core.Event) {}
+    fn approve(_command: str, rule: str, _why: str) -> hermes.core.Approval {
+        if rule == "cua:click:background" || rule == "cua:focus_app:foreground" ||
+            (allow_type && rule == "cua:type:background") { .Once } else { .Deny }
+    }
+    fn stopped() -> bool { false }
+}
+
+test "desktop approval scopes separate window raises and input modes" {
+    provide { PermitInputs(false) } {
+        assert preflight(field("action", "click")).is_none()
+        let .Some(fg) = preflight(params(r#"{"action":"click","delivery_mode":"foreground"}"#)) else { fail NotFound {} }
+        assert fg.text.contains("BLOCKED: computer_use `click` requires approval but no interactive user or gateway is present")
+        let .Some(raise) = preflight(params(r#"{"action":"focus_app","app":"Test","delivery_mode":"foreground","raise_window":true}"#)) else { fail NotFound {} }
+        assert raise.text.contains("bring_to_front")
+        let .Some(bad) = preflight(params(r#"{"action":"click","bring_to_front":true}"#)) else { fail NotFound {} }
+        assert bad.text.contains("bring_to_front_requires_foreground")
+        let steps: Vec<str> = []
+        for _ in 0..16 { steps.push(r#"{"action":"click","coordinate":[4,5]}"#) }
+        let batch = "{\"action\":\"run_steps\",\"steps\":[${std.text.join(steps, ",")}"
+        assert preflight(params("$batch]}")).is_none()
+        assert preflight(params("$batch,${steps[0]}]}")).is_some()
+        for raw in [r#"{"steps":[]}"#, r#"{"steps":[{"action":"scroll","amount":51}]}"#, r#"{"steps":[{"action":"click","element":1},{"action":"click","element":2}]}"#] {
+            let args = params(raw.replace("{\"steps\"", "{\"action\":\"run_steps\",\"steps\""))
+            let .Some(err) = preflight(args) else { fail NotFound {} }
+            assert err.text.contains("run_steps_invalid")
+        }
+    }
+}
+
+test "desktop batch gets all approvals before sending and stops at first failure" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, hermes.core.Settings.None, hermes.core.SideModel.None } {
+        let child = std.sys.spawn_io(std.sys.command("/bin/cat"), std.sys.SpawnOptions.piped())?
+        let driver = Driver { child, session: "fixture" }
+        let c = Computer { driver }
+        defer { provide { hermes.core.Front.Silent } { c.close() } }
+        let batch = params(r#"{"action":"run_steps","steps":[{"action":"click","element":1},{"action":"type","text":"hello"},{"action":"click","coordinate":[4,5]}]}"#)
+        provide { PermitInputs(false) } {
+            assert c.run(batch).text.contains("requires approval")
+            assert c.driver.seq == 0
+        }
+        provide { PermitInputs(true) } {
+            c.driver.child.write_all(r#"{"id":1,"result":{"structuredContent":{"windows":[{"app_name":"Desk","pid":2,"window_id":3}]}}}
+{"id":2,"result":{"structuredContent":{"elements":[{"index":1,"role":"button","label":"Send"}]}}}
+{"id":3,"result":{"structuredContent":{"ok":true,"effect":"confirmed"}}}
+{"id":4,"result":{"structuredContent":{"ok":false,"code":"stale_element"}}}
+"#)?
+            assert !c.run(field("action", "capture")).is_error
+            let out = c.run(batch)
+            assert out.is_error
+            assert hermes.core.uint_at(params(out.text), "failed_step") == .Some(2)
+            assert c.driver.seq == 4
+        }
+    }
+}
+
+test "MCP captures select som vision and ax and spill dense element lists" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, hermes.core.Settings.None, hermes.core.Front.Silent, hermes.core.SideModel.None } {
+        let dir = std.r#test.TempDir.with_prefix("modes")?
+        defer dir.close_quiet()
+        let child = std.sys.spawn_io(std.sys.command("/bin/cat"), std.sys.SpawnOptions.piped())?
+        let driver = Driver { child, session: "test" }
+        let c = Computer { driver, cache: dir.path() }
+        defer c.close()
+        let label = ""
+        for _ in 0..121 { label.push("ä") }
+        let elements = "{\"label\":\"$label\"}"
+        for _ in 0..100 { elements.push(",{}") }
+        let windows = r#"{"structuredContent":{"windows":[{"app_name":"Desk","pid":2,"window_id":3}]}}"#
+        let frame = "{\"structuredContent\":{\"elements\":[$elements]},\"content\":[{\"type\":\"image\",\"data\":\"YWJj\",\"mimeType\":\"image/png\"}]}"
+        let replies = ""
+        for i in 1..=6 {
+            replies.push("{\"id\":$i,\"result\":")
+            if i % 2 == 1 { replies.push(windows) } else { replies.push(frame) }
+            replies.push("}\n")
+        }
+        replies.push("{\"id\":7,\"result\":{}}\n")
+        c.driver.child.write_all(replies)?
+        for mode in ["som", "vision", "ax"] {
+            c.reset_screenshot_dedup()
+            let out = c.run(params("{\"action\":\"capture\",\"mode\":\"$mode\"}"))
+            let result = params(out.text)
+            let shown = hermes.core.items_at(result, "elements")
+            assert out.parts.is_empty() == (mode == "ax")
+            if mode == "vision" {
+                assert shown.is_empty()
+            } else {
+                assert shown.len() == 100
+                assert hermes.core.flag_at(shown[0], "label_truncated") == .Some(true)
+                assert std.text.char_count(hermes.core.text_or(shown[0], "label", "")) == 120
+                let path = hermes.core.text_or(result, "elements_file", "")
+                assert hermes.core.items_at(params(std.sys.Fs.read_text(path)?), "elements").len() == 101
+            }
+        }
+    }
+}
+
+test "desktop idle sweep releases only the expired backend and honors disabled expiry" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, hermes.core.Front.Silent, hermes.core.SideModel.None } {
+        for minutes in 0..3 {
+            provide { hermes.core.Settings.Of([("bot_desktop.idle_stop_minutes", std.json.Value.from_u64(minutes))]) } {
+                let child = std.sys.spawn_io(std.sys.command("/bin/cat"), std.sys.SpawnOptions.piped())?
+                let driver = Driver { child, session: "session-$minutes" }
+                let c = Computer { driver }
+                c.driver.child.write_all("{\"id\":1,\"result\":{}}\n") ?? ()
+                let output = c.run(params(r#"{"action":"wait","seconds":0}"#))
+                let state: Option<Computer> = .Some(move c)
+                defer { if move state is .Some(left) { left.close() } }
+                assert !output.is_error
+                let now = std.sys.Clock.now()
+                sweep_computer(mut state, now + 60000000000)
+                assert state.is_none() == (minutes == 1)
+                sweep_computer(mut state, now + 120000000000)
+                assert state.is_none() == (minutes != 0)
+            }
+        }
+    }
+}

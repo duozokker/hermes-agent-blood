@@ -1,0 +1,108 @@
+namespace hermes.store
+
+pub struct Coverage {
+    pub session_id: str
+    pub revision: i64
+    pub watermark: i64
+    pub ids: Vec<i64>
+}
+
+/// Capture this before calling the summarizer. Keep only the ids actually summarized.
+pub fn coverage(mut db: bsqlite.Database, id: str) -> Coverage needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query_params("""
+        SELECT s.transcript_revision,m.id FROM sessions s LEFT JOIN messages m ON m.session_id=s.id AND m.active=1
+        WHERE s.id=? ORDER BY m.id
+        """,[bsqlite.OwnedVal.text(id)])?
+    if rows.is_empty() { fail Error.Invalid("Unknown session $id") }
+    let ids: Vec<i64> = []
+    for row in rows.rows { if row.vals[1].as_i64() is .Some(n) { ids.push(n) } }
+    Coverage { session_id: id.clone(), revision: rows.rows[0].vals[0].as_i64() ?? 0, watermark: if ids.is_empty() { 0 } else { ids[ids.len()-1] }, ids }
+}
+
+priv fn carry(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let fields = """
+        session_id,role,content,tool_call_id,tool_calls,tool_name,effect_disposition,timestamp,token_count,
+        finish_reason,reasoning,reasoning_content,reasoning_details,codex_reasoning_items,codex_message_items,
+        platform_message_id,observed,_compressed_summary,api_content,display_kind,display_metadata,display_identity,
+        display_order,message_uid,absorbed_message_uids,tool_call_uids,tool_call_uid
+        """
+    let _ = db.exec_params("INSERT INTO messages($fields) SELECT $fields FROM messages WHERE id=?",[bsqlite.OwnedVal.Int(id)])?
+}
+
+/// Carry unseen gaps and later appends past the summary. Only replacement ids
+/// belong in the next snapshot, until the caller reloads the concurrent tail.
+pub fn compact(mut db: bsqlite.Database, held: Coverage, replacement: [hermes.core.Message], holder: str = "", lock: Option<str> = .None) -> Coverage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Error } {
+    write_tx(mut db,.Transcript,|mut tx: bsqlite.Database| -> Coverage {
+        let id = held.session_id
+        check_turn(mut tx,id,holder)?
+        if lock is .Some(owner) {
+            if tx.query_params("SELECT 1 FROM compression_locks WHERE session_id=? AND holder=? AND expires_at>?",
+                [bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(owner),.Real(now())])?.is_empty() { fail Error.Invalid("Compression lease lost") }
+        }
+        let live = coverage(mut tx,id)?
+        if held.revision != live.revision { fail Error.Invalid("Transcript changed during compression") }
+        let covered = Set.new<i64>()
+        for n in held.ids {
+            if n <= 0 || n > held.watermark || !covered.insert(n) { fail Error.Invalid("Invalid compression coverage") }
+        }
+        let tail: Vec<i64> = []
+        for n in live.ids {
+            if !covered.contains(n) { tail.push(n) }
+        }
+        if tail.len()+covered.len() != live.ids.len() { fail Error.Invalid("A held message has been removed") }
+        let _ = tx.exec_params("UPDATE messages SET active=0,compacted=1 WHERE session_id=? AND active=1",[bsqlite.OwnedVal.text(id)])?
+        let next = Coverage { session_id: id.clone(), revision: live.revision, watermark: 0, ids: [] }
+        for i in 0..replacement.len() {
+            let m = replacement[i].clone()
+            if projected(m) { continue }
+            // The summary is as old as the rows it stands in front of.
+            if hermes.compact.is_summary(m) && said_at(m.to_json()).is_none() {
+                for later in replacement[i..replacement.len()] {
+                    if said_at(later.to_json()) is .Some(at) { m.carry.push(("timestamp",.from_f64(at))); break }
+                }
+            }
+            next.watermark = write_message(mut tx,id,m)?
+            next.ids.push(next.watermark)
+        }
+        for n in tail {
+            let _ = tx.exec_params("UPDATE messages SET compacted=0 WHERE id=?",[bsqlite.OwnedVal.Int(n)])?
+            carry(mut tx,n)?
+        }
+        let _ = tx.exec_params("""
+            UPDATE sessions SET message_count=(SELECT count(*) FROM messages WHERE session_id=?1 AND active=1),
+            tool_call_count=coalesce((SELECT sum(json_array_length(tool_calls)) FROM messages WHERE session_id=?1 AND active=1),0),
+            compression_count=compression_count+1 WHERE id=?1
+            """,[bsqlite.OwnedVal.text(id)])?
+        next
+    })?
+}
+
+pub struct CompressionState {
+    pub fallback: i64 = 0
+    pub ineffective: i64 = 0
+    pub overload: i64 = 0
+    pub count: i64 = 0
+    pub recovery: Option<f64> = .None
+    pub cooldown: Option<f64> = .None
+    pub error: Option<str> = .None
+}
+
+pub fn compression_state(mut db: bsqlite.Database, id: str) -> CompressionState needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("""
+        SELECT compression_fallback_streak,compression_ineffective_count,compression_overload_streak,compression_count,
+            compression_recovery_deadline,compression_failure_cooldown_until,compression_failure_error FROM sessions WHERE id=?
+        """,[bsqlite.OwnedVal.text(id)])?
+    if rows.is_empty() { return CompressionState {} }
+    let v = rows.rows[0].vals
+    CompressionState { fallback: v[0].as_i64() ?? 0, ineffective: v[1].as_i64() ?? 0, overload: v[2].as_i64() ?? 0,
+        count: v[3].as_i64() ?? 0, recovery: v[4].as_f64(), cooldown: v[5].as_f64(), error: v[6].as_str() }
+}
+
+pub fn save_compression(mut db: bsqlite.Database, id: str, state: CompressionState) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("""
+        UPDATE sessions SET compression_fallback_streak=?1,compression_ineffective_count=?2,compression_overload_streak=?3,
+            compression_recovery_deadline=?4,compression_failure_cooldown_until=CASE WHEN compression_failure_cooldown_until>?5
+              THEN compression_failure_cooldown_until ELSE ?5 END, compression_failure_error=?6 WHERE id=?7
+        """,[bsqlite.OwnedVal.Int(state.fallback),.Int(state.ineffective),.Int(state.overload),optional_real(state.recovery),
+            optional_real(state.cooldown),nullable(state.error),bsqlite.OwnedVal.text(id)])?
+}

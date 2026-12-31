@@ -1,0 +1,309 @@
+namespace hermes
+
+priv fn error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hermes: $message")
+    1
+}
+
+/// `hermes dashboard` and `hermes serve`. With a verb or an option that is not ported they do not start: whoever
+/// asks for an isolated server must not get a shared one.
+priv fn serves(call: hermes.cli.Invocation) -> bool {
+    let missing = ["stop", "status", "isolated", "insecure", "open_profile", "ssh_session_token_file", "ssh_owner_nonce"]
+    (call.path == "dashboard" || call.path == "serve") && !missing.any({ o => call.has(o) })
+}
+
+/// A run that answers one prompt and ends. An editor and a server have no terminal either, but somebody at the other end.
+priv fn unwatched(call: hermes.cli.Invocation) -> bool { call.has("sessions_only") && !acp_serves(call) && !serves(call) }
+
+test "an editor and a browser can answer a question, a run without a terminal cannot" {
+    for (words, alone) in [(["acp"].to_vec(), false), (["serve"], false), (["dashboard"], false), (["chat", "-q", "hi"], true), (["-z", "hi"], true)] {
+        let call = hermes.cli.parse(words)?
+        assert !unwatched(call)
+        provide { std.sys.Env.Empty } { hermes.cli.launch(mut call, true) }
+        assert unwatched(call) == alone
+    }
+}
+
+test "a server does not start with an option it would ignore" {
+    assert serves(hermes.cli.parse(["serve", "--port", "0"])?) && serves(hermes.cli.parse(["dashboard", "--no-open"])?)
+    for option in ["--stop", "--status", "--isolated", "--insecure"] { assert !serves(hermes.cli.parse(["serve", option.clone()])?) }
+}
+
+priv fn interrupt(h: hermes.rpc.Host, done: std.sync.Channel<bool>)
+    needs { std.sys.Process } {
+    provide { std.sys.Signals.Live } {
+        let watch = std.sys.Signals.open([.Int, .Term, .Hup]) ?? return
+        defer { std.sys.Signals.close(move watch) ?? () }
+        while !done.is_closed() {
+            let received = std.sys.Signals.wait(watch, .Some(20_000_000)) ?? return
+            if received.is_some() {
+                done.close()
+                h.close()
+                return
+            }
+        }
+    }
+}
+
+priv struct TitleJob { id: str, user: str }
+
+priv fn save_title(path: str, id: str, title: str, source: hermes.store.TitleSource) -> bool needs { std.sys.Fs } {
+    let db = hermes.store.open_existing(path) ?? return false
+    defer bsqlite.Database.close(move db)
+    let name = hermes.store.next_title(mut db, title) ?? return false
+    hermes.store.set_title(mut db, id, name, source) ?? false
+}
+
+/// SessionHost saves its card again after every turn, even when it has no title yet.
+priv layer Titles(path: str, pending: std.sync.Channel<TitleJob>): hermes.core.SessionBook
+    needs { hermes.core.SessionBook, hermes.core.Journal, hermes.core.Settings, std.sys.Fs } {
+    fn find(id: str) -> Option<hermes.core.SessionCard> { hermes.core.SessionBook.find(id) }
+    fn list(limit: u64, hidden: bool) -> Vec<hermes.core.SessionCard> { hermes.core.SessionBook.list(limit, hidden) }
+    fn save(card: hermes.core.SessionCard) {
+        let current = card.clone()
+        if card.title.is_empty() && hermes.core.SessionBook.find(card.id) is .Some(saved) {
+            current.title = saved.title.clone()
+        }
+        hermes.core.SessionBook.save(current)
+        if card.source != "cli" || !current.title.is_empty() || !hermes.core.setting_flag("auxiliary.title_generation.enabled", true) { return }
+        let rows = hermes.core.Journal.load(card.id) ?? return
+        if rows.is_empty() || rows[0].role != .User { return }
+        let user = rows[0].plain()
+        let title = hermes.agent.derive_title(user) ?? return
+        if save_title(path, card.id, title, .Derived) {
+            let _ = pending.try_send(TitleJob { id: card.id.clone(), user })
+        }
+    }
+}
+
+priv fn title_worker(path: str, pending: std.sync.Channel<TitleJob>, keys: [str])
+    needs { hermes.core.Settings, hermes.core.SideModel, std.sys.Fs } {
+    loop {
+        let job = pending.recv() ?? return
+        if hermes.agent.request_title(job.user) is .Some(answer) {
+            let _ = save_title(path, job.id, hide_keys(answer.title, keys), .Llm)
+        }
+    }
+}
+
+/// A value the environment cannot hold leaves it as it was.
+priv fn with_var(env: std.sys.EnvMap, name: str, value: str) -> std.sys.EnvMap { env.clone().set(name, value) ?? env.clone() }
+
+/// Launch options as the full-screen interface reads them, from its environment. What an outer one left there is dropped.
+priv fn screen_env(start: Startup, args: hermes.cli.Invocation) -> std.sys.EnvMap {
+    let env = start.env.clone()
+    for name in ["HERMES_TUI_RESUME", "HERMES_TUI_CWD"] { env = env.clone().unset(name) }
+    for (option, name) in [
+        ("model", "HERMES_MODEL"), ("provider", "HERMES_TUI_PROVIDER"), ("in_dir", "HERMES_TUI_CWD"), ("max_turns", "HERMES_TUI_MAX_TURNS"),
+    ] { if args.has(option) { env = with_var(env, name, args.value(option)) } }
+    for (option, name) in [("skills", "HERMES_TUI_SKILLS"), ("toolsets", "HERMES_TUI_TOOLSETS")] {
+        if args.values.lookup(option) is .Some(words) { env = with_var(env, name, std.text.join(words, ",")) }
+    }
+    for (option, name) in [
+        ("yolo", "HERMES_YOLO_MODE"), ("ignore_rules", "HERMES_IGNORE_RULES"), ("ignore_user_config", "HERMES_IGNORE_USER_CONFIG"), ("safe_mode", "HERMES_SAFE_MODE"),
+        ("accept_hooks", "HERMES_ACCEPT_HOOKS"), ("checkpoints", "HERMES_TUI_CHECKPOINTS"), ("pass_session_id", "HERMES_TUI_PASS_SESSION_ID"),
+    ] { if args.has(option) { env = with_var(env, name, "1") } }
+    env
+}
+
+test "the full-screen interface gets the launch options and nothing of an outer one" {
+    let env = std.sys.EnvMap.from([("HERMES_TUI_RESUME", "outer"), ("HERMES_TUI_CWD", "/outer"), ("PATH", "/bin")])?
+    let start = Startup { env, settings: .Null, auth: .Null, plugins: hermes.plugins.Runtime { profile: hermes.plugins.Profile { home: "/h", cwd: "/" } } }
+    let own = screen_env(start, hermes.cli.parse(["--tui", "-m", "small", "-t", "file,web", "--skills", "a", "--skills", "b", "--yolo"])?)
+    assert own.get("HERMES_TUI_RESUME").is_none() && own.get("HERMES_TUI_CWD").is_none() && own.get("PATH") == .Some("/bin")
+    assert own.get("HERMES_MODEL") == .Some("small") && own.get("HERMES_TUI_TOOLSETS") == .Some("file,web")
+    assert own.get("HERMES_TUI_SKILLS") == .Some("a,b") && own.get("HERMES_YOLO_MODE") == .Some("1") && own.get("HERMES_SAFE_MODE").is_none()
+}
+
+/// The full-screen interface. It owns the terminal, so it runs on the main path and not behind the command service.
+priv fn full_screen(start: Startup, path: str, args: hermes.cli.Invocation) -> u8 needs {
+    hermes.core.SessionHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+} {
+    let prompt = hermes.cli.query(args) catch { hermes.cli.UsageError { message } => return error(message) }
+    let resume = args.value("resume")
+    let last = args.value("continue_last")
+    let how: hermes.tui.Start = if !resume.is_empty() { .Resume(resume) }
+        else if last == "True" { .Latest }
+        else if !last.is_empty() { .Resume(last) }
+        else { .New }
+    provide { std.sys.Env.Fixed(screen_env(start, args)) } {
+        let left = hermes.tui.run(hermes.tui.Args { start: how, prompt })
+        if (left.code == 0 || left.code == 130) && left.session != "" {
+            if (try hermes.store.open_existing(path)) is .Ok(db) {
+                defer bsqlite.Database.close(move db)
+                // An unreadable store costs these lines, not the exit code.
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str(farewell(mut db, left.session, start.plugins.profile.name) ?? ""))
+            }
+        }
+        left.code.to_u8()
+    }
+}
+
+priv layer ChatCommands(start: Startup, done: std.sync.Channel<bool>): hermes.cli.Features needs {
+    hermes.cli.Features, Mcp, hermes.core.SessionHost, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
+} {
+    fn stop() -> bool { done.is_closed() }
+    fn extensions(id: str) -> Vec<hermes.cli.Extension> { hermes.cli.Features.extensions(id) }
+    fn call(route: str, args: hermes.cli.Invocation, id: str, input: str) -> hermes.cli.Outcome {
+        if route == "/reload" && input.trim() == "mcp" {
+            provide { std.sys.Env.Fixed(start.env.clone()) } {
+                let profile = start.plugins.profile
+                let cfg = hermes.config.load_config(profile.home, .None, false)
+                if cfg.broken.is_some() { return command_error("Could not reload MCP configuration") }
+                provide { hermes.config.LoadedSettings(cfg.values) } {
+                    let (local, remote) = mcp_options(profile.cwd, profile.safe_worker)
+                    Mcp.reload(local.servers, remote.servers)
+                }
+                return hermes.cli.Outcome { text: "MCP servers reloaded." }
+            }
+        }
+        hermes.cli.Features.call(route, args, id, input)
+    }
+}
+
+priv fn run(move given: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env,
+    std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.TlsRoots, std.sys.Unix, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys, std.sys.Threads, tls.awslc.Sys,
+} fails { bsqlite.Error, hermes.store.Error } {
+    provide { hermes.cli.Console, std.sys.Signals.Live, hermes.plugins.Session } {
+        let args = acp_args(move given)
+        if batch_name() is .Some(name) { provide { std.tasks.PoolTasks } { return batch_entry(args, name) } }
+        let parsed = (try hermes.cli.parse(args)).ok()
+        if parsed is .Some(g) && g.help.is_empty() && (g.path == "gateway" || g.path == "gateway run" || g.path == "gateway setup") { return gateway_command(g, args)? }
+        // Help, version, parse errors and commands without a conversation don't start plugins or a session.
+        if parsed.is_none() || (parsed is .Some(p) && !acp_serves(p) && (
+            p.has("version") || !p.help.is_empty() ||
+            (!p.path.is_empty() && p.path != "chat" && !p.path.starts_with("skin") && !serves(p))
+        )) {
+            let settings = if parsed is .Some(p) && p.help.is_empty() && !p.has("version") { command_settings(p.profile) } else { std.json.Value.Null }
+            provide {
+                std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Live, http.Client.Reactor(http.ClientReactorConfig {}),
+                hermes.config.LoadedSettings(settings), hermes.core.SideModel.None, hermes.core.CommandGuard.AskUnlessReadOnly, NoSession,
+                Commands(std.sys.Env.snapshot(), .None),
+            } {
+                if parsed is .Some(p) && is_acp(p) { return acp(p, move "", "") }
+                // `setup` and `model` ask the endpoint the user names, often a model server on this machine.
+                provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } { return run_commands(args) }
+            }
+        }
+        let call = parsed ?? hermes.cli.Invocation {}
+        let finite = !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || call.has("oneshot")
+            || call.has("quiet") || call.has("oneshot_exit") || call.value("output_format") == "stream-json"
+        if is_acp(call) { let _ = call.values.insert("source", ["acp"]) }
+        hermes.cli.launch(mut call, finite)
+        let start = startup(call) catch { e => return error(e.message) }
+        let profile = start.plugins.profile.clone()
+        let path = hermes.store.choose_path(profile.home)
+        let folding = compact_memory()
+        defer std.sync.Shared.release_mutex(move folding)
+        let pending = std.sync.Channel.new<TitleJob>(32)
+        defer std.sync.Channel.release(move pending)
+        let options = hermes.store.Options { profile: profile.name.clone(), source: call.value("source") }
+        let h = hermes.rpc.Host.new(profile.name) ?? return error("Cannot start the session host")
+        defer h.release()
+        let client = h.connect_front(if is_acp(call) { "acp" } else { "cli" }) ?? return error("Cannot open a session")
+        // Workers must inherit the blocked signal before the pool starts.
+        let watch = std.sys.Signals.open([.Int, .Term, .Hup]) ?? return error("Cannot watch for interrupts")
+        defer { std.sys.Signals.close(move watch) ?? () }
+        let done = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move done)
+        provide {
+            std.sys.Env.Fixed(start.env.clone()), hermes.config.LoadedSettings(start.settings),
+            std.tasks.PoolTasks,
+            http.DnsLookup, tls.awslc.Live,
+            hermes.store.Live(path, options), Titles(path, pending), hermes.core.HostMethods.None,
+            http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), LocalProvider,
+            hermes.rpc.ModelMethods(h, profile.home, start.env),
+        } {
+            let routes = hermes.llm.resolve_chain(hermes.llm.RouteOptions {
+                model: call.value("model"), provider: call.value("provider")
+            }, start.auth) ?? []
+            let side = hermes.llm.side_routes(routes, start.auth)
+            let cloud = hermes.llm.CloudAuth.for_profile(false)
+            let keys = model_keys(routes)
+            let (local, remote) = mcp_options(profile.cwd, profile.safe_worker)
+            let skills = hermes.skills.profile(hermes.core.ToolContext {
+                session_id: "", call_id: "", workdir: profile.cwd.clone(), platform: "cli"
+            })
+            let allow = gateway_private_urls()
+            let redactor = safety_redactor(start, keys) ?? return error("Cannot load the redaction rules")
+            let voice = hermes.voice.Voice.new(if finite && !serves(call) { hermes.voice.Sound {} } else { hermes.voice.sound() })
+            defer hermes.voice.Voice.release(move voice)
+            provide {
+                hermes.net.GuardedLookup(allow), http.Client.Reactor(http.ClientReactorConfig { allow_private_ips: allow }), ModelWire, hermes.llm.CloudWire(cloud), hermes.llm.Auxiliary(side), Mcp.Empty,
+                hermes.skills.Runtime.Offline, hermes.core.Tools.None, hermes.rpc.HostStage(h), VoiceStage(voice),
+            } {
+                // LocalProbe checks servers that are not configured yet. In one list with McpOrigins it would get the restricted client.
+                provide {
+                    http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), LocalProbe,
+                } { provide {
+                    McpOrigins(local.servers), hermes.mcp.Pool(local), McpPool(true), LocalAdmin,
+                } {
+                    provide {
+                        hermes.net.GuardedLookup(allow), hermes.net.PolicyFiles(profile.home),
+                        http.Client.Reactor(http.ClientReactorConfig { allow_private_ips: allow }), hermes.socket.Sockets.Live,
+                        hermes.mcp.Pool(remote), McpPool(false), ConnectionServers(start), StoreRecall, hermes.core.CommandGuard.AskUnlessReadOnly,
+                        hermes.plugins.Live(start.plugins), Inventory(start, skills, routes), Workers,
+                        hermes.safety.Approvals.Live(safety_host(start), redactor, approval_options(start)), HostYolo(h), Agent(start, path, folding), VoiceTurns(voice),
+                        hermes.web.FromEnv(start.env), StoredSignIn(profile.home.clone(), start.env.clone()),
+                        hermes.rpc.SessionFacts(profile.home, start.env, profile.cwd, skills), hermes.rpc.CommonMethods(h, skills), hermes.rpc.ShellMethod(h, hermes.terminal.read_env()), Controls(start, false), hermes.voice.VoiceMethods(voice),
+                        hermes.rpc.LocalSessions(h, client), Commands(start.env.clone(), .Some(start.plugins.clone())), ChatCommands(start, done), VoiceChat(voice),
+                    } {
+                        scope {
+                            let titles = fork { title_worker(path, pending, keys) }
+                            defer titles.join_ok()
+                            defer pending.close()
+                            let local_mcp = fork { Mcp.run(true) }
+                            defer std.tasks.Task.cancel(move local_mcp)
+                            let remote_mcp = fork { Mcp.run(false) }
+                            defer std.tasks.Task.cancel(move remote_mcp)
+                            let background = fork { Background.run() }
+                            defer background.join_ok()
+                            defer Background.stop()
+                            let talk = fork { voice_work(voice, h, call) }
+                            defer talk.join_ok()
+                            defer voice.close()
+                            let serving = fork { hermes.plugins.with_workers(|| { h.serve() }) }
+                            defer serving.join_ok()
+                            defer h.close()
+                            let signals = fork { interrupt(h, done) }
+                            defer signals.join_ok()
+                            defer done.close()
+                            if is_acp(call) { return acp(call, move profile.home.clone(), if routes.is_empty() { "" } else { routes[0].provider.clone() }) }
+                            if serves(call) {
+                                let port = std.text.parse_u64(call.value("port")) ?? 9119
+                                if port > 65535 { return error("--port must be between 0 and 65535") }
+                                return hermes.server.run_dashboard(hermes.server.Launch {
+                                    host: if call.value("host").is_empty() { "127.0.0.1" } else { call.value("host") }, port: port.to_u16()
+                                    headless: call.path == "serve", home: profile.home.clone(), profile: profile.name.clone()
+                                    state_path: path.clone(), version: hermes.cli.VERSION
+                                }, h)
+                            }
+                            let full = (call.has("tui") || call.has("tui_native")) && !call.has("cli")
+                            if full && call.value("output_format") != "stream-json" {
+                                full_screen(start, path, call)
+                            } else {
+                                let cleanup = !finite && (try std.os.ExitCleanup.register(1, b"\x1b[?2004l\x1b[0m\x1b[?25h", 0, 1)).is_ok()
+                                defer { if cleanup { let _ = std.os.ExitCleanup.clear() } }
+                                // As above, for `/model` and the setup a first start offers. Turns keep the guarded client.
+                                provide { http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } { run_commands(args) }
+                            }
+                        }
+                    }
+                } }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys, std.sys.Threads.Live, tls.awslc.Sys } {
+        run(std.os.args()) catch {
+            hermes.store.Error.Version(n) => error(hermes.store.Error.Version(n).message()),
+            hermes.store.Error.Invalid(message) => error(message),
+            hermes.store.Error.Conflict { .. } => error("Session title already in use"),
+            hermes.store.Error.TooLarge(n) => error(hermes.store.Error.TooLarge(n).message()),
+            e => error("Could not open the session database: ${bsqlite.error_text(e)}"),
+        }
+    }
+}

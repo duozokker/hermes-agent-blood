@@ -1,0 +1,361 @@
+namespace hermes.cron
+
+/// The agent of these tests: hands out the replies in order, then "ok", and keeps what it was asked.
+priv struct Desk {
+    replies: Vec<hermes.core.TurnReport> = []
+    asked: Vec<hermes.core.TurnRequest> = []
+    /// Turns running now, and the most there ever were.
+    busy: u64 = 0
+    most: u64 = 0
+    hold_ms: i64 = 0
+    /// Works until the host tells it to stop.
+    endless: bool = false
+}
+priv layer Scripted(desk: std.sync.Shared<std.sync.Mutex<Desk>>): hermes.core.Turns needs { std.tasks.Tasks, hermes.core.Stage } {
+    fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        let (reply, hold, endless) = std.sync.Shared.with_mutex(desk) { mut d =>
+            d.asked.push(turn.clone())
+            d.busy += 1
+            d.most = std.num.max(d.most, d.busy)
+            (if d.replies.is_empty() { said("ok") } else { d.replies.remove(0) ?? said("ok") }, d.hold_ms, d.endless)
+        }
+        if hold > 0 { std.tasks.sleep(std.time.millis(hold)) ?? () }
+        while endless && !hermes.core.Stage.stopped(turn.turn_id) { std.tasks.sleep(std.time.millis(5)) ?? () }
+        std.sync.Shared.with_mutex(desk) { mut d => d.busy -= 1 }
+        if endless { hermes.core.TurnReport { ending: .Interrupted } } else { reply }
+    }
+}
+priv layer Masks: hermes.core.CommandGuard {
+    fn check(_command: str, _backend: str) -> hermes.core.Verdict { .Allow }
+    fn redact(text: str) -> str { text.replace("sk-secret", "***") }
+}
+/// The stage of a host's own turns: they are always stopped.
+priv layer HostStage: hermes.core.Stage {
+    fn emit(_turn_id: str, _event: hermes.core.Event) {}
+    fn approve(_turn_id: str, _command: str, _rule: str, _why: str) -> hermes.core.Approval { .Once }
+    fn stopped(_turn_id: str) -> bool { true }
+    fn take_steer(_turn_id: str) -> Option<str> { .Some("steer") }
+    fn clarify(_turn_id: str, _question: str, _choices: [str]) -> Option<str> { .Some("yes") }
+    fn ask_secret(_turn_id: str, _prompt: str) -> Option<str> { .None }
+}
+/// Every address may be read.
+priv layer OpenTargets: hermes.net.Targets {
+    fn check(url: str) -> http.Url fails { hermes.net.Error } {
+        http.parse_url(url) ?? fail hermes.net.Error.Blocked
+    }
+}
+priv fn said(text: str) -> hermes.core.TurnReport { hermes.core.TurnReport { ending: .Answered, text: text.clone() } }
+priv fn broke(error: str, reason: str, tokens: u64) -> hermes.core.TurnReport {
+    hermes.core.TurnReport { ending: .Failed, error: error.clone(), reason: reason.clone(), usage: hermes.core.Usage { input: tokens } }
+}
+priv fn desk() -> std.sync.Shared<std.sync.Mutex<Desk>> { std.sync.Shared.new_mutex(Desk {}) }
+priv fn prompts(d: std.sync.Shared<std.sync.Mutex<Desk>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(d) { mut at =>
+        let out: Vec<str> = []
+        for turn in at.asked { out.push(turn.text.clone()) }
+        out
+    }
+}
+
+/// Runs the job once and gives back its row in the ledger.
+priv fn fire(place: Place, id: str) -> Record
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, hermes.core.Settings, hermes.core.CommandGuard,
+        hermes.core.Turns, hermes.core.Courier, http.Client, hermes.net.Targets,
+    }
+    fails { Refused }
+{
+    start_one(place, Start { job: stored(place, id), run_id: open_run(place, id, "builtin", .None)? })
+    first(list_runs(place, .Some(id.clone()), 1)?)
+}
+priv fn new_job(place: Place, prompt: str, more: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings } fails { Refused } {
+    create_job(place, ask(prompt, "every 1d", more))?.text_or("id", "")
+}
+priv fn saved(place: Place, id: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    let dir = place.cron("output/$id")
+    for f in std.sys.Fs.list(dir) ?? [] { if f.name.ends_with(".md") { out.push(std.sys.Fs.read_text(std.path.join(dir, f.name)) ?? "") } }
+    out
+}
+
+test "what the agent says decides who hears of it" {
+    let mail = mailbox()
+    defer std.sync.Shared.release_mutex(move mail)
+    let agent = desk()
+    defer std.sync.Shared.release_mutex(move agent)
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.Random.Live, std.tasks.PoolTasks,
+        hermes.core.Settings.None, Masks, PostOffice(mail), http.Client.Stub(.empty()), OpenTargets,
+    } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let place = place_in(temp.path())
+        start("2026-03-18T04:30:00")
+        provide { HostStage, Unattended(place), Scripted(agent) } {
+            // Reply, state of the run, outcome, part of the message.
+            let rows: Vec<(hermes.core.TurnReport, str, str, str)> = [
+                (said("Report done"), "completed", "delivered", "Report done"),
+                (said("2 deals filtered out (like<10, reply<15).\n\n[SILENT]"), "completed", "suppressed", ""),
+                (said("[silent] nothing new"), "completed", "suppressed", ""),
+                (said("NO REPLY"), "completed", "suppressed", ""),
+                (said("I considered staying [SILENT] but here is the summary: 3 items merged."), "completed", "delivered", "3 items merged"),
+                (said("The child documentation says [CRON_FAILURE], but this run recovered."), "completed", "delivered", "recovered"),
+                (said("   \n\t  "), "failed", "suppressed", ""),
+                (said("[CRON_FAILURE]\nThe export subagent timed out after 30 minutes."), "failed", "delivered", "The export subagent timed out after 30 minutes"),
+                (broke("Gemini HTTP 503 (UNAVAILABLE)", "overloaded", 10), "failed", "delivered", "hermes cron run "),
+            ]
+            let wrong: Vec<str> = []
+            for (reply, status, outcome, part) in rows {
+                let id = new_job(place, "Say hi", "{\"deliver\":\"telegram\"}")?
+                std.sync.Shared.with_mutex(agent) { mut d => d.replies.push(reply.clone()) }
+                let had = sent(mail).len()
+                let row = fire(place, id)?
+                let news = sent(mail)
+                let got = "${row.text_or("status", "")} ${row.text_or("delivery_outcome", "")}"
+                let heard = if part.is_empty() { news.len() == had } else { news.len() == had + 1 && news[had].text.contains(part) }
+                if got != "$status $outcome" || !heard { wrong.push("${reply.text}${reply.error}: $got, ${news.len() - had} sent") }
+                if !saved(place, id).contains("Say hi") { wrong.push("${reply.text}: nothing saved") }
+            }
+            assert std.text.join(wrong, "\n") == ""
+
+            // The same failure again is not news for six hours, and is stored cut to size.
+            let id = new_job(place, "Say hi", "{\"deliver\":\"telegram\"}")?
+            let had = sent(mail).len()
+            for (wait, outcome) in [(0i64, "delivered"), (60, "suppressed_acked"), (6 * 3600, "delivered")] {
+                pass(wait)
+                std.sync.Shared.with_mutex(agent) { mut d => d.replies.push(broke("model refused ${"x".repeat(5000)}", "auth", 10)) }
+                assert fire(place, id)?.text_or("delivery_outcome", "") == outcome
+            }
+            assert sent(mail).len() == had + 2
+            assert stored(place, id).text_or("last_error", "").len() == 2000 && first(list_runs(place, .Some(id.clone()), 1)?).text_or("error", "").len() == 2000
+            assert list_incidents(place, .Some("alerted"))?.len() > 0
+            let _ = fire(place, id)?
+            for i in list_incidents(place, .Some("alerted"))? { assert i.text_or("job_id", "") != id }
+        }
+    }
+}
+
+test "an unreachable provider is tried again before anybody is told" {
+    let mail = mailbox()
+    defer std.sync.Shared.release_mutex(move mail)
+    let agent = desk()
+    defer std.sync.Shared.release_mutex(move agent)
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.Random.Live, std.tasks.PoolTasks,
+        hermes.core.Settings.None, Masks, PostOffice(mail), http.Client.Stub(.empty()), OpenTargets,
+    } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let place = place_in(temp.path())
+        start("2026-03-18T04:30:00")
+        provide { HostStage, Unattended(place), Scripted(agent) } {
+            std.sync.Shared.with_mutex(agent) { mut d => for _ in 0u64..4 { d.replies.push(broke("connect timed out", "timeout", 0)) } }
+            let id = new_job(place, "Say hi", "{\"deliver\":\"telegram\"}")?
+            assert tick(place)? == 0
+            pass(86_400)
+            for wait in [300i64, 900, 1800] {
+                assert tick(place)? == 1
+                assert sent(mail).is_empty()
+                assert stored(place, id).text_or("last_status", "") == "error"
+                pass(wait - 1)
+                assert tick(place)? == 0
+                pass(1)
+            }
+            // The last retry fails too: now the user hears of it, once.
+            assert tick(place)? == 1
+            assert sent(mail).len() == 1 && sent(mail)[0].failure
+            assert tick(place)? == 0
+            pass(86_400)
+            assert tick(place)? == 1
+            assert sent(mail).len() == 2 && sent(mail)[1].text.contains("ok") && !sent(mail)[1].failure
+            assert list_incidents(place, .Some("alerted"))?.is_empty()
+        }
+    }
+}
+
+test "secrets reach neither the model, the saved document nor the chat" {
+    let mail = mailbox()
+    defer std.sync.Shared.release_mutex(move mail)
+    let agent = desk()
+    defer std.sync.Shared.release_mutex(move agent)
+    provide { std.sys.Host, std.tasks.PoolTasks, hermes.core.Settings.None, Masks, PostOffice(mail), http.Client.Stub(.empty()), OpenTargets } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let place = home_with(temp.path(), [("leak.sh", "echo key sk-secret\n"), ("dies.sh", "echo sk-secret >&2; exit 1\n")])?
+        provide { HostStage, Unattended(place), Scripted(agent) } {
+            std.sync.Shared.with_mutex(agent) { mut d =>
+                d.replies.push(said("the key is sk-secret"))
+                d.replies.push(broke("401 for sk-secret", "auth", 3))
+            }
+            let ids: Vec<str> = []
+            for more in ["", "", ",\"no_agent\":true,\"script\":\"leak.sh\"", ",\"no_agent\":true,\"script\":\"dies.sh\""] {
+                ids.push(new_job(place, "Watch", "{\"deliver\":\"telegram\"$more}")?)
+            }
+            let seen = ""
+            for id in ids {
+                let row = fire(place, id)?
+                seen.push("${row.text_or("error", "")}\n${saved(place, id)}\n${stored(place, id).text_or("last_error", "")}\n")
+            }
+            for parcel in sent(mail) { seen.push(parcel.text) }
+            for incident in list_incidents(place, .None)? { seen.push(incident.text_or("error", "")) }
+            assert sent(mail).len() == 4
+            assert seen.contains("***") && !seen.contains("sk-secret")
+        }
+    }
+}
+
+test "a script decides whether the agent runs, or does the work alone" {
+    let mail = mailbox()
+    defer std.sync.Shared.release_mutex(move mail)
+    let agent = desk()
+    defer std.sync.Shared.release_mutex(move agent)
+    provide { std.sys.Host, std.tasks.PoolTasks, hermes.core.Settings.None, Masks, PostOffice(mail), http.Client.Stub(.empty()), OpenTargets } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let place = home_with(temp.path(), [
+            ("news.sh", "echo disk almost full\n"), ("calm.sh", "true\n"), ("gate.sh", "echo working; echo '{\"wakeAgent\": false}'\n"),
+            ("wake.sh", "echo '{\"wakeAgent\": true, \"data\": {\"new\": 3}}'\n"), ("dies.sh", "echo broken >&2; exit 3\n"),
+        ])?
+        provide { HostStage, Unattended(place), Scripted(agent) } {
+            // Script, without an agent, state, outcome, agent runs, part of the message.
+            let rows: Vec<(str, bool, str, str, u64, str)> = [
+                ("news.sh", true, "completed", "delivered", 0, "disk almost full"),
+                ("calm.sh", true, "completed", "suppressed", 0, ""),
+                ("gate.sh", true, "completed", "suppressed", 0, ""),
+                ("dies.sh", true, "failed", "delivered", 0, "No model was invoked."),
+                ("news.sh", false, "completed", "delivered", 1, "ok"),
+                ("calm.sh", false, "completed", "suppressed", 0, ""),
+                ("gate.sh", false, "completed", "suppressed", 0, ""),
+                ("wake.sh", false, "completed", "delivered", 1, "ok"),
+                ("dies.sh", false, "completed", "delivered", 1, "ok"),
+            ]
+            let wrong: Vec<str> = []
+            for (script, alone, status, outcome, runs, part) in rows {
+                let id = new_job(place, "Look at it", "{\"deliver\":\"telegram\",\"script\":\"$script\",\"no_agent\":$alone}")?
+                let (had, asked) = (sent(mail).len(), prompts(agent).len())
+                let row = fire(place, id)?
+                let news = sent(mail)
+                let got = "${row.text_or("status", "")} ${row.text_or("delivery_outcome", "")}"
+                let heard = if part.is_empty() { news.len() == had } else { news.len() == had + 1 && news[had].text.contains(part) }
+                if got != "$status $outcome" || !heard || prompts(agent).len() != asked + runs { wrong.push("$script $alone: $got, ${news.len() - had} sent") }
+            }
+            assert std.text.join(wrong, "\n") == ""
+            let asked = prompts(agent)
+            assert asked[0].contains("disk almost full")
+            assert asked[1].contains("\"new\": 3")
+            assert asked[2].contains("Script exited with code 3") && !asked[2].contains("broken")
+        }
+    }
+}
+
+test "a turn gets the job's model, folder and toolsets" {
+    let agent = desk()
+    defer std.sync.Shared.release_mutex(move agent)
+    let off = std.json.decode<std.json.Value>("[\"browser\"]")?
+    let settings: Vec<(str, std.json.Value)> = [("cron.model", .Str("small")), ("agent.disabled_toolsets", off)]
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.Random.Live, std.tasks.PoolTasks,
+        hermes.core.Settings.Of(settings), Masks, hermes.core.Courier.None, http.Client.Stub(.empty()), OpenTargets,
+    } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let place = place_in(temp.path())
+        start("2026-03-18T04:30:00")
+        provide { HostStage, Unattended(place), Scripted(agent) } {
+            let own = new_job(place, "One", "{\"deliver\":\"local\",\"model\":\"big\",\"workdir\":\"${temp.path()}\",\"enabled_toolsets\":[\"web\"]}")?
+            let plain = new_job(place, "Two", "{\"deliver\":\"local\"}")?
+            assert fire(place, own)?.text_or("delivery_outcome", "") == "suppressed"
+            let _ = fire(place, plain)?
+            let turns = std.sync.Shared.with_mutex(agent) { mut d => d.asked.clone() }
+            assert turns[0].model == "big" && turns[0].workdir == temp.path() && turns[0].toolsets == .Some(["web"])
+            assert turns[1].model == "small" && turns[1].toolsets.is_none()
+            assert turns[0].platform == "cron" && turns[0].session_id == "cron_${own}_20260318_043000"
+            assert std.text.join(turns[0].without_toolsets, " ") == "messaging clarify cronjob browser"
+        }
+    }
+}
+
+test "a cancelled run stops and says so" {
+    let mail = mailbox()
+    defer std.sync.Shared.release_mutex(move mail)
+    let agent = desk()
+    defer std.sync.Shared.release_mutex(move agent)
+    std.sync.Shared.with_mutex(agent) { mut d => d.endless = true }
+    provide { std.sys.Host, std.tasks.PoolTasks, hermes.core.Settings.None, Masks, PostOffice(mail), http.Client.Stub(.empty()), OpenTargets } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let place = place_in(temp.path())
+        provide { HostStage, Unattended(place), Scripted(agent) } {
+            let id = create_job(place, ask("Forever", "0 9 * * *", "{\"deliver\":\"telegram\"}"))?.text_or("id", "")
+            assert !cancel_run(place, id, .None)?
+            let next = stored(place, id).text_or("next_run_at", "")
+            let row = scope {
+                let doing = fork { (fire(place, id) ?? Record.new()) }
+                while prompts(agent).is_empty() { std.tasks.sleep(std.time.millis(5)) ?? () }
+                let _ = try cancel_run(place, id, .Some("not today"))
+                doing.join_ok()
+            }
+            assert row.text_or("status", "") == "cancelled" && row.text_or("error", "") == "Cancelled: not today"
+            assert stored(place, id).text_or("last_status", "") == "cancelled" && stored(place, id).text_or("next_run_at", "") == next
+            assert sent(mail).is_empty()
+            assert std.sys.Fs.list(place.cron("cancels"))?.is_empty()
+
+            // Somebody else took the job over while it ran: this run writes nothing.
+            std.sync.Shared.with_mutex(agent) { mut d => d.endless = false; d.hold_ms = 300 }
+            let lost = scope {
+                let doing = fork { (fire(place, id) ?? Record.new()) }
+                while prompts(agent).len() < 2 { std.tasks.sleep(std.time.millis(5)) ?? () }
+                let _ = try scribble(place, id, fields("{\"fire_claim\":{\"by\":\"box:1:other\",\"at\":\"2999-01-01T00:00:00+00:00\"}}"))
+                doing.join_ok()
+            }
+            assert lost.text_or("status", "") == "failed" && lost.text_or("error", "") == LOST_CLAIM
+            assert sent(mail).is_empty() && stored(place, id).text_or("last_status", "") == "cancelled"
+
+            // Due again while it still runs: not started a second time.
+            scribble(place, id, fields("{\"fire_claim\":null}"))?
+            let once = scope {
+                let doing = fork { (fire(place, id) ?? Record.new()) }
+                while prompts(agent).len() < 3 { std.tasks.sleep(std.time.millis(5)) ?? () }
+                let _ = try make_due(place)
+                let _ = try tick(place)
+                let runs = prompts(agent).len()
+                let row = doing.join_ok()
+                runs == 3 && row.text_or("status", "") == "completed"
+            }
+            assert once
+        }
+    }
+}
+
+test "an unwatched turn refuses risky steps and stops when it is idle" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.SystemProcess, hermes.core.Settings.None } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let place = place_in(temp.path())
+        provide { HostStage, Unattended(place) } {
+            assert hermes.core.Stage.approve("cron:r1", "rm -rf /", "x", "y") == .Deny
+            assert hermes.core.Stage.clarify("cron:r1", "Sure?", []) is .None
+            // A chat's turn keeps its own stage.
+            assert hermes.core.Stage.stopped("chat") && hermes.core.Stage.approve("chat", "ls", "x", "y") == .Once && hermes.core.Stage.clarify("chat", "Sure?", []) == .Some("yes")
+            hermes.core.Stage.emit("cron:r1", .TurnStarted { session_id: "s" })
+            pass(599)
+            hermes.core.Stage.emit("cron:r1", .ToolStarted { call_id: "c", name: "terminal", arguments: "" })
+            // A tool at work is no idleness.
+            pass(5000)
+            assert !hermes.core.Stage.stopped("cron:r1")
+            hermes.core.Stage.emit("cron:r1", .ToolFinished { call_id: "c", name: "terminal", output: "", is_error: false, ms: 1 })
+            pass(599)
+            assert !hermes.core.Stage.stopped("cron:r1")
+            pass(1)
+            assert hermes.core.Stage.stopped("cron:r1") && !hermes.core.Stage.stopped("cron:r2")
+            assert idle_note(place, "r1") == .Some("idle for 600s (limit 600s) — last activity: tool terminal finished")
+        }
+        place.env = place.env.clone().set("HERMES_CRON_TIMEOUT", "0")?
+        provide { HostStage, Unattended(place), hermes.core.Settings.Of([("approvals.cron_mode", .Str("approve"))]) } {
+            assert !hermes.core.Stage.stopped("cron:r3")
+            pass(90_000)
+            assert !hermes.core.Stage.stopped("cron:r3")
+        }
+    }
+}

@@ -1,0 +1,143 @@
+namespace hermes.platforms.whatsapp
+
+priv struct State {
+    stopped: bool = false
+    connected_token: Option<str> = .None
+    seen: hermes.platforms.kit.Seen
+    sent: hermes.platforms.kit.Seen
+    degraded: bool = false
+}
+
+priv fn open_state() -> std.sync.Shared<std.sync.Mutex<State>> {
+    std.sync.Shared.new_mutex(State { seen:hermes.platforms.kit.Seen.new(),sent:hermes.platforms.kit.Seen.new(512,86_400_000) })
+}
+
+priv fn close_state(move state: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.release_mutex<State>(move state) }
+
+priv fn ready(config: Config,state: std.sync.Shared<std.sync.Mutex<State>>) -> Config fails { hermes.platforms.kit.SendError } {
+    let c = config.clone()
+    c.token = std.sync.Shared.with_mutex(state, { s => s.connected_token.clone() }) ?? fail bad("WhatsApp bridge not connected")
+    c
+}
+
+priv fn remember(state: std.sync.Shared<std.sync.Mutex<State>>,sent: hermes.platforms.kit.Sent) -> hermes.platforms.kit.Sent needs { std.sys.Clock } {
+    let now = hermes.platforms.kit.wall_ms()
+    std.sync.Shared.with_mutex(state, { mut s => for id in sent.ids { s.sent.add(id,now) } })
+    sent.clone()
+}
+
+priv fn deliver(state: std.sync.Shared<std.sync.Mutex<State>>,m: hermes.platforms.kit.Inbound) needs { hermes.platforms.kit.Inbox,std.sys.Clock } {
+    hermes.platforms.kit.Inbox.receive(.Message(m.clone()))
+    let now = hermes.platforms.kit.wall_ms()
+    std.sync.Shared.with_mutex(state, { mut s => for id in m.receipts { s.seen.add(id,now) } })
+}
+
+priv fn decrypt(state: std.sync.Shared<std.sync.Mutex<State>>,v: std.json.Value) needs { hermes.core.Front } {
+    let status = field(v,"state")
+    if status != "failing" && status != "ok" { return }
+    let failing = status == "failing"
+    let changed = std.sync.Shared.with_mutex(state, { mut s => let old = s.degraded; s.degraded = failing; old != failing })
+    if !changed { return }
+    if failing {
+        let count = hermes.core.uint_at(v,"failedMessages") ?? 0
+        let last = hermes.core.text_or(v,"lastError","unknown")
+        hermes.core.Front.emit(.Notice("WhatsApp is connected but cannot decrypt incoming messages ($count failed, last: $last); the paired session is out of sync. Re-pair from the dashboard or run `hermes whatsapp`."))
+    } else { hermes.core.Front.emit(.Notice("WhatsApp bridge decrypts incoming messages again.")) }
+}
+
+priv fn drain(c: Config,state: std.sync.Shared<std.sync.Mutex<State>>,mut batch: hermes.platforms.kit.Batch) needs { hermes.platforms.kit.Inbox,hermes.platforms.kit.Access,hermes.core.Front,http.Client,std.sys.Clock,std.sys.Fs } fails { hermes.platforms.kit.SendError } {
+    let .List { items } = request(c,"messages","",5000)? else { fail bad("Invalid WhatsApp bridge response") }
+    let pending = hermes.platforms.kit.Seen.new()
+    for i in 0..items.len() {
+        let v = items[i].clone()
+        if field(v,"event") == "session_health" { decrypt(state,v); continue }
+        if field(v,"event") == "delivery_status" { continue }
+        let id = field(v,"messageId")
+        let now = hermes.platforms.kit.wall_ms()
+        if std.sync.Shared.with_mutex(state, { s => s.seen.contains(id,now) || s.sent.contains(id,now) }) || pending.repeats(id,now) { continue }
+        let .Some(m) = incoming(c,v) else { continue }
+        m.receipts.push(id.clone())
+        let key = hermes.platforms.kit.batch_key(m.source)
+        for previous in batch.take_chat(m.source.chat_id,if m.kind == .Text { key.clone() } else { "" }) { deliver(state,previous) }
+        if m.kind == .Text { batch.add_text(m,now,hermes.platforms.kit.BatchRule { split_at:6000 }) } else { deliver(state,m) }
+        if c.receipts && hermes.core.at(v,"readReceiptKey") is .Some(k) && !flag(k,"fromMe") {
+            let b = hermes.core.Obj.new()
+            b.put("key",k.clone())
+            let _ = request(c,"read",hermes.core.Obj.encode(move b),2000) ?? .Null
+        }
+    }
+}
+
+priv fn listen_bridge(c: Config,state: std.sync.Shared<std.sync.Mutex<State>>) needs { hermes.platforms.kit.Inbox,hermes.platforms.kit.Access,hermes.core.Front,http.Client,std.sys.Clock,std.sys.Fs,std.sys.Random } fails { hermes.platforms.kit.Fatal } {
+    let batch = hermes.platforms.kit.Batch.new()
+    let started = false
+    while !std.sync.Shared.with_mutex(state, { s => s.stopped }) {
+        let connected = std.sync.Shared.with_mutex(state, { s => s.connected_token.is_some() })
+        if !connected {
+            match (try health(c)) {
+                .Ok(v) => {
+                    std.sync.Shared.with_mutex(state, { mut s => s.connected_token = .Some(c.token.clone()) })
+                    started = true
+                    hermes.platforms.kit.Inbox.receive(.Connected("WhatsApp"))
+                    decrypt(state,hermes.core.at(v,"decrypt") ?? .Null)
+                },
+                .Err(e) => if !started || !e.retryable || (!c.bridge_script.is_empty() && e.code == "whatsapp_bridge_unresponsive") { fail e.clone() },
+            }
+        }
+        if std.sync.Shared.with_mutex(state, { s => s.connected_token.is_some() }) && (try drain(c,state,mut batch)).is_err() { std.sync.Shared.with_mutex(state, { mut s => s.connected_token = .None }) }
+        for _ in 0..20 {
+            if std.sync.Shared.with_mutex(state, { s => s.stopped }) { break }
+            std.sys.Clock.sleep(std.time.millis(50))
+            for m in batch.take(hermes.platforms.kit.wall_ms()) { deliver(state,m) }
+        }
+    }
+    for m in batch.take(hermes.platforms.kit.wall_ms(),true) { deliver(state,m) }
+    std.sync.Shared.with_mutex(state, { mut s => s.connected_token = .None })
+}
+
+pub layer WhatsApp(c: Config): hermes.platforms.kit.Adapter needs { hermes.platforms.kit.Inbox,hermes.platforms.kit.Access,hermes.core.Front,http.Client,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Process } {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = open_state()
+    defer close_state(move state)
+
+    fn info() -> hermes.platforms.kit.Info { hermes.platforms.kit.Info { name:"whatsapp",max_length:c.chunk_limit(),can_edit:true,shows_code_blocks:true,hint:HINT } }
+    fn rendered_length(text: str) -> Option<u64> { .Some(hermes.platforms.kit.Unit.Chars.count(format(text))) }
+    fn listen() fails { hermes.platforms.kit.Fatal } {
+        validate(c)?
+        std.sync.Shared.with_mutex(state, { mut s => s.stopped = false })
+        if c.bridge_script.is_empty() { listen_bridge(c,state)? } else { managed(c,state)? }
+    }
+    fn stop() { std.sync.Shared.with_mutex(state, { mut s => s.stopped = true }) }
+    fn send(to: hermes.platforms.kit.Target,text: str) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        let active = ready(c,state)?
+        remember(state,publish(active,to,hermes.platforms.kit.chunk(format(text),c.chunk_limit()),.None,[])?)
+    }
+    fn send_parts(to: hermes.platforms.kit.Target,parts: Vec<str>) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        let active = ready(c,state)?
+        remember(state,publish(active,to,parts,.None,[])?)
+    }
+    fn edit(to: hermes.platforms.kit.Target,id: str,text: str,_final: bool) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        let active = ready(c,state)?
+        remember(state,publish(active,to,hermes.platforms.kit.chunk(format(text),c.chunk_limit()),.Some(id.clone()),[])?)
+    }
+    fn typing(to: hermes.platforms.kit.Target) {
+        if (try ready(c,state)) is .Ok(active) { let _ = request(active,"typing",hermes.core.Obj.encode(payload(to.chat_id)),3000) ?? .Null }
+    }
+    fn send_files(to: hermes.platforms.kit.Target,files: Vec<hermes.platforms.kit.OutFile>) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        let active = ready(c,state)?
+        let ids: Vec<str> = []
+        for f in files {
+            match (try send_file(active,to.chat_id,f)) {
+                .Ok(sent) => for id in remember(state,sent).ids { ids.push(id.clone()) },
+                .Err(e) => { let err = e.clone(); err.sent = ids.clone(); fail err },
+            }
+        }
+        hermes.platforms.kit.Sent { ids }
+    }
+    fn chat_info(id: str) -> hermes.platforms.kit.ChatInfo fails { hermes.platforms.kit.SendError } {
+        let active = ready(c,state)?
+        let path = "chat/"
+        std.url.encode_component(mut path,jid(id))
+        let v = request(active,path)?
+        hermes.platforms.kit.ChatInfo { id:id.clone(),name:field(v,"name"),chat_type:if flag(v,"isGroup") { .Group } else { .Dm } }
+    }
+}

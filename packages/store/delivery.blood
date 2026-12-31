@@ -1,0 +1,170 @@
+namespace hermes.store
+
+priv const OBLIGATIONS: str = """
+    CREATE TABLE IF NOT EXISTS delivery_obligations (
+        obligation_id TEXT PRIMARY KEY, session_key TEXT NOT NULL, platform TEXT NOT NULL, chat_id TEXT NOT NULL,
+        thread_id TEXT, content TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+        created_at REAL NOT NULL, updated_at REAL NOT NULL, owner_pid INTEGER, owner_started_at INTEGER,
+        last_error TEXT, adapter_profile TEXT, routing_metadata TEXT
+    )
+    """
+
+@derive(Copy)
+pub struct Owner {
+    pub pid: i64
+    pub started: i64
+}
+
+pub struct Reply {
+    pub id: str
+    pub peer: Peer
+    pub content: str
+    pub routing: Option<str> = .None
+}
+
+pub fn record_reply(mut db: bsqlite.Database, reply: Reply, owner: Owner) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        record_reply_tx(mut tx,reply,owner)?
+    })?
+}
+
+pub fn obligation_id(key: str, message_ref: str, content: str) -> str {
+    hermes.agent.sha256_hex("$key|$message_ref|$content")[0..24].clone()
+}
+
+/// Replaying the same settlement must never reopen a delivered or abandoned obligation.
+pub fn record_reply_tx(mut tx: bsqlite.Database, reply: Reply, owner: Owner) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = tx.exec(OBLIGATIONS)?
+    let stamp = now()
+    let p = reply.peer
+    let _ = tx.exec_params("""
+        INSERT OR IGNORE INTO delivery_obligations(obligation_id,session_key,platform,chat_id,thread_id,content,
+            state,attempts,created_at,updated_at,owner_pid,owner_started_at,adapter_profile,routing_metadata)
+        VALUES(?1,?2,?3,?4,nullif(?5,''),?6,'pending',0,?7,?7,?8,?9,coalesce(nullif(trim(?10),''),'default'),?11)
+        """,[bsqlite.OwnedVal.text(reply.id),bsqlite.OwnedVal.text(p.key),bsqlite.OwnedVal.text(p.source),
+            bsqlite.OwnedVal.text(p.chat),bsqlite.OwnedVal.text(p.thread),bsqlite.OwnedVal.text(reply.content),
+            .Real(stamp),.Int(owner.pid),.Int(owner.started),bsqlite.OwnedVal.text(p.profile),nullable(reply.routing)])?
+    let _ = tx.exec_params("DELETE FROM delivery_obligations WHERE state IN ('delivered','abandoned') AND updated_at<?",
+        [bsqlite.OwnedVal.Real(stamp-604800.0)])?
+    let _ = tx.exec("""
+        DELETE FROM delivery_obligations WHERE obligation_id IN (
+            SELECT obligation_id FROM delivery_obligations
+            ORDER BY CASE state WHEN 'delivered' THEN 0 WHEN 'abandoned' THEN 1 ELSE 2 END DESC,
+                updated_at DESC LIMIT -1 OFFSET 500)
+        """)?
+}
+
+pub fn reply_owners(mut db: bsqlite.Database, platform: str, profile: str) -> Vec<Owner> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let owners: Vec<Owner> = []
+    if db.query("SELECT name FROM sqlite_master WHERE name='delivery_obligations'")?.is_empty() { return owners }
+    let rows=db.query_params("""
+        SELECT DISTINCT owner_pid,owner_started_at FROM delivery_obligations
+        WHERE platform=? AND coalesce(adapter_profile,'default')=? AND state IN ('pending','attempting','failed')
+        """,[bsqlite.OwnedVal.text(platform),bsqlite.OwnedVal.text(profile)])?
+    for row in rows.rows {
+        owners.push(Owner { pid:row.vals[0].as_i64() ?? 0,started:row.vals[1].as_i64() ?? 0 })
+    }
+    owners
+}
+
+pub enum SendState { Attempting, Delivered, Failed(str), Abandoned(str) }
+
+pub fn mark_reply(mut db: bsqlite.Database, id: str, owner: Owner, state: SendState) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let (status,reason) = match state {
+        .Attempting => ("attempting",""),
+        .Delivered => ("delivered",""),
+        .Failed(e) => ("failed",take_chars(e,500)),
+        .Abandoned(e) => ("abandoned",take_chars(e,500)),
+    }
+    let guard = if status=="attempting" { "AND state='pending'" } else { "" }
+    db.exec_params("""
+        UPDATE delivery_obligations SET state=?,updated_at=?,last_error=nullif(?,'')
+        WHERE obligation_id=? AND owner_pid=? AND owner_started_at=? AND state NOT IN ('delivered','abandoned') $guard
+        """,[bsqlite.OwnedVal.text(status),.Real(now()),bsqlite.OwnedVal.text(reason),bsqlite.OwnedVal.text(id),
+            .Int(owner.pid),.Int(owner.started)])?==1
+}
+
+/// Cap the wake-up timer, never the deadline enforced on the stored row.
+pub fn flood_retry_delay(error: str) -> f64 {
+    std.f64.min(flood_wait(error),900.0)+2.0
+}
+
+priv fn flood_wait(error: str) -> f64 {
+    let text = std.text.ascii_lower_str(error.trim())
+    let seconds = if text.starts_with("flood_control:") {
+        std.num.parse_f64(text[14..].trim()) ?? 60.0
+    } else {
+        let .Ok(flood) = try text.split_once("flood control exceeded") else { return 0.0 }
+        let .Ok(delay) = try flood.after.split_once("retry in") else { return 0.0 }
+        let raw = delay.after.trim()
+        let n: u64 = 0
+        while n<raw.len() && ((raw.byte(n)>='0' && raw.byte(n)<='9') || raw.byte(n)=='.') { n+=1 }
+        std.num.parse_f64(raw[0..n]) ?? return 0.0
+    }
+    if seconds>0.0 { seconds } else { 60.0 }
+}
+
+/// Pass a verified dead owner at boot. Runtime retries are restricted to this process instance.
+/// The host chooses the available adapter and signals a peer's next incoming message by chat id.
+pub fn retry_replies(mut db: bsqlite.Database, platform: str, profile: str, owner: Owner, dead: Option<Owner> = .None, wrote: Option<str> = .None) -> Vec<Reply> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Vec<Reply> {
+        let _ = tx.exec(OBLIGATIONS)?
+        let stamp = now()
+        let prev = dead ?? owner
+        let rows = tx.query_params("""
+            SELECT obligation_id,session_key,chat_id,thread_id,content,routing_metadata,state,attempts,created_at,updated_at,last_error
+            FROM delivery_obligations WHERE platform=? AND coalesce(adapter_profile,'default')=? AND owner_pid=? AND owner_started_at=?
+              AND (state='failed' OR (? AND state IN ('attempting','pending'))) ORDER BY created_at
+            """,[bsqlite.OwnedVal.text(platform),bsqlite.OwnedVal.text(profile),.Int(prev.pid),.Int(prev.started),bsqlite.OwnedVal.bool(dead.is_some())])?
+        let out: Vec<Reply> = []
+        let waiting=0u64
+        if wrote.is_some() {
+            for row in rows.rows {
+                if row.vals[2].as_str()==wrote && (row.vals[10].as_str() ?? "").contains("peer_must_write_first") &&
+                    (row.vals[7].as_i64() ?? 0)<3 && stamp-real(row.vals[8])<=86400.0 { waiting+=1 }
+            }
+        }
+        for row in rows.rows {
+            let v = row.vals
+            let id = v[0].as_str() ?? ""
+            let chat = v[2].as_str() ?? ""
+            let state = v[6].as_str() ?? ""
+            let attempts = v[7].as_i64() ?? 0
+            let error = v[10].as_str() ?? ""
+            let peer_wait = state=="failed" && error.contains("peer_must_write_first")
+            if wrote is .Some(target) && (!peer_wait || target!=chat) { continue }
+            let expired = attempts>=3 || stamp-real(v[8])>86400.0
+            let overflow = wrote.is_some() && !expired && waiting>20
+            if overflow { waiting-=1 }
+            if expired || overflow {
+                let _ = tx.exec_params("UPDATE delivery_obligations SET state='abandoned',updated_at=? WHERE obligation_id=?",
+                    [bsqlite.OwnedVal.Real(stamp),bsqlite.OwnedVal.text(id)])?
+                continue
+            }
+            let delay = if state=="failed" { flood_wait(error) } else { 0.0 }
+            if (peer_wait && wrote.is_none()) || (delay>0.0 && stamp<real(v[9])+delay) {
+                if dead.is_some() {
+                    let _ = tx.exec_params("UPDATE delivery_obligations SET owner_pid=?,owner_started_at=? WHERE obligation_id=?",
+                        [bsqlite.OwnedVal.Int(owner.pid),.Int(owner.started),bsqlite.OwnedVal.text(id)])?
+                }
+                continue
+            }
+            if dead.is_none() && !peer_wait && delay==0.0 && error!="send_path_degraded" && error!="relay routing metadata unavailable" {
+                if attempts>=2 || stamp-real(v[9])<(if attempts==0 { 30.0 } else { 120.0 }) { continue }
+            }
+            let _ = tx.exec_params("""
+                UPDATE delivery_obligations SET state='attempting',attempts=attempts+1,updated_at=?,last_error=NULL,
+                    owner_pid=?,owner_started_at=? WHERE obligation_id=?
+                """,[bsqlite.OwnedVal.Real(stamp),.Int(owner.pid),.Int(owner.started),bsqlite.OwnedVal.text(id)])?
+            let prefix = if peer_wait { "♻️ Delayed message — it could not be delivered until you wrote again:\n\n" }
+                else if delay>0.0 { "♻️ Recovered reply — the messaging platform's rate limit refused the original, so part of it may already have arrived above:\n\n" }
+                else if dead.is_none() { "♻️ Recovered reply — the messaging platform reconnected after the original delivery failed, so this may be a duplicate:\n\n" }
+                else if state=="pending" && attempts==0 { "" }
+                else { "♻️ Recovered reply — the gateway restarted during delivery, so this may be a duplicate:\n\n" }
+            let body = v[4].as_str() ?? ""
+            let peer = Peer { source: platform.clone(),profile: profile.clone(),key: v[1].as_str() ?? "",chat,thread: v[3].as_str() ?? "" }
+            out.push(Reply { id,peer,content: "$prefix$body",routing: v[5].as_str() })
+        }
+        out
+    })?
+}

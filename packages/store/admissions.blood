@@ -1,0 +1,280 @@
+namespace hermes.store
+
+pub struct Admission {
+    pub principal: str
+    pub session_id: str
+    pub request_id: str
+    pub input: std.json.Value
+    pub intent: str = "queue"
+}
+
+pub struct Claim {
+    pub admission_id: str
+    pub session_id: str
+    pub epoch: i64
+    pub generation: i64
+    pub payload: std.json.Value
+    pub tip: str
+    pub queued_epoch: i64
+    pub siblings: Vec<str> = []
+    pub inputs: Vec<std.json.Value> = []
+}
+
+priv fn retry_input(input: std.json.Value) -> std.json.Value {
+    let .Some(surface) = input.get_view("surface_v1") else { return input.clone() }
+    if !surface.is_object() || surface.len() == 0 { return input.clone() }
+    let rest = hermes.core.Obj.new()
+    hermes.core.each_field(surface) { key,v =>
+        let value = v.as_str() ?? ""
+        if key != "client" && key != "hud_origin" && !(key=="surface" && (value=="desktop" || value=="cli" || value=="tui")) {
+            rest.put(key,v.clone())
+        }
+    }
+    let root = hermes.core.Obj.new()
+    hermes.core.each_field(input) { k,v => if k!="surface_v1" { root.put(k,v.clone()) } }
+    let fields = hermes.core.Obj.done(move rest)
+    if fields.len()>0 { root.put("surface_v1",fields) }
+    hermes.core.Obj.done(move root)
+}
+
+pub fn fingerprint(a: Admission) -> str {
+    let input = hermes.agent.canonical(retry_input(a.input))
+    let intent = std.json.encode(a.intent)
+    let target = std.json.encode(a.session_id)
+    hermes.agent.sha256_hex("{\"payload\":{\"input\":$input,\"intent\":$intent},\"target\":$target}")
+}
+
+/// Called once by the owner after obtaining its process lock.
+pub fn begin_epoch(mut db: bsqlite.Database, instance: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> i64 {
+        let _ = tx.exec_params("""
+            INSERT INTO runtime_epoch(singleton,epoch,instance_id) VALUES(1,1,?)
+            ON CONFLICT(singleton) DO UPDATE SET epoch=epoch+1,instance_id=excluded.instance_id
+            """,[bsqlite.OwnedVal.text(instance)])?
+        let epoch = tx.query("SELECT epoch FROM runtime_epoch WHERE singleton=1")?.rows[0].vals[0].as_i64() ?? 0
+        recover_queue(mut tx,epoch)?
+        epoch
+    })?
+}
+
+pub fn fence(mut db: bsqlite.Database, epoch: i64) needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    if db.query_params("SELECT 1 FROM runtime_epoch WHERE singleton=1 AND epoch=?",[bsqlite.OwnedVal.Int(epoch)])?.is_empty() {
+        fail Error.Invalid("stale_epoch")
+    }
+}
+
+pub fn admit(mut db: bsqlite.Database, epoch: i64, request: Admission, draining: bool = false, resumes: bool = true) -> str needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, Error } {
+    if request.principal.is_empty() || request.session_id.is_empty() || request.request_id.is_empty() { fail Error.Invalid("invalid_params") }
+    if request.intent!="queue" && request.intent!="steer" && request.intent!="redirect" { fail Error.Invalid("invalid_params") }
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> str {
+        fence(mut tx,epoch)?
+        let a = request.clone()
+        if retired_retry(mut tx,a)? is .Some(previous) { return previous.clone() }
+        a.session_id = queue_root(mut tx,request.session_id)?
+        let digest = fingerprint(a)
+        let target = bsqlite.OwnedVal.text(a.session_id)
+        let old = tx.query_params("""
+            SELECT admission_id,payload_digest FROM session_admissions WHERE principal_id=? AND target_session_id=? AND request_id=?
+            """,[bsqlite.OwnedVal.text(a.principal),target.clone(),bsqlite.OwnedVal.text(a.request_id)])?
+        if !old.is_empty() {
+            if old.rows[0].vals[1].as_str() != .Some(digest.clone()) { fail Error.Invalid("admission_conflict") }
+            return old.rows[0].vals[0].as_str() ?? ""
+        }
+        let queued = tx.query_params("SELECT count(*) FROM session_admissions WHERE target_session_id=? AND status='queued'",[target.clone()])?
+        if (queued.rows[0].vals[0].as_i64() ?? 0)>=32 { fail Error.Invalid("queue_full") }
+        if draining { fail Error.Invalid("runtime_draining") }
+        let id = uuid()?.replace("-","")
+        let _ = tx.exec_params("""
+            INSERT INTO session_admissions(admission_id,request_id,principal_id,target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
+            VALUES(?,?,?,?,?,?,?,?,'queued',?)
+            """,[bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(a.request_id),bsqlite.OwnedVal.text(a.principal),target,
+                 bsqlite.OwnedVal.text("[${std.json.encode(a.session_id)}]"),bsqlite.OwnedVal.text(a.input.encode()),
+                 bsqlite.OwnedVal.text(digest),bsqlite.OwnedVal.text(a.intent),.Int(epoch)])?
+        if resumes { resume_queue(mut tx,a.session_id)? }
+        id
+    })?
+}
+
+priv fn resume_queue(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("""
+        DELETE FROM state_meta WHERE key=?1 AND ?2 NOT IN (SELECT target_session_id FROM session_admissions WHERE status='unknown') AND ?2 NOT IN (SELECT session_id FROM worker_executions WHERE status='unknown')
+        """,[bsqlite.OwnedVal.text("gateway.queue_hold.v1.$id"),bsqlite.OwnedVal.text(id)])?
+}
+
+pub fn hold_queue(mut db: bsqlite.Database, epoch: i64, session: str, hold: bool) needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        fence(mut tx,epoch)?
+        let id = queue_root(mut tx,session)?
+        if !hold { resume_queue(mut tx,id)? }
+        else {
+            let rows = tx.query_params("SELECT DISTINCT request_id FROM session_admissions WHERE target_session_id=? AND status='queued' ORDER BY request_id",
+                [bsqlite.OwnedVal.text(id)])?
+            let ids: Vec<std.json.Value> = []
+            for row in rows.rows { ids.push(.Str(row.vals[0].as_str() ?? "")) }
+            let _ = tx.exec_params("INSERT OR REPLACE INTO state_meta(key,value) VALUES(?,?)",
+                [bsqlite.OwnedVal.text("gateway.queue_hold.v1.$id"),bsqlite.OwnedVal.text(hermes.core.list(move ids).encode())])?
+        }
+    })?
+}
+
+pub fn queue_root(mut db: bsqlite.Database, id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let ids = lineage(mut db,id)?
+    if ids.is_empty() || !ids.contains(id) { fail Error.Invalid("not_found") }
+    ids[0].clone()
+}
+
+pub fn turn_clock(mut db: bsqlite.Database, id: str, started: Option<f64>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for segment in lineage(mut db,id)? {
+        let _ = db.exec_params("UPDATE sessions SET turn_started_at=? WHERE id=? AND ended_at IS NULL",
+            [optional_real(started),bsqlite.OwnedVal.text(segment)])?
+    }
+}
+
+/// A batch is an exact ordered prefix of admission ids approved by the host.
+pub fn claim(mut db: bsqlite.Database, epoch: i64, session: str, batch: [str] = []) -> Option<Claim> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<Claim> {
+        fence(mut tx,epoch)?
+        let id = queue_root(mut tx,session)?
+        let target = bsqlite.OwnedVal.text(id)
+        let chain = lineage(mut tx,id)?
+        for segment in chain {
+            let busy = tx.query_params("""
+                SELECT status FROM session_admissions WHERE target_session_id=?1 AND status IN ('started','unknown')
+                UNION ALL SELECT status FROM worker_executions WHERE session_id=?1 AND status<>'terminal'
+                """,[bsqlite.OwnedVal.text(segment)])?
+            for row in busy.rows { if row.vals[0].as_str() == .Some("unknown") { fail Error.Invalid("unknown_execution") } }
+            if !busy.is_empty() { return .None }
+        }
+        let rows = tx.query_params("""
+            SELECT admission_id,request_id,payload_json,owner_epoch FROM session_admissions WHERE target_session_id=? AND status='queued'
+            ORDER BY (intent='redirect') DESC,seq LIMIT ?
+            """,[target.clone(),.Int(std.num.max(1,batch.len().to_i64()))])?
+        if rows.is_empty() || rows.len()<batch.len() { return .None }
+        if !pending_pick(mut tx,id)?.is_null() { fail Error.Invalid("runtime_coordination_required") }
+        let holds = meta_value(mut tx,"gateway.queue_hold.v1.$id")?
+        let generation = (tx.query_params("SELECT runtime_generation FROM sessions WHERE id=?",[target.clone()])?.rows[0].vals[0].as_i64() ?? 0)+1
+        let turn = Claim { admission_id: rows.rows[0].vals[0].as_str() ?? "", session_id: id.clone(), epoch,generation,
+            queued_epoch: rows.rows[0].vals[3].as_i64() ?? epoch,tip: chain[chain.len()-1].clone(),payload: .Null }
+        for i in 0..rows.len() {
+            let v = rows.rows[i].vals
+            let key = v[0].as_str() ?? ""
+            if !batch.is_empty() && key!=batch[i] { return .None }
+            if holds is .List(items) {
+                for j in 0..items.len() { if items[j].as_str()==v[1].as_str() { fail Error.Invalid("queue_held") } }
+            }
+            let input = std.json.Value.parse(v[2].as_str() ?? "") ?? fail Error.Invalid("invalid admission payload")
+            if i==0 { turn.payload=input } else { turn.siblings.push(key); turn.inputs.push(input) }
+        }
+        let stamp = now()
+        let _ = tx.exec_params("UPDATE sessions SET runtime_generation=? WHERE id=?",[bsqlite.OwnedVal.Int(generation),target])?
+        for row in rows.rows {
+            let key = row.vals[0].as_str() ?? ""
+            if tx.exec_params("""
+                UPDATE session_admissions SET status='started',owner_epoch=?,generation=?,started_at=?,
+                    transcript_mark=(SELECT coalesce(max(id),0) FROM messages) WHERE admission_id=? AND status='queued'
+                """,[bsqlite.OwnedVal.Int(epoch),.Int(generation),.Real(stamp),bsqlite.OwnedVal.text(key)])?!=1 {
+                fail Error.Invalid("stale_generation")
+            }
+            let _ = tx.exec_params("DELETE FROM state_meta WHERE key=?",[bsqlite.OwnedVal.text("gateway.admission.wait.v1.$key")])?
+        }
+        turn_clock(mut tx,id,.Some(stamp))?
+        .Some(turn)
+    })?
+}
+
+/// Check on the same connection and in the same transaction as the write it protects.
+pub fn check_claim(mut db: bsqlite.Database, turn: Claim) needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    fence(mut db,turn.epoch)?
+    if db.query_params("""
+        SELECT 1 FROM session_admissions a JOIN sessions s ON s.id=a.target_session_id
+        WHERE a.admission_id=? AND a.target_session_id=? AND a.status='started'
+          AND a.owner_epoch=? AND a.generation=? AND s.runtime_generation=a.generation
+        """,[bsqlite.OwnedVal.text(turn.admission_id),bsqlite.OwnedVal.text(turn.session_id),.Int(turn.epoch),.Int(turn.generation)])?.is_empty() {
+        fail Error.Invalid("stale_generation")
+    }
+}
+
+pub fn return_unstarted(mut db: bsqlite.Database, turn: Claim) needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        check_claim(mut tx,turn)?
+        let _ = tx.exec_params("""
+            UPDATE session_admissions SET status='queued',generation=NULL,owner_epoch=?,started_at=NULL,transcript_mark=NULL
+            WHERE target_session_id=? AND status='started' AND generation=?
+            """,[bsqlite.OwnedVal.Int(turn.queued_epoch),bsqlite.OwnedVal.text(turn.session_id),.Int(turn.generation)])?
+        turn_clock(mut tx,turn.session_id,.None)?
+    })?
+}
+
+pub fn admit_cron(mut db: bsqlite.Database, epoch: i64, session: str, job: str, execution: str, input: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, Error } {
+    if job.is_empty() || execution.is_empty() { fail Error.Invalid("invalid_params") }
+    admit(mut db,epoch,Admission { principal:"cron-owner",session_id:session.clone(),request_id:"cron:$job:$execution",input:input.clone() })?
+}
+
+/// Rotate redirect positions, leaving the digest of each original submit intact.
+pub fn send_next(mut db: bsqlite.Database, epoch: i64, id: str) needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        fence(mut tx,epoch)?
+        let arg = [bsqlite.OwnedVal.text(id)]
+        let rows = tx.query_params("SELECT target_session_id,status FROM session_admissions WHERE admission_id=?",arg)?
+        if rows.is_empty() { fail Error.Invalid("not_found") }
+        if rows.rows[0].vals[1].as_str()!=.Some("queued") { fail Error.Invalid("admission_started") }
+        let root = rows.rows[0].vals[0].as_str() ?? ""
+        let _ = tx.exec_params("UPDATE session_admissions SET intent='redirect' WHERE admission_id=?",arg)?
+        let places = tx.query_params("""
+            SELECT seq,admission_id FROM session_admissions WHERE target_session_id=? AND status='queued' AND intent='redirect' ORDER BY seq
+            """,[bsqlite.OwnedVal.text(root)])?
+        for place in places.rows {
+            let _ = tx.exec_params("UPDATE session_admissions SET seq=-seq WHERE admission_id=?",[place.vals[1].clone()])?
+            if place.vals[1].as_str()==.Some(id.clone()) { break }
+        }
+        let moving = bsqlite.OwnedVal.text(id)
+        for place in places.rows {
+            let _ = tx.exec_params("UPDATE session_admissions SET seq=? WHERE admission_id=?",[place.vals[0].clone(),moving])?
+            if place.vals[1].as_str()==.Some(id.clone()) { break }
+            moving=place.vals[1].clone()
+        }
+        resume_queue(mut tx,root)?
+    })?
+}
+
+/// Standalone hosts take the same lock as the gateway. A gateway already holding it calls begin_epoch directly.
+@inline
+pub fn with_authority<T>(home: str, body: |mut bsqlite.Database,i64| -> T from { body } fails E) -> T
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error, bsqlite.Error, std.sys.IoError, E } {
+    let path=std.path.join(home,"gateway.lock")
+    let fd=std.sys.Fs.open(path,.ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { fail Error.Invalid("invalid gateway lock") }
+    std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?
+    defer { let _=try std.sys.Fs.lock(fd,.Unlock) }
+    let db=open(choose_path(home))?
+    defer bsqlite.Database.close(move db)
+    let epoch=begin_epoch(mut db,uuid()?)?
+    body(mut db,epoch)?
+}
+
+/// A host streaming an active turn writes only through the current epoch and generation.
+/// Re-read the tip inside the transaction since compression may have advanced it after claim.
+pub fn append_claimed(mut db: bsqlite.Database, turn: Claim, messages: [hermes.core.Message], usage: Option<hermes.core.Usage> = .None, holder: str = "")
+    -> Vec<i64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Error } {
+    write_tx(mut db,.Transcript,|mut tx: bsqlite.Database| -> Vec<i64> {
+        check_claim(mut tx,turn)?
+        let chain=lineage(mut tx,turn.session_id)?
+        let tip=chain[chain.len()-1]
+        let rows=append_rows(mut tx,tip,messages,holder)?
+        if usage is .Some(tokens) { apply_usage(mut tx,tip,Delta { tokens })? }
+        rows
+    })?
+}
+
+/// Only the admission operation proves the request id was used. A routing conflict does not.
+pub fn admission_detail(error: Error) -> std.json.Value {
+    if error is .Invalid(code) && code=="admission_conflict" {
+        let detail=hermes.core.Obj.new()
+        detail.text("field","request_id")
+        detail.text("detail","this request id was already admitted with another payload")
+        return hermes.core.Obj.done(move detail)
+    }
+    .Null
+}

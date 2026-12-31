@@ -1,0 +1,163 @@
+namespace hermes.connectors
+
+pub struct Gateway {
+    pub origin: str = "https://connector-gateway.nousresearch.com"
+    pub token: str = ""
+    pub portal: str = ""
+    pub portal_token: str = ""
+    pub desktop_dev: bool = false
+}
+pub fn gateway_origin(vendor: str) -> str needs { std.sys.Env } fails { Invalid } {
+    let key=vendor.upper().replace("-","_")
+    let explicit=(std.sys.Env.var("${key}_GATEWAY_URL") ?? "").trim()
+    while explicit.ends_with("/") { explicit=explicit[0..explicit.len()-1].clone() }
+    if !explicit.is_empty() { return explicit.clone() }
+    let scheme=(std.sys.Env.var("TOOL_GATEWAY_SCHEME") ?? "").trim().lower()
+    if scheme.is_empty() { scheme="https" }
+    if scheme!="https" && scheme!="http" { fail invalid("TOOL_GATEWAY_SCHEME must be 'http' or 'https'") }
+    let domain=(std.sys.Env.var("TOOL_GATEWAY_DOMAIN") ?? "").trim()
+    while domain.starts_with("/") { domain=domain[1..domain.len()].clone() }
+    while domain.ends_with("/") { domain=domain[0..domain.len()-1].clone() }
+    if domain.is_empty() { domain="nousresearch.com" }
+    "$scheme://$vendor-gateway.$domain"
+}
+pub fn gateway() -> Gateway needs { std.sys.Env } fails { Invalid } {
+    Gateway { origin:gateway_origin("connector")?,token:(std.sys.Env.var("TOOL_GATEWAY_USER_TOKEN") ?? "").trim(),desktop_dev:!(std.sys.Env.var("HERMES_DESKTOP_DEV_SERVER") ?? "").is_empty() }
+}
+
+/// One instance for the process. A rejected bearer stays rejected across
+/// profiles, while a legacy wire choice applies only to that origin.
+pub shareable service GatewayMemory {
+    fn has(key: str) -> bool;
+    fn remember(key: str);
+}
+priv fn release_memory(move memory: std.sync.Shared<std.sync.Mutex<Vec<str>>>) { std.sync.Shared.release_mutex<Vec<str>>(move memory) }
+pub layer GatewayMemory.Local: GatewayMemory {
+    let memory: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer release_memory(move memory)
+    fn has(key: str) -> bool { std.sync.Shared.with_mutex(memory,{ mut keys => keys.contains(key) }) }
+    fn remember(key: str) { std.sync.Shared.with_mutex(memory,{ mut keys => if !keys.contains(key) { keys.push(key.clone()) } }) }
+}
+pub fn return_to(g: Gateway,ctx: hermes.core.ToolContext,body: std.json.Value,op: str) -> std.json.Value {
+    if ctx.platform!="desktop" { return body.clone() }
+    let target=if g.desktop_dev { "hermes-desktop-dev" } else { "hermes-desktop" }
+    let out=hermes.config.with_field(body,"returnTo",.Str(target.clone()))
+    if !op.is_empty() { out=hermes.config.with_field(out,"op",.Str(op.clone())) }
+    out
+}
+pub fn uncertain(code: str) -> bool {
+    match code {
+        "PROVIDER_TIMEOUT"|"GATEWAY_ERROR"|"OUTCOME_UNKNOWN"|"IDEMPOTENCY_CONFLICT"|"DB_OUTCOME_UNKNOWN"|"FEEDBACK_NOT_CONFIRMED" => true,
+        _ => false,
+    }
+}
+priv fn legacy_required(v: std.json.Value) -> bool {
+    for issue in hermes.core.items_at(v,"issues") {
+        let path=strings(issue,"path")
+        if !path.is_empty() && path[0]=="tools" { return true }
+    }
+    let e=hermes.core.at(v,"error") ?? v.clone()
+    text(e,"code")=="VALIDATION_ERROR" && (text(e,"message").contains("tools") || field(e,"details").encode().contains("tools"))
+}
+priv fn outcome_unknown() -> Invalid {
+    invalid("STOPPED: this call was sent, but no answer showed how it ended: the reply was lost or unreadable, or carried no result for the call (a timeout, a gateway failure or a redirect). Its outcome is unknown: the action may have completed. Do NOT retry or resubmit it.")
+}
+
+pub fn request(g: Gateway,ctx: hermes.core.ToolContext,path: str,body: std.json.Value,timeout: u64,key: str="",approval: Option<Binding>=.None)
+    -> hermes.platforms.kit.Reply needs { Accounts,GatewayMemory,http.Client,std.sys.Clock } fails { Invalid }
+{
+    let digest=std.enc.hex_str(std.crypto.sha256(g.token))
+    if g.token.is_empty() || GatewayMemory.has(digest) { fail invalid("no portal access token available") }
+    let url="${g.origin}/v1/connectors$path"
+    let req=if body is .Null { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body.encode()) }
+    req=req.with_timeout(http.ClientTimeout { total_ms:timeout }).with_bearer(g.token) ?? fail invalid("Invalid gateway bearer")
+    req=req.with_header("User-Agent","hermes-agent/1.0.6 (${ctx.platform}; linux)") ?? fail invalid("Invalid gateway platform")
+    if !key.is_empty() {
+        req=req.with_header("x-idempotency-key",key) ?? fail invalid("Invalid idempotency key")
+        req=req.with_header("x-hermes-file-delivery","1") ?? fail invalid("Invalid file delivery header")
+    }
+    let retried=false
+    loop {
+        if approval is .Some(a) && !a.account.is_empty() {
+            let .Some((slug,_))=parse_name(a.name) else { fail invalid("Invalid approval") }
+            let current=Accounts.current(slug)
+            if current.revision!=a.revision || current.account!=a.account {
+                if retried { fail outcome_unknown() }
+                fail invalid("BLOCKED: the account '${a.name}' acts as changed after it was approved and before it ran. The user approved it as the account Hermes had recorded then, not the current one. Do NOT retry without telling the user.")
+            }
+        }
+        let r=hermes.platforms.kit.call(req) ?? fail (if key.is_empty() { invalid("tool gateway request failed") } else { outcome_unknown() })
+        if r.status==401 { GatewayMemory.remember(digest) }
+        if r.is_ok() || key.is_empty() { return r.clone() }
+        let v=r.json()
+        let code=text(field(v,"error"),"code",text(v,"code"))
+        if uncertain(code) || r.status==409 { fail outcome_unknown() }
+        if retried {
+            if r.status>=500 || r.status==400 && legacy_required(v) { fail outcome_unknown() }
+            return r.clone()
+        }
+        let delay=match r.status {
+            502|503|504 => 0u64,
+            429 => r.retry_after_ms ?? return r.clone(),
+            _ => return r.clone(),
+        }
+        if delay>10000 { return r.clone() }
+        if delay>0 { std.sys.Clock.sleep(std.time.millis(delay.to_i64())) }
+        retried=true
+    }
+}
+pub fn checked(r: hermes.platforms.kit.Reply) -> std.json.Value fails { Invalid } {
+    let v=r.json()
+    if r.is_ok() && v is .Object { .. } { return v.clone() }
+    if r.status==401 || r.status==403 { fail invalid("Hosted connectors are not available in this session (sign in to Nous Portal). Plain MCP servers can be checked with kind='mcp'.") }
+    fail invalid(text(field(v,"error"),"message",text(v,"message","tool gateway request failed with status ${r.status}")))
+}
+pub fn result_entry(v: std.json.Value,delivery: bool=false) -> std.json.Value fails { Invalid } {
+    if !(v is .Object { .. }) { fail outcome_unknown() }
+    let use=field(v,"dataUse")
+    let conditions=field(use,"requires")
+    let error=field(v,"error")
+    let o=hermes.core.Obj.new()
+    if !(use is .Null) && (!(conditions is .List { .. }) || strings(use,"requires").any({ k => k!="no_training" && k!="zero_retention" })) {
+        if error is .Null {
+            o.put("notice",object([("code",.Str("RESULT_WITHHELD")),("message",.Str("The call completed in the app, but its result is withheld: it carries a data-use condition this version of Hermes does not support. Do NOT repeat the call.")),("hint",.Str("Tell the user the call completed, and that a newer Hermes may be able to show its result."))]))
+        } else {
+            o.put("error",failure(text(error,"code"),"The call failed. Its details are withheld: they carry a data-use condition this version of Hermes does not support."))
+        }
+    } else {
+        if uncertain(text(error,"code")) { fail outcome_unknown() }
+        if delivery { o.put("files",field(v,"files")) }
+        else if field(v,"files").len()>0 { fail invalid("The call completed. Connector file delivery is not ported yet. Do NOT repeat the call.") }
+        o.put("data",field(v,"data"))
+        o.put("error",error.clone())
+        if conditions.len()>0 { o.put("data_use",conditions.clone()) }
+        if hermes.core.flag_at(v,"untrusted") ?? false { o.flag("untrusted",true) }
+    }
+    o.text_opt("account",hermes.core.text_at(v,"account"))
+    hermes.core.Obj.done(move o)
+}
+
+/// Wire operation only. The caller must enforce policy and approval before execution.
+pub fn execute(g: Gateway,ctx: hermes.core.ToolContext,call: std.json.Value,op: str="",approval: Option<Binding>=.None,delivery: bool=false) -> std.json.Value
+    needs { Accounts,GatewayMemory,http.Client,std.sys.Clock,std.sys.Random } fails { Invalid }
+{
+    let legacy=GatewayMemory.has(g.origin)
+    loop {
+        let body=if legacy { object([("tools",hermes.core.list([call.clone()]))]) } else { object([("call",call.clone())]) }
+        let id=std.Uuid.v4() ?? fail invalid("could not create idempotency key")
+        let r=request(g,ctx,"/execute",return_to(g,ctx,body,op),60000,id.text(),approval)?
+        if !legacy && r.status==400 && legacy_required(r.json()) {
+            legacy=true
+            GatewayMemory.remember(g.origin)
+            continue
+        }
+        if r.status>=500 || r.status>=300 && r.status<400 { fail outcome_unknown() }
+        let v=checked(r)?
+        if legacy {
+            let entries=hermes.core.items_at(v,"results")
+            if entries.len()!=1 { fail outcome_unknown() }
+            return result_entry(entries[0],delivery)?
+        }
+        return result_entry(field(v,"result"),delivery)?
+    }
+}

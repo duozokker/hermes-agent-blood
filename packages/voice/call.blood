@@ -1,0 +1,594 @@
+/// A speech-to-speech call as a state machine: whose turn it is, what goes to the vendor, what the
+/// loudspeaker has said so far, and the work the voice hands to Hermes. It touches no socket, no device and
+/// no clock; the workers in `live.blood` bring it events with the time in milliseconds.
+namespace hermes.voice
+
+/// The vendor runs one response at a time, and a forced message cuts off the one being spoken.
+@derive(Copy, Eq, Show)
+priv enum Slot { Free, Requested, Active }
+
+/// After the user stops talking the vendor answers them first; our own work waits for that.
+@derive(Copy, Eq, Show)
+priv enum Floor { Idle, Awaiting, Answering }
+
+/// A tool call whose arguments are complete, but not yet its item.
+priv struct ToolCall { id: str, name: str, arguments: str, response: str = "" }
+
+/// One audio item on its way out: what was handed to the loudspeaker, as start and length.
+priv struct Uttered { item: str, index: u64, pieces: Vec<(u64, u64)> = [], queued: u64 = 0 }
+
+priv fn Uttered.end(u: Uttered) -> u64 { if u.pieces.is_empty() { 0 } else { let p = u.pieces[u.pieces.len() - 1]; p.0 + p.1 } }
+
+/// Gaps between pieces, when the network stalled, are not speech.
+priv fn Uttered.heard(u: Uttered, now: u64) -> u64 {
+    let ms: u64 = 0
+    for p in u.pieces { if now > p.0 { ms += std.num.min(now - p.0, p.1) } }
+    ms
+}
+
+/// 24 kHz sound to play.
+pub struct Piece { pub item: str, pub pcm: Vec<u8> }
+
+/// Work the voice handed to Hermes.
+priv struct Errand {
+    /// Every text it ran under: the request, then each change.
+    texts: Vec<str>
+    at: u64
+    cancelled: bool = false
+    /// A turn of it began; only then is there something to interrupt.
+    started: bool = false
+}
+
+pub struct Call {
+    /// From `/voice on` until voice mode ends or the vendor is given up on.
+    pub on: bool = false
+    /// The user wants to be heard. Paused with the record key.
+    pub armed: bool = false
+    pub linked: bool = false
+    /// The vendor took the session's settings; until then speech waits.
+    priv ready: bool = false
+    priv greeted: bool = false
+    pub greeting: str = ""
+    /// The surface shows a question the user must answer there.
+    pub held: bool = false
+    pub full_duplex: bool = false
+    pub barge_in: bool = true
+    pub multiplier: f64 = 3.0
+    pub grace_ms: u64 = 500
+    /// Pause after this much silence, for the vendor bills an open microphone; 0 means never.
+    pub idle_ms: u64 = 120_000
+    /// Messages for the socket.
+    pub out: Vec<str> = []
+    pub sound: Vec<Piece> = []
+    /// Raised when the loudspeaker must fall silent at once.
+    pub cut: u64 = 0
+    pub notes: Vec<Note> = []
+    pub loudness: f64 = 0.0
+    /// The record key as the user reads it.
+    pub key: str = "Ctrl+B"
+
+    priv slot: Slot = .Free
+    priv response: str = ""
+    priv ack_by: u64 = 0
+    priv said: str = ""
+    priv waiting: Vec<str> = []
+    priv wants_response: bool = false
+    priv talking: bool = false
+    priv floor: Floor = .Idle
+    priv answer: str = ""
+    priv settle_by: u64 = 0
+
+    priv calls: Vec<ToolCall> = []
+    priv settled: Vec<str> = []
+    priv finished: Vec<(str, str)> = []
+
+    priv uttered: Vec<Uttered> = []
+    /// When the sound handed out so far ends, and when it began.
+    priv play_end: u64 = 0
+    priv play_start: u64 = 0
+
+    /// Microphone sound from while the connection was away.
+    priv held_back: Vec<Vec<i16>> = []
+    priv behind_gate: Vec<Vec<i16>> = []
+    priv floor_level: f64 = 0.0
+    priv hot: u64 = 0
+    priv open_until: u64 = 0
+    priv active_at: u64 = 0
+
+    priv errand: Option<Errand> = .None
+    /// A turn of the agent runs, whoever asked for it.
+    pub busy: bool = false
+    priv status_at: Option<u64> = .None
+}
+
+priv const ACK_MS: u64 = 2_500
+priv const SETTLE_MS: u64 = 1_500
+priv const TAIL_MS: u64 = 350
+priv const STALE_MS: u64 = 30_000
+priv const STATUS_MS: u64 = 12_000
+
+/// The settings a surface runs a Grok call with.
+pub fn call_of() -> Call needs { hermes.core.Settings } {
+    let m = number("voice.barge_in_threshold_multiplier", 3.0)
+    let idle = number("voice.grok_live.idle_pause_seconds", 120.0)
+    Call {
+        greeting: greeting()
+        full_duplex: hermes.core.setting_flag("voice.grok_live.full_duplex", false)
+        barge_in: hermes.core.setting_flag("voice.barge_in", true)
+        multiplier: if m > 1.0 { m } else { 3.0 }
+        grace_ms: millis("voice.barge_in_grace_seconds", 0.5)
+        idle_ms: if idle >= 0.0 && idle < 86400.0 { (idle * 1000.0).to_u64() } else { 120_000 }
+    }
+}
+
+priv fn Call.post(mut c: Call, event: std.json.Value) -> bool {
+    if !c.linked { return false }
+    c.out.push(event.encode())
+    true
+}
+
+priv fn event_named(kind: str) -> std.json.Value { object([("type", .Str(kind.clone()))]) }
+
+priv fn item_event(item: std.json.Value) -> std.json.Value { object([("type", .Str("conversation.item.create")), ("item", item.clone())]) }
+
+priv fn append_event(frame: Vec<i16>) -> std.json.Value {
+    object([("type", .Str("input_audio_buffer.append")), ("audio", .Str(std.enc.base64_str(bytes_of(frame), .Standard)))])
+}
+
+pub fn Call.speaking(c: Call, now: u64) -> bool { !c.sound.is_empty() || now < c.play_end }
+
+/// Whether the microphone is heard. While the voice speaks it is not, or open loudspeakers would feed it
+/// its own words: only over headphones (`full_duplex`), or once the user has talked over it.
+pub fn Call.gate(c: Call, now: u64) -> bool {
+    if c.held || !c.armed { return false }
+    if now < c.open_until { return true }
+    if c.speaking(now) { return c.full_duplex && now >= c.play_start + c.grace_ms }
+    c.full_duplex || c.play_end == 0 || now >= c.play_end + TAIL_MS
+}
+
+// ---- the connection
+
+/// The socket is open. `setup` goes first, then what the user said meanwhile.
+pub fn Call.opened(mut c: Call, setup: str, now: u64) {
+    c.linked = true
+    c.active_at = now
+    c.out = [setup.clone()]
+    if c.armed { for f in c.held_back { c.out.push(append_event(f).encode()) } }
+    c.held_back = []
+}
+
+/// The socket is gone. The next connection starts with no turn running; speech that never left waits for it.
+pub fn Call.lost(mut c: Call, unsent: Vec<str>) {
+    c.linked = false
+    c.ready = false
+    c.wants_response = false
+    c.slot = .Free
+    c.response = ""
+    c.talking = false
+    c.floor = .Idle
+    c.calls = []
+    c.finished = []
+    let again: Vec<str> = []
+    for message in [unsent.clone(), c.out.clone()] {
+        for m in message {
+            let item = hermes.web.child(std.json.Value.parse(m) ?? .Null, "item")
+            if hermes.web.field(item, "type") != "force_message" { continue }
+            for part in hermes.core.items_at(item, "content") { again.push(hermes.web.field(part, "text")) }
+        }
+    }
+    for w in c.waiting { again.push(w.clone()) }
+    c.waiting = again
+    c.out = []
+}
+
+/// Ends the call. What it still wanted to say is returned, so the surface can show it.
+pub fn Call.end(mut c: Call, now: u64) -> Vec<str> {
+    let unsaid = c.waiting.clone()
+    c.waiting = []
+    c.on = false
+    c.armed = false
+    c.errand = .None
+    c.silence(now)
+    c.lost([])
+    c.waiting = []
+    unsaid
+}
+
+// ---- turns
+
+pub fn Call.arm(mut c: Call, on: bool, now: u64) {
+    if on {
+        c.armed = true
+        c.active_at = now
+        c.pump(now)
+        return
+    }
+    c.armed = false
+    // The vendor drops the user's turn with its buffer.
+    c.talking = false
+    c.floor = .Idle
+    c.held_back = []
+    let _ = c.post(event_named("input_audio_buffer.clear"))
+    c.silence(now)
+}
+
+/// Says exactly this, after whatever is being said.
+pub fn Call.say_exactly(mut c: Call, text: str, now: u64) -> bool {
+    if text.trim().is_empty() || !c.on { return false }
+    c.waiting.push(text.trim())
+    c.pump(now)
+    true
+}
+
+/// Something the voice should know and not say.
+priv fn Call.tell(mut c: Call, text: str) {
+    let part = object([("type", .Str("input_text")), ("text", .Str(text.clone()))])
+    let _ = c.post(item_event(object([("type", .Str("message")), ("role", .Str("system")), ("content", hermes.core.list([move part]))])))
+}
+
+priv fn Call.answer_tool(mut c: Call, id: str, output: std.json.Value, respond: bool, now: u64) {
+    let _ = c.post(item_event(object([("type", .Str("function_call_output")), ("call_id", .Str(id.clone())), ("output", .Str(output.encode()))])))
+    if respond { c.wants_response = true; c.pump(now) }
+}
+
+/// Stops what the voice is saying. The vendor's slot stays taken until it reports that response done.
+pub fn Call.interrupt(mut c: Call, now: u64) {
+    c.silence(now)
+    c.waiting = []
+    c.wants_response = false
+    let _ = c.post(event_named("response.cancel"))
+}
+
+/// Drops the sound that is not heard yet, and cuts the vendor's memory of each item to what was.
+priv fn Call.silence(mut c: Call, now: u64) {
+    if c.speaking(now) { c.play_end = now }
+    c.cut += 1
+    c.sound = []
+    let items = c.uttered.clone()
+    c.uttered = []
+    for u in items {
+        if u.queued == 0 && now >= u.end() { continue }
+        let _ = c.post(object([
+            ("type", .Str("conversation.item.truncate")), ("item_id", .Str(u.item.clone()))
+            ("content_index", number_value(u.index)), ("audio_end_ms", number_value(u.heard(now)))
+        ]))
+    }
+}
+
+/// Starts what waited, speech first, when the vendor and the user leave room for it.
+priv fn Call.pump(mut c: Call, now: u64) {
+    if !c.ready || !c.linked || !c.armed || !(c.slot is .Free) || c.talking || !(c.floor is .Idle) { return }
+    if c.waiting.is_empty() && !c.wants_response { return }
+    if c.waiting.is_empty() { let _ = c.post(event_named("response.create")) }
+    else {
+        let part = object([("type", .Str("output_text")), ("text", .Str(c.waiting[0].clone()))])
+        c.waiting.drop_front(1)
+        let _ = c.post(item_event(object([("type", .Str("force_message")), ("role", .Str("assistant")), ("interruptible", .Bool(true)), ("content", hermes.core.list([move part]))])))
+    }
+    c.wants_response = false
+    c.slot = .Requested
+    c.response = ""
+    c.said = ""
+    c.ack_by = now + ACK_MS
+}
+
+/// Call it often: what waits for an answer that never comes goes on, and a silent user pauses the call.
+pub fn Call.tick(mut c: Call, now: u64) {
+    if c.slot is .Requested && now >= c.ack_by { c.slot = .Free; c.pump(now) }
+    if c.floor is .Awaiting && now >= c.settle_by { c.floor = .Idle; c.pump(now) }
+    if c.idle_ms == 0 || !c.armed || !c.linked { return }
+    // Nobody is idle who is not heard, or who waits for Hermes.
+    if !c.gate(now) || c.busy || c.speaking(now) { c.active_at = now; return }
+    if now >= c.active_at + c.idle_ms {
+        c.arm(false, now)
+        c.notes.push(.State { name: "idle" })
+        c.notes.push(.Say { line: line("cli.voice.realtime.idle_paused", [("shortcut", c.key.clone())]) })
+    }
+}
+
+// ---- the microphone
+
+/// 100 milliseconds of the microphone.
+pub fn Call.hear(mut c: Call, frame: Vec<i16>, now: u64) {
+    c.loudness = rms(frame)
+    c.listen_for_barge(now)
+    if !c.gate(now) {
+        if c.armed && c.speaking(now) {
+            c.behind_gate.push(frame.clone())
+            if c.behind_gate.len() > 5 { c.behind_gate.drop_front(1) }
+        }
+        return
+    }
+    // The start of the words that opened the gate was caught behind it.
+    if now < c.open_until { for f in c.behind_gate.clone() { c.send_sound(f) } }
+    c.behind_gate = []
+    c.send_sound(frame)
+}
+
+priv fn Call.send_sound(mut c: Call, frame: Vec<i16>) {
+    if c.post(append_event(frame)) { return }
+    c.held_back.push(frame.clone())
+    if c.held_back.len() > 20 { c.held_back.drop_front(1) }
+}
+
+/// The user talking clearly louder than the loudspeaker sounds in the microphone takes the floor.
+priv fn Call.listen_for_barge(mut c: Call, now: u64) {
+    if c.full_duplex || !c.barge_in || !c.armed { return }
+    if !c.speaking(now) { c.hot = 0; c.floor_level = 0.0; return }
+    if c.floor_level <= 0.0 { c.floor_level = if c.loudness > 200.0 { c.loudness } else { 200.0 }; return }
+    // Slowly up, so a shout does not become the measure; quickly down.
+    c.floor_level += (if c.loudness > c.floor_level { 0.05 } else { 0.3 }) * (c.loudness - c.floor_level)
+    let least = if c.floor_level > 200.0 { c.floor_level } else { 200.0 }
+    if c.loudness <= least * c.multiplier { if c.hot > 0 { c.hot -= 1 }; return }
+    c.hot += 1
+    if c.hot < 2 { return }
+    c.hot = 0
+    c.open_until = now + 4_000
+    c.interrupt(now)
+    c.notes.push(.Interrupted)
+}
+
+// ---- the loudspeaker
+
+/// The next piece of sound. Ask for it shortly before the last one ends, so a cut loses little.
+pub fn Call.next_piece(mut c: Call, now: u64) -> Option<Vec<u8>> {
+    if c.sound.is_empty() || c.play_end > now + 200 { return .None }
+    let piece = c.sound[0].pcm.clone()
+    let item = c.sound[0].item.clone()
+    c.sound.drop_front(1)
+    let ms = piece.len() / 48
+    if now >= c.play_end { c.play_start = now }
+    let at = std.num.max(now, c.play_end)
+    c.play_end = at + ms
+    for i in 0..c.uttered.len() {
+        if c.uttered[i].item == item && c.uttered[i].queued > 0 {
+            c.uttered[i].queued -= 1
+            c.uttered[i].pieces.push((at, ms))
+            break
+        }
+    }
+    .Some(piece)
+}
+
+priv fn Call.play(mut c: Call, item: str, index: u64, pcm: Vec<u8>, now: u64) {
+    if c.sound.len() >= 400 { return }
+    if !item.is_empty() {
+        // What was heard to its end needs no cut any more, except the item this piece goes on with.
+        let last = if c.uttered.is_empty() { "" } else { c.uttered[c.uttered.len() - 1].item.clone() }
+        let kept: Vec<Uttered> = []
+        for u in c.uttered { if u.queued > 0 || now < u.end() || (u.item == last && last == item) { kept.push(u.clone()) } }
+        if kept.is_empty() || kept[kept.len() - 1].item != item { kept.push(Uttered { item: item.clone(), index }) }
+        let n = kept.len() - 1
+        kept[n].queued += 1
+        c.uttered = kept
+    }
+    c.sound.push(Piece { item: item.clone(), pcm: pcm.clone() })
+}
+
+// ---- what the vendor reports
+
+pub fn Call.event(mut c: Call, message: str, now: u64) {
+    let e = std.json.Value.parse(message) ?? return
+    let response = hermes.web.child(e, "response")
+    match hermes.web.field(e, "type") {
+        "session.updated" => {
+            c.ready = true
+            if !c.greeted {
+                c.greeted = true
+                if !c.greeting.is_empty() && c.waiting.is_empty() { c.waiting.push(c.greeting.clone()) }
+            }
+            c.pump(now)
+        },
+        "input_audio_buffer.speech_started" => {
+            c.active_at = now
+            // The vendor stopped its own response already.
+            c.silence(now)
+            c.waiting = []
+            c.talking = true
+            c.floor = .Idle
+            if c.gate(now) { c.notes.push(.State { name: "listening" }) }
+        },
+        "input_audio_buffer.speech_stopped" => {
+            c.active_at = now
+            c.talking = false
+            c.floor = .Awaiting
+            c.settle_by = now + SETTLE_MS
+            if c.gate(now) { c.notes.push(.State { name: "transcribing" }) }
+        },
+        "conversation.item.input_audio_transcription.completed" => {
+            c.active_at = now
+            // xAI repeats this while the user still talks; only the last one is what they said.
+            let text = hermes.web.field(e, "transcript").trim()
+            if hermes.web.field(e, "status") != "in_progress" && !text.is_empty() && c.armed && !c.held { c.notes.push(.Overheard { text }) }
+        },
+        "response.created" => {
+            c.slot = .Active
+            c.response = hermes.web.field(response, "id")
+            c.said = ""
+            if c.floor is .Awaiting { c.floor = .Answering; c.answer = c.response.clone() }
+        },
+        "response.done" => c.response_done(response, now),
+        "response.output_audio_transcript.delta" | "response.audio_transcript.delta" => c.said.push(hermes.web.field(e, "delta")),
+        "response.output_audio.delta" | "response.audio.delta" => {
+            if !c.armed { return }
+            let pcm = std.enc.base64_decode_vec(hermes.core.text_or(e, "delta", hermes.web.field(e, "audio")), .Standard) ?? return
+            if pcm.is_empty() { return }
+            c.play(hermes.web.field(e, "item_id"), hermes.core.uint_at(e, "content_index") ?? 0, pcm, now)
+        },
+        "response.function_call_arguments.done" => {
+            let call = tool_call(e)
+            if call.id.is_empty() || c.settled.contains(call.id) { return }
+            call.response = hermes.web.field(e, "response_id")
+            for f in c.finished.clone() { if f.0 == call.response && !f.0.is_empty() { c.settle(call, f.1, now); return } }
+            c.calls.push(call)
+        },
+        "response.output_item.done" => { let item = hermes.web.child(e, "item"); c.item_done(item, hermes.web.field(item, "status"), now) },
+        _ => (),
+    }
+}
+
+priv fn tool_call(v: std.json.Value) -> ToolCall {
+    let a = hermes.web.child(v, "arguments")
+    ToolCall { id: hermes.web.field(v, "call_id"), name: hermes.web.field(v, "name"), arguments: a.as_str() ?? (if a.is_null() { "{}" } else { a.encode() }) }
+}
+
+priv fn Call.item_done(mut c: Call, item: std.json.Value, status: str, now: u64) {
+    if hermes.web.field(item, "type") != "function_call" { return }
+    let call = tool_call(item)
+    if call.id.is_empty() || c.settled.contains(call.id) { return }
+    // An item may name only the call; its arguments came before.
+    for k in c.calls { if k.id == call.id { if call.name.is_empty() { call.name = k.name.clone() }; if call.arguments == "{}" { call.arguments = k.arguments.clone() } } }
+    c.settle(call, status, now)
+}
+
+/// Runs a call at most once, and only a completed one: the user may have cut off the response that made it.
+priv fn Call.settle(mut c: Call, call: ToolCall, status: str, now: u64) {
+    c.settled.push(call.id.clone())
+    let id = call.id.clone()
+    c.calls.retain { k => k.id != id }
+    if status == "completed" && !call.name.is_empty() { c.hand_off(call, now) }
+}
+
+priv fn Call.response_done(mut c: Call, response: std.json.Value, now: u64) {
+    let id = hermes.web.field(response, "id")
+    let status = hermes.web.field(response, "status")
+    // First, so that what a hand-off wants said waits behind this response.
+    if !id.is_empty() {
+        c.finished.push((id.clone(), status.clone()))
+        if c.finished.len() > 64 { c.finished.drop_front(1) }
+    }
+    for item in hermes.core.items_at(response, "output") {
+        let own = hermes.web.field(item, "status")
+        c.item_done(item, if own.is_empty() { status } else { own }, now)
+    }
+    for call in c.calls.clone() { if call.response.is_empty() || call.response == id { c.settle(call, status, now) } }
+    if !c.said.trim().is_empty() { c.notes.push(.Say { line: plain("🔊 ${c.said.trim()}") }) }
+    if c.floor is .Answering && (c.answer.is_empty() || c.answer == id) { c.floor = .Idle }
+    // An older response that ends late frees nothing.
+    if c.slot is .Active && (id.is_empty() || c.response.is_empty() || id == c.response) { c.slot = .Free; c.response = "" }
+    c.pump(now)
+}
+
+// ---- hand-offs to Hermes
+
+priv fn status_of(word: str) -> std.json.Value { object([("status", .Str(word.clone()))]) }
+
+priv fn error_of(text: str) -> std.json.Value { object([("error", .Str(text.clone()))]) }
+
+/// Hermes works on something the voice handed over.
+pub fn Call.has_errand(c: Call) -> bool { if c.errand is .Some(e) { !e.cancelled } else { false } }
+
+priv fn Call.hand_off(mut c: Call, call: ToolCall, now: u64) {
+    let given = std.json.Value.parse(call.arguments) ?? .Null
+    match call.name {
+        "ask_hermes" => c.ask(call.id, hermes.web.field(given, "request").trim(), now),
+        "steer_hermes" => c.steer(call.id, hermes.web.field(given, "message").trim(), now),
+        "cancel_hermes" => c.cancel(call.id, now),
+        _ => c.answer_tool(call.id, error_of("Unknown tool: ${call.name}"), true, now),
+    }
+}
+
+priv fn Call.ask(mut c: Call, id: str, request: str, now: u64) {
+    if request.is_empty() { c.answer_tool(id, error_of("No request provided."), true, now); return }
+    // A turn that never came: forget it.
+    let stale = if c.errand is .Some(e) { !c.busy && now >= e.at + STALE_MS } else { false }
+    if stale { c.errand = .None }
+    if c.has_errand() {
+        c.answer_tool(id, object([("status", .Str("busy")), ("note", .Str("The task already running was NOT replaced and this request was NOT started. If it changes the running task call steer_hermes; otherwise wait for it to finish."))]), true, now)
+        return
+    }
+    c.errand = .Some(Errand { texts: [request.clone()], at: now })
+    c.notes.push(.Say { line: plain("🎙→⚕ ask: $request") })
+    c.notes.push(.Task { text: request.clone() })
+    // Without a word before the hand-off, the voice gets a turn to say what it is doing.
+    c.answer_tool(id, status_of("working"), c.said.split_whitespace().len() < 2, now)
+}
+
+priv fn Call.steer(mut c: Call, id: str, message: str, now: u64) {
+    if message.is_empty() { c.answer_tool(id, error_of("No change provided."), true, now); return }
+    if !c.has_errand() { c.answer_tool(id, error_of("No task is running; call ask_hermes to start one."), true, now); return }
+    let e = c.errand ?? return
+    let changed = Errand { texts: e.texts.clone(), at: now, started: e.started }
+    changed.texts.push(message.clone())
+    if e.started && c.busy { c.notes.push(.Interrupt) }
+    c.errand = .Some(changed)
+    c.notes.push(.Say { line: plain("🎙→⚕ steer: $message") })
+    c.notes.push(.Task { text: message.clone() })
+    c.answer_tool(id, status_of("steered"), true, now)
+}
+
+/// Turns that have not begun are withdrawn, one that runs is interrupted; its end is then kept from the user.
+priv fn Call.cancel(mut c: Call, id: str, now: u64) {
+    if c.has_errand() {
+        let e = c.errand ?? return
+        c.notes.push(.Withdraw { texts: e.texts.clone() })
+        if e.started {
+            c.notes.push(.Interrupt)
+            c.errand = .Some(Errand { texts: e.texts.clone(), at: e.at, started: true, cancelled: true })
+        } else { c.errand = .None }
+        c.notes.push(.Say { line: plain("🎙→⚕ cancel: ") })
+    }
+    c.answer_tool(id, status_of("cancelled"), true, now)
+}
+
+/// Whether a turn is the errand's: the same text, or one line of several that were joined. Never a part of
+/// a line, or `ls` would be found in `please list files`.
+priv fn Call.owns(c: Call, message: str) -> bool {
+    let e = c.errand ?? return false
+    for t in e.texts {
+        if t == message { return true }
+        for l in message.split("\n") { if l.trim() == t { return true } }
+    }
+    false
+}
+
+/// A turn begins. `true` when it is the voice's errand.
+pub fn Call.turn_started(mut c: Call, message: str) -> bool {
+    c.busy = true
+    if !c.owns(message) { return false }
+    let e = c.errand ?? return false
+    c.errand = .Some(Errand { texts: e.texts.clone(), at: e.at, cancelled: e.cancelled, started: true })
+    true
+}
+
+/// A turn is over. The errand's answer is spoken word for word, and the voice learns that it was.
+pub fn Call.turn_ended(mut c: Call, message: str, answer: str, interrupted: bool, now: u64) {
+    c.busy = false
+    c.active_at = now
+    if !c.owns(message) { return }
+    let dropped = !c.has_errand()
+    // The turn before a change: its beginnings are not the result.
+    if interrupted && !dropped { return }
+    c.errand = .None
+    if dropped { return }
+    let words = spoken_reply(answer)
+    if words.is_empty() { words = "That's done." }
+    if c.say_exactly(words, now) {
+        c.tell("Status (do not read out): the task is finished and its result was just said to the user: ${clip_chars(words, 600)}")
+    }
+}
+
+/// Lets the voice answer "how is it going?" truthfully, at most every twelve seconds.
+pub fn Call.tool_started(mut c: Call, name: str, now: u64) {
+    if !c.has_errand() || name.is_empty() { return }
+    if c.status_at is .Some(t) && now - t < STATUS_MS { return }
+    c.status_at = .Some(now)
+    c.tell("Status (do not read out): still working, nothing is finished yet; now running ${std.text.replace(name, "_", " ")}.")
+}
+
+// ---- dialling again
+
+pub enum Redial { After { ms: u64, detail: str }, Dead { detail: str } }
+
+/// What to do after a failed or lost connection. `lived` is how long it was open, `.None` when it never
+/// was. One that lived five seconds was healthy, and the count starts again; one the vendor closes at once
+/// counts, or it would be dialled forever.
+pub fn redial(mut attempt: u64, lived: Option<u64>, why: str, final: bool) -> Redial {
+    if final { return .Dead { detail: why.clone() } }
+    if lived is .Some(ms) && ms >= 5_000 { attempt = 0; return .After { ms: 0, detail: "connection lost" } }
+    if attempt >= 4 { return .Dead { detail: if lived is .Some(_) { "connection closed repeatedly after connect" } else { why.clone() } } }
+    let seconds: u64 = 1
+    for _ in 0..attempt { seconds *= 2 }
+    attempt += 1
+    .After { ms: seconds * 1000, detail: if lived is .Some(_) { "connection lost; retry in ${seconds}s" } else { "retry in ${seconds}s: $why" } }
+}

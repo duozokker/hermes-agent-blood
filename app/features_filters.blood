@@ -1,0 +1,139 @@
+namespace hermes
+
+struct Retention {
+    clauses: Vec<str> = []
+    params: Vec<bsqlite.OwnedVal> = []
+    labels: Vec<str> = []
+}
+
+priv fn duration_seconds(raw: str) -> Option<f64> {
+    let text = std.text.ascii_lower_str(raw.trim())
+    let i = 0u64
+    while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 { i += 1 }
+    if i == 0 { return .None }
+    if i < text.len() && text.byte(i) == 46 {
+        i += 1
+        let first = i
+        while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 { i += 1 }
+        if i == first { return .None }
+    }
+    let factor = match text[i..].trim() {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+        "" | "d" | "day" | "days" => 86400.0,
+        "w" | "wk" | "wks" | "week" | "weeks" => 604800.0,
+        _ => return .None,
+    }
+    .Some((std.num.parse_f64(text[0..i]) ?? return .None) * factor)
+}
+
+priv fn point(raw: str, now: std.time.Timestamp) -> Option<std.time.Timestamp> needs { std.sys.Clock } {
+    if duration_seconds(raw) is .Some(seconds) {
+        let ns = now.ns.to_f64() - seconds * 1000000000.0
+        if ns < -9.22e18 { return .None }
+        return .Some(std.time.Timestamp { ns: ns.to_i64() })
+    }
+    let iso = raw.trim().replace(" ", "T")
+    if iso.len() == 10 { iso.push("T00:00:00") }
+    if iso.len() == 16 { iso.push(":00") }
+    if (try std.time.parse_rfc3339(iso)) is .Ok(t) { return .Some(t) }
+    let local = std.time.parse_rfc3339("${iso}Z") ?? return .None
+    local.ns -= (std.sys.Clock.zone_offset(local) ?? 0) * 1000000000
+    .Some(local)
+}
+
+fn retention_filters(args: hermes.cli.Invocation) -> Retention needs { std.sys.Clock } fails { hermes.config.ConfigError } {
+    let out = Retention {}
+    let active = "max(s.started_at,coalesce(s.last_activity_at,s.started_at),coalesce((SELECT max(timestamp) FROM messages WHERE session_id=s.id),s.started_at))"
+    let now = std.sys.Clock.wall()
+    let bounds: Map<str,std.time.Timestamp> = Map.new()
+    for (key,label,column,op) in [
+        ("older_than","last active before",active.clone(),"<"), ("newer_than","last active after",active.clone(),">="),
+        ("before","started before","s.started_at","<"), ("after","started after","s.started_at",">="),
+    ] {
+        if !args.has(key) { continue }
+        let raw = args.value(key)
+        let flag = key.replace("_","-")
+        let t = point(raw,now) ?? fail hermes.config.ConfigError.of("Error: Invalid value for --$flag: '$raw'. Use a duration like '5h', '30m', '2d', '1w', a bare number of days, or an ISO timestamp like '2026-07-05' or '2026-07-05 14:30'.")
+        bounds.insert(key.clone(),t)
+        out.clauses.push("$column $op ?")
+        out.params.push(.Real(t.ns.to_f64()/1000000000.0))
+        out.labels.push("$label ${date_label(t)}")
+        if key == "older_than" {
+            out.clauses.push("(coalesce(s.end_reason,'')!='startup_orphan_reap' OR s.ended_at < ?)")
+            out.params.push(.Real(t.ns.to_f64()/1000000000.0))
+        }
+    }
+    for (lo,hi,label) in [("after","before","start-time"),("newer_than","older_than","activity")] {
+        if (try bounds.get(lo)) is .Ok(a) && (try bounds.get(hi)) is .Ok(b) && a.ns >= b.ns {
+            fail hermes.config.ConfigError.of("Error: Empty $label window: the --${lo.replace("_","-")} bound (${date_label(a)}) is not earlier than the --${hi.replace("_","-")} bound (${date_label(b)}).")
+        }
+    }
+    for (key,column,label) in [
+        ("source","source","source"), ("title","title","title contains"), ("end_reason","end_reason","end reason"),
+        ("cwd","cwd","cwd under"), ("min_messages","message_count","messages"), ("max_messages","message_count","messages"),
+        ("model","model","model contains"), ("provider","billing_provider","provider"), ("user","user_id","user"),
+        ("chat_id","chat_id","chat"), ("chat_type","chat_type","chat type"), ("branch","git_branch","git branch contains"),
+        ("min_tokens","","tokens"), ("max_tokens","","tokens"), ("min_tool_calls","tool_call_count","tool calls"), ("max_tool_calls","tool_call_count","tool calls"),
+    ] {
+        if !args.has(key) { continue }
+        let v = args.value(key)
+        if key.starts_with("min_") || key.starts_with("max_") {
+            let n = std.num.parse_i64(v) ?? fail hermes.config.ConfigError.of("Invalid numeric filter: $v")
+            let field = if column.is_empty() { "(coalesce(s.input_tokens,0)+coalesce(s.output_tokens,0))" } else { "coalesce(s.$column,0)" }
+            let op = if key.starts_with("min_") { ">=" } else { "<=" }
+            out.clauses.push("$field $op ?")
+            out.params.push(.Int(n))
+            out.labels.push("$op $n $label")
+            continue
+        }
+        if v.is_empty() { fail hermes.config.ConfigError.of("Empty filter: $key") }
+        out.labels.push("$label '$v'")
+        if key == "cwd" {
+            while v.len()>1 && (v.ends_with("/") || v.ends_with("\\")) { v = v[0..v.len()-1].clone() }
+            out.clauses.push("(s.cwd=? OR instr(s.cwd,?)=1 OR instr(s.cwd,?)=1)")
+            out.params.push(bsqlite.OwnedVal.text(v))
+            out.params.push(bsqlite.OwnedVal.text("$v/"))
+            out.params.push(bsqlite.OwnedVal.text("$v\\"))
+            continue
+        }
+        if key == "title" || key == "model" || key == "branch" { out.clauses.push("instr(lower(s.$column),lower(?))>0") }
+        else if key == "provider" { out.clauses.push("lower(s.billing_provider)=lower(?)") }
+        else { out.clauses.push("s.$column=?") }
+        out.params.push(bsqlite.OwnedVal.text(v))
+    }
+    if out.labels.is_empty() {
+        if args.path == "sessions archive" { fail hermes.config.ConfigError.of("Refusing to archive every ended session: pass at least one filter (e.g. --newer-than 5h, --source cli, --title codex).") }
+        let t = std.time.Timestamp { ns: now.ns - 7776000000000000 }
+        out.clauses.push("$active < ? AND (coalesce(s.end_reason,'')!='startup_orphan_reap' OR s.ended_at < ?)")
+        for _ in 0..2 { out.params.push(.Real(t.ns.to_f64()/1000000000.0)) }
+        out.labels.push("last active before ${date_label(t)}")
+    }
+    if !args.has("include_pinned") { out.clauses.push("s.pinned=0") }
+    if !args.has("include_archived") { out.clauses.push("s.archived=0") }
+    if args.path != "sessions archive" || !args.has("include_open") { out.clauses.push("s.ended_at IS NOT NULL") }
+    out
+}
+
+test "dispatch retention bounds use activity and start separately and escape literal text" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("filters")?
+        defer tmp.close_quiet()
+        let db = hermes.store.open(tmp.join("state.db")?)?
+        defer db.close()
+        for id in ["first","sibling"] {
+            hermes.store.create(mut db,hermes.store.NewSession { id: id.clone() })?
+            assert hermes.store.end_session(mut db,id,"done")?
+        }
+        let _ = db.exec("UPDATE sessions SET title='A_B%'||id,model='prefix/MODEL',cwd='/root/a',billing_provider='Foo',tool_call_count=5,input_tokens=20,output_tokens=10")?
+        let _ = db.exec("UPDATE sessions SET cwd='/root/abc' WHERE id='sibling'")?
+        let call = hermes.cli.parse(["sessions","prune","--dry-run","--newer-than","1.5h","--after","2020-01-01","--title","_b%","--cwd","/root/a","--model","model","--provider","foo","--min-tokens","30","--max-tool-calls","5"])?
+        let hit = session_command(tmp.path(),call)
+        assert hit.text.contains("first") && !hit.text.contains("sibling") && hit.text.contains("Dry run — nothing deleted.")
+        let invalid = hermes.cli.parse(["sessions","archive","--dry-run","--older-than","1w","--newer-than","5h"])?
+        assert session_command(tmp.path(),invalid).text.contains("Empty activity window")
+        let older = hermes.cli.parse(["sessions","prune","--before","2019-01-01","--dry-run"])?
+        assert session_command(tmp.path(),older).text.starts_with("No sessions match")
+    }
+}

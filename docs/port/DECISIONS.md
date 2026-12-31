@@ -1,0 +1,56 @@
+# Decisions
+
+Settled by the orchestrator so that no worker has to guess. Reopen one only with evidence, in your report.
+
+| # | Question | Decision |
+|---|---|---|
+| D1 | Which package owns what | See the table below. One upstream file has one owner; the owner listed there wins over any map. |
+| D2 | Existing user databases | `bsqlite` 0.0.28 cannot open an upstream `state.db`: it refuses expression indexes, `UPSERT` inside triggers and trigram FTS. Such a file is never changed. The port then keeps its own `state.blood.db` next to it and says so once; conversations come over with upstream's session export and this port's import. A database made here keeps upstream's tables and columns, so SQLite and upstream can read it. An own database of an older version is refused with a clear message. |
+| D3 | Python plugins, `handler.py` hooks, `plugin_api.py` | Cannot run and are refused by name with a clear message. The plugin manifest, gating and hook names stay the same; a plugin's code is any executable that speaks JSON-RPC over stdio, with the same hook and tool names. |
+| D4 | Tools that run model-written Python (`execute_code`, `browser_exec`) | `execute_code` runs the user's own `python3` as a sandboxed child, as upstream does; the interpreter is an outside program, not part of this port. `browser_exec` works the same way and needs upstream's `browser-harness` Python package on the machine. |
+| D5 | Skills | `SKILL.md` files are data and load unchanged. A skill whose helper script is Python runs it with the user's interpreter through the terminal tool, as upstream does. Bundled scripts are rewritten in Blood later, category by category. |
+| D6 | TLS | `tls.awslc` (AWS-LC) for every real connection. Never the pure Blood TLS for keys. |
+| D7 | Missing SQL features | Walk lineage in Blood code instead of `WITH RECURSIVE`; build JSON in Blood; cut snippets in Blood. Trigram search is "not ported yet" until `bsqlite` has the tokenizer; plain search stays. |
+| D8 | YAML | Config is read with the `yaml` package plus the YAML 1.1 booleans upstream users rely on (`on/off/yes/no`). An edit keeps comments and order: change the lines, do not re-emit the file. |
+| D9 | MCP server requests (sampling, elicitation), legacy SSE | Our own client layer in `hermes.mcp` on top of Blood's `mcp` types; not a fork of the package. |
+| D10 | Desktop | Native window with Blood `ui`; it talks to the same RPC server as the TUI. No web engine: the in-app browser opens the system browser. |
+| D11 | Telemetry, Nous billing screens, NeMo Relay, managed cloud onboarding | Not in the port. The commands say so. |
+| D12 | Anonymous Nous free tier and any registered OAuth client | Not in the port: the ids belong to Nous Research. The user puts a client id of their own in the config. |
+| D13 | Local ML models (wake word, local TTS and STT) | Outside programs when installed, else a clear message. |
+| D14 | Translations | English first; the locale files are data and load unchanged. |
+| D15 | Chat without a gateway process | The session host in `hermes.rpc` is a library. CLI and TUI run it in-process; the gateway and `hermes serve` expose the same host over sockets. Same methods, same events, no second code path. |
+| D16 | Interrupts inside tools | A tool layer declares `needs { hermes.core.Front }` and checks `Front.stopped()` between steps and while it waits. |
+| D17 | WhatsApp Web and Photon (Node bridges upstream) | The port speaks to the running bridge over HTTP on 127.0.0.1, but does not contain or start it: no Blood library speaks those protocols and the port ships no JavaScript. The user runs upstream's Node bridge. WhatsApp Cloud API is ported completely. |
+| D18 | Platform send and receive rules named in both `gateway.md` and `platforms.md` | The kit in `packages/platforms/kit` owns them. The gateway owns sessions, authorization, commands and delivery order. |
+
+## Packages
+
+| Package | Folder | Owns |
+|---|---|---|
+| `hermes.core` | `packages/core` | contracts, JSON helpers, home folder |
+| `hermes.config` | `packages/config` | profiles, scratch, `config.yaml`, `.env`, logging, files, paths, process identity |
+| `hermes.net` | `packages/net` | URL safety, guarded HTTP, proxies |
+| `hermes.socket` | `packages/socket` | WebSocket client for platforms, browser, voice |
+| `hermes.safety` | `packages/safety` | redaction, file safety, command approval rules |
+| `hermes.store` | `packages/store` | `state.db`: sessions, messages, search, usage, leases |
+| `hermes.llm` | `packages/llm` | wires, routes, providers, credentials, errors, retry, catalog, usage |
+| `hermes.compact` | `packages/compact` | token estimates, compaction, prompt caching |
+| `hermes.agent` | `packages/agent` | turn loop, tool rounds, interrupt, steer, recovery, subagents |
+| `hermes.prompt` | `packages/prompt` | system prompt, context files, SOUL, memory files, personalities |
+| `hermes.tools` | `packages/tools` | registry, toolsets, file tools, todo, memory, session search, clarify |
+| `hermes.terminal` | `packages/terminal` | terminal and process tools, all execution backends, `execute_code` |
+| `hermes.web` | `packages/web` | web search, web extract, vision, image, video, speech tools |
+| `hermes.browser` | `packages/browser` | browser and computer-use tools |
+| `hermes.mcp` | `packages/mcp` | MCP client and server |
+| `hermes.skills` | `packages/skills` | skill format, tools, trust, hub, curator |
+| `hermes.plugins` | `packages/plugins` | manifests, hook bus, plugin processes, shell hooks |
+| `hermes.cron` | `packages/cron` | schedules, jobs, delivery |
+| `hermes.kanban` | `packages/kanban` | boards, dispatcher, workers |
+| `hermes.gateway` | `packages/gateway` | sessions per chat, authorization, delivery, commands, supervisor |
+| `hermes.platforms` | `packages/platforms/<name>` | one adapter per folder |
+| `hermes.rpc` | `packages/rpc` | the JSON-RPC server behind TUI, desktop and dashboard |
+| `hermes.server` | `packages/server` | HTTP API, dashboard routes, OpenAI-compatible API |
+| `hermes.tui` | `packages/tui` | terminal UI |
+| `hermes.cli` | `packages/cli` | commands, setup, doctor, classic REPL |
+| `hermes.acp` | `packages/acp` | ACP server |
+| `hermes.desktop` | `packages/desktop` | desktop app |

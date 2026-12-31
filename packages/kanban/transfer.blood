@@ -1,0 +1,256 @@
+namespace hermes.kanban
+
+priv const TABLES: [str;6] = ["tasks","task_links","task_comments","task_events","task_runs","task_attachments"]
+
+priv fn strip_local(mut db: bsqlite.Database) needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db.exec("""
+        DELETE FROM kanban_notify_subs;
+        UPDATE tasks SET claim_lock=NULL,claim_expires=NULL,worker_pid=NULL,current_run_id=NULL,
+            last_heartbeat_at=NULL,session_id=NULL,project_id=NULL,consecutive_failures=0,last_failure_error=NULL;
+        UPDATE tasks SET status='ready' WHERE status='running';
+        UPDATE task_runs SET claim_lock=NULL,worker_pid=NULL;
+        """)?
+    let _ = db.exec_params("""
+        UPDATE task_runs SET status='released',outcome=coalesce(outcome,'reclaimed'),
+            ended_at=coalesce(ended_at,?),last_heartbeat_at=NULL WHERE status='running'
+        """,[bsqlite.OwnedVal.Int(now())])?
+}
+
+priv fn table_counts(mut db: bsqlite.Database) -> hermes.core.Obj needs { std.sys.Fs } fails { bsqlite.Error } {
+    let obj = hermes.core.Obj.new()
+    for table in TABLES {
+        obj.int(table,db.query("SELECT count(*) FROM $table")?.rows[0].vals[0].as_i64() ?? 0)
+    }
+    move obj
+}
+
+priv fn add_entry(mut writer: tar.Writer,mut bytes: Vec<u8>,name: str,data: [u8]) fails { Refused } {
+    writer.write_entry(tar.Header.file(name,data.len()),data,mut bytes) catch {
+        _ => fail Refused { message:"cannot archive $name" }
+    }
+}
+
+priv fn add_files(mut writer: tar.Writer,mut bytes: Vec<u8>,dir: str,prefix: str) -> u64
+    needs { std.sys.Fs } fails { Refused,std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return 0 }
+    let count: u64 = 0
+    for entry in std.sys.Fs.list(dir)? {
+        let path = "$dir/${entry.name}"
+        let target = "$prefix/${entry.name}"
+        if entry.kind==.Dir { count+=add_files(mut writer,mut bytes,path,target)? }
+        else if entry.kind==.File {
+            let data = std.sys.Fs.read(path)?
+            add_entry(mut writer,mut bytes,target,data.view_of())?
+            count+=1
+        }
+    }
+    count
+}
+
+pub fn export_board(b: Board,output: str,include_attachments: bool = true,include_logs: bool = false) -> std.json.Value
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused,std.sys.IoError } {
+    if !std.sys.Fs.exists(b.db)? { fail Refused { status:404,message:"board '${b.slug}' has no database at ${b.db}" } }
+    let image = {
+        let db = open(b.db)?
+        defer bsqlite.Database.close(move db)
+        db.export_bytes()?
+    }
+    let snapshot = bsqlite.Database.open_memory(image.view_of(),.Exclusive)?
+    defer bsqlite.Database.close(move snapshot)
+    strip_local(mut snapshot)?
+    let counts = table_counts(mut snapshot)?
+    let slug = b.slug
+    let writer = tar.Writer.new()
+    let bytes: Vec<u8> = []
+    let clean = snapshot.export_bytes()?
+    add_entry(mut writer,mut bytes,"$slug/kanban.db",clean.view_of())?
+    let prior = metadata(b)
+    let meta = select_fields(prior,["slug","name","description","icon","color","archived","created_at","project_profile"])
+    meta.null("default_workdir")
+    meta.null("project_id")
+    add_entry(mut writer,mut bytes,"$slug/board.json",std.bytes.of_str(hermes.core.Obj.encode(move meta)))?
+    counts.uint("attachment_files",if include_attachments { add_files(mut writer,mut bytes,b.attachments,"$slug/attachments")? } else { 0 })
+    counts.uint("log_files",if include_logs { add_files(mut writer,mut bytes,b.logs,"$slug/logs")? } else { 0 })
+    let manifest = hermes.core.Obj.new()
+    manifest.text("format","hermes-kanban-board")
+    manifest.int("format_version",1)
+    manifest.text("board",slug)
+    manifest.text("board_name",field(prior,"name"))
+    manifest.int("exported_at",now())
+    manifest.text("hermes_version","1.0.6")
+    let includes = hermes.core.Obj.new()
+    includes.flag("attachments",include_attachments)
+    includes.flag("logs",include_logs)
+    manifest.put("includes",hermes.core.Obj.done(move includes))
+    let totals = hermes.core.Obj.done(move counts)
+    manifest.put("counts",totals.clone())
+    add_entry(mut writer,mut bytes,"$slug/manifest.json",std.bytes.of_str(hermes.core.Obj.encode(move manifest)))?
+    tar.Writer.finish(move writer,mut bytes) catch { _ => fail Refused { message:"could not finish board archive" } }
+    let archive = std.compress.gzip.compress(bytes)
+    let base = if output.ends_with(".tgz") { output[0..output.len()-4].clone() } else { output.clone() }
+    let path = if base.ends_with(".tar.gz") { base.clone() } else { "$base.tar.gz" }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_atomic(path,archive)?
+    let result = hermes.core.Obj.new()
+    result.text("board",slug)
+    result.text("archive",path)
+    result.uint("size",archive.len())
+    result.put("counts",totals.clone())
+    hermes.core.Obj.done(move result)
+}
+
+priv fn extract(archive: str,stage: str) needs { std.sys.Fs } fails { Refused,std.sys.IoError } {
+    let invalid = Refused { message:"invalid board archive" }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(archive,268435456)?
+    let bytes = std.compress.gzip.decompress(data,536870912) ?? fail invalid
+    let reader = tar.Reader.new()
+    reader.push(bytes)
+    reader.finish()
+    let file = ""
+    let root = ""
+    let content = std.bytes.Bytes.new()
+    loop {
+        match (reader.next() ?? fail invalid) {
+            .Entry(h) => {
+                if h.kind!=.Regular && h.kind!=.Directory { fail invalid }
+                let path = h.path.clone()
+                if h.kind==.Directory && path.ends_with("/") { path=path[0..path.len()-1].clone() }
+                let parts = path.split("/")
+                for part in parts {
+                    if part.is_empty() || part=="." || part==".." || part.contains("\\") { fail invalid }
+                }
+                if root.is_empty() { root=slug_of(parts[0])? }
+                if parts[0]!=root { fail invalid }
+                file=""
+                content.clear()
+                if h.kind==.Directory { continue }
+                if parts.len()<2 { fail invalid }
+                let rel = path[root.len()+1..path.len()].clone()
+                if rel!="kanban.db" && rel!="board.json" && rel!="manifest.json" &&
+                    !rel.starts_with("attachments/") && !rel.starts_with("logs/") { fail invalid }
+                file="$stage/$rel"
+                if std.sys.Fs.exists(file)? { fail invalid }
+                std.sys.Fs.make_dir_all(std.path.parent(file) ?? stage)?
+            },
+            .Data { at,len } => content.push_bytes(reader.buffer()[at..at+len]),
+            .EntryEnd => { if !file.is_empty() { std.sys.Fs.write_atomic(file,content)? } },
+            .End => break,
+            .NeedMore => fail invalid,
+        }
+    }
+    reader.expect_end() catch { _ => fail invalid }
+}
+
+priv fn copy_rows(mut src: bsqlite.Database,mut dst: bsqlite.Database)
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
+    // All identifiers come from our schema. Archive triggers and views do not travel.
+    for table in TABLES {
+        let source = src.query("SELECT * FROM $table LIMIT 0")?
+        let target = dst.query("SELECT * FROM $table LIMIT 0")?
+        let names: Vec<str> = []
+        let params: Vec<str> = []
+        for field in target.columns {
+            for other in source.columns {
+                if other.name==field.name {
+                    names.push(field.name.clone())
+                    params.push("?")
+                    break
+                }
+            }
+        }
+        if names.is_empty() { fail Refused { message:"missing columns for $table" } }
+        let cols = std.text.join(names,",")
+        let insert = "INSERT INTO $table ($cols) VALUES (${std.text.join(params,",")})"
+        for row in src.query("SELECT $cols FROM $table")?.rows {
+            let _ = dst.exec_params(insert,row.vals.view_of())?
+        }
+    }
+    strip_local(mut dst)?
+}
+
+pub fn import_board(root: str,archive: str,requested: str = "",activate: bool = false) -> std.json.Value
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error,Refused,std.sys.IoError } {
+    let token = std.Uuid.v4() catch { _ => fail bsqlite.Error.Io }
+    let stage = "$root/kanban/boards/.import-${token.text()}"
+    std.sys.Fs.make_dir_all(stage)?
+    errdefer std.sys.Fs.remove_tree(stage) ?? ()
+    extract(archive,stage)?
+    let manifest = std.json.Value.parse(std.sys.Fs.read_text("$stage/manifest.json") ?? "") ?? .Null
+    if field(manifest,"format")!="hermes-kanban-board" || number(manifest,"format_version")!=1 {
+        fail Refused { message:"unsupported board archive" }
+    }
+    let name = slug_of(if requested.is_empty() { field(manifest,"board") } else { requested.clone() })?
+    let b = board(root,name)?
+    let n: u64 = 1
+    while b.slug=="default" || std.sys.Fs.exists(b.dir)? {
+        n+=1
+        b=board(root,"${hermes.core.clip(name,58)}-$n")?
+    }
+    let warnings: Vec<std.json.Value> = []
+    let restored: u64 = 0
+    let dropped: u64 = 0
+    let parked: u64 = 0
+
+    let db = bsqlite.Database.open_memory_rw()?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    {
+        let src = bsqlite.Database.open("$stage/kanban.db")?
+        defer bsqlite.Database.close(move src)
+        copy_rows(mut src,mut db)?
+    }
+    for t in rows(mut db,"SELECT id,status,workspace_kind FROM tasks",[])? {
+        let id = segment(field(t,"id"))?
+        let status = field(t,"status")
+        let hold = field(t,"workspace_kind")!="scratch" && ["ready","running","todo","scheduled"].any({ s => s==status })
+        if hold {
+            parked+=1
+            let _ = db.exec_params("UPDATE tasks SET status='triage' WHERE id=?",[sql(id)])?
+        }
+        let data = hermes.core.Obj.new()
+        data.text("board",b.slug)
+        data.flag("parked",hold)
+        event(mut db,id,"imported",hermes.core.Obj.done(move data))?
+    }
+    let _ = db.exec("UPDATE tasks SET workspace_path=NULL,branch_name=NULL")?
+    for a in rows(mut db,"SELECT id,task_id,stored_path FROM task_attachments",[])? {
+        let tid = segment(field(a,"task_id"))?
+        let file = std.path.file_name(field(a,"stored_path")) ?? ""
+        let rel = "$tid/$file"
+        if !file.is_empty() && file!=".." && file!="." && (std.sys.Fs.exists("$stage/attachments/$rel") ?? false) {
+            let _ = db.exec_params("UPDATE task_attachments SET stored_path=? WHERE id=?",[sql("${b.attachments}/$rel"),value(a,"id")])?
+            restored+=1
+        } else {
+            let _ = db.exec_params("DELETE FROM task_attachments WHERE id=?",[value(a,"id")])?
+            dropped+=1
+        }
+    }
+    if dropped>0 { warnings.push(.Str("$dropped attachment record(s) dropped — the files were not in the archive")) }
+    if parked>0 { warnings.push(.Str("$parked task(s) moved to triage — their workspace was a directory or git worktree on the exporting machine and needs to be pointed somewhere on this one")) }
+    let prior = std.json.Value.parse(std.sys.Fs.read_text("$stage/board.json") ?? "") ?? .Null
+    let patch = select_fields(prior,["name","description","icon","color"])
+    let title = hermes.core.text_or(prior,"name",hermes.core.text_or(manifest,"board_name",b.slug))
+    patch.text("name",title)
+    let temp = b.clone()
+    temp.dir=stage.clone()
+    std.sys.Fs.remove("$stage/board.json") ?? ()
+    std.sys.Fs.remove("$stage/manifest.json")?
+    save_board(temp,hermes.core.Obj.done(move patch))?
+    std.sys.Fs.write_atomic("$stage/kanban.db",db.export_bytes()?)?
+    let result = hermes.core.Obj.new()
+    result.text("board",b.slug)
+    result.text("requested_board",name)
+    result.flag("renamed",b.slug!=name)
+    result.text("name",title)
+    result.text("path",b.dir)
+    result.text("db_path",b.db)
+    result.put("source",hermes.core.Obj.done(select_fields(manifest,["board","exported_at","hermes_version"])))
+    result.put("counts",hermes.core.Obj.done(table_counts(mut db)?))
+    result.uint("attachments_restored",restored)
+    result.uint("tasks_parked",parked)
+    result.list("warnings",move warnings)
+    result.flag("activated",activate)
+    std.sys.Fs.rename(stage,b.dir)?
+    if activate { switch_board(root,b.slug)? }
+    hermes.core.Obj.done(move result)
+}

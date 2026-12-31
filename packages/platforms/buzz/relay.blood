@@ -1,0 +1,226 @@
+/// The live subscription: the relay pushes events over a WebSocket that the bot's key opens (NIP-42).
+///
+/// One task owns the connection. It reads, looks for new chats between two reads, and connects again
+/// when the line breaks; every subscription then starts at the newest message that was handled.
+namespace hermes.platforms.buzz
+
+priv const MAX_FRAME: u64 = 2_000_000
+priv const MEMBERSHIP: str = "hermes-buzz-membership"
+/// The event that says somebody was added to a channel.
+priv const JOINED: u64 = 44_100
+priv const AUTH: u64 = 22_242
+
+priv struct Broken { message: str }
+
+/// What a subscription id stands for. The one for memberships has no channel.
+priv struct Subscriptions { open: Vec<(str, str)> = [], count: u64 = 0 }
+
+priv fn socket_url(relay: str) -> Option<str> {
+    let .Ok(p) = try relay.trim().split_once("://") else { return .None }
+    let scheme = match std.text.ascii_lower_str(p.before) { "http" | "ws" => "ws", "https" | "wss" => "wss", _ => return .None }
+    let rest = p.after.split("#")[0].clone()
+    if rest.split("/")[0].is_empty() { .None } else { .Some("$scheme://$rest") }
+}
+
+/// The signed answer to the relay's challenge, `.None` when the key is none.
+priv fn auth_event(c: Config, url: str, challenge: str, at: u64, aux: [u8; 32]) -> Option<std.json.Value> {
+    let .Some(secret) = read_secret(c.private_key) else { return .None }
+    let .Some(public) = public_key(secret) else { return .None }
+    let person = std.enc.hex_32(public)
+    let tags: Vec<std.json.Value> = [texts(["relay", url.clone()]), texts(["challenge", challenge.clone()])]
+    if !c.auth_tag.is_empty() { tags.push(parse(c.auth_tag)) }
+    // The id is the hash of exactly these fields in this order (NIP-01).
+    let body = hermes.core.list([std.json.Value.from_u64(0), .Str(person.clone()), std.json.Value.from_u64(at), std.json.Value.from_u64(AUTH), hermes.core.list(tags.clone()), .Str("")]).encode()
+    let id = std.crypto.sha256(std.bytes.of_str(body))
+    let .Some(signature) = sign(id, secret, aux) else { return .None }
+    .Some(object([
+        ("id", .Str(std.enc.hex_32(id))), ("pubkey", .Str(person)), ("created_at", std.json.Value.from_u64(at)), ("kind", std.json.Value.from_u64(AUTH)),
+        ("tags", hermes.core.list(tags)), ("content", .Str("")), ("sig", .Str(std.enc.hex_str(signature))),
+    ]))
+}
+
+/// A frame as a list; empty for anything else.
+priv fn frame(text: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if parse(text) is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+priv fn word(f: Vec<std.json.Value>, i: u64) -> str { if i < f.len() { f[i].as_str() ?? "" } else { "" } }
+
+priv fn put(mut conn: hermes.socket.Connection, f: Vec<std.json.Value>) needs { hermes.socket.Sockets } fails { Broken } {
+    if (try hermes.socket.Sockets.send(mut conn, hermes.core.list(f.clone()).encode())) is .Err(e) { fail Broken { message: e.message.clone() } }
+}
+
+/// The next text frame before `until_ms`, `.None` when there was none.
+priv fn read(mut conn: hermes.socket.Connection, until_ms: u64) -> Option<str> needs { hermes.socket.Sockets, std.sys.Clock } fails { Broken } {
+    loop {
+        let now = now_ms()
+        if now >= until_ms || std.tasks.scope_cancelled() { return .None }
+        match (try hermes.socket.Sockets.next(mut conn, until_ms - now)) {
+            .Ok(.Text { text }) => return .Some(text.clone()),
+            .Ok(.Binary { .. }) | .Ok(.Quiet) => {},
+            .Ok(.Closed { .. }) => fail Broken { message: "relay closed the WebSocket" },
+            .Err(e) => fail Broken { message: e.message.clone() },
+        }
+    }
+}
+
+/// Proves who the bot is: the relay asks, the bot signs, the relay agrees.
+priv fn authenticate(c: Config, url: str, mut conn: hermes.socket.Connection, until_ms: u64)
+    needs { hermes.socket.Sockets, std.sys.Clock, std.sys.Random }
+    fails { Broken }
+{
+    let asked = frame(read(mut conn, until_ms)? ?? "")
+    if asked.len() < 2 || word(asked, 0) != "AUTH" { fail Broken { message: "Buzz relay did not send a NIP-42 AUTH challenge" } }
+    let .Ok(random) = try std.sys.Random.bytes(32) else { fail Broken { message: "no random numbers for the signature" } }
+    let aux: [u8; 32] = [0u8; 32]
+    for i in 0..32 { aux[i] = random[i] }
+    let .Some(event) = auth_event(c, url, word(asked, 1), unix_s(), aux) else { fail Broken { message: "the Buzz key cannot sign" } }
+    let id = hermes.core.text_or(event, "id", "")
+    put(mut conn, [.Str("AUTH"), event])?
+    loop {
+        let .Some(text) = read(mut conn, until_ms)? else { fail Broken { message: "Buzz WebSocket AUTH was not answered" } }
+        let f = frame(text)
+        match word(f, 0) {
+            "OK" if f.len() >= 4 && word(f, 1) == id => {
+                if f[2].as_bool() == .Some(true) { return }
+                fail Broken { message: "Buzz WebSocket AUTH rejected: ${bounded(word(f, 3))}" }
+            },
+            "NOTICE" | "CLOSED" => fail Broken { message: "Buzz WebSocket AUTH failed: ${if f.len() > 1 { bounded(word(f, f.len() - 1)) } else { "authentication failed" }}" },
+            _ => {},
+        }
+    }
+}
+
+/// Subscribes to a channel from its newest handled message on. The second before it is included and what
+/// is known already is dropped by id. A chat nobody has read yet starts with its first message.
+priv fn subscribe(s: std.sync.Shared<std.sync.Mutex<State>>, mut conn: hermes.socket.Connection, mut subs: Subscriptions, prefix: str, channel: str) needs { hermes.socket.Sockets } fails { Broken } {
+    let last = std.sync.Shared.with_mutex(s, { st => match st.find(channel) { .Some(i) => st.channels[i].last_at, .None => 0 } })
+    let bound: (str, std.json.Value) = if last > 0 { ("since", std.json.Value.from_u64(last - 1)) } else { ("limit", std.json.Value.from_u64(50)) }
+    let kinds: Vec<std.json.Value> = []
+    for k in HEARD { kinds.push(std.json.Value.from_u64(k)) }
+    let id = "$prefix${subs.count}"
+    subs.count += 1
+    subs.open.push((id.clone(), channel.clone()))
+    put(mut conn, [.Str("REQ"), .Str(id), object([("kinds", hermes.core.list(kinds)), ("#h", texts([channel.clone()])), bound])])?
+}
+
+priv fn watched(s: std.sync.Shared<std.sync.Mutex<State>>) -> Vec<str> { std.sync.Shared.with_mutex(s, { st => st.channels.map({ x => x.id.clone() }) }) }
+
+/// Looks for new chats and subscribes to them.
+priv fn look_around(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, mut conn: hermes.socket.Connection, mut subs: Subscriptions)
+    needs { Cli, hermes.socket.Sockets, std.sys.Clock, std.Log }
+    fails { Broken }
+{
+    let before = watched(s)
+    discover(c, s, false)
+    for id in watched(s) {
+        if before.contains(id) { continue }
+        subscribe(s, mut conn, mut subs, "hermes-buzz-dm-", id)?
+        std.Log.info("Buzz: subscribed to new conversation $id")
+    }
+}
+
+/// The relay ended a subscription. Not being allowed in is for good and costs only that channel.
+priv fn drop_channel(s: std.sync.Shared<std.sync.Mutex<State>>, mut subs: Subscriptions, f: Vec<std.json.Value>) needs { std.Log } fails { Broken } {
+    let id = word(f, 1)
+    let detail = if f.len() > 2 { bounded(word(f, f.len() - 1)) } else { "subscription closed" }
+    let low = std.text.ascii_lower_str(detail)
+    let channel = ""
+    for x in subs.open { if x.0 == id { channel = x.1.clone() } }
+    if channel.is_empty() || !(low.contains("restricted") || low.contains("not a channel member") || low.contains("auth-required")) { fail Broken { message: detail } }
+    std.Log.warn("Buzz: relay permanently rejected channel $channel ($detail) — removing from watch list")
+    subs.open = subs.open.filter({ x => x.0 != id })
+    std.sync.Shared.with_mutex(s, { mut st =>
+        st.refused.push(channel.clone())
+        st.channels = st.channels.filter({ x => x.id != channel })
+    })
+}
+
+/// Reads until the line breaks or the task is cancelled.
+priv fn follow(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, mut conn: hermes.socket.Connection, mut subs: Subscriptions)
+    needs { Cli, hermes.socket.Sockets, hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log }
+    fails { Broken }
+{
+    let heard = now_ms()
+    let next_look = heard + c.poll_ms * DISCOVER_EVERY
+    while !std.tasks.scope_cancelled() {
+        let now = now_ms()
+        // A relay need not announce every new chat, so they are looked for as often as when polling.
+        if now >= next_look { look_around(c, s, mut conn, mut subs)?; next_look = now_ms() + c.poll_ms * DISCOVER_EVERY }
+        let until = if next_look < heard + c.silence_ms { next_look } else { heard + c.silence_ms }
+        let .Some(text) = read(mut conn, until)? else {
+            if now_ms() >= heard + c.silence_ms { fail Broken { message: "no WebSocket frame for ${c.silence_ms / 1_000}s; assuming the connection went silent" } }
+            continue
+        }
+        heard = now_ms()
+        let f = frame(text)
+        match word(f, 0) {
+            "EVENT" if f.len() >= 3 && f[2] is .Object { .. } => {
+                if word(f, 1) == MEMBERSHIP {
+                    let at = hermes.core.uint_at(f[2], "created_at") ?? 0
+                    std.sync.Shared.with_mutex(s, { mut st => if at > st.joined_at { st.joined_at = at } })
+                    look_around(c, s, mut conn, mut subs)?
+                }
+                for x in subs.open { if x.0 == word(f, 1) { take_in(c, s, x.1, [f[2].clone()]) } }
+            },
+            "CLOSED" => drop_channel(s, mut subs, f)?,
+            "NOTICE" => std.Log.warn("Buzz: relay notice: ${bounded(word(f, f.len() - 1))}"),
+            "" => std.Log.warn("Buzz: ignoring malformed WebSocket frame"),
+            _ => {},
+        }
+    }
+}
+
+/// Everything on an open connection. `is_accepted` tells the caller that the relay took the key.
+priv fn converse(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, url: str, mut conn: hermes.socket.Connection, until_ms: u64, mut is_accepted: bool, is_known: bool)
+    needs { Cli, hermes.socket.Sockets, hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log }
+    fails { Broken }
+{
+    authenticate(c, url, mut conn, until_ms)?
+    let subs = Subscriptions {}
+    for id in watched(s) { subscribe(s, mut conn, mut subs, "hermes-buzz-", id)? }
+    let (me, joined_at) = std.sync.Shared.with_mutex(s, { st => (st.me.clone(), st.joined_at) })
+    let since = if joined_at > 0 { joined_at - 1 } else { 0 }
+    put(mut conn, [.Str("REQ"), .Str(MEMBERSHIP), object([("kinds", hermes.core.list([std.json.Value.from_u64(JOINED)])), ("#p", texts([me.key.clone()])), ("since", std.json.Value.from_u64(since))])])?
+    is_accepted = true
+    if !is_known { hermes.platforms.kit.Inbox.receive(.Connected(me.shown())) }
+    follow(c, s, mut conn, mut subs)?
+}
+
+/// Follows the relay until the task is cancelled. False when it never accepted the bot in the time it
+/// has for that: then there is no live subscription to be had.
+priv fn follow_relay(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>) -> bool
+    needs { Cli, hermes.socket.Sockets, hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.Log }
+{
+    let .Some(url) = socket_url(c.relay_url) else {
+        std.Log.info("Buzz: WebSocket transport unavailable (Buzz relay URL must use http(s) or ws(s))")
+        return false
+    }
+    let is_ready = false
+    let last_try = now_ms() + c.auth_ms + c.auth_ms / 4
+    let wait = c.second_ms
+    while !std.tasks.scope_cancelled() {
+        let now = now_ms()
+        if !is_ready && now >= last_try { std.Log.warn("Buzz: WebSocket did not authenticate in time"); return false }
+        let limit = if is_ready || last_try > now + c.auth_ms { c.auth_ms } else { last_try - now }
+        let dial = hermes.socket.Dial { url: url.clone(), local: !c.is_public(), connect_ms: limit, ping_ms: 20_000, pong_timeout_ms: 20_000, max_bytes: MAX_FRAME }
+        let trouble = ""
+        match move (try hermes.socket.Sockets.open(dial)) {
+            .Ok(c2) => {
+                let conn = move c2
+                let accepted = false
+                let ended = try converse(c, s, url, mut conn, now_ms() + limit, mut accepted, is_ready)
+                hermes.socket.Sockets.close(move conn, 1000)
+                if ended is .Err(e) { trouble = e.message.clone() }
+                if accepted { is_ready = true; wait = c.second_ms }
+            },
+            .Err(e) => trouble = e.message.clone(),
+        }
+        if std.tasks.scope_cancelled() { return true }
+        std.Log.warn("Buzz: WebSocket disconnected; retrying in ${wait}ms: $trouble")
+        if !pause(wait) { return true }
+        wait = if wait * 2 > 30 * c.second_ms { 30 * c.second_ms } else { wait * 2 }
+    }
+    true
+}

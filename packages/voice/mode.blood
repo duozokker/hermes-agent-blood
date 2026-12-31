@@ -1,0 +1,715 @@
+/// Voice mode on this machine: the microphone in, Hermes' answers out. A surface holds a `Voice`, tells it
+/// what its turns do and reads what the user said; `Voice.run` does the work beside it.
+namespace hermes.voice
+
+/// A finished recording on its way to transcription.
+priv struct Job { take: u64, path: str, barge: bool }
+
+/// A recording that is transcribed while it is made.
+priv struct Live {
+    on: bool = false
+    take: u64 = 0
+    path: str = ""
+    /// Sound not handed on yet.
+    sound: Vec<u8> = []
+    done: bool = false
+    kept: bool = false
+    /// The transcriber has heard the end.
+    heard: bool = false
+}
+
+struct Room {
+    desk: Desk = Desk {}
+    jobs: Vec<Job> = []
+    live: Live = Live {}
+    call: Call = Call {}
+    /// Counts the calls, so a socket of an old one is known as such.
+    calls: u64 = 0
+    /// The chat before the call, for the voice to know.
+    history: std.json.Value = .Null
+    /// The session a wire client records for.
+    session: str = ""
+    /// The turn that is followed; empty between turns.
+    turn: str = ""
+}
+
+/// One wake-up line per waiting task.
+priv struct Bells { all: Vec<std.sync.Semaphore> }
+
+priv const EAR: u64 = 0
+priv const SCRIBE: u64 = 1
+priv const COOK: u64 = 2
+priv const MOUTH: u64 = 3
+priv const SURFACE: u64 = 4
+const LINE: u64 = 5
+const SPEAKER: u64 = 6
+
+/// A handle on voice mode; every one ends in `release`.
+pub struct Voice {
+    priv room: std.sync.Shared<std.sync.Mutex<Room>>
+    priv bells: std.sync.Shared<Bells>
+    pub sound: Sound
+}
+
+pub fn Voice.new(move sound: Sound) -> Voice needs { hermes.core.Settings } {
+    let all: Vec<std.sync.Semaphore> = []
+    for _ in 0..7 { all.push(std.sync.Semaphore.new(0)) }
+    let room = Room {}
+    room.desk.key = record_key().1
+    Voice { room: std.sync.Shared.new_mutex(move room), bells: std.sync.Shared.new(Bells { all }), sound }
+}
+
+pub fn Voice.share(v: Voice) -> Voice { Voice { room: v.room.share(), bells: v.bells.share(), sound: v.sound.clone() } }
+
+pub fn Voice.release(move v: Voice) {
+    let Voice { room, bells, sound: _ } = move v
+    std.sync.Shared.release_mutex(move room)
+    std.sync.Shared.release(move bells)
+}
+
+/// Runs `body` alone on the room, then wakes everybody who waits.
+fn change<R>(v: Voice, body: |mut Room| -> R from { body } fails E) -> R fails E {
+    let out = std.sync.Shared.with_mutex(v.room, body)?
+    std.sync.Shared.with(v.bells) { b => for i in 0..b.all.len() { if b.all[i].available_permits() == 0 { b.all[i].release(1) } } }
+    out
+}
+
+/// Looks without waking anybody.
+fn look<R>(v: Voice, body: |mut Room| -> R from { body }) -> R { std.sync.Shared.with_mutex(v.room, body) }
+
+/// Waits until something changed or the time is over.
+fn wait(v: Voice, bell: u64, ms: u64) {
+    std.sync.Shared.with(v.bells) { b => let _ = b.all[bell].acquire_timeout(1, std.time.millis(ms.to_i64())) }
+}
+
+// ---- for the surface
+
+/// What a prompt or a status bar shows.
+pub struct Shown {
+    pub on: bool
+    /// A live call runs: its voice answers, and the record key pauses it.
+    pub live: bool
+    pub speech: bool
+    pub continuous: bool
+    pub recording: bool
+    pub transcribing: bool
+    pub speaking: bool
+    pub loudness: f64
+    pub partial: str
+    pub key: str
+}
+
+pub fn Voice.shown(v: Voice) -> Shown needs { std.sys.Clock } {
+    let now = now_ms()
+    look(v) { mut r => Shown {
+        on: r.desk.on, live: r.call.on, speech: r.desk.speech, continuous: r.desk.continuous
+        recording: r.desk.ear is .Record || r.call.armed, transcribing: r.desk.transcribing
+        speaking: r.desk.is_speaking() || r.call.speaking(now), loudness: if r.call.on { r.call.loudness } else { r.desk.loudness }
+        partial: r.desk.partial.clone(), key: r.desk.key.clone()
+    } }
+}
+
+/// What happened since the last call: an empty list when `ms` passed without news, `.None` once closed.
+pub fn Voice.next(v: Voice, ms: u64) -> Option<Vec<Note>> {
+    let (first, closed) = news(v)
+    if !first.is_empty() { return .Some(first) }
+    if closed { return .None }
+    wait(v, SURFACE, ms)
+    .Some(news(v).0)
+}
+
+priv fn news(v: Voice) -> (Vec<Note>, bool) {
+    look(v) { mut r =>
+        let out = r.desk.notes.clone()
+        r.desk.notes = []
+        (out, r.desk.closing)
+    }
+}
+
+/// The record key was pressed.
+pub fn Voice.press(v: Voice) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    change(v) { mut r => if r.call.on { r.press_call(now / 1_000_000) } else { r.desk.press(now) } }
+}
+
+/// Call it with every message the user types. `true` when it was a stop phrase that ended voice mode, so
+/// the agent does not get it.
+pub fn Voice.typed(v: Voice, text: str) -> bool needs { hermes.core.Settings, std.sys.Clock } {
+    let phrases = stop_phrases()
+    let now = now_ms()
+    change(v) { mut r =>
+        if !r.desk.on || !is_stop_phrase(text, phrases) { return false }
+        r.off(now)
+        r.desk.say("cli.voice.stop_phrase_typed")
+        r.desk.say("cli.voice.disabled")
+        true
+    }
+}
+
+/// A turn begins with this message, whoever wrote it. The answer goes before the message for the model
+/// alone: who hears the reply, and how much of the last one was heard. It is empty for a typed message.
+/// `turn_id` tells `follows` later which turn this is.
+pub fn Voice.turn_started(v: Voice, message: str, turn_id: str = "") -> str needs { hermes.core.Settings, std.sys.Clock } {
+    let (live, spoken) = change(v) { mut r =>
+        r.turn = turn_id.clone()
+        if r.call.on { return (true, r.call.turn_started(message)) }
+        let spoken = r.desk.take_heard(message)
+        r.desk.turn_started()
+        (false, spoken)
+    }
+    if live { if spoken { turn_note("") } else { "" } } else { v.preface(spoken) }
+}
+
+/// Whether a turn of this session is the user's conversation by voice: one session at a time has the
+/// loudspeaker.
+pub fn Voice.wants(v: Voice, session: str) -> bool {
+    look(v) { mut r => r.turn.is_empty() && !r.desk.turn && (r.session.is_empty() || r.session == session) }
+}
+
+pub fn Voice.follows(v: Voice, turn_id: str) -> bool { look(v) { mut r => !turn_id.is_empty() && r.turn == turn_id } }
+
+/// The turn ended with an error; it comes before `turn_ended`.
+pub fn Voice.turn_failed(v: Voice) { change(v) { mut r => if !r.call.on { r.desk.turn_failed() } } }
+
+/// Ctrl+C. `true` when it was meant for the microphone: it drops a recording, and ends a live call unless
+/// a turn is `working`, which the key then stops.
+pub fn Voice.cancel(v: Voice, working: bool) -> bool needs { std.sys.Clock } {
+    let now = now_ms()
+    change(v) { mut r =>
+        if !r.call.on { return r.desk.cancel_recording() }
+        if working { return false }
+        r.off(now)
+        r.desk.say("cli.voice.disabled")
+        true
+    }
+}
+
+/// What an empty input line says instead of its usual hint; empty when voice mode has nothing to say.
+pub fn Voice.hint(v: Voice, working: bool) -> str needs { std.sys.Clock } {
+    let s = v.shown()
+    if s.recording && s.live && s.partial.is_empty() { return line("cli.voice.realtime.record_key_hint", [("shortcut", s.key)]).text.trim() }
+    if (s.recording || s.transcribing) && !s.partial.is_empty() { return s.partial }
+    if s.recording { return line("cli.tui.placeholder_recording", [("shortcut", s.key)]).text }
+    if s.transcribing { return line("cli.tui.placeholder_transcribing").text }
+    if s.on && !working { line("cli.tui.placeholder_voice_idle", [("shortcut", s.key)]).text } else { "" }
+}
+
+/// A piece of the answer as it streams in. During a live call its voice owns the loudspeaker.
+pub fn Voice.answer(v: Voice, delta: str) { change(v) { mut r => if !r.call.on { r.desk.answer(delta) } } }
+
+/// The turn is over. A live call says the answer to what it handed over.
+pub fn Voice.turn_ended(v: Voice, message: str, answer: str, interrupted: bool) needs { std.sys.Clock } {
+    let now = now_ms()
+    change(v) { mut r =>
+        r.turn = ""
+        if r.call.on { r.call.turn_ended(message, answer, interrupted, now) } else { r.desk.turn_ended() }
+    }
+}
+
+/// The agent runs a tool: a live voice can then say how far Hermes is.
+pub fn Voice.tool_started(v: Voice, name: str) needs { std.sys.Clock } {
+    let now = now_ms()
+    change(v) { mut r => r.call.tool_started(name, now) }
+}
+
+/// The surface shows a question that must be answered there (`true`), or is done with it. A live call does
+/// not listen meanwhile, and says that something waits when it works for the user.
+pub fn Voice.hold(v: Voice, on: bool) needs { std.sys.Clock } {
+    let now = now_ms()
+    change(v) { mut r =>
+        r.call.held = on
+        if on && r.call.has_errand() { let _ = r.call.say_exactly(line("cli.voice.realtime.approval_spoken").text, now) }
+    }
+}
+
+/// The conversation so far, as `{role, content}` objects: a live voice starts with its newest turns.
+pub fn Voice.remember(v: Voice, history: std.json.Value) { look(v) { mut r => r.history = history.clone() } }
+
+/// Reads a text aloud, whether answers are spoken or not.
+pub fn Voice.speak(v: Voice, text: str) needs { hermes.core.Settings, std.sys.Clock } {
+    let now = now_ms()
+    change(v) { mut r => if r.call.on { let _ = r.call.say_exactly(spoken_reply(text), now) } else { r.desk.speak(text) } }
+}
+
+pub fn Voice.quiet(v: Voice) { change(v) { mut r => r.desk.quiet() } }
+
+/// Ends voice mode, its microphone and its voice. `run` returns.
+pub fn Voice.close(v: Voice) needs { std.sys.Clock } {
+    let now = now_ms()
+    change(v) { mut r => r.off(now); r.desk.closing = true }
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Ends voice mode, and the call with it.
+fn Room.off(mut r: Room, now: u64) {
+    if r.call.on { r.end_call(now) }
+    r.desk.disable()
+}
+
+priv const SPOKEN: str = "[Voice: the user is talking with you by voice and your reply is read aloud. Talk the way you would in conversation: one to three short sentences unless they ask for detail; no markdown, lists, tables or code blocks. Say each number once with one unit system, naturally (\"about 8 degrees, feels like 7\"), and never read out URLs or file paths. When the full answer is long, give the gist and say the details are in the chat. Do not announce what you are about to do or narrate your tool calls: start with the answer, and keep it a brief spoken answer, not a written report.]"
+
+/// What the model gets to read in front of a message, and the user does not: that the user hears the answer
+/// (`spoken`), and that they cut the last one off.
+fn Voice.preface(v: Voice, spoken: bool) -> str needs { hermes.core.Settings, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let parts: Vec<str> = []
+    let was_cut = look(v) { mut r => r.desk.take_interrupted(now) }
+    if was_cut { parts.push("[Note: the user interrupted your previous spoken reply before it finished.]") }
+    if spoken {
+        if hermes.core.setting_flag("voice.concise_responses", true) { parts.push(SPOKEN.clone()) }
+        let own = hermes.core.setting_text("voice.instructions", "").trim()
+        if !own.is_empty() { parts.push("[Voice instructions from the user: $own]") }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// `voice.record_key` as a binding (`c-b`, `a-space`) and as the user reads it (`Ctrl+B`). Anything that
+/// cannot be bound means Ctrl+B.
+pub fn record_key() -> (str, str) needs { hermes.core.Settings } {
+    let fallback = ("c-b", "Ctrl+B")
+    let parts: Vec<str> = []
+    for p in std.text.lower(hermes.core.setting_text("voice.record_key", "ctrl+b")).split("+") { if !p.trim().is_empty() { parts.push(p.trim().clone()) } }
+    if parts.len() != 2 { return fallback }
+    let (mark, word) = match parts[0] {
+        "ctrl" | "control" => ("c-", "Ctrl+"),
+        "alt" | "option" | "opt" => ("a-", "Alt+"),
+        _ => return fallback,
+    }
+    let name = match parts[1] {
+        "space" | "spc" => "space", "enter" | "return" | "ret" => "enter", "tab" => "tab", "escape" | "esc" => "escape"
+        "backspace" | "bs" => "backspace", "delete" | "del" => "delete"
+        k => {
+            if k.char_count() != 1 { return fallback }
+            // The terminal keeps these for interrupt, quit and clear.
+            if (mark == "c-" || std.os.target() is .MacOs) && (k == "c" || k == "d" || k == "l") { return fallback }
+            k.clone()
+        },
+    }
+    let head = hermes.web.offset(name, 1)
+    ("$mark$name", "$word${std.text.upper(name[0..head])}${name[head..name.len()]}")
+}
+
+// ---- what is there
+
+pub struct Check { pub available: bool, pub audio: bool, pub stt: bool, pub details: str }
+
+/// `.None` when the provider that is set cannot be used.
+priv fn transcriber() -> Option<str> needs { hermes.core.Settings, hermes.web.Profile } {
+    let v = hermes.web.selection("stt", "local")
+    let label = match v {
+        "groq" => "Groq", "openai" => "OpenAI", "mistral" => "Mistral Voxtral", "xai" => "xAI Grok STT"
+        "elevenlabs" => "ElevenLabs Scribe", "deepinfra" => "DeepInfra", "gemini" => "Google Gemini"
+        _ => return .None,
+    }
+    if (try hermes.web.audio_key("stt", v)).is_ok() || (v == "xai" && hermes.web.Profile.oauth("xai-oauth").is_some()) { .Some(label) } else { .None }
+}
+
+pub fn Voice.check(v: Voice) -> Check needs { hermes.core.Settings, hermes.web.Profile } {
+    let audio = v.sound.can_record()
+    let enabled = hermes.core.setting_flag("stt.enabled", true)
+    let label: Option<str> = if enabled { transcriber() } else { .None }
+    let rows: Vec<str> = []
+    rows.push(if !v.sound.termux.is_empty() { "Audio capture: OK (Termux:API microphone)" } else if audio { "Audio capture: OK" } else { "Audio capture: MISSING (no recording program: install alsa-utils or ffmpeg)" })
+    rows.push(if !enabled { "STT provider: DISABLED in config (stt.enabled: false)" }
+        else if label is .Some(name) { "STT provider: OK ($name)" }
+        else if hermes.web.selection("stt", "local") == "local" { "STT provider: MISSING (local transcription is not ported yet: run `hermes tools` and configure a cloud provider)" }
+        else { "STT provider: MISSING (run `hermes tools` and configure Speech-to-Text: Local transcription or a cloud provider)" })
+    for w in v.sound.warnings { rows.push("Environment: $w") }
+    for n in v.sound.notices { rows.push("Environment: $n") }
+    Check { available: audio && label.is_some() && v.sound.warnings.is_empty(), audio, stt: label.is_some(), details: std.text.join(rows, "\n") }
+}
+
+/// `/voice [on|off|tts|status]`, as upstream's CLI answers it. Without a word it toggles.
+pub fn Voice.command(v: Voice, args: str) -> Vec<Line> needs { hermes.core.Settings, hermes.web.Profile, SignIn, std.sys.Clock } {
+    let now = now_ms()
+    let shown = v.shown()
+    let word = std.text.lower(args.trim())
+    if word.is_empty() { word = if shown.on { "off" } else { "on" } }
+    match word {
+        "on" => v.turn_on(shown),
+        "off" => { change(v) { mut r => r.off(now) }; [line("cli.voice.disabled")] },
+        "tts" => v.toggle_speech(shown),
+        "status" => v.status(shown),
+        _ => [line("cli.commands.voice.unknown_subcommand", [("subcommand", word)]), line("cli.commands.voice.usage")],
+    }
+}
+
+priv fn Voice.turn_on(v: Voice, shown: Shown) -> Vec<Line> needs { hermes.core.Settings, hermes.web.Profile, SignIn } {
+    if shown.on { return [line("cli.voice.already_enabled")] }
+    let out: Vec<Line> = []
+    if !v.sound.warnings.is_empty() {
+        out.push(line("cli.voice.unavailable_header"))
+        for w in v.sound.warnings { out.push(plain("  $w")) }
+        return out
+    }
+    let live = v.can_call(mut out)
+    let check = v.check()
+    if !check.available && !live {
+        out.push(line("cli.voice.requirements_header"))
+        for row in check.details.split("\n") { out.push(plain("  $row")) }
+        return out
+    }
+    let speech = change(v) { mut r => r.desk.enable(); r.desk.speech }
+    let suffix = if speech { line("cli.voice.tts_enabled_suffix").text } else { "" }
+    let enabled = line("cli.voice.enabled", [("tts_status", suffix)])
+    if live {
+        v.start_call()
+        enabled.text.push(line("cli.voice.realtime.enabled_suffix").text)
+        out.push(enabled)
+        out.push(line("cli.voice.realtime.auto_listen_hint"))
+        out.push(line("cli.voice.realtime.record_key_hint", [("shortcut", shown.key.clone())]))
+    } else {
+        out.push(enabled)
+        out.push(line("cli.voice.record_key_hint", [("shortcut", shown.key.clone())]))
+    }
+    let hint = stop_hint()
+    if !hint.is_empty() { out.push(plain(hint)) }
+    out.push(line("cli.voice.tts_toggle_hint"))
+    out.push(line("cli.voice.disable_hint"))
+    out
+}
+
+priv fn Voice.toggle_speech(v: Voice, shown: Shown) -> Vec<Line> needs { hermes.core.Settings, hermes.web.Profile } {
+    if !shown.on { return [line("cli.voice.enable_first_hint")] }
+    let on = v.set_speech(!shown.speech)
+    let out: Vec<Line> = []
+    if on && !hermes.web.speech_available() { out.push(line("cli.voice.tts_no_provider")) }
+    out.push(line("cli.voice.tts_status", [("status", line(if on { "cli.shared.label_enabled" } else { "cli.shared.label_disabled" }).text)]))
+    out
+}
+
+fn Voice.set_speech(v: Voice, on: bool) -> bool {
+    change(v) { mut r =>
+        r.desk.speech = on
+        if !on { r.desk.quiet() }
+    }
+    on
+}
+
+priv fn on_off(on: bool) -> str { line(if on { "cli.voice.state_on" } else { "cli.voice.state_off" }).text }
+
+priv fn Voice.status(v: Voice, shown: Shown) -> Vec<Line> needs { hermes.core.Settings, hermes.web.Profile } {
+    let out: Vec<Line> = [
+        line("cli.voice.status_title")
+        line("cli.voice.label_mode", [("value", on_off(shown.on))])
+        line("cli.voice.label_tts", [("value", on_off(shown.speech))])
+        line("cli.voice.label_recording", [("value", line(if shown.recording { "cli.voice.state_yes" } else { "cli.shared.label_no" }).text)])
+    ]
+    if selected_mode() == "grok-live" { out.push(v.call_line()) }
+    out.push(line("cli.voice.label_record_key", [("shortcut", shown.key.clone())]))
+    out.push(line("cli.voice.label_requirements"))
+    for row in v.check().details.split("\n") { out.push(plain("    $row")) }
+    out
+}
+
+// ---- the work
+
+/// Whether there is anything to do for the workers.
+priv fn is_used(v: Voice) -> bool {
+    look(v) { mut r => r.desk.on || r.call.on || r.desk.is_speaking() || !(r.desk.ear is .Shut) } || has_caller(v)
+}
+
+/// Records, transcribes, synthesises and plays until `close`. Until voice is used for the first time it
+/// only waits, and touches no file.
+pub fn Voice.run(v: Voice)
+    needs {
+        hermes.core.Settings, hermes.web.Profile, SignIn, http.Client, hermes.socket.Sockets
+        std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    }
+{
+    while !is_used(v) {
+        if closing(v) { return }
+        wait(v, EAR, 1000)
+    }
+    scope {
+        let ear = fork { ear(v) }
+        let scribe = fork { scribe(v) }
+        let cook = fork { cook(v) }
+        let mouth = fork { mouth(v) }
+        let calls = fork { keep_calling(v) }
+        let speaker = fork { speaker(v) }
+        ear.join_ok()
+        scribe.join_ok()
+        cook.join_ok()
+        mouth.join_ok()
+        calls.join_ok()
+        speaker.join_ok()
+    }
+    let _ = clean_recordings()
+}
+
+fn closing(v: Voice) -> bool { look(v) { mut r => r.desk.closing } }
+
+/// What the ear should do about this recording: `.Shut` once it is not wanted any more.
+priv fn wanted(v: Voice, take: u64) -> Hearing { look(v) { mut r => if r.desk.take == take { r.desk.ear } else { .Shut } } }
+
+priv fn ear(v: Voice)
+    needs { hermes.core.Settings, hermes.web.Profile, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+{
+    while !closing(v) {
+        if has_caller(v) { listen_to_caller(v); continue }
+        let (want, take, pause) = look(v) { mut r => (r.desk.ear, r.desk.take, r.desk.pause_ms) }
+        match want {
+            .Record => {
+                if pause > 0 { std.sys.Clock.sleep(std.time.millis(pause.to_i64())) }
+                if v.sound.termux.is_empty() { record(v, take) } else { record_termux(v, take) }
+            },
+            // The key was pressed twice before the microphone was open.
+            .Finish => change(v) { mut r => r.desk.recorded(take, false, false) },
+            .Barge if !v.sound.mic.is_empty() => guard(v, take),
+            _ => wait(v, EAR, 1000),
+        }
+    }
+}
+
+priv fn signal(v: Voice, take: u64, hz: f64, count: u64)
+    needs { hermes.core.Settings, hermes.web.Profile, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+{
+    if hermes.core.setting_flag("voice.beep_enabled", true) {
+        play_samples(v.sound, beep(hz, count, beep_volume()), || look(v) { mut r => r.desk.take != take || r.desk.closing })
+    }
+}
+
+/// Whether recordings go to the provider while they are made.
+priv fn streams() -> bool needs { hermes.core.Settings } {
+    hermes.core.setting_flag("stt.streaming", false) || hermes.core.setting_text("voice.streaming_stt", "auto") == "on"
+}
+
+/// How listening ended.
+priv enum End { Dropped, Pressed, Quiet, Lost { why: str } }
+
+priv fn record(v: Voice, take: u64)
+    needs { hermes.core.Settings, hermes.web.Profile, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+{
+    signal(v, take, 880.0, 1)
+    if wanted(v, take) is .Shut { return }
+    if v.sound.mic.is_empty() { change(v) { mut r => r.desk.mic_failed(take, line("cli.voice.err_audio_capture").text) }; return }
+    let mic = open_mic(v.sound) catch { e => { change(v) { mut r => r.desk.mic_failed(take, e.text()) }; return } }
+    let path = recording_path("wav")
+    let live = streams()
+    change(v) { mut r =>
+        r.desk.opened(take, false)
+        if live { r.live = Live { on: true, take, path: path.clone() } }
+    }
+    let judge = silence()
+    let samples: Vec<i16> = []
+    let end = listen(v, take, mut mic, mut judge, mut samples, live)
+    mic.close()
+    let kept = (end is .Pressed || end is .Quiet) && judge.worth_keeping(samples.len(), MIC_RATE)
+    if kept { std.sys.Fs.write_atomic(path, wav(samples, MIC_RATE)) ?? { kept = false } }
+    change(v) { mut r =>
+        if live && r.live.take == take { r.live.done = true; r.live.kept = kept }
+        match end {
+            .Dropped => (),
+            .Lost { why } => r.desk.mic_failed(take, why),
+            _ => {
+                r.desk.recorded(take, kept, end is .Quiet)
+                if kept && !live { r.jobs.push(Job { take, path: path.clone(), barge: false }) }
+            },
+        }
+    }
+    if end is .Pressed || end is .Quiet { signal(v, take, 660.0, 2) }
+}
+
+priv fn listen(v: Voice, take: u64, mut mic: Mic, mut judge: Silence, mut samples: Vec<i16>, live: bool) -> End {
+    let blocks: u64 = 0
+    loop {
+        match wanted(v, take) {
+            .Finish => return .Pressed,
+            .Record => (),
+            _ => return .Dropped,
+        }
+        let block = match (try mic.block()) {
+            .Ok(.Some(b)) => b,
+            .Ok(.None) => continue,
+            .Err(e) => return .Lost { why: e.text() },
+        }
+        blocks += 1
+        let loud = rms(block)
+        for s in block { samples.push(s) }
+        if live { change(v) { mut r => r.live.sound.push_bytes(bytes_of(block)); r.desk.loudness = loud } }
+        else { look(v) { mut r => r.desk.loudness = loud } }
+        if judge.hear(loud, blocks * BLOCK_MS) { return .Quiet }
+    }
+}
+
+/// Android records into a file by itself and says nothing until it is stopped.
+priv fn record_termux(v: Voice, take: u64)
+    needs { hermes.core.Settings, hermes.web.Profile, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+{
+    let path = recording_path("aac")
+    let from = std.sys.Clock.now()
+    termux_start(v.sound, path) catch { e => { change(v) { mut r => r.desk.mic_failed(take, e.text()) }; return } }
+    change(v) { mut r => r.desk.opened(take, true) }
+    while wanted(v, take) is .Record && !closing(v) { wait(v, EAR, 1000) }
+    termux_stop(v.sound)
+    // An app that was only tapped leaves next to nothing.
+    let kept = wanted(v, take) is .Finish && std.sys.Clock.now() - from >= 300_000_000 && (try std.sys.Fs.stat(path)) is .Ok(s) && s.len > 0
+    if !kept { std.sys.Fs.remove(path) ?? () }
+    change(v) { mut r =>
+        r.desk.recorded(take, kept, false)
+        if kept { r.jobs.push(Job { take, path: path.clone(), barge: false }) }
+    }
+}
+
+/// Listens for the user while Hermes works or speaks, and records what they say from its first syllable.
+priv fn guard(v: Voice, take: u64)
+    needs { hermes.core.Settings, hermes.web.Profile, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let mic = open_mic(v.sound) catch { e => { change(v) { mut r => r.desk.mic_failed(take, e.text()) }; return } }
+    let samples: Vec<i16> = []
+    let end = overhear(v, take, mut mic, mut samples)
+    mic.close()
+    match end {
+        .Quiet => {
+            let path = recording_path("wav")
+            let written = (try std.sys.Fs.write_atomic(path, wav(samples, MIC_RATE))).is_ok()
+            change(v) { mut r =>
+                r.desk.barge_recorded(take)
+                if written { r.jobs.push(Job { take, path: path.clone(), barge: true }) } else { r.desk.understood(take, "", "Cannot save the recording", "") }
+            }
+        },
+        .Lost { why } => change(v) { mut r => r.desk.mic_failed(take, why) },
+        _ => (),
+    }
+}
+
+priv fn overhear(v: Voice, take: u64, mut mic: Mic, mut samples: Vec<i16>) -> End needs { hermes.core.Settings, std.sys.Clock } {
+    let detector = barge()
+    let tripped = false
+    let quiet: u64 = 0
+    let blocks: u64 = 0
+    loop {
+        if !(wanted(v, take) is .Barge) { return .Dropped }
+        let block = match (try mic.block()) {
+            .Ok(.Some(b)) => b,
+            .Ok(.None) => continue,
+            .Err(e) => return .Lost { why: e.text() },
+        }
+        for s in block { samples.push(s) }
+        let loud = rms(block)
+        if tripped {
+            blocks += 1
+            quiet = if loud < 200.0 { quiet + 1 } else { 0 }
+            if quiet >= 41 || blocks >= 1000 { return .Quiet }
+            continue
+        }
+        // 1.2 seconds from before it was certain that somebody speaks.
+        if samples.len() > 40 * 480 { samples.drop_front(samples.len() - 40 * 480) }
+        let playing = look(v) { mut r => r.desk.playing }
+        if detector.hear(loud, playing) is .Some(phase) {
+            tripped = true
+            let now = std.sys.Clock.now()
+            change(v) { mut r => r.desk.tripped(take, phase, now) }
+            continue
+        }
+    }
+}
+
+priv fn scribe(v: Voice)
+    needs { hermes.core.Settings, hermes.web.Profile, http.Client, hermes.socket.Sockets, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+{
+    while !closing(v) {
+        let live = look(v) { mut r => (r.live.on, r.live.take, r.live.path.clone()) }
+        if live.0 { follow(v, live.1, live.2); continue }
+        let job: Option<Job> = look(v) { mut r => (try r.jobs.remove(0)).ok() }
+        match job {
+            .Some(j) => deliver(v, j.take, j.path, hermes.web.transcribe(j.path), j.barge),
+            .None => wait(v, SCRIBE, 1000),
+        }
+    }
+}
+
+/// Transcribes a recording while it is made.
+priv fn follow(v: Voice, take: u64, path: str)
+    needs { hermes.core.Settings, hermes.web.Profile, http.Client, hermes.socket.Sockets, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+{
+    let result = hermes.web.stream_transcribe(path, "", || {
+        loop {
+            let piece: Option<Option<Vec<u8>>> = look(v) { mut r =>
+                if !r.live.sound.is_empty() { let out = r.live.sound.clone(); r.live.sound = []; return .Some(.Some(out)) }
+                if !r.live.done && !r.desk.closing { return .None }
+                r.live.heard = true
+                .Some(.None)
+            }
+            if piece is .Some(p) { return p }
+            wait(v, SCRIBE, 1000)
+        }
+    }, |text| change(v) { mut r => r.desk.heard_so_far(take, text) })
+    // A provider without a live connection answers before the recording is over: it gets the file instead.
+    loop {
+        let (done, kept, heard) = look(v) { mut r => (r.live.done || r.desk.closing, r.live.kept, r.live.heard) }
+        if !done { wait(v, SCRIBE, 1000); continue }
+        look(v) { mut r => r.live = Live {} }
+        if kept { deliver(v, take, path, if heard { result } else { hermes.web.transcribe(path) }, false) }
+        return
+    }
+}
+
+priv fn deliver(v: Voice, take: u64, path: str, result: std.json.Value, barge: bool) needs { hermes.core.Settings, std.sys.Fs } {
+    let ok = hermes.core.flag_at(result, "success") ?? false
+    let text = hermes.core.text_or(result, "transcript", "").trim().clone()
+    // Whisper writes these for silence; a stop phrase among them counts all the same.
+    if is_hallucination(text) && !is_stop_phrase(text, stop_phrases()) { text = "" }
+    let error = if ok { "" } else { hermes.core.text_or(result, "error", line("cli.shared.unknown_error").text) }
+    if ok || barge { std.sys.Fs.remove(path) ?? () }
+    change(v) { mut r => r.desk.understood(take, if ok { text } else { "" }, error, path) }
+}
+
+/// Synthesises `text`. No files: the answer holds the `error`.
+fn speech_files(text: str) -> (Vec<str>, std.json.Value)
+    needs { hermes.core.Settings, hermes.web.Profile, http.Client, hermes.socket.Sockets, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+{
+    let args = hermes.core.Obj.new()
+    args.text("text", text)
+    let ctx = hermes.core.ToolContext { session_id: "voice", call_id: "voice", workdir: hermes.web.home() }
+    let result = provide { hermes.core.Front.Silent, hermes.core.ToolAccess.Local } { hermes.web.tts(hermes.core.Obj.done(move args), ctx) }
+    let data = std.json.Value.parse(result.text) ?? .Null
+    let files: Vec<str> = []
+    for l in hermes.web.field(data, "media_tag").split("\n") { if l.starts_with("MEDIA:") { files.push(l[6..l.len()].trim().clone()) } }
+    (files, data)
+}
+
+/// Synthesises one sentence ahead of the loudspeaker.
+priv fn cook(v: Voice)
+    needs { hermes.core.Settings, hermes.web.Profile, http.Client, hermes.socket.Sockets, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+{
+    while !closing(v) {
+        let next: Option<(str, u64)> = look(v) { mut r => r.desk.next_sentence() }
+        let .Some((text, cut)) = next else { wait(v, COOK, 1000); continue }
+        let (files, data) = speech_files(text)
+        let error = if files.is_empty() { hermes.core.text_or(data, "error", "speech synthesis failed") } else { "" }
+        let stale = change(v) { mut r => r.desk.cooked(Clip { files: files.clone(), cut }, error) }
+        for old in stale { std.sys.Fs.remove(old) ?? () }
+    }
+}
+
+/// Plays what is ready; between two steps of a long turn it ticks softly, so silence does not read as death.
+priv fn mouth(v: Voice)
+    needs { hermes.core.Settings, hermes.web.Profile, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+{
+    let ticks: u64 = 0
+    loop {
+        let next: Option<Clip> = look(v) { mut r => r.desk.next_clip() }
+        if next is .Some(clip) {
+            let mute = false
+            for f in clip.files {
+                if !play(v.sound, f, || look(v) { mut r => r.desk.cut != clip.cut }) { mute = true }
+                std.sys.Fs.remove(f) ?? ()
+            }
+            change(v) { mut r => if mute { r.desk.unplayable() }; r.desk.clip_done() }
+            continue
+        }
+        if closing(v) { return }
+        // Every tick is a process of its own, which only aplay makes cheap enough.
+        let working = look(v) { mut r => r.desk.may_tick() }
+        if working && !v.sound.aplay.is_empty() && !v.sound.is_mac && hermes.core.setting_flag("voice.thinking_sound", true) {
+            play_samples(v.sound, tick(if ticks % 2 == 0 { 392.0 } else { 329.6 }, beep_volume()), || look(v) { mut r => !r.desk.may_tick() })
+            ticks += 1
+            std.sys.Clock.sleep(std.time.millis(800 + (std.sys.Clock.now() % 400).to_i64()))
+            continue
+        }
+        wait(v, MOUTH, 1000)
+    }
+}

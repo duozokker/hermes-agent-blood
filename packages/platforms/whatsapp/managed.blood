@@ -1,0 +1,101 @@
+namespace hermes.platforms.whatsapp
+
+priv fn command(c: Config) -> std.sys.Command {
+    let cmd = std.sys.command("node")
+    cmd.args = [c.bridge_script.clone(),"--port","${c.port}","--session",c.session.clone(),"--mode",c.mode.clone()]
+    let home = c.media.hermes_home
+    let vars: Vec<str> = ["HERMES_WHATSAPP_BRIDGE_TOKEN=${c.token}","WHATSAPP_MODE=${c.mode}","WHATSAPP_DM_POLICY=${c.dm_policy}",
+        "WHATSAPP_GROUP_POLICY=${c.groups_policy}","WHATSAPP_ALLOWED_USERS=${std.text.join(c.users,",")}",
+        "WHATSAPP_GROUP_ALLOWED_USERS=${std.text.join(c.groups,",")}","WHATSAPP_REPLY_PREFIX=${c.prefix}",
+        "WHATSAPP_FORWARD_OWNER_MESSAGES=${c.forward_owner}","WHATSAPP_SEND_READ_RECEIPTS=${c.receipts}","WHATSAPP_MAX_MESSAGE_LENGTH=${c.limit}",
+        "HERMES_IMAGE_CACHE_DIR=$home/cache/images","HERMES_AUDIO_CACHE_DIR=$home/cache/audio","HERMES_DOCUMENT_CACHE_DIR=$home/cache/documents"]
+    if !c.web_version.is_empty() { vars.push("WHATSAPP_WEB_VERSION=${c.web_version}") }
+    cmd.env = .Some(vars)
+    cmd
+}
+
+priv fn save_token(c: Config) needs { std.sys.Fs,std.sys.Random } fails { std.sys.IoError } {
+    let path = "${c.session}/.bridge-token"
+    let tmp = "$path.${std.rand.below(std.u64.MAX) ?? 0}.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp),.CreateNew,0o600)?
+    defer std.sys.Fs.remove(tmp) ?? ()
+    let result = try std.sys.Fs.write_all(fd,std.bytes.of_str(c.token))
+    std.sys.Fs.close(move fd)?
+    if result is .Err(e) { fail e.clone() }
+    std.sys.Fs.rename(tmp,path)?
+}
+
+priv fn managed(config: Config,state: std.sync.Shared<std.sync.Mutex<State>>) needs { http.Client,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,hermes.platforms.kit.Access,hermes.platforms.kit.Inbox,hermes.core.Front } fails { hermes.platforms.kit.Fatal } {
+    let c = config.clone()
+    if !(std.sys.Fs.exists(c.bridge_script) ?? false) {
+        fail hermes.platforms.kit.Fatal { code:"whatsapp_bridge_missing",message:"WhatsApp bridge not found. Configure whatsapp.bridge_script to point to the installed bridge.js.",retryable:false }
+    }
+    if !(std.sys.Fs.exists("${c.session}/creds.json") ?? false) {
+        fail hermes.platforms.kit.Fatal { code:"whatsapp_not_paired",message:"WhatsApp is not paired. Run `hermes whatsapp` to pair.",retryable:false }
+    }
+    let lock = match move (try std.sys.Fs.lock_path_within("${c.session}/bridge.lock",std.time.millis(0))) {
+        .Ok(handle) => move handle,
+        .Err(_) => fail hermes.platforms.kit.Fatal { code:"whatsapp_bridge_conflict",message:"WhatsApp session is already in use.",retryable:true },
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    c.token = read_token(c.session)
+    if !c.token.is_empty() {
+        match (try health(c)) {
+            .Ok(_) => return listen_bridge(c,state)?,
+            .Err(e) => if e.code != "whatsapp_bridge_unresponsive" { fail e.clone() },
+        }
+    }
+    let random = std.sys.Random.bytes(32) ?? fail hermes.platforms.kit.Fatal { code:"whatsapp_bridge_missing",message:"Could not create a WhatsApp bridge token.",retryable:false }
+    c.token = std.enc.hex_str(random.view_of())
+    if (try save_token(c)).is_err() { fail hermes.platforms.kit.Fatal { code:"whatsapp_bridge_conflict",message:"Cannot save WhatsApp bridge token.",retryable:false } }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdout = .Null
+    opts.stderr = .Null
+    let child = match move (try std.sys.spawn_io(command(c),opts)) {
+        .Ok(handle) => move handle,
+        .Err(_) => fail hermes.platforms.kit.Fatal { code:"whatsapp_node_missing",message:"Node.js is required for WhatsApp.",retryable:false },
+    }
+    defer std.sys.IoChild.abort(move child)
+    let http_ready = false
+    for attempt in 0..30 {
+        if std.sync.Shared.with_mutex(state, { s => s.stopped }) { return }
+        std.sys.Clock.sleep(std.time.millis(1000))
+        if (child.try_wait() ?? .None) is .Some(exit) { fail bridge_exit(exit) }
+        match (try health(c)) {
+            .Ok(_) => {
+                let result = try listen_bridge(c,state)
+                if (child.try_wait() ?? .None) is .Some(exit) { fail bridge_exit(exit) }
+                if result is .Err(e) { fail e.clone() }
+                return
+            },
+            .Err(e) => {
+                if !e.retryable { fail e.clone() }
+                if e.code == "whatsapp_not_paired" { http_ready = true }
+            },
+        }
+        if attempt == 14 && !http_ready {
+            fail hermes.platforms.kit.Fatal { code:"whatsapp_bridge_timeout",message:"Bridge HTTP server did not start in 15s",retryable:true }
+        }
+    }
+    fail hermes.platforms.kit.Fatal { code:"whatsapp_not_paired",message:"WhatsApp not connected after 30s",retryable:true }
+}
+
+priv fn bridge_exit(exit: std.sys.Exit) -> hermes.platforms.kit.Fatal {
+    let code = match exit {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 0 - number.to_i64(),
+        .Unknown => -1,
+    }
+    if code == 78 {
+        return hermes.platforms.kit.Fatal { code:"whatsapp_passkey_required",retryable:false,
+            message:"WhatsApp requires passkey verification. Run `hermes whatsapp --passkey-browser EXECUTABLE` in a local interactive terminal, then restart the gateway." }
+    }
+    hermes.platforms.kit.Fatal { code:"whatsapp_bridge_exited",message:"Bridge process died (exit code $code)",retryable:true }
+}
+
+test "bridge exit 78 needs interactive pairing and other exits report their code" {
+    let passkey = bridge_exit(.Code { code:78 })
+    assert passkey.code == "whatsapp_passkey_required" && !passkey.retryable && passkey.message.contains("--passkey-browser")
+    let failure = bridge_exit(.Code { code:7 })
+    assert failure.code == "whatsapp_bridge_exited" && failure.retryable && failure.message.contains("exit code 7")
+}

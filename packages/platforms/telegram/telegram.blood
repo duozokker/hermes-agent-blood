@@ -1,0 +1,459 @@
+/// The Telegram adapter: `layer Telegram(config): Adapter`. Read the config before building the layer.
+///
+/// `listen` runs three kinds of tasks: one asks Telegram for updates or takes them at the webhook, one per busy chat turns them into
+/// events in order, and the supervisor starts those, hands over what was held back for merging, and ends
+/// everything. An update stays unconfirmed at Telegram until its event is in the inbox.
+namespace hermes.platforms.telegram
+
+pub const HINT: str = "You are on Telegram. Standard Markdown auto-converts: **bold**, *italic*, ~~strikethrough~~, ||spoiler||, `code`, ```blocks```, [links](url), ## headers. Prefer bullets or labeled lines for structured data (no tables). You can send files natively: write MEDIA:/absolute/path/to/file in your response. Images (.png, .jpg, .webp) send as photos, videos (.mp4) play inline; image URLs via ![alt](url) send as photos. Audio: add [[audio_as_voice]] on its own line to send ANY audio file as a native voice bubble (non-Opus transcodes automatically); without it, .mp3/.m4a arrive as audio files, other formats as documents."
+
+priv const NEEDS_SECRET: str = "TELEGRAM_WEBHOOK_SECRET is required when TELEGRAM_WEBHOOK_URL is set. Without it, the webhook endpoint accepts forged updates from anyone who can reach it — see https://github.com/NousResearch/hermes-agent/security/advisories/GHSA-3vpc-7q5r-276h.\n\nGenerate a secret and set it in your .env:\n  export TELEGRAM_WEBHOOK_SECRET=\"$$(openssl rand -hex 32)\"\n\nThen register it with Telegram when setting the webhook via setWebhook's secret_token parameter."
+
+priv const CONFLICT: str = "Telegram polling could not recover after 5 retries (200s total wait). The previous gateway session is still held open on Telegram's servers, or another process is using the same bot token. Retrying in the background; it reconnects automatically once the competing getUpdates session expires. If it never recovers, check for another Hermes or OpenClaw instance using this token."
+
+pub layer Telegram(config: Config): hermes.platforms.kit.Adapter
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, hermes.core.Settings, http.Client, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+{
+    let state: std.sync.Shared<std.sync.Mutex<State>> = open_state()
+    defer close_state(move state)
+    let bell: std.sync.Channel<bool> = open_bell()
+    defer close_bell(move bell)
+
+    fn info() -> hermes.platforms.kit.Info {
+        hermes.platforms.kit.Info { name: "telegram", max_length: LIMIT, unit: .Utf16, stream_length: if config.rich_messages && !std.sync.Shared.with_mutex(state, { st => st.rich_is_off }) { RICH_LIMIT } else { 0 }, can_edit: true, can_delete: true, has_buttons: true, shows_code_blocks: true, max_parts: 8, max_reply_file: 47_185_920, hint: HINT }
+    }
+    fn listen() fails { hermes.platforms.kit.Fatal } {
+        if config.lock_dir.is_empty() || config.token.is_empty() { run(config, state, bell)?; return }
+        let _ = try std.sys.Fs.make_dir_all(config.lock_dir)
+        let hash = std.enc.hex_str(std.crypto.sha256(config.token))[0..16].clone()
+        // Upstream marks its bots in `<name>.lock` files with another content; this is the port's own mark.
+        let locked = try std.sys.Fs.with_lock("${config.lock_dir}/telegram-bot-token-$hash.flock", .ExclusiveNonBlocking, || -> Result<(), hermes.platforms.kit.Fatal> { try run(config, state, bell) })
+        match locked {
+            .Ok(.Ok(_)) => (),
+            .Ok(.Err(e)) => fail e.clone(),
+            .Err(e) if e.kind is .WouldBlock => fail fatal("telegram-bot-token_lock", "Telegram bot token already in use. Stop the other gateway first.", true),
+            .Err(_) => fail fatal("telegram_connect_error", "Telegram startup failed: the bot could not be marked as in use, HERMES_GATEWAY_LOCK_DIR cannot be written", true),
+        }
+    }
+    fn stop() {
+        std.sync.Shared.with_mutex(state, { mut st => st.is_stopped = true })
+        ring(bell)
+    }
+    fn send(to: hermes.platforms.kit.Target, text: str) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        if is_invisible(text) { return hermes.platforms.kit.Sent {} }
+        let r = config.route(to)
+        if send_rich(config, state, mut r, "", text)? is .Some(sent) { type_again(config, state, to); return sent }
+        let parts = to_parts(text)
+        if parts.len() > 1 && !config.anchor_multipart && !(r.is_private && r.thread is .Some(_)) { r.reply_to = .None }
+        let sent = send_all(config, state, mut r, parts.view_of(), [])?
+        type_again(config, state, to)
+        sent
+    }
+    fn rendered_length(text: str) -> Option<u64> { .Some(hermes.platforms.kit.Unit.Utf16.count(to_markdown_v2(text))) }
+    fn message_count(text: str) -> Option<u64> { rich_parts(config, state, text).map({ move p => p.len() }) }
+    fn send_parts(to: hermes.platforms.kit.Target, parts: Vec<str>) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        let r = config.route(to)
+        // These follow parts that are out already, so only "all" quotes the question again.
+        if config.reply_to_mode != .All { r.reply_to = .None }
+        send_all(config, state, mut r, parts.view_of(), [])?
+    }
+    fn edit(to: hermes.platforms.kit.Target, message_id: str, text: str, is_final: bool) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        edit_text(config, state, to, message_id, text, is_final)?
+    }
+    fn draft(to: hermes.platforms.kit.Target, draft_id: u64, text: str) fails { hermes.platforms.kit.SendError } { send_draft(config, state, to, draft_id, text)? }
+    fn delete(to: hermes.platforms.kit.Target, message_id: str) fails { hermes.platforms.kit.SendError } {
+        // Asking during a flood wait makes it longer. After a long one the supervisor deletes.
+        let left = flood_left(state, to.chat_id)
+        if left > SHORT_FLOOD_MS {
+            std.sync.Shared.with_mutex(state, { mut st => st.leftovers.push((to.chat_id.clone(), message_id.clone())) })
+            ring(bell)
+            return
+        }
+        let _ = pause(left)
+        match (try config.call("deleteMessage", as_obj([("chat_id", id_value(to.chat_id)), ("message_id", id_value(message_id))]))) {
+            .Ok(_) => (),
+            .Err(e) => { if e.error.kind == .RateLimited { note_flood(state, to.chat_id, e.error.retry_after_ms ?? 1_000) }; fail e.error.clone() },
+        }
+    }
+    fn typing(to: hermes.platforms.kit.Target) { show_typing(config, state, to) }
+    fn send_files(to: hermes.platforms.kit.Target, files: Vec<hermes.platforms.kit.OutFile>) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        send_out(config, state, to, files)?
+    }
+    fn ask(to: hermes.platforms.kit.Target, prompt: hermes.platforms.kit.Prompt) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        ask_with_buttons(config, state, to, prompt)?
+    }
+    fn settle(press: hermes.platforms.kit.Press, toast: str, text: Option<str>) fails { hermes.platforms.kit.SendError } {
+        settle_press(config, state, press, toast, text)?
+    }
+    fn react(to: hermes.platforms.kit.Target, message_id: str, outcome: hermes.platforms.kit.Outcome) {
+        if !config.reactions { return }
+        let emoji: Vec<std.json.Value> = match outcome {
+            .Working => [reaction("👀")], .Success => [reaction("👍")], .Failure => [reaction("👎")], .Cancelled => [],
+        }
+        let _ = try simple(config, "setMessageReaction", [("chat_id", id_value(to.chat_id)), ("message_id", id_value(message_id)), ("reaction", hermes.core.list(emoji))])
+    }
+    fn chat_info(chat_id: str) -> hermes.platforms.kit.ChatInfo fails { hermes.platforms.kit.SendError } {
+        let chat = simple(config, "getChat", [("chat_id", id_value(chat_id))])?
+        let title = text_of(chat, "title")
+        hermes.platforms.kit.ChatInfo { id: chat_id.clone(), name: if title.is_empty() { full_name(chat) } else { title }, chat_type: if is_set(chat, "is_forum") { .Forum } else { chat_type(chat) } }
+    }
+    fn create_thread(chat_id: str, name: str) -> str fails { hermes.platforms.kit.SendError } {
+        id_at(simple(config, "createForumTopic", [("chat_id", id_value(chat_id)), ("name", .Str(name.clone()))])?, "message_thread_id")
+    }
+    fn rename_thread(chat_id: str, thread_id: str, name: str) fails { hermes.platforms.kit.SendError } {
+        // The owner named the topics in the settings.
+        if !config.auto_rename || !topic_entry(state, chat_id, thread_id, true).is_null() { return }
+        let _ = simple(config, "editForumTopic", [("chat_id", id_value(chat_id)), ("message_thread_id", id_value(thread_id)), ("name", .Str(hermes.platforms.kit.topic_name(name)))])?
+    }
+}
+
+priv fn ring(bell: std.sync.Channel<bool>) { let _ = bell.try_send(true) }
+
+priv fn reaction(emoji: str) -> std.json.Value { object([("type", .Str("emoji")), ("emoji", .Str(emoji.clone()))]) }
+
+/// A call that is tried once and has nothing to fall back to.
+priv fn simple(c: Config, method: str, params: Vec<(str, std.json.Value)>) -> std.json.Value needs { http.Client } fails { hermes.platforms.kit.SendError } {
+    match (try c.call(method, as_obj(params))) { .Ok(v) => v, .Err(e) => fail e.error.clone() }
+}
+
+/// Shows "typing", at most every two seconds per chat and not at all while Telegram asks to slow down.
+priv fn show_typing(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, to: hermes.platforms.kit.Target) needs { http.Client, std.sys.Clock } {
+    let now = now_ms()
+    let is_due = std.sync.Shared.with_mutex(s, { mut st =>
+        let due = c.typing_indicator && st.typing.left(to.chat_id, now) == 0 && st.floods.left(to.chat_id, now) == 0 && claim_action(mut st, to.chat_id, now) == 0
+        if due { st.typing.set(to.chat_id, now + 2_000, now) }
+        due
+    })
+    if !is_due { return }
+    let params: Vec<(str, std.json.Value)> = [("chat_id", id_value(to.chat_id)), ("action", .Str("typing"))]
+    // Unlike sending, this needs the number of "General".
+    if to.thread_id is .Some(t) { params.push(("message_thread_id", id_value(t))) }
+    if (try c.call("sendChatAction", as_obj(params))) is .Err(e) {
+        if e.code == 400 || e.code == 403 { return }
+        let asked = e.error.retry_after_ms ?? c.typing_rest_ms
+        let rest = if asked > LONGEST_FLOOD_MS { LONGEST_FLOOD_MS } else { asked }
+        std.sync.Shared.with_mutex(s, { mut st => st.typing.set(to.chat_id, now + rest, now) })
+    }
+}
+
+/// A message ends "typing" on the reader's screen. While more is to come it is shown again.
+priv fn type_again(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, to: hermes.platforms.kit.Target) needs { http.Client, std.sys.Clock } {
+    if to.notify { return }
+    let now = now_ms()
+    let is_due = std.sync.Shared.with_mutex(s, { mut st =>
+        let due = st.typed_again.left(to.chat_id, now) == 0
+        // A rest after a failure is longer than the usual pause and stays.
+        if due && st.typing.left(to.chat_id, now) <= 2_000 { st.typing.set(to.chat_id, now, now) }
+        if due { st.typed_again.set(to.chat_id, now + c.typing_again_ms, now) }
+        due
+    })
+    if is_due { show_typing(c, s, to) }
+}
+
+priv fn fatal(code: str, message: str, retryable: bool) -> hermes.platforms.kit.Fatal {
+    hermes.platforms.kit.Fatal { code: code.clone(), message: message.clone(), retryable }
+}
+
+priv fn rejected(e: ApiError) -> hermes.platforms.kit.Fatal {
+    fatal("telegram_auth_error", "Telegram bot token rejected: ${e.error.message}. The token is invalid or was revoked — generate a new one with @BotFather and update TELEGRAM_BOT_TOKEN.", false)
+}
+
+priv fn is_rejection(e: ApiError) -> bool { e.code == 401 || (e.code == 404 && e.error.message == "Not Found") }
+
+/// Asks who the bot is, up to eight times.
+priv fn introduce(c: Config) -> Bot needs { http.Client, std.tasks.Tasks } fails { hermes.platforms.kit.Fatal } {
+    loop (attempt: u64 = 0) {
+        let result = try c.call("getMe", hermes.core.Obj.new(), c.init_timeout_ms)
+        let e = match result {
+            .Ok(me) => return Bot { id: id_at(me, "id"), name: std.text.ascii_lower_str(text_of(me, "username")) },
+            .Err(e) => e.clone(),
+        }
+        if is_rejection(e) { fail rejected(e) }
+        let wait: u64 = if attempt >= 4 { 15 } else { 1 << attempt }
+        if attempt >= 7 || !pause(wait * c.second_ms) { fail fatal("telegram_connect_error", "Telegram startup failed: ${e.error.message}", true) }
+        continue(attempt + 1)
+    }
+}
+
+/// The updates this adapter can use. Telegram does not send others.
+priv fn wanted() -> std.json.Value {
+    let out: Vec<std.json.Value> = [.Str("callback_query"), .Str("inline_query")]
+    for field in MESSAGE_FIELDS { out.push(.Str(field.clone())) }
+    hermes.core.list(out)
+}
+
+/// Tells Telegram where updates go: to the webhook, or nowhere, so that polling works.
+priv fn choose_way(c: Config, drop_pending: bool) needs { http.Client } fails { hermes.platforms.kit.Fatal } {
+    let params: Vec<(str, std.json.Value)> = [("drop_pending_updates", .Bool(drop_pending))]
+    let .Some(hook) = c.webhook.clone() else {
+        // A leftover webhook shows up as a conflict while polling, which is retried there.
+        let _ = try c.call("deleteWebhook", as_obj(params))
+        return
+    }
+    params.push(("url", .Str(hook.url)))
+    params.push(("secret_token", .Str(hook.secret)))
+    params.push(("allowed_updates", wanted()))
+    if (try c.call("setWebhook", as_obj(params))) is .Err(e) { fail fatal("telegram_connect_error", "Telegram startup failed: ${e.error.message}", true) }
+}
+
+priv fn run(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, hermes.core.Settings, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks }
+    fails { hermes.platforms.kit.Fatal }
+{
+    if c.token.is_empty() { fail fatal("missing_credentials", "No bot token configured", false) }
+    if c.webhook is .Some(w) && w.secret.is_empty() { fail fatal("telegram_connect_error", "Telegram startup failed: $NEEDS_SECRET", false) }
+    if !c.proxy.is_empty() { fail fatal("telegram_proxy_unsupported", "A proxy is set for Telegram (TELEGRAM_PROXY or telegram.proxy_url), but proxies are not ported yet. Remove it to connect directly.", false) }
+    std.sync.Shared.with_mutex(s, { mut st => st.is_stopped = false; st.ended = .None })
+    let bot = introduce(c)?
+    let is_cold = std.sync.Shared.with_mutex(s, { st => !st.has_connected })
+    let floods_at = "${c.hermes_home}/telegram_flood_cooldown_${bot.id}.json"
+    let floods = load_floods(floods_at)
+    let made = load_made(made_at(c, bot.id))
+    let receipts = hermes.platforms.kit.Receipts.load("${c.hermes_home}/telegram_update_receipts_${bot.id}.json")
+    std.sync.Shared.with_mutex(s, { mut st =>
+        st.bot = bot.clone()
+        st.has_connected = true
+        st.floods_at = floods_at.clone()
+        st.made = made
+        for r in floods.rows { st.floods.set(r.0, r.1, 0) }
+        if st.receipts is .None { st.receipts = .Some(receipts) }
+        // What an earlier run left half done is done now.
+        st.busy = []
+        for i in 0..st.open.len() { st.open[i].is_taken = false }
+    })
+    let drop_pending = is_cold && c.drop_pending_on_cold_boot
+    match c.webhook {
+        .None => {
+            choose_way(c, drop_pending)?
+            hermes.platforms.kit.Inbox.receive(.Connected("@${bot.name}"))
+            scope {
+                let poller = fork { poll(c, s, bell) }
+                supervise(c, s, bell)
+                std.tasks.Task.cancel(move poller)
+            }
+        },
+        .Some(hook) => {
+            let listener = open_port(hook) ?? fail fatal("telegram_connect_error", "Telegram startup failed: port ${hook.port} could not be opened", true)
+            defer std.sys.Net.close_quiet(move listener)
+            choose_way(c, drop_pending)?
+            hermes.platforms.kit.Inbox.receive(.Connected("@${bot.name}"))
+            scope {
+                let server = fork { serve_hook(listener, hook, s, bell) }
+                supervise(c, s, bell)
+                std.tasks.Task.cancel(move server)
+            }
+        },
+    }
+    if std.sync.Shared.with_mutex(s, { st => st.ended.clone() }) is .Some(why) { fail why }
+    show_status(c, s, false)
+}
+
+/// What can wait until the bot is up: menus, the status text, and topics.
+priv fn settle_in(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>)
+    needs { hermes.core.Settings, hermes.platforms.kit.Access, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    if !c.commands.is_empty() { show_menus(c) }
+    show_status(c, s, true)
+    make_topics(c, s)
+}
+
+/// The bot's owner can rename it at any time, and people then call it by the new name.
+priv fn note_name(mut st: State, name: str) { if !name.is_empty() { st.bot.name = std.text.ascii_lower_str(name) } }
+
+/// Telegram names the author of every message, also of one of ours that somebody answers.
+priv fn learn_name(mut st: State, message: std.json.Value) {
+    for who in [part(message, "from"), part(part(message, "reply_to_message"), "from")] {
+        if !st.bot.id.is_empty() && id_at(who, "id") == st.bot.id { note_name(mut st, text_of(who, "username")) }
+    }
+}
+
+priv fn ask_name(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>) needs { http.Client } {
+    if (try c.call("getMe", hermes.core.Obj.new(), 15_000)) is .Ok(me) { std.sync.Shared.with_mutex(s, { mut st => note_name(mut st, text_of(me, "username")) }) }
+}
+
+/// Asks for the bot's name now and then.
+priv fn keep_name(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>) needs { http.Client, std.sys.Clock } {
+    loop {
+        let left = c.name_ms
+        while left > 0 {
+            let step = std.num.min(left, 500)
+            std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+            if std.tasks.scope_cancelled() { return }
+            left -= step
+        }
+        ask_name(c, s)
+    }
+}
+
+/// Deletes the messages whose chat is free again. One that fails stays visible.
+priv fn delete_leftovers(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>) needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let now = now_ms()
+    let messages = std.sync.Shared.with_mutex(s, { mut st =>
+        let free = st.leftovers.filter({ m => st.floods.left(m.0, now) == 0 })
+        st.leftovers = st.leftovers.filter({ m => st.floods.left(m.0, now) > 0 })
+        free
+    })
+    for m in messages {
+        if (try c.call("deleteMessage", as_obj([("chat_id", id_value(m.0)), ("message_id", id_value(m.1))]))) is .Err(e) && e.error.kind == .RateLimited { note_flood(s, m.0, e.error.retry_after_ms ?? 1_000) }
+    }
+}
+
+/// Starts a task for every chat with news, hands over what is due, and returns when receiving is over.
+priv fn supervise(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, hermes.core.Settings, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        // With a fourth fork in this function the program does not build, only the package's tests do.
+        workers.push(fork {
+            settle_in(c, s)
+            keep_name(c, s)
+        })
+        loop {
+            let now = now_ms()
+            let (is_over, slots, has_leftovers, wait) = std.sync.Shared.with_mutex(s, { mut st =>
+                let due = st.batch.take(now)
+                hand_over(mut st, due)
+                let ready: Vec<u64> = []
+                for u in st.open {
+                    if u.is_taken || st.busy.any({ b => b.1 == u.chat_id }) || st.busy.len() >= c.max_concurrent_updates { continue }
+                    st.last_slot += 1
+                    st.busy.push((st.last_slot, u.chat_id.clone()))
+                    ready.push(st.last_slot)
+                }
+                let next = st.batch.next_due() ?? (now + 30_000)
+                for m in st.leftovers { let free = now + st.floods.left(m.0, now); if free > now && free < next { next = free } }
+                let can_delete = st.leftovers.any({ m => st.floods.left(m.0, now) == 0 })
+                (st.is_stopped || st.ended is .Some(_), ready, can_delete, if next > now { next - now } else { 1 })
+            })
+            if is_over { break }
+            if has_leftovers { workers.push(fork { delete_leftovers(c, s) }) }
+            for slot in slots { workers.push(fork { serve_chat(c, s, bell, slot) }) }
+            let i: u64 = 0
+            while i < workers.len() {
+                if !workers[i].is_finished() { i += 1; continue }
+                match (try workers.swap_remove(i)) { .Ok(done) => done.join_ok(), .Err(_) => break }
+            }
+            let _ = bell.recv_timeout(wait * 1_000_000)
+        }
+        for w in move workers { std.tasks.Task.cancel(move w) }
+    }
+    let now = now_ms()
+    std.sync.Shared.with_mutex(s, { mut st =>
+        let held = st.batch.take(now, true)
+        hand_over(mut st, held)
+    })
+}
+
+/// Handles the updates of the chat that holds `slot`, in order, until none is left.
+priv fn serve_chat(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>, slot: u64)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, hermes.core.Settings, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    loop {
+        let next = std.sync.Shared.with_mutex(s, { mut st =>
+            let found: Option<Update> = .None
+            let chat_id = ""
+            for b in st.busy { if b.0 == slot { chat_id = b.1.clone() } }
+            for i in 0..st.open.len() {
+                if found is .None && !st.open[i].is_taken && st.open[i].chat_id == chat_id { st.open[i].is_taken = true; found = .Some(st.open[i].clone()) }
+            }
+            if found is .None { st.busy = st.busy.filter({ b => b.0 != slot }) }
+            found
+        })
+        if next is .Some(u) { handle(c, s, u) }
+        ring(bell)
+        if next is .None { return }
+    }
+}
+
+/// Asks for updates until told to stop. Trouble is waited out: 5, 10, 20 .. 60 s, ten times; another
+/// process on the same token 20, 30 .. 60 s, five times. After that somebody has to look.
+priv fn poll(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let failures: u64 = 0
+    let conflicts: u64 = 0
+    loop {
+        let (is_stopped, offset) = std.sync.Shared.with_mutex(s, { st =>
+            // Asking from the oldest unfinished update on leaves it unconfirmed.
+            let from: Option<u64> = if st.open.is_empty() { st.next_id } else { .Some(st.open[0].id) }
+            (st.is_stopped, from)
+        })
+        if is_stopped { return }
+        let params: Vec<(str, std.json.Value)> = [("timeout", std.json.Value.from_u64(c.poll_seconds)), ("allowed_updates", wanted())]
+        if offset is .Some(id) { params.push(("offset", std.json.Value.from_u64(id))) }
+        let e = match (try c.call("getUpdates", as_obj(params), (c.poll_seconds + 10) * 1_000)) {
+            .Ok(news) => {
+                failures = 0
+                conflicts = 0
+                let updates: Vec<std.json.Value> = []
+                if news is .List { items } { for i in 0..items.len() { updates.push(items[i].clone()) } }
+                let fresh = std.sync.Shared.with_mutex(s, { mut st => take_updates(mut st, updates) })
+                if fresh > 0 { ring(bell) } else if !updates.is_empty() { let _ = pause(100) }
+                continue
+            },
+            .Err(e) => e.clone(),
+        }
+        let why: Option<hermes.platforms.kit.Fatal> = .None
+        let wait: u64 = 0
+        if is_rejection(e) { why = .Some(rejected(e)) }
+        else if e.code == 409 {
+            conflicts += 1
+            wait = (10 + 10 * conflicts) * c.second_ms
+            if conflicts > 5 { why = .Some(fatal("telegram_polling_conflict", CONFLICT, true)) }
+        } else if e.error.kind == .RateLimited { wait = e.error.retry_after_ms ?? 1_000 }
+        else {
+            failures += 1
+            wait = (if failures > 4 { 60 } else { 5 << (failures - 1) }) * c.second_ms
+            if failures > 10 { why = .Some(fatal("telegram_network_error", "Telegram polling could not reconnect after 10 network error retries. Escalating to gateway recovery.", true)) }
+        }
+        if why is .None && pause(wait) { continue }
+        std.sync.Shared.with_mutex(s, { mut st => st.ended = why })
+        ring(bell)
+        return
+    }
+}
+
+/// Takes one request at the webhook and answers the HTTP status. Telegram repeats what did not get a 200.
+priv fn take_hook(hook: Webhook, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>, secret: str, body: [u8]) -> u16 needs { std.sys.Clock } {
+    if !std.crypto.ct_eq(std.bytes.of_str(secret).view_of(), std.bytes.of_str(hook.secret).view_of()) { return 403 }
+    let update = match (try std.json.Value.parse_bytes(body)) { .Ok(v) => v, .Err(_) => return 400 }
+    let is_open = std.sync.Shared.with_mutex(s, { mut st =>
+        if !st.is_stopped { let _ = take_updates(mut st, [update.clone()]) }
+        !st.is_stopped
+    })
+    ring(bell)
+    if is_open { 200 } else { 503 }
+}
+
+priv layer HookApp(hook: Webhook, state: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>): http.App needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, hook_path(hook.url), 0)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        // The server asks for paths it does not know, too.
+        if http.unmatched_response(req) is .Some(refusal) { return refusal }
+        http.Response.empty(take_hook(hook, state, bell, req.header("X-Telegram-Bot-Api-Secret-Token") ?? "", req.body_bytes()))
+    }
+}
+
+/// The path of the webhook's address, `/telegram` when it has none.
+priv fn hook_path(url: str) -> str {
+    let rest = match (try url.split_once("://")) { .Ok(p) => p.after.clone(), .Err(_) => url.clone() }
+    match (try rest.split_once("/")) { .Ok(p) => if p.after.is_empty() { "/telegram" } else { "/${p.after.split("?")[0]}" }, .Err(_) => "/telegram" }
+}
+
+/// Listens on the address that is set, else on every interface, IPv6 included where the machine has it.
+priv fn open_port(hook: Webhook) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    if (try std.sys.IpAddr.parse(hook.host)) is .Ok(ip) { return std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, hook.port), std.sys.ListenOptions {})? }
+    match move (try std.sys.Net.listen(std.sys.SocketAddr.unspecified_v6(hook.port), std.sys.ListenOptions { v6_only: .Some(false) })) {
+        .Ok(fd) => move fd,
+        .Err(_) => std.sys.Net.listen(std.sys.SocketAddr.unspecified(hook.port), std.sys.ListenOptions {})?,
+    }
+}
+
+/// Serves the webhook until the adapter stops.
+priv fn serve_hook(listener: std.os.Fd, hook: Webhook, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let is_down = provide { HookApp(hook, s, bell) } {
+        let done: Option<()> = try http.serve_on(listener, http.ServeOptions { tick_ms: .Some(250) }, { _ => if std.sync.Shared.with_mutex(s, { st => st.is_stopped }) { .Stop } else { .Continue } })
+        done is .None
+    }
+    if is_down { std.sync.Shared.with_mutex(s, { mut st => st.ended = .Some(fatal("telegram_connect_error", "Telegram webhook server stopped", true)) }) }
+    ring(bell)
+}

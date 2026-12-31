@@ -1,0 +1,194 @@
+namespace hermes.kanban
+
+pub struct DiagnosticConfig {
+    pub owner: str
+    pub failure_limit: i64 = 2
+    pub triage_available: bool = true
+    pub profiles: Vec<str> = []
+}
+
+priv fn rank(level: str) -> i64 {
+    match level { "critical" => 3, "error" => 2, _ => 1 }
+}
+
+priv fn urgency(age: i64, threshold: i64) -> str {
+    if age >= 6*threshold { "critical" } else if age >= 2*threshold { "error" } else { "warning" }
+}
+
+priv fn finding(kind: str, severity: str, title: str, when: i64, count: i64, action: str, label: str, command: str = "") -> std.json.Value {
+    let a = hermes.core.Obj.new()
+    a.text("kind",action)
+    a.text("label",label)
+    a.flag("suggested",true)
+    let payload = hermes.core.Obj.new()
+    if !command.is_empty() { payload.text("command",command) }
+    a.put("payload",hermes.core.Obj.done(move payload))
+    let obj = hermes.core.Obj.new()
+    obj.text("kind",kind)
+    obj.text("severity",severity)
+    obj.text("title",title)
+    obj.text("detail",if command.is_empty() { label.clone() } else { command.clone() })
+    obj.list("actions",[hermes.core.Obj.done(move a)])
+    obj.int("first_seen_at",when)
+    obj.int("last_seen_at",when)
+    obj.int("count",count)
+    obj.null("run_id")
+    obj.put("data",hermes.core.Obj.done(hermes.core.Obj.new()))
+    hermes.core.Obj.done(move obj)
+}
+
+priv fn running_diagnostics(mut db: bsqlite.Database,t: std.json.Value,cfg: DiagnosticConfig,mut out: Vec<std.json.Value>)
+    needs { std.sys.Fs,std.sys.Clock,Workers } fails { bsqlite.Error } {
+    let id = field(t,"id")
+    let parents = db.query_params("""
+        SELECT parent_id FROM task_links JOIN tasks ON tasks.id=parent_id WHERE child_id=? AND status!='done'
+        """,[sql(id)])?.len()
+    if parents>0 {
+        out.push(finding("running_with_open_parents","warning","Running while $parents parent(s) are not done",
+            number(t,"started_at"),1,"cli_hint","Inspect the open parents","hermes kanban show $id"))
+    }
+    let expires = number(t,"claim_expires")
+    let age = now()-expires
+    let host = cfg.owner.split(":")[0].clone()
+    if age<3600 || value(t,"claim_expires").is_null() || !field(t,"claim_lock").starts_with("$host:") { return }
+    if !value(t,"last_heartbeat_at").is_null() && now()-number(t,"last_heartbeat_at")<=3600 { return }
+    let pid = number(t,"worker_pid")
+    if pid>1 && !(Workers.probe(pid,field(t,"worker_started_at")) is .Dead(_)) { return }
+    for e in rows(mut db,"SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind IN ('spawned','worker_bound')",
+            [sql(id),value(t,"current_run_id")])? {
+        let p = hermes.core.at(e,"payload") ?? .Null
+        let recorded = number(p,"pid")
+        if recorded>1 && !(Workers.probe(recorded,field(p,"started_at")) is .Dead(_)) { return }
+    }
+    out.push(finding("stale_running",urgency(age,3600),"Running ${age/60}m past its expired claim with no live worker",
+        expires,1,"reclaim","Reclaim the dead claim"))
+}
+
+pub fn diagnose(mut db: bsqlite.Database,t: std.json.Value,cfg: DiagnosticConfig) -> Vec<std.json.Value>
+    needs { std.sys.Fs,std.sys.Clock,Workers } fails { bsqlite.Error } {
+    let out: Vec<std.json.Value> = []
+    let id = field(t,"id")
+    let status = field(t,"status")
+    let ready = number(t,"created_at")
+    let blocked: i64 = 0
+    let reason = ""
+    let engaged: i64 = 0
+    let cycles: i64 = 0
+    let unblocked = false
+    let phantom: i64 = 0
+    let prose: i64 = 0
+    let terminal = false
+    let last = ready
+    for e in rows(mut db,"SELECT kind,created_at,payload FROM task_events WHERE task_id=? ORDER BY id",[sql(id)])? {
+        last = number(e,"created_at")
+        let p = hermes.core.at(e,"payload") ?? .Null
+        match field(e,"kind") {
+            "created" | "promoted" | "reclaimed" => { ready=last },
+            "blocked" => {
+                blocked=last
+                reason=field(p,"reason")
+                if unblocked && last>=now()-86400 { cycles+=1 }
+                unblocked=false
+            },
+            "unblocked" => {
+                ready=last
+                engaged=last
+                unblocked=last>=now()-86400
+            },
+            "commented" => { engaged=last },
+            "completion_blocked_hallucination" => { phantom+=1 },
+            "suspected_hallucinated_references" => { prose+=1 },
+            "edited" | "completed" => {
+                phantom=0
+                prose=0
+            },
+            "gave_up" => { terminal=hermes.core.flag_at(p,"terminal_provider") ?? false },
+            _ => {},
+        }
+    }
+    if phantom>0 {
+        out.push(finding("hallucinated_cards","error","Worker claimed cards that don't exist",last,phantom,
+            "comment","Add a comment explaining what to do"))
+    }
+    if prose>0 {
+        out.push(finding("prose_phantom_refs","warning","Completion summary references unknown task ids",last,prose,
+            "cli_hint","Inspect the card","hermes kanban show $id"))
+    }
+    if cycles>=3 {
+        out.push(finding("block_unblock_cycling","warning","Task block→unblock cycled ${cycles}x in 24h",blocked,cycles,
+            "reassign","Reassign to different profile"))
+    }
+    if status=="triage" && !cfg.triage_available {
+        out.push(finding("triage_aux_unavailable","warning","Triage decomposer has no usable model",last,1,
+            "cli_hint","Specify the task","hermes kanban specify $id"))
+    }
+    if status=="blocked" {
+        if blocked>0 && now()-blocked>=86400 && engaged<=blocked {
+            out.push(finding("stuck_in_blocked","warning","Task has been blocked for ${(now()-blocked)/3600}h",
+                blocked,1,"comment","Add a comment / unblock the task"))
+        }
+        if std.text.ascii_lower_str(reason.trim()).starts_with("review-required:") {
+            let waiting = db.query_params("SELECT child_id FROM task_links JOIN tasks ON tasks.id=child_id WHERE parent_id=? AND status='todo'",[sql(id)])?.len()
+            if waiting>0 {
+                out.push(finding("review_dependency_deadlock","error","Review handoff blocks $waiting dependent task(s)",
+                    blocked,1,"cli_hint","Inspect dependencies","hermes kanban show $id"))
+            }
+        }
+    }
+    if status=="ready" && ready>0 && now()-ready>=1800 && field(t,"claim_lock").is_empty() && !field(t,"assignee").is_empty() {
+        let path = field(t,"workspace_path")
+        if path.is_empty() || db.query_params("SELECT id FROM tasks WHERE status='running' AND workspace_path=?",[sql(path)])?.is_empty() {
+            out.push(finding("stranded_in_ready",urgency(now()-ready,1800),"Ready for ${(now()-ready)/60}m with no worker",
+                ready,1,"reassign","Reassign to a different worker"))
+        }
+    }
+    if status=="running" { running_diagnostics(mut db,t,cfg,mut out)? }
+    else if status!="archived" && status!="done" {
+        let failures = number(t,"consecutive_failures")
+        let crashes: i64 = 0
+        for r in rows(mut db,"SELECT outcome FROM task_runs WHERE task_id=? AND ended_at IS NOT NULL ORDER BY id DESC",[sql(id)])? {
+            if field(r,"outcome")!="crashed" { break }
+            crashes+=1
+        }
+        let err = hermes.core.clip(field(t,"last_failure_error").split("\n")[0],160)
+        let suffix = if err.is_empty() { " (no error recorded)" } else { ": $err" }
+        if terminal || failures>=cfg.failure_limit {
+            let title = if terminal { "Provider rejected this profile's credential or model — blocked after one attempt" }
+                else { "Agent failure x$failures$suffix" }
+            out.push(finding("repeated_failures",if failures>=cfg.failure_limit*2 { "critical" } else { "error" },
+                title,last,failures,"reassign","Reassign to different profile"))
+        } else if crashes>=2 {
+            out.push(finding("repeated_crashes",if crashes>=4 { "critical" } else { "error" },
+                "Agent crashed ${crashes}x$suffix",last,crashes,"cli_hint","Check worker log","hermes kanban log $id"))
+        }
+    }
+    out.sort_by({ a,b => score(b).cmp(score(a)) })
+    move out
+}
+
+priv fn score(d: std.json.Value) -> i64 { rank(field(d,"severity"))*10000000000+number(d,"last_seen_at") }
+
+pub fn diagnostics(mut db: bsqlite.Database,cfg: DiagnosticConfig,severity: str = "",only: str = "") -> std.json.Value
+    needs { std.sys.Fs,std.sys.Clock,Workers } fails { bsqlite.Error } {
+    let groups: Vec<std.json.Value> = []
+    let total: u64 = 0
+    for t in rows(mut db,"SELECT * FROM tasks WHERE status!='archived'",[])? {
+        let id = field(t,"id")
+        if !only.is_empty() && only!=id { continue }
+        let found: Vec<std.json.Value> = []
+        for d in diagnose(mut db,t,cfg)? {
+            if rank(field(d,"severity"))>=rank(severity) { found.push(d.clone()) }
+        }
+        if found.is_empty() { continue }
+        total+=found.len()
+        let group = hermes.core.Obj.new()
+        for k in ["id","title","status","assignee"] { group.put("task_$k",hermes.core.at(t,k) ?? .Null) }
+        group.list("diagnostics",move found)
+        groups.push(hermes.core.Obj.done(move group))
+    }
+    groups.sort_by({ a,b => score(hermes.core.items_at(b,"diagnostics")[0]).cmp(score(hermes.core.items_at(a,"diagnostics")[0])) })
+    let obj = hermes.core.Obj.new()
+    obj.list("diagnostics",move groups)
+    obj.uint("count",total)
+    hermes.core.Obj.done(move obj)
+}

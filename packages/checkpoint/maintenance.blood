@@ -1,0 +1,125 @@
+namespace hermes.checkpoint
+
+priv fn bytes_under(dir: str) -> u64 needs { std.sys.Fs } {
+    let size: u64 = 0
+    for e in (std.sys.Fs.list(dir) ?? []) {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Dir { size += bytes_under(path) }
+        else if e.kind is .File && (try std.sys.Fs.lstat(path)) is .Ok(st) { size += st.len }
+    }
+    size
+}
+
+priv fn sizes(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    let scale: u64 = 1024
+    for unit in ["KB", "MB", "GB", "TB"] {
+        if n / scale < 1024 || unit == "TB" {
+            let tenths = n / scale * 10 + ((n % scale) * 10 + scale / 2) / scale
+            return "${tenths / 10}.${tenths % 10} $unit"
+        }
+        scale *= 1024
+    }
+    "?"
+}
+
+priv fn projects(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let base = "${c.home}/checkpoints/store/projects"
+    let paths: Vec<str> = []
+    for e in (std.sys.Fs.list(base) ?? []) {
+        if !(e.kind is .File) || !e.name.ends_with(".json") { continue }
+        let path = hermes.core.text_or(json("$base/${e.name}"), "workdir", "")
+        if path.starts_with("/") && e.name == "${digest(path)}.json" { paths.push(move path) }
+    }
+    paths
+}
+
+pub fn notice(c: Config) -> str needs { std.sys.Fs } {
+    if !local(c) || !c.enabled || c.max_total_size_mb == 0 { return "" }
+    let size = bytes_under("${c.home}/checkpoints")
+    if size / 1048576 < c.max_total_size_mb { return "" }
+    "Filesystem checkpoints (/rollback) are on: ${sizes(size)} across ${projects(c).len()} project(s), above the ${c.max_total_size_mb} MB cap (one snapshot per project is always kept). Not using /rollback? `hermes config set checkpoints.enabled false` then `hermes checkpoints clear`; or lower `checkpoints.retention_days`."
+}
+
+/// Automatic pruning never assumes an absent workspace was deleted.
+pub fn prune(c: Config, automatic: bool) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    if !local(c) || (automatic && !c.auto_prune) { return 0 }
+    let base = "${c.home}/checkpoints"
+    if !std.sys.Fs.exists("$base/store/HEAD")? { return 0 }
+    let fd = lock(c)?
+    defer std.sys.close_quiet(move fd)
+    let now = std.sys.Clock.wall().ns.to_f64() / 1000000000.0
+    let marker = "$base/.last_prune"
+    let last = std.num.parse_f64((std.sys.Fs.read_text(marker) ?? "").trim()) ?? 0.0
+    if automatic && now - last < c.min_interval_hours.to_f64() * 3600.0 { return 0 }
+    let removed: u64 = 0
+    for dir in projects(c) {
+        if !(std.sys.Fs.exists(dir) ?? false) { continue }
+        let .Some(p) = project(c, dir) else { continue }
+        let path = "${p.store}/projects/${p.key}.json"
+        let touch = (hermes.core.at(json(path), "last_touch") ?? .Null).as_f64() ?? 0.0
+        if c.retention_days > 0 && touch > 0.0 && now - touch > c.retention_days.to_f64() * 86400.0 {
+            let _ = git(p, ["update-ref", "-d", "refs/hermes/${p.key}"])?
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.remove("${p.store}/indexes/${p.key}") ?? ()
+            std.sys.Fs.remove("${p.store}/ledgers/${p.key}.json") ?? ()
+            removed += 1
+        } else { trim_history(p, std.num.max(1, c.max_snapshots))? }
+    }
+    let repo = Project { dir: base.clone(), store: "$base/store", key: "prune", timeout: c.timeout, limit: 0 }
+    loop {
+        let _ = git(repo, ["reflog", "expire", "--expire=now", "--all"])?
+        let _ = git(repo, ["gc", "--prune=now", "--quiet"])?
+        if c.max_total_size_mb == 0 || bytes_under(base) / 1048576 < c.max_total_size_mb { break }
+        let trimmed = false
+        for dir in projects(c) {
+            if !(std.sys.Fs.exists(dir) ?? false) { continue }
+            let .Some(p) = project(c, dir) else { continue }
+            let count = history(c, dir).len()
+            if count > 1 { trim_history(p, count - 1)?
+                trimmed = true }
+        }
+        if !trimmed { break }
+    }
+    std.sys.Fs.write_atomic(marker, "$now")?
+    removed
+}
+
+pub fn maintenance(c: Config, command: str, confirmed: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    if !local(c) { fail std.sys.io(.Denied, c.home) }
+    let base = "${c.home}/checkpoints"
+    if command == "prune" { return "Pruned ${prune(c, false)?} project(s)." }
+    let fd = lock(c)?
+    defer std.sys.close_quiet(move fd)
+    let total = bytes_under(base)
+    let legacy: u64 = 0
+    let dirs: Vec<str> = []
+    for entry in (std.sys.Fs.list(base) ?? []) {
+        if entry.kind is .Dir && entry.name.starts_with("legacy-") {
+            let path = "$base/${entry.name}"
+            legacy += bytes_under(path)
+            dirs.push(move path)
+        }
+    }
+    if command == "clear" || command == "clear-legacy" {
+        if !confirmed { fail std.sys.io(.Denied, "Proceed?") }
+        if (std.path.resolve(base) ?? "") != base { fail std.sys.io(.Invalid, base) }
+        if command == "clear" {
+            if !std.sys.Fs.exists(base)? { return "Nothing to clear — checkpoint base does not exist." }
+            std.sys.Fs.remove_tree(base)?
+            return "Cleared. Reclaimed ${sizes(total)}."
+        }
+        if dirs.is_empty() { return "No legacy archives to clear." }
+        for path in dirs { std.sys.Fs.remove_tree(path)? }
+        return "Cleared. Reclaimed ${sizes(legacy)}."
+    }
+    if command != "status" && command != "list" { fail std.sys.io(.Invalid, command) }
+    let list = projects(c)
+    let store = sizes(bytes_under("$base/store"))
+    let text = "Checkpoint base: $base\nTotal size:      ${sizes(total)}\n  store/         $store\n  legacy-*       ${sizes(legacy)}\nProjects:        ${list.len()}"
+    for dir in list {
+        let state = if std.sys.Fs.exists(dir) ?? false { "live" } else { "orphan" }
+        text.push("\n  $dir  ${history(c, dir).len()}  $state")
+    }
+    text
+}

@@ -1,0 +1,191 @@
+namespace hermes.platforms.teams
+
+/// A bound plugin owns the event. An unbound selected plugin must never
+/// fall through to inference. Retry leaves the receipt uncommitted.
+@derive(Copy)
+pub enum Admission { Inbox, Scheduled, Unbound, Retry }
+
+pub shareable service GraphSink default GraphSink.Queue {
+    fn schedule(notification: std.json.Value, event: hermes.platforms.kit.Inbound) -> Admission;
+    fn warn_unbound();
+}
+
+pub layer GraphSink.Queue: GraphSink {
+    fn schedule(_notification: std.json.Value, _event: hermes.platforms.kit.Inbound) -> Admission { .Inbox }
+    fn warn_unbound() {}
+}
+
+pub struct GraphConfig {
+    pub enabled: bool = false
+    pub host: str = ""
+    pub port: u16 = 8646
+    pub path: str = "/msgraph/webhook"
+    pub client_state: str
+    pub resources: Vec<str> = []
+    pub cidrs: Vec<str> = []
+}
+
+pub fn load_graph() -> GraphConfig needs { hermes.core.Settings, std.sys.Env } {
+    let name = "msgraph_webhook"
+    GraphConfig {
+        host: hermes.platforms.kit.text_option(name, "host")
+        enabled: hermes.platforms.kit.flag_option(name, "enabled", "MSGRAPH_WEBHOOK_ENABLED", false)
+        port: hermes.platforms.webhook.port(hermes.platforms.kit.uint_option(name, "port", "MSGRAPH_WEBHOOK_PORT", 8646), 8646)
+        client_state: hermes.platforms.kit.text_option(name, "client_state", "MSGRAPH_WEBHOOK_CLIENT_STATE")
+        resources: hermes.platforms.kit.list_option(name, "accepted_resources", "MSGRAPH_WEBHOOK_ACCEPTED_RESOURCES")
+        cidrs: hermes.platforms.kit.list_option(name, "allowed_source_cidrs", "MSGRAPH_WEBHOOK_ALLOWED_SOURCE_CIDRS")
+    }
+}
+
+pub fn accepts(patterns: Vec<str>, resource: str) -> bool {
+    if patterns.is_empty() { return true }
+    if hermes.platforms.kit.climbs(resource) { return false }
+    let path = hermes.platforms.webhook.path(resource.trim())
+    for pattern in patterns {
+        let p = hermes.platforms.webhook.path(pattern.trim())
+        if p.ends_with("*") { p = p[0..p.len()-1].clone() }
+        while p.ends_with("/") { p = p[0..p.len()-1].clone() }
+        if !p.is_empty() && (path == p || path.starts_with("$p/")) { return true }
+    }
+    false
+}
+
+priv fn count(key: str) -> u64 needs { hermes.platforms.webhook.State } { (try (hermes.platforms.webhook.State.read(key) ?? "").parse_u64()).ok() ?? 0 }
+
+pub fn notify(c: GraphConfig, raw: [u8]) -> u16 needs { hermes.platforms.webhook.State, hermes.platforms.kit.Inbox, std.sys.Clock, GraphSink } {
+    // Graph carries the proof inside each envelope. Do not route or render
+    // any item before checking its own clientState.
+    if raw.len() > 1048576 { return 413 }
+    let .Some(v) = hermes.platforms.webhook.object(raw) else { return 400 }
+    let status: u16 = 400
+    for item in hermes.core.items_at(v, "value") {
+        if !hermes.platforms.webhook.matches(c.client_state, hermes.platforms.webhook.text(item, "clientState")) { if status != 202 { status = 403 }; continue }
+        if !accepts(c.resources, hermes.platforms.webhook.text(item, "resource")) { continue }
+        let .Ok(exp) = try std.time.parse_rfc3339(hermes.platforms.webhook.text(item, "subscriptionExpirationDateTime")) else { continue }
+        if exp.ns <= std.sys.Clock.wall().ns { status = 202; continue }
+        let clean = hermes.core.Obj.new()
+        hermes.core.each_field(item, { k, x => if k != "clientState" { clean.put(k, x.clone()) } })
+        let notification = hermes.core.Obj.done(move clean)
+        let json = notification.encode()
+        let id = hermes.core.text_or(item, "id", std.enc.hex_str(std.crypto.sha256(json)))
+        let key = "id:$id"
+        if hermes.platforms.webhook.State.known(key) {
+            hermes.platforms.webhook.State.put("duplicates", "${count("duplicates")+1}")
+            status = 202
+            continue
+        }
+        let source = hermes.platforms.kit.Source {
+            platform: "msgraph_webhook", chat_id: "msgraph:${hermes.core.text_or(item, "subscriptionId", "unknown")}"
+            chat_name: .Some("msgraph/webhook"), user_id: .Some("msgraph"), user_name: .Some("Microsoft Graph")
+        }
+        let text = "Microsoft Graph change notification:\n\n```json\n${std.json.format_pretty(json) ?? json.clone()}\n```"
+        let event = hermes.platforms.kit.Inbound { source, text, message_id: key.clone() }
+        match GraphSink.schedule(notification, event) {
+            .Inbox => hermes.platforms.kit.Inbox.receive(.Message(event)),
+            .Scheduled => {},
+            .Unbound => if hermes.platforms.webhook.State.read("warned") is .None {
+                hermes.platforms.webhook.State.put("warned", "1")
+                GraphSink.warn_unbound()
+            },
+            .Retry => return 503,
+        }
+        hermes.platforms.webhook.State.done(key)
+        hermes.platforms.webhook.State.put("accepted", "${count("accepted")+1}")
+        status = 202
+    }
+    status
+}
+
+pub layer GraphRoutes(c: GraphConfig): http.App needs { hermes.platforms.webhook.State, hermes.platforms.kit.Inbox, std.sys.Clock, GraphSink } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1)?
+        b.add(.Get, c.path, 2)?
+        b.add(.Post, c.path, 3)?
+    }
+    fn handle(mut r: http.Request) -> http.Response {
+        if r.route_id() == 1 {
+            let o = hermes.core.Obj.new()
+            o.text("status", "ok")
+            o.text("platform", "msgraph_webhook")
+            o.text("webhook_path", c.path)
+            o.uint("accepted", count("accepted"))
+            o.uint("duplicates", count("duplicates"))
+            return http.Response.text(200, hermes.core.Obj.encode(move o)).with_content_type("application/json")
+        }
+        let token = hermes.platforms.webhook.param(std.bytes.to_str(r.query()) ?? "", "validationToken")
+        if !token.is_empty() { return http.Response.text(200, token) }
+        if r.route_id() == 2 { return http.Response.status(400) }
+        hermes.platforms.webhook.response(notify(c, r.body_bytes()))
+    }
+}
+
+/// The host obtains the connected IPv4 peer from the accepted descriptor.
+pub shareable service GraphPeer {
+    fn address(fd: std.os.Fd) -> Option<u32>;
+}
+
+@derive(Copy)
+priv struct Network { prefix: u32, mask: u32 }
+
+priv fn networks(cidrs: Vec<str>) -> Vec<Network> fails { hermes.platforms.kit.Fatal } {
+    let rules: Vec<Network> = []
+    for cidr in cidrs {
+        let parts = cidr.trim().split("/")
+        let invalid = hermes.platforms.webhook.fatal("CONNECT_FAILED", "Invalid MSGRAPH_WEBHOOK_ALLOWED_SOURCE_CIDRS")
+        let .Some(ip) = http.parse_ip(parts[0]) else { fail invalid }
+        let max: u64 = if ip is .V4 { .. } { 32 } else { 128 }
+        let bits = max
+        if parts.len() > 2 { fail invalid }
+        if parts.len() == 2 { bits = (try parts[1].parse_u64()).ok() ?? 129 }
+        if bits > max { fail invalid }
+        // The shared listener binds IPv4 loopback only. IPv6 rules cannot match.
+        if ip is .V4(addr) {
+            let mask: u32 = if bits == 0 { 0 } else { std.u32.MAX << (32-bits).to_u32() }
+            rules.push(Network { prefix: addr & mask, mask })
+        }
+    }
+    rules
+}
+
+// The HTTP request has no peer field. Filter the accepted socket before
+// reading any bytes, including health checks and validation handshakes.
+priv layer Sources(rules: Vec<Network>): std.sys.Net needs { std.sys.Net, GraphPeer } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        if GraphPeer.address(fd) is .Some(addr) && rules.any({ n => (addr & n.mask) == n.prefix }) { return move fd }
+        std.sys.Net.close_quiet(move fd)
+        fail std.sys.io_of(std.os.EAGAIN, "")
+    }
+    ..
+}
+
+// Unknown names require an allowlist. Only a literal loopback or localhost is exempt.
+priv fn loopback(host: str) -> bool {
+    if std.text.ascii_lower_str(host) == "localhost" { return true }
+    match http.parse_ip(host) {
+        .Some(.V4 { addr: ip }) => ip >> 24 == 127,
+        .Some(.V6 { hi, lo }) => hi == 0 && (lo == 1 || lo >> 24 == 0xffff7f),
+        .None => false,
+    }
+}
+
+pub layer Graph(c: GraphConfig): hermes.platforms.kit.Adapter needs { hermes.platforms.webhook.State, hermes.platforms.kit.Inbox, std.sys.Clock, std.sys.Net, std.sys.Poll, GraphPeer, GraphSink } {
+    fn info() -> hermes.platforms.kit.Info { hermes.platforms.kit.Info { name: "msgraph_webhook" } }
+    fn listen() fails { hermes.platforms.kit.Fatal } {
+        if c.client_state.trim().is_empty() { fail hermes.platforms.webhook.fatal("MISSING_CREDENTIALS", "MSGRAPH_WEBHOOK_CLIENT_STATE is required") }
+        if c.cidrs.is_empty() && !loopback(c.host) {
+            let host = if c.host.is_empty() { "None" } else { c.host.clone() }
+            fail hermes.platforms.webhook.fatal("CONNECT_FAILED", "[msgraph_webhook] Refusing to start: binding to $host requires extra.allowed_source_cidrs. Configure the Microsoft Graph source CIDRs or bind to loopback (127.0.0.1/::1) behind a tunnel or reverse proxy.")
+        }
+        provide { GraphRoutes(c) } {
+            if c.cidrs.is_empty() { hermes.platforms.webhook.serve("msgraph_webhook", c.port)? }
+            else {
+                let allowed = networks(c.cidrs)?
+                provide { Sources(allowed) } { hermes.platforms.webhook.serve("msgraph_webhook", c.port)? }
+            }
+        }
+    }
+    fn stop() { hermes.platforms.webhook.State.stop() }
+    fn send(_to: hermes.platforms.kit.Target, _text: str) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } { fail hermes.platforms.kit.SendError.unsupported("Sending") }
+    fn chat_info(id: str) -> hermes.platforms.kit.ChatInfo fails { hermes.platforms.kit.SendError } { hermes.platforms.kit.ChatInfo { id: id.clone(), name: "msgraph/webhook", chat_type: .Channel } }
+}

@@ -1,0 +1,496 @@
+/// The body of an Anthropic Messages request. The API is strict about turns: roles alternate, each
+/// tool call is answered in the next turn, no text is blank, and signed thinking comes back as it
+/// was or not at all.
+namespace hermes.llm.wire
+
+priv const EMPTY: str = "(empty)"
+
+/// One message under construction. A plain string stays one: the cached prefix is made of bytes.
+priv struct Turn {
+    role: str
+    text: Option<str> = .None
+    blocks: Vec<std.json.Value> = []
+    /// A tool call was cut out of the turn, so the signatures over it no longer hold.
+    is_broken: bool = false
+}
+
+priv fn kind_of(b: std.json.Value) -> str { hermes.core.text_or(b, "type", "") }
+
+pub fn text_block(text: str) -> std.json.Value {
+    let o = typed("text")
+    o.text("text", text)
+    hermes.core.Obj.done(move o)
+}
+
+pub fn is_thinking(b: std.json.Value) -> bool { kind_of(b) == "thinking" || kind_of(b) == "redacted_thinking" }
+
+priv fn is_blank_text(b: std.json.Value) -> bool { kind_of(b) == "text" && hermes.core.text_or(b, "text", "").trim().is_empty() }
+
+priv fn has_kind(blocks: Vec<std.json.Value>, kind: str) -> bool {
+    for b in blocks { if kind_of(b) == kind { return true } }
+    false
+}
+
+priv fn as_blocks(t: Turn) -> Vec<std.json.Value> {
+    match t.text { .Some(s) => [text_block(s)], .None => t.blocks.clone() }
+}
+
+/// Where the API runs, which decides what thinking it takes back.
+@derive(Copy, Eq, Show)
+pub enum ThinkingRoute { Native, MiniMax, Kimi, DeepSeek, Relay }
+
+priv const KIMI_NAMES: [str; 11] = ["kimi-", "kimi_", "moonshot-", "moonshot_", "k1.", "k1-", "k2.", "k2-", "k25", "k3.", "k3-"]
+
+pub fn is_kimi_name(model: str) -> bool {
+    let m = bare_model(model)
+    if m == "k3" { return true }
+    for p in KIMI_NAMES { if m.starts_with(p) { return true } }
+    false
+}
+
+priv fn is_deepseek_name(model: str) -> bool {
+    let m = bare_model(model).replace("_", "-")
+    for p in ["deepseek-r", "deepseek-v4", "deepseek-pro", "deepseek-flash"] { if m.starts_with(p) { return true } }
+    false
+}
+
+pub fn is_minimax(base_url: str) -> bool {
+    host_in(base_url, ["api.minimax.io", "api.minimaxi.com"]) && path_of(base_url).starts_with("anthropic")
+}
+
+pub fn is_azure(base_url: str) -> bool {
+    let host = host_of(base_url)
+    (host.contains(".services.ai.azure.") || host.contains(".openai.azure.")) && path_of(base_url).contains("anthropic")
+}
+
+pub fn thinking_route(base_url: str, model: str) -> ThinkingRoute {
+    if host_in(base_url, ["api.kimi.com", "moonshot.ai", "moonshot.cn"]) || is_kimi_name(model) { return .Kimi }
+    if is_minimax(base_url) { return .MiniMax }
+    let host = host_of(base_url)
+    let is_platform = is_azure(base_url) || host.starts_with("bedrock-runtime") || host.ends_with("aiplatform.googleapis.com")
+    let is_native = base_url.is_empty() || host_is(base_url, "anthropic.com") || host == "inference-api.nousresearch.com"
+    if host_is(base_url, "api.deepseek.com") || (!is_native && is_deepseek_name(model)) { return .DeepSeek }
+    if is_native || is_platform { .Native } else { .Relay }
+}
+
+/// Family and version of a Claude id such as `claude-opus-5.6` or `claude-sonnet-4-20250514`.
+pub fn claude_version(model: str) -> Option<(str, u64, u64)> {
+    let m = std.text.ascii_lower_str(model).replace(".", "-").replace("_", "-")
+    for family in ["opus", "sonnet", "haiku", "fable", "mythos"] {
+        let .Ok(p) = try m.split_once("claude-$family-") else { continue }
+        let parts = p.after.replace(":", "-").replace("@", "-").split("-")
+        let .Some(major) = (try parts[0].parse_u64()).ok() else { continue }
+        // Longer numbers are dates.
+        let minor = if parts.len() > 1 && parts[1].len() <= 2 { (try parts[1].parse_u64()).ok() ?? 0 } else { 0 }
+        return .Some((family.clone(), major, minor))
+    }
+    .None
+}
+
+/// Whether the model keeps the thinking of earlier turns in its context.
+priv fn keeps_old_thinking(model: str) -> bool {
+    let m = std.text.ascii_lower_str(model)
+    if !m.contains("claude") || m.contains("claude-3") { return false }
+    let .Some(v) = claude_version(model) else { return true }
+    let from: (u64, u64) = match v.0 { "opus" => (4, 5), "sonnet" => (4, 6), "haiku" => (5, 5), _ => (5, 0) }
+    v.1 > from.0 || (v.1 == from.0 && v.2 >= from.1)
+}
+
+pub fn clean_tool_id(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(id) {
+        // One underscore per character, not per byte.
+        if b >= 128u8 && b < 192u8 { continue }
+        out.push_byte(if std.text.is_ascii_alnum(b) || b == 95u8 || b == 45u8 { b } else { 95u8 })
+    }
+    let s = out.to_str() ?? ""
+    if s.is_empty() { "tool_0" } else { s }
+}
+
+priv fn tool_input(arguments: str) -> std.json.Value {
+    match (try std.json.Value.parse(arguments)) { .Ok(v) => sorted(v), .Err(_) => hermes.core.Obj.done(hermes.core.Obj.new()) }
+}
+
+/// An `image_url` as an image block. Formats the API does not take become a note.
+priv fn image_block(url: str) -> std.json.Value {
+    let source = hermes.core.Obj.new()
+    match parse_data_url(url) {
+        .None => {
+            source.text("type", "url")
+            source.text("url", url)
+        },
+        .Some(d) => {
+            let mime = sniff(d.data) ?? d.mime
+            if mime == "image/jpg" || !mime.starts_with("image/") { mime = "image/jpeg" }
+            if !one_of(mime, ["image/png", "image/jpeg", "image/gif", "image/webp"]) {
+                return text_block("[image omitted: $mime is not a supported image format]")
+            }
+            source.text("type", "base64")
+            source.text("media_type", mime)
+            source.text("data", d.data)
+        },
+    }
+    let o = typed("image")
+    o.put("source", hermes.core.Obj.done(move source))
+    hermes.core.Obj.done(move o)
+}
+
+priv fn block_from_part(p: std.json.Value) -> std.json.Value {
+    let out = match kind_of(p) {
+        "" => text_block(p.as_str() ?? p.encode()),
+        "text" | "input_text" => {
+            let t = text_block(hermes.core.text_or(p, "text", ""))
+            match hermes.core.at(p, "citations") { .Some(c) if c.len() > 0 => with(t, "citations", c), _ => t }
+        },
+        "image_url" | "input_image" => image_block(image_url_of(p) ?? ""),
+        _ => p.clone(),
+    }
+    match hermes.core.at(p, "cache_control") { .Some(c) => with(out, "cache_control", c), .None => out }
+}
+
+/// The last block that may carry a cache marker gets this one, unless it has its own.
+priv fn mark_last(mut blocks: Vec<std.json.Value>, marker: Option<std.json.Value>) {
+    let .Some(m) = marker else { return }
+    loop (i: u64 = blocks.len()) {
+        if i == 0 { break () }
+        let k = kind_of(blocks[i - 1])
+        if k == "text" || k == "tool_use" {
+            if hermes.core.at(blocks[i - 1], "cache_control") is .None { blocks[i - 1] = with(blocks[i - 1], "cache_control", m.clone()) }
+            break ()
+        }
+        continue(i - 1)
+    }
+}
+
+/// Blank text is refused. Its cache marker moves to the text that stays.
+priv fn drop_blank(blocks: Vec<std.json.Value>, placeholder: str) -> Vec<std.json.Value> {
+    let kept: Vec<std.json.Value> = []
+    let marker: Option<std.json.Value> = .None
+    for b in blocks {
+        if !is_blank_text(b) { kept.push(b.clone()) }
+        else if hermes.core.at(b, "cache_control") is .Some(c) { marker = .Some(c) }
+    }
+    if kept.is_empty() { kept.push(text_block(placeholder)) }
+    mark_last(mut kept, marker)
+    kept
+}
+
+/// Fields the API accepts back on a block it sent.
+pub fn replay_block(b: std.json.Value) -> Option<std.json.Value> {
+    let keys: Vec<str> = match kind_of(b) {
+        "text" => if is_blank_text(b) { return .None } else { ["type", "text", "citations", "cache_control"] },
+        "thinking" => ["type", "thinking", "signature"],
+        "redacted_thinking" => if hermes.core.text_or(b, "data", "").is_empty() { return .None } else { ["type", "data"] },
+        "tool_use" => ["type", "id", "name", "input", "cache_control"],
+        "image" => ["type", "source"],
+        _ => return .None,
+    }
+    let o = hermes.core.Obj.new()
+    for k in keys {
+        let .Some(v) = hermes.core.at(b, k) else { continue }
+        let is_unset = v.is_null() || ((k == "citations") && v.len() == 0) || (k == "signature" && v.as_str() == .Some(""))
+        if !is_unset { o.put(k, v) }
+    }
+    .Some(hermes.core.Obj.done(move o))
+}
+
+priv fn use_block(c: hermes.core.ToolCall) -> std.json.Value {
+    let o = typed("tool_use")
+    o.text("id", clean_tool_id(c.id))
+    o.text("name", c.name)
+    o.put("input", tool_input(c.arguments))
+    hermes.core.Obj.done(move o)
+}
+
+/// The blocks of a stored turn in the order they came. Arguments are read from the calls, which
+/// may have been redacted since.
+priv fn ordered_blocks(m: hermes.core.Message) -> Vec<std.json.Value> {
+    let stored = carried(m.carry, "anthropic_content_blocks") ?? .Null
+    let out: Vec<std.json.Value> = []
+    for i in 0..stored.len() {
+        let .Some(b) = replay_block(stored.at_view(i) ?? .Null) else { continue }
+        if kind_of(b) == "tool_use" {
+            b = with(b, "id", .Str(clean_tool_id(hermes.core.text_or(b, "id", ""))))
+            for c in m.tool_calls {
+                if clean_tool_id(c.id) == hermes.core.text_or(b, "id", "") { b = with(b, "input", tool_input(c.arguments)) }
+            }
+        }
+        out.push(b)
+    }
+    out
+}
+
+priv fn assistant_turn(m: hermes.core.Message, echo: bool) -> Turn {
+    let blocks = ordered_blocks(m)
+    if blocks.is_empty() {
+        let details = carried(m.carry, "reasoning_details") ?? .Null
+        for i in 0..details.len() {
+            if details.at_view(i) is .Some(d) && is_thinking(d) { blocks.push(d.to_owned()) }
+        }
+        match m.content {
+            .Text(s) => if !s.trim().is_empty() { blocks.push(text_block(s)) },
+            .Parts(items) => for p in items { blocks.push(block_from_part(p)) },
+            .Empty => {},
+        }
+        for c in m.tool_calls { blocks.push(use_block(c)) }
+        if echo && !(has_kind(blocks, "thinking") || has_kind(blocks, "redacted_thinking")) {
+            let named = match carried(m.carry, "reasoning_content") { .Some(.Str(s)) => s.clone(), _ => "" }
+            let text = if !named.is_empty() { named } else if m.tool_calls.is_empty() { m.reasoning.clone() ?? "" } else { "" }
+            let t = typed("thinking")
+            t.text("thinking", if text.is_empty() { " " } else { text })
+            let all: Vec<std.json.Value> = [hermes.core.Obj.done(move t)]
+            for b in blocks { all.push(b.clone()) }
+            blocks = all
+        }
+    }
+    blocks = drop_blank(blocks, EMPTY)
+    mark_last(mut blocks, carried(m.carry, "cache_control"))
+    Turn { role: "assistant", blocks }
+}
+
+priv fn result_block(m: hermes.core.Message) -> std.json.Value {
+    let o = typed("tool_result")
+    o.text("tool_use_id", clean_tool_id(m.tool_call_id ?? ""))
+    match m.content {
+        .Parts(items) => {
+            let blocks: Vec<std.json.Value> = []
+            for p in items { blocks.push(without(block_from_part(p), ["cache_control"])) }
+            o.list("content", drop_blank(blocks, "(no output)"))
+        },
+        .Text(s) => o.text("content", if s.is_empty() { "(no output)" } else { s }),
+        .Empty => o.text("content", "(no output)"),
+    }
+    if carried(m.carry, "cache_control") is .Some(c) { o.put("cache_control", c) }
+    hermes.core.Obj.done(move o)
+}
+
+priv fn user_turn(m: hermes.core.Message) -> Turn {
+    let marker = carried(m.carry, "cache_control")
+    match m.content {
+        .Parts(items) => {
+            let blocks: Vec<std.json.Value> = []
+            for p in items { blocks.push(block_from_part(p)) }
+            blocks = drop_blank(blocks, "(empty message)")
+            mark_last(mut blocks, marker)
+            Turn { role: "user", blocks }
+        },
+        _ => {
+            let said = m.plain()
+            let text = if said.trim().is_empty() { "(empty message)" } else { said }
+            if marker is .None { return Turn { role: "user", text: .Some(text) } }
+            let blocks: Vec<std.json.Value> = [text_block(text)]
+            mark_last(mut blocks, marker)
+            Turn { role: "user", blocks }
+        },
+    }
+}
+
+priv fn ids_of(blocks: Vec<std.json.Value>, kind: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in blocks { if kind_of(b) == kind { out.push(hermes.core.text_or(b, key, "")) } }
+    out
+}
+
+/// A call without a result in the next turn is refused, and so is a result without its call.
+priv fn drop_unpaired(mut turns: Vec<Turn>) {
+    let alive: Vec<str> = []
+    for i in 0..turns.len() {
+        if turns[i].role != "assistant" { continue }
+        let answered = if i + 1 < turns.len() && turns[i + 1].role == "user" { ids_of(turns[i + 1].blocks, "tool_result", "tool_use_id") } else { [] }
+        let kept: Vec<std.json.Value> = []
+        for b in turns[i].blocks {
+            if kind_of(b) != "tool_use" { kept.push(b.clone()) }
+            else if answered.contains(hermes.core.text_or(b, "id", "")) {
+                alive.push(hermes.core.text_or(b, "id", ""))
+                kept.push(b.clone())
+            }
+        }
+        if kept.len() == turns[i].blocks.len() { continue }
+        turns[i].is_broken = true
+        if kept.is_empty() { kept.push(text_block("(tool call removed)")) }
+        turns[i].blocks = kept
+    }
+    for i in 0..turns.len() {
+        if turns[i].role != "user" || turns[i].text is .Some(_) { continue }
+        let kept: Vec<std.json.Value> = []
+        for b in turns[i].blocks {
+            if kind_of(b) != "tool_result" || alive.contains(hermes.core.text_or(b, "tool_use_id", "")) { kept.push(b.clone()) }
+        }
+        if kept.is_empty() { kept.push(text_block("(tool result removed)")) }
+        turns[i].blocks = kept
+    }
+}
+
+/// Neighbours of one role become one turn, as separate blocks: joined strings would change the
+/// bytes of a prefix that is already cached.
+priv fn merge_roles(turns: Vec<Turn>) -> Vec<Turn> {
+    let out: Vec<Turn> = []
+    for t in turns {
+        if out.is_empty() || out[out.len() - 1].role != t.role {
+            out.push(Turn { role: t.role.clone(), text: t.text.clone(), blocks: t.blocks.clone(), is_broken: t.is_broken })
+            continue
+        }
+        let at = out.len() - 1
+        let blocks = as_blocks(out[at])
+        // Thinking belongs at the start of a turn, so only the first of the merged ones keeps it.
+        for b in as_blocks(t) { if t.role == "user" || !is_thinking(b) { blocks.push(b.clone()) } }
+        out[at].blocks = blocks
+        out[at].text = .None
+        if t.is_broken { out[at].is_broken = true }
+    }
+    out
+}
+
+/// Where the tool loop that is still open begins; its thinking must go back.
+priv fn open_loop_start(turns: Vec<Turn>) -> u64 {
+    let last_assistant = turns.len()
+    loop (i: u64 = turns.len()) {
+        if i == 0 { return 0 }
+        if turns[i - 1].role == "assistant" {
+            if last_assistant == turns.len() { last_assistant = i - 1 }
+        } else if !has_kind(turns[i - 1].blocks, "tool_result") { return std.num.min(i, last_assistant) }
+        continue(i - 1)
+    }
+}
+
+priv fn settle_thinking(mut turns: Vec<Turn>, base_url: str, model: str) {
+    let route = thinking_route(base_url, model)
+    if route == .Kimi { return }
+    let start = open_loop_start(turns)
+    let keeps_old = route == .MiniMax || (route == .Native && keeps_old_thinking(model))
+    for i in 0..turns.len() {
+        if turns[i].role != "assistant" { continue }
+        let kept: Vec<std.json.Value> = []
+        let is_elided = route == .Relay || (route != .DeepSeek && i < start && !keeps_old)
+        for b in turns[i].blocks {
+            if !is_thinking(b) {
+                kept.push(b.clone())
+                continue
+            }
+            let seal = "${hermes.core.text_or(b, "signature", "")}${hermes.core.text_or(b, "data", "")}"
+            if is_elided { continue }
+            // DeepSeek reads its own unsigned thoughts and refuses a signature.
+            if route == .DeepSeek {
+                if seal.is_empty() { kept.push(b.clone()) }
+            } else if !seal.is_empty() && !turns[i].is_broken {
+                kept.push(b.clone())
+            } else if !hermes.core.text_or(b, "thinking", "").is_empty() {
+                kept.push(text_block(hermes.core.text_or(b, "thinking", "")))
+            }
+        }
+        if kept.is_empty() { kept.push(text_block(if is_elided { "(thinking elided)" } else { EMPTY })) }
+        turns[i].blocks = kept
+    }
+}
+
+priv fn system_value(m: hermes.core.Message) -> Option<std.json.Value> {
+    let marker = carried(m.carry, "cache_control")
+    if m.content is .Parts(items) {
+        let is_marked = marker is .Some(_)
+        for p in items { if hermes.core.at(p, "cache_control") is .Some(_) { is_marked = true } }
+        if is_marked {
+            let blocks: Vec<std.json.Value> = []
+            for p in items { blocks.push(if is_blank_text(p) { with(p, "text", .Str(EMPTY)) } else { p.clone() }) }
+            mark_last(mut blocks, marker)
+            return .Some(hermes.core.list(move blocks))
+        }
+    }
+    let text = m.plain()
+    if text.is_empty() { return .None }
+    if marker is .None { return .Some(.Str(text)) }
+    let blocks: Vec<std.json.Value> = [text_block(text)]
+    mark_last(mut blocks, marker)
+    .Some(hermes.core.list(move blocks))
+}
+
+/// A request that offers no tools may not contain calls either, so they become text.
+priv fn tools_as_text(m: hermes.core.Message) -> hermes.core.Message {
+    if m.role == .Tool { return hermes.core.Message.text(.Assistant, "[Tool result ${m.tool_call_id ?? ""}]: ${m.plain()}") }
+    if m.tool_calls.is_empty() { return m.clone() }
+    let text = m.plain()
+    if !text.is_empty() { text.push("\n") }
+    text.push("[Tool calls:")
+    for c in m.tool_calls { text.push("\n  ${c.name}(${c.arguments})") }
+    text.push("\n]")
+    hermes.core.Message { role: .Assistant, content: .Text(text), reasoning: m.reasoning.clone(), carry: m.carry.clone() }
+}
+
+/// The system prompt and the turns.
+pub fn anthropic_messages(messages: Vec<hermes.core.Message>, provider: str, base_url: str, model: str, has_tools: bool) -> (Option<std.json.Value>, Vec<std.json.Value>) {
+    let system: Option<std.json.Value> = .None
+    let turns: Vec<Turn> = []
+    let echo = must_echo(provider, model, base_url) || is_kimi_name(model)
+    for raw in messages {
+        let m = if has_tools { raw.clone() } else { tools_as_text(raw) }
+        match m.role {
+            .System | .Developer => { system = system_value(m) },
+            .Assistant => turns.push(assistant_turn(m, echo)),
+            .Tool => {
+                let r = result_block(m)
+                let at = turns.len()
+                if at > 0 && turns[at - 1].role == "user" && !turns[at - 1].blocks.is_empty() && kind_of(turns[at - 1].blocks[0]) == "tool_result" {
+                    turns[at - 1].blocks.push(r)
+                } else { turns.push(Turn { role: "user", blocks: [r] }) }
+            },
+            .User => turns.push(user_turn(m)),
+        }
+    }
+    drop_unpaired(mut turns)
+    turns = merge_roles(turns)
+    if !turns.is_empty() && turns[0].role != "user" {
+        let all: Vec<Turn> = [Turn { role: "user", blocks: [text_block(EMPTY)] }]
+        for t in turns { all.push(t.clone()) }
+        turns = all
+    }
+    settle_thinking(mut turns, base_url, model)
+    retire_screenshots(mut turns)
+    let out: Vec<std.json.Value> = []
+    for t in turns {
+        let o = hermes.core.Obj.new()
+        o.text("role", t.role)
+        match t.text { .Some(s) => o.text("content", s), .None => o.list("content", t.blocks.clone()) }
+        out.push(hermes.core.Obj.done(move o))
+    }
+    (system, out)
+}
+
+/// Old screenshots in tool results give way once a request would hold too many images.
+priv fn retire_screenshots(mut turns: Vec<Turn>) {
+    let fixed: (u64, u64) = (0, 0)
+    let sizes: Vec<(u64, u64)> = []
+    let places: Vec<(u64, u64)> = []
+    let are_small = true
+    loop (i: u64 = turns.len()) {
+        if i == 0 { break () }
+        let blocks = turns[i - 1].blocks.clone()
+        loop (j: u64 = blocks.len()) {
+            if j == 0 { break () }
+            let b = blocks[j - 1].clone()
+            let is_own = kind_of(b) == "image"
+            let inside: Vec<std.json.Value> = if kind_of(b) == "tool_result" { hermes.core.items_at(b, "content") } else { [b] }
+            let n: (u64, u64) = (0, 0)
+            for x in inside {
+                if kind_of(x) != "image" { continue }
+                let data = match hermes.core.at(x, "source") { .Some(s) => hermes.core.text_or(s, "data", ""), .None => "" }
+                n = (n.0 + 1, n.1 + data.len())
+                if (longest_side(data) ?? MANY_IMAGES_SIDE + 1) > MANY_IMAGES_SIDE { are_small = false }
+            }
+            if is_own { fixed = (fixed.0 + n.0, fixed.1 + n.1) }
+            else if n.0 > 0 {
+                sizes.push(n)
+                places.push((i - 1, j - 1))
+            }
+            continue(j - 1)
+        }
+        continue(i - 1)
+    }
+    let gone = images_to_retire(sizes, fixed, are_small)
+    for k in places.len() - gone..places.len() {
+        let (i, j) = places[k]
+        let kept: Vec<std.json.Value> = []
+        for x in hermes.core.items_at(turns[i].blocks[j], "content") {
+            kept.push(if kind_of(x) == "image" { text_block("[screenshot removed to save context]") } else { x.clone() })
+        }
+        turns[i].blocks[j] = with(turns[i].blocks[j], "content", hermes.core.list(move kept))
+    }
+}

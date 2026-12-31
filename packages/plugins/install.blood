@@ -1,0 +1,325 @@
+namespace hermes.plugins
+
+pub struct Source {
+    pub url: str
+    pub subdir: str = ""
+}
+
+pub fn resolve_source(identifier: str) -> Source fails { PluginError } {
+    let parts = identifier.split("#")
+    let url = parts[0].clone()
+    let subdir = parts.get(1) ?? ""
+    if url.starts_with("https://github.com/") {
+        let path = url.split("/")
+        if path.len() >= 7 && path[5] == "tree" {
+            url = "https://github.com/${path[3]}/${path[4]}.git"
+            subdir = std.text.join(path.slice(7, path.len()), "/")
+        }
+    }
+    let network = url.starts_with("https://") || url.starts_with("http://")
+    if network && (url.contains("@") || url.contains("?")) {
+        fail PluginError { message: "Use a Git URL without credentials or query parameters." }
+    }
+    if !network && !url.starts_with("git@") && !url.starts_with("ssh://") && !url.starts_with("file://") {
+        let path = url.split("/")
+        if path.len() < 2 || !valid_name(path[0]) || !valid_name(path[1]) || url.contains(":") {
+            fail PluginError { message: "Invalid plugin identifier: '$identifier'. Use a Git URL or 'owner/repo' shorthand (optionally with a subdirectory: 'owner/repo/path/to/plugin')." }
+        }
+        url = "https://github.com/${path[0]}/${path[1]}.git"
+        if path.len() > 2 { subdir = std.text.join(path.slice(2, path.len()), "/") }
+    } else if parts.len() == 1 && url.contains(".git/") {
+        let split = url.split(".git/")
+        url = "${split[0]}.git"
+        subdir = split[1].clone()
+    }
+    if subdir.starts_with("/") || subdir.split("/").contains("..") || subdir.contains("\\") {
+        fail PluginError { message: "Plugin subdirectory '$subdir' escapes the repository." }
+    }
+    Source { url, subdir }
+}
+
+pub fn clone_timeout(config: std.json.Value) -> u64 {
+    let secs = hermes.core.uint_at(field(config, "plugins"), "clone_timeout_seconds") ?? 300
+    if secs == 0 { 300 } else { std.num.min(secs, 3600) }
+}
+
+pub fn git(cwd: str, args: Vec<str>, timeout: u64) -> str needs { std.sys.Process } fails { PluginError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"])
+    cmd.timeout_ns = timeout * 1_000_000_000
+    let out = match (try std.sys.Process.run_status(cmd)) {
+        .Ok(v) => v,
+        .Err(err) if err.kind is .TimedOut => fail PluginError { message: "Git timed out. On a slow connection, raise plugins.clone_timeout_seconds in config.yaml." },
+        .Err(err) => fail PluginError { message: "Git failed: ${err.kind.message()}" },
+    }
+    if !(out.status is .Code(0)) { fail PluginError { message: "git ${args[0]} failed (${out.status})" } }
+    if args.contains("-z") { out.stdout.clone() } else { out.stdout.trim() }
+}
+
+pub struct Install {
+    pub identifier: str
+    pub revision: str = ""
+    pub force: bool = false
+    pub update: bool = false
+    pub allow_removed: bool = false
+    pub consent: std.json.Value = .Null
+    pub catalog: Option<std.json.Value> = .None
+    /// The commit the user reviewed. Another one is refused; unlike `revision` it does not pin the plugin.
+    pub inspected: str = ""
+    /// The new capabilities of `inspected` the user was shown and agreed to. An update that asks for more stops.
+    pub accept: Vec<str> = []
+}
+
+pub fn capability_ids(data: std.json.Value) -> Vec<str> {
+    let known: Vec<str> = [
+        "tools.override", "llm.provider_override", "llm.model_override", "llm.agent_id_override",
+        "llm.profile_override", "llm.task_override", "llm.side_question", "llm.session_fork",
+        "skills.catalog", "conversation.cards", "gateway.platform_actions",
+    ]
+    let ids: Vec<str> = []
+    for item in strings(data, "capabilities") {
+        let id = item.trim()
+        if known.contains(id) && !ids.contains(id) { ids.push(id.clone()) }
+    }
+    ids
+}
+
+pub fn capability_hash(data: std.json.Value) -> str {
+    let ids = capability_ids(data)
+    ids.sort()
+    std.enc.hex_str(std.crypto.sha256(std.text.join(ids, "\n")))
+}
+
+pub fn change_record(records: std.json.Value, name: str, row: std.json.Value) -> std.json.Value {
+    let out = hermes.core.Obj.new()
+    hermes.core.each_field(records) { k, v => if k != name { out.put(k, v.clone()) } }
+    if object(row) { out.put(name, row.clone()) }
+    hermes.core.Obj.done(move out)
+}
+
+pub fn records_at(path: str) -> std.json.Value needs { std.sys.Fs } fails { PluginError, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .Null }
+    let data = read_json(path)
+    if !object(data) { fail PluginError { message: "Plugin install metadata must be a JSON object." } }
+    data
+}
+
+pub fn check_slot(name: str) fails { PluginError } {
+    if !valid_name(name) || name.starts_with(".") || name.starts_with("__") {
+        fail PluginError { message: "Invalid plugin name '$name'." }
+    }
+}
+
+/// Keep replaced trees outside discovery. Even an interrupted rollback leaves user files intact.
+priv fn publish(p: Profile, name: str, incoming: str, metadata: std.json.Value)
+    needs { std.sys.Fs } fails { PluginError, std.sys.IoError } {
+    check_slot(name)?
+    let root = "${p.home}/plugins"
+    let path = "$root/$name"
+    let (_, seed) = std.sys.Fs.temp_seed(name)
+    let backup = "${p.home}/plugins-backup/$name-$seed"
+    let exists = std.sys.Fs.exists(path)?
+    if exists {
+        if !(std.sys.Fs.lstat(path)?.kind is .Dir) { fail PluginError { message: "Invalid plugin directory: $path" } }
+        std.sys.Fs.make_dir_all("${p.home}/plugins-backup")?
+        if std.sys.Fs.exists(backup)? { fail PluginError { message: "Plugin backup already exists: $backup" } }
+        std.sys.Fs.rename(path, backup)?
+    }
+    if !incoming.is_empty() {
+        if (try std.sys.Fs.rename(incoming, path)) is .Err(err) {
+            if exists { std.sys.Fs.rename(backup, path)? }
+            fail err
+        }
+    }
+    if (try save("$root/.install-metadata.json", metadata)) is .Err(err) {
+        if !incoming.is_empty() { std.sys.Fs.rename(path, incoming)? }
+        if exists { std.sys.Fs.rename(backup, path)? }
+        fail err
+    }
+}
+
+priv fn stage(p: Profile, request: Install, config: std.json.Value, records: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, hermes.core.Front } fails { PluginError, std.sys.IoError } {
+    let root = "${p.home}/plugins"
+    let identifier = request.identifier.clone()
+    let catalog_name = ""
+    let bypass = request.allow_removed
+    if bypass { std.sys.Stdio.eprintln("WARNING: --allow-removed set — skipping the catalog kill-list check. This plugin may have been removed for security reasons.") }
+    if request.update {
+        check_slot(identifier)?
+        let prior = field(records, identifier)
+        bypass = hermes.core.flag_at(prior, "allow_removed") ?? false
+        catalog_name = hermes.core.text_or(field(prior, "catalog"), "name", "")
+        if catalog_name.is_empty() && (hermes.core.flag_at(prior, "pinned") ?? false) { fail PluginError { message: "Plugin '$identifier' is pinned. Reinstall it with an explicit --ref <40-character commit SHA> to change its source or revision." } }
+        identifier = if catalog_name.is_empty() { hermes.core.text_or(prior, "source", "") } else { catalog_name.clone() }
+        if identifier.is_empty() { fail PluginError { message: "Plugin '${request.identifier}' has no recorded source." } }
+    }
+    let catalog = request.catalog ?? read_json("${p.home}/cache/plugin-catalog.json")
+    let revision = std.text.ascii_lower_str(request.revision)
+    let selected: std.json.Value = .Null
+    for entry in hermes.core.items_at(catalog, "entries") {
+        if hermes.core.text_or(entry, "name", "") == identifier {
+            selected = entry.clone()
+            if hermes.core.text_or(entry, "sha", "").is_empty() { fail PluginError { message: "Missing catalog pin for $identifier" } }
+            identifier = hermes.core.text_or(entry, "repo", "")
+            let sub = hermes.core.text_or(entry, "subdir", "")
+            if !sub.is_empty() { identifier.push("#$sub") }
+            if revision.is_empty() { revision = std.text.ascii_lower_str(hermes.core.text_or(entry, "sha", "")) }
+            break
+        }
+    }
+    if !catalog_name.is_empty() && !object(selected) { fail PluginError { message: "Plugin '$catalog_name' not found in the catalog." } }
+    let source = resolve_source(identifier)?
+    let canonical = source.url.clone()
+    if !source.subdir.is_empty() { canonical.push("#${source.subdir}") }
+    if revision.is_empty() {
+        hermes.core.each_field(records) { _key, row =>
+            if hermes.core.text_or(row, "source", "") == canonical && (hermes.core.flag_at(row, "pinned") ?? false) {
+                revision = hermes.core.text_or(row, "revision", "")
+            }
+        }
+    }
+    if !revision.is_empty() && !full_sha(revision) { fail PluginError { message: "--ref must be a full 40-character commit SHA." } }
+    if source.url.starts_with("file://") || source.url.starts_with("http://") {
+        std.sys.Stdio.eprintln("Using insecure/local URL scheme. Consider using https:// or git@ for production installs.")
+    }
+    let (_, seed) = std.sys.Fs.temp_seed("install")
+    let temp = "$root/.install-$seed"
+    std.sys.Fs.create_dir_mode(temp, 448)?
+    defer std.sys.Fs.remove_tree(temp) ?? ()
+    let timeout = clone_timeout(config)
+    let _ = git(temp, ["clone", "--no-checkout", "--", source.url.clone(), "repo"], timeout)?
+    let repo = "$temp/repo"
+    let target_ref = if revision.is_empty() { "HEAD" } else { revision.clone() }
+    let _ = git(repo, ["checkout", "--detach", target_ref], timeout)?
+    let sha = git(repo, ["rev-parse", "HEAD"], timeout)?
+    if !revision.is_empty() && revision != sha { fail PluginError { message: "Source revision changed" } }
+    let path = std.path.join(repo, source.subdir)
+    if !std.sys.Fs.exists(path)? { fail PluginError { message: "Plugin subdirectory '${source.subdir}' does not exist in the repository." } }
+    let dir = std.sys.Fs.resolve(path)?
+    let base = std.sys.Fs.resolve(repo)?
+    if dir != base && !dir.starts_with("$base/") { fail PluginError { message: "Plugin subdirectory '${source.subdir}' escapes the repository." } }
+    if !(std.sys.Fs.stat(dir)?.kind is .Dir) { fail PluginError { message: "Plugin subdirectory '${source.subdir}' is not a directory." } }
+    let .Some(m) = manifest(dir, "", "user") else { fail PluginError { message: "Invalid or missing plugin manifest" } }
+    let name = m.name.clone()
+    check_slot(name)?
+    if !m.error.is_empty() { fail PluginError { message: m.error.clone() } }
+    if !m.portable && !regular("$dir/plugin") { fail PluginError { message: "Plugin '$name' needs a regular executable." } }
+    if !bypass {
+        let reason = removal(catalog, name, source.url)
+        if !reason.is_empty() { fail PluginError { message: reason.clone() } }
+    }
+    if request.update && name != request.identifier { fail PluginError { message: "Updated plugin name changed" } }
+    if std.sys.Fs.exists("$root/$name")? && !request.force && !request.update {
+        fail PluginError { message: "Plugin '$name' already exists. Use force reinstall or run `hermes plugins update $name`." }
+    }
+    let old = field(records, name)
+    if (hermes.core.flag_at(old, "pinned") ?? false) && request.revision.is_empty() && hermes.core.text_or(old, "source", "") != canonical {
+        fail PluginError { message: "Plugin '$name' is pinned. Reinstall it with an explicit --ref <40-character commit SHA> to change its source or revision." }
+    }
+    let inspected = std.text.ascii_lower_str(request.inspected)
+    if !(request.consent is .Null) {
+        if hermes.core.text_or(request.consent, "sha", "") != sha || hermes.core.text_or(request.consent, "hash", "") != capability_hash(m.data) {
+            fail PluginError { message: "The source or capability review changed. Re-open the install dialog to review it again." }
+        }
+    } else if request.update {
+        let .Some(previous) = manifest("$root/$name", "", "user") else { fail PluginError { message: "Missing installed manifest" } }
+        let prior = capability_ids(previous.data)
+        let shown: Vec<str> = if inspected == sha { request.accept.clone() } else { [] }
+        let wider: Vec<str> = []
+        for id in capability_ids(m.data) { if !prior.contains(id) { wider.push(id.clone()) } }
+        if wider.any({ id => !shown.contains(id) }) { fail PluginError { message: "consent_required: ${std.text.join(wider, ", ")}" } }
+    }
+    if !inspected.is_empty() && inspected != sha {
+        fail PluginError { message: "The source or capability review changed. Re-open the install dialog to review it again." }
+    }
+    if (request.force || request.update) && hermes.core.text_or(old,"source","")==canonical && std.sys.Fs.exists("$root/$name")? {
+        let rev = hermes.core.text_or(old,"revision","")
+        let edits = carry_files(p,name,dir,rev)?
+        if !edits.is_empty() {
+            let suffix = if full_sha(rev) { hermes.core.clip(rev,8) } else { "old" }
+            std.sys.Stdio.eprintln("Local edits to ${edits.len()} tracked file(s) were not carried over; copies are under ${p.home}/plugins-backup/$name-$suffix (re-apply by hand).")
+        }
+    }
+    let report = scan_install(dir, selected, sha)
+    let (decision, detail) = hermes.skills.plugin_decision(report, request.force)
+    if decision == "ask" && p.interactive {
+        std.sys.Stdio.eprintln("⚠ Security scan flagged this plugin:")
+        for hit in report.findings { std.sys.Stdio.eprintln("  ${hit.severity} ${hit.id} (${hit.file}:${hit.line})") }
+        let verb = if request.update { "Update" } else { "Install" }
+        let answer = hermes.core.Front.clarify("  $verb anyway? Only continue if you trust the source. [y/N]: ", []) ?? ""
+        if !["y", "yes"].to_vec().contains(std.text.ascii_lower_str(answer.trim())) { fail PluginError { message: detail } }
+    } else if decision != "allow" { fail PluginError { message: detail } }
+    else if report.verdict == "caution" { std.sys.Stdio.eprintln(detail) }
+    let record = hermes.core.Obj.new()
+    if object(selected) {
+        let block = hermes.core.Obj.new()
+        for key in ["name", "repo", "tier"] { block.text(key, hermes.core.text_or(selected, key, "")) }
+        block.text("sha", sha)
+        block.text("pin", if hermes.core.text_or(selected, "sha", "") == sha { sha.clone() } else { "" })
+        record.put("catalog", hermes.core.Obj.done(move block))
+    }
+    record.text("source", canonical)
+    record.flag("pinned", !revision.is_empty())
+    record.text("revision", sha)
+    let url = hermes.core.text_or(m.data, "update_url", "").trim()
+    check_feed(url)?
+    if request.update { record.text_opt("update_url", hermes.core.text_at(old, "update_url")) }
+    else if !url.is_empty() { record.text("update_url", url) }
+    if bypass { record.flag("allow_removed", true) }
+    publish(p, name, dir, change_record(records, name, hermes.core.Obj.done(move record)))?
+    name
+}
+
+pub fn install(p: Profile, request: Install, config: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, hermes.core.Front } fails { PluginError, std.sys.IoError } {
+    let path = "${p.home}/plugins/.install-metadata.json"
+    std.sys.Fs.make_dir_all("${p.home}/plugins")?
+    std.sys.Fs.with_lock("$path.lock", .Exclusive) { stage(p, request, config, records_at(path)?)? }?
+}
+
+pub fn remove(p: Profile, name: str) needs { std.sys.Fs } fails { PluginError, std.sys.IoError } {
+    check_slot(name)?
+    let path = "${p.home}/plugins/.install-metadata.json"
+    std.sys.Fs.with_lock("$path.lock", .Exclusive) {
+        let records = records_at(path)?
+        if !object(field(records, name)) { fail PluginError { message: "Plugin '$name' has no install record." } }
+        publish(p, name, "", change_record(records, name, .Null))?
+    }?
+}
+
+priv fn reviewed(hit: hermes.skills.Finding, entries: Vec<std.json.Value>) -> str {
+    if hit.line == 0 { return "" }
+    for entry in entries {
+        if hermes.core.text_or(entry, "file", "") != hit.file || hermes.core.text_or(entry, "pattern_id", "") != hit.id { continue }
+        for line in hermes.core.items_at(entry, "lines") {
+            if line.as_u64() == .Some(hit.line) { return hermes.core.text_or(entry, "reason", "").trim() }
+        }
+    }
+    ""
+}
+
+/// Called only on the fresh checkout, before any user files can be copied into the tree.
+pub fn scan_install(dir: str, entry: std.json.Value, sha: str) -> hermes.skills.Scan needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let report = hermes.skills.scan(dir, "community", true)
+    let reviews = hermes.core.items_at(entry, "reviewed_scan_findings")
+    if !report.complete || reviews.is_empty() || sha.is_empty() || sha != hermes.core.text_or(entry, "sha", "") { return report }
+    let remaining = hermes.skills.Scan {}
+    for hit in report.findings {
+        let reason = reviewed(hit, reviews)
+        if !reason.is_empty() {
+            let actual = git(dir, ["hash-object", "--no-filters", "--", hit.file.clone()], 60) ?? ""
+            let expected = git(dir, ["rev-parse", "HEAD:./${hit.file}"], 60) ?? ""
+            if !actual.is_empty() && actual == expected {
+                std.sys.Stdio.eprintln("${hit.id} (${hit.file}:${hit.line}, ${hit.severity}): reviewed by catalog maintainers: $reason")
+                continue
+            }
+        }
+        remaining.findings.push(hit.clone())
+        if hit.severity == "critical" { remaining.verdict = "dangerous" }
+        if hit.severity == "high" && remaining.verdict == "safe" { remaining.verdict = "caution" }
+    }
+    remaining
+}

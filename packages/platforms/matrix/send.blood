@@ -1,0 +1,130 @@
+/// Sending and editing: HTML next to the plain text, mentions, replies and threads.
+namespace hermes.platforms.matrix
+
+priv fn size_of(fields: Vec<(str, std.json.Value)>) -> u64 { object(fields).encode().len() }
+
+priv fn text_value(text: str) -> std.json.Value { .Str(text.clone()) }
+
+/// A text message: the words, whom they name, and the HTML when it says more than the words.
+priv fn text_content(c: Config, text: str) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = [("msgtype", text_value("m.text")), ("body", text_value(text))]
+    let found = find_mentions(text)
+    let named: Vec<(str, std.json.Value)> = []
+    if !found.users.is_empty() { named.push(("user_ids", hermes.core.list(found.users.map({ u => std.json.Value.Str(u.clone()) })))) }
+    if c.allow_room_mentions && found.room { named.push(("room", .Bool(true))) }
+    if !named.is_empty() { out.push(("m.mentions", object(named))) }
+    let markup = to_html(found.linked)
+    if markup.is_empty() || markup == text { return out }
+    let rich = out.clone()
+    rich.push(("format", text_value("org.matrix.custom.html")))
+    rich.push(("formatted_body", text_value(markup)))
+    // Text full of escapes can outgrow an event as HTML. The words alone still fit.
+    if size_of(rich) > MAX_CONTENT_BYTES { out } else { rich }
+}
+
+/// The reply and thread of an event. In a thread the root is the reply for clients without threads.
+priv fn relation(to: hermes.platforms.kit.Target) -> Vec<(str, std.json.Value)> {
+    let fields: Vec<(str, std.json.Value)> = []
+    if to.thread_id is .Some(root) {
+        fields.push(("rel_type", text_value("m.thread")))
+        fields.push(("event_id", text_value(root)))
+        fields.push(("is_falling_back", .Bool(true)))
+    }
+    let answered: Option<str> = if to.reply_to is .Some(_) { to.reply_to.clone() } else { to.thread_id.clone() }
+    if answered is .Some(id) { fields.push(("m.in_reply_to", object([("event_id", text_value(id))]))) }
+    if fields.is_empty() { [] } else { [("m.relates_to", object(fields))] }
+}
+
+/// The new version of a message. Its top level is only for clients that do not know edits, so that part
+/// is cut when both together outgrow an event.
+priv fn edit_content(c: Config, event_id: str, text: str) -> std.json.Value {
+    let fresh = text_content(c, text)
+    let relates = object([("rel_type", text_value("m.replace")), ("event_id", text_value(event_id))])
+    let out: Vec<(str, std.json.Value)> = []
+    for f in fresh {
+        let shown = if (f.0 == "body" || f.0 == "formatted_body") && f.1.as_str() is .Some(words) { text_value("* $words") } else { f.1.clone() }
+        out.push((f.0.clone(), shown))
+    }
+    out.push(("m.new_content", object(fresh)))
+    out.push(("m.relates_to", relates))
+    if size_of(out) <= MAX_CONTENT_BYTES { return object(out) }
+    out = out.filter({ f => f.0 != "format" && f.0 != "formatted_body" && f.0 != "body" })
+    if size_of(out) > MAX_CONTENT_BYTES { out = out.filter({ f => f.0 != "m.mentions" }) }
+    let used = size_of(out)
+    // JSON can write one byte as six.
+    let room = if used < MAX_CONTENT_BYTES { (MAX_CONTENT_BYTES - used) / 6 } else { 0 }
+    out.push(("body", text_value("* ${hermes.platforms.kit.Unit.Bytes.cut(text, room)}…")))
+    object(out)
+}
+
+/// The Markdown as messages, none for an empty text.
+priv fn to_parts(c: Config, text: str) -> Vec<str> {
+    if text.trim().is_empty() { return [] }
+    let shown = images_to_links(text)
+    let parts = hermes.platforms.kit.chunk(shown, c.max_length, .Bytes)
+    // JSON writes a control character as six bytes, so text full of them needs shorter parts.
+    if !parts.any({ p => text_value(p).encode().len() > MAX_CONTENT_BYTES }) { return parts }
+    hermes.platforms.kit.chunk(shown, c.max_length / 3, .Bytes)
+}
+
+priv fn failed(e: ApiError, sent: Vec<str>, rest: [str]) -> hermes.platforms.kit.SendError {
+    // A part that may have arrived is not "not delivered": it stays out of what is left to send.
+    let left = if e.error.kind == .Uncertain && rest.len() > 0 { rest[1..rest.len()].to_vec() } else { rest.to_vec() }
+    hermes.platforms.kit.SendError { kind: e.error.kind, message: e.error.message.clone(), retry_after_ms: e.error.retry_after_ms, sent: sent.clone(), rest: left }
+}
+
+priv fn send_all(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, to: hermes.platforms.kit.Target, parts: [str], sent: Vec<str>) -> hermes.platforms.kit.Sent
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+    fails { hermes.platforms.kit.SendError }
+{
+    let ids = sent.clone()
+    for i in 0..parts.len() {
+        let content = text_content(c, parts[i])
+        for f in relation(to) { content.push((f.0.clone(), f.1.clone())) }
+        match (try post_event(c, s, to.chat_id, "m.room.message", object(content))) {
+            .Ok(id) => ids.push(id),
+            .Err(e) => fail failed(e, ids, parts[i..parts.len()]),
+        }
+    }
+    stop_typing(c, s, to.chat_id)
+    hermes.platforms.kit.Sent { ids }
+}
+
+/// Shows `text` in a message that is already there. While the answer still grows, a text that is too long
+/// shows its beginning: a split here would start over with every new word.
+priv fn edit_text(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, to: hermes.platforms.kit.Target, id: str, text: str, is_final: bool) -> hermes.platforms.kit.Sent
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+    fails { hermes.platforms.kit.SendError }
+{
+    let parts = to_parts(c, text)
+    let only: Vec<str> = [id.clone()]
+    if parts.is_empty() { return hermes.platforms.kit.Sent { ids: only } }
+    // An edit is an event of its own; the message keeps its id.
+    if (try post_event(c, s, to.chat_id, "m.room.message", edit_content(c, id, parts[0]))) is .Err(e) { fail failed(e, [], []) }
+    if !is_final { return hermes.platforms.kit.Sent { ids: only } }
+    let below = hermes.platforms.kit.Target { chat_id: to.chat_id.clone(), thread_id: to.thread_id.clone(), reply_to: .Some(id.clone()), chat_type: to.chat_type }
+    send_all(c, s, below, parts[1..parts.len()], only)?
+}
+
+priv fn set_typing(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, room: str, is_on: bool) needs { http.Client } {
+    let own = std.sync.Shared.with_mutex(s, { st => st.own.clone() })
+    if own.is_empty() { return }
+    let fields: Vec<(str, std.json.Value)> = [("typing", .Bool(is_on))]
+    if is_on { fields.push(("timeout", std.json.Value.from_u64(30_000))) }
+    let _ = try call(c, s, .Put, "rooms/${enc(room)}/typing/${enc(own)}", .Some(object(fields)), 10_000)
+}
+
+priv fn show_typing(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, room: str) needs { http.Client } {
+    std.sync.Shared.with_mutex(s, { mut st => if !st.typing.contains(room) { st.typing.push(room.clone()) } })
+    set_typing(c, s, room, true)
+}
+
+/// Matrix shows "typing" for its whole 30 seconds unless it is taken back.
+priv fn stop_typing(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, room: str) needs { http.Client } {
+    let was_on = std.sync.Shared.with_mutex(s, { mut st =>
+        let on = st.typing.contains(room)
+        st.typing = st.typing.filter({ r => r != room })
+        on
+    })
+    if was_on { set_typing(c, s, room, false) }
+}

@@ -1,0 +1,215 @@
+/// The session host: one set of conversations that any number of clients share.
+///
+/// `Host.serve` runs turns; each client reads with `Host.next` and writes with `Host.receive`, in the
+/// same process or from a transport's tasks.
+namespace hermes.rpc
+
+/// How many clients and open questions there can be at once.
+priv const BELLS: u64 = 1024
+/// Sessions nobody watches or uses are dropped from memory after this long.
+priv const IDLE_SECONDS: f64 = 21600.0
+priv const SWEEP: std.time.Duration = std.time.Duration { ns: 300_000_000_000 }
+
+/// One wake-up line per waiting task. A bell only says "look again"; the state says what there is.
+priv struct Bells { all: Vec<std.sync.Semaphore> }
+
+/// Holds two reference counts: every handle ends in `Host.release`.
+pub struct Host {
+    priv state: std.sync.Shared<std.sync.Mutex<State>>
+    priv bells: std.sync.Shared<Bells>
+}
+
+pub fn Host.new(profile: str) -> Host needs { std.sys.Random } fails { std.os.Errno } {
+    let all: Vec<std.sync.Semaphore> = []
+    for _i in 0..BELLS { all.push(std.sync.Semaphore.new(0)) }
+    let state = State.new(fresh_id()?, BELLS)
+    state.profile = profile.clone()
+    Host { state: std.sync.Shared.new_mutex(move state), bells: std.sync.Shared.new(Bells { all }) }
+}
+
+/// Another handle on the same host, for another task.
+pub fn Host.share(h: Host) -> Host { Host { state: h.state.share(), bells: h.bells.share() } }
+
+pub fn Host.release(move h: Host) {
+    let Host { state, bells } = move h
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release(move bells)
+}
+
+/// 32 random hex digits.
+pub fn fresh_id() -> str needs { std.sys.Random } fails { std.os.Errno } { std.Uuid.v4()?.text().replace("-", "") }
+
+priv fn unix_now() -> f64 needs { std.sys.Clock } { std.time.wall_ns().to_f64() / 1.0e9 }
+
+/// Runs `body` alone on the state, then wakes whoever it left work for.
+priv fn change<R>(h: Host, body: |mut State| -> R from { body } fails E) -> R fails E {
+    let out = std.sync.Shared.with_mutex(h.state, body)?
+    let ring = std.sync.Shared.with_mutex(h.state) { mut s =>
+        let ring = s.ring.clone()
+        s.ring = []
+        ring
+    }
+    std.sync.Shared.with(h.bells) { b => for r in ring { b.all[r].release(1) } }
+    out
+}
+
+/// Waits for the bell; `false` when the time ran out first.
+priv fn wait_bell(h: Host, bell: u64, limit: Option<std.time.Duration>) -> bool {
+    std.sync.Shared.with(h.bells) { b =>
+        match limit {
+            .Some(d) => b.all[bell].acquire_timeout(1, d),
+            .None => { b.all[bell].acquire(1); true },
+        }
+    }
+}
+
+// ---- clients
+
+/// Adds a client. `.None` when the host is full or closing.
+pub fn Host.connect(h: Host, name: str) -> Option<u64> {
+    change(h) { mut s =>
+        if s.closing { return .None }
+        let .Some(bell) = s.take_bell() else { return .None }
+        s.clients_seen += 1
+        let id = s.clients_seen
+        s.clients.push(Client { id, bell, name: name.clone() })
+        .Some(id)
+    }
+}
+
+/// Sends the frame a connection starts with. A new `replay_epoch` tells that old sequence numbers are void.
+pub fn Host.greet(h: Host, client: u64) {
+    change(h) { mut s =>
+        let ready = hermes.core.Obj.new()
+        ready.put("skin", hermes.core.Obj.done(hermes.core.Obj.new()))
+        ready.flag("change_events", false)
+        ready.text("replay_epoch", s.instance)
+        ready.flag("session_authority", true)
+        ready.flag("replay_paging", true)
+        let o = hermes.core.Obj.new()
+        o.text("type", "gateway.ready")
+        o.put("payload", hermes.core.Obj.done(move ready))
+        let _ = s.send(client, event_frame(encode_frame(hermes.core.Obj.done(move o))), true)
+    }
+}
+
+/// Everything waiting for the client, one frame each: `.None` once it is disconnected, an empty list
+/// when `limit` passed without news.
+pub fn Host.next(h: Host, client: u64, limit: Option<std.time.Duration>) -> Option<Vec<str>> {
+    loop {
+        let waiting: Option<(u64, Vec<str>)> = change(h) { mut s =>
+            let .Some(c) = s.client(client) else { return .None }
+            if (s.clients[c].gone || s.closing) && s.clients[c].outbox.is_empty() {
+                s.forget(client)
+                return .None
+            }
+            let frames = s.clients[c].outbox.clone()
+            s.clients[c].outbox = []
+            s.clients[c].outbox_bytes = 0
+            .Some((s.clients[c].bell, frames))
+        }
+        let .Some((b, frames)) = waiting else { return .None }
+        if !frames.is_empty() { return .Some(frames) }
+        if !wait_bell(h, b, limit) { return .Some([]) }
+    }
+}
+
+/// Ends a client's subscriptions; `Host.next` answers `.None` from now on. Its sessions stay.
+pub fn Host.disconnect(h: Host, client: u64) { change(h) { mut s => s.disconnect(client) } }
+
+/// Tells the clients that watch a session, or everyone when `session_id` is empty, something that is no part
+/// of the conversation, such as that the microphone is open. It has no number and is never sent again.
+pub fn Host.announce(h: Host, session_id: str, kind: str, payload: std.json.Value) {
+    let o = hermes.core.Obj.new()
+    o.text("type", kind)
+    if !session_id.is_empty() { o.text("session_id", session_id) }
+    o.put("payload", payload.clone())
+    let line = event_frame(escape_separators(hermes.core.Obj.encode(move o)))
+    change(h) { mut s =>
+        let to: Vec<u64> = []
+        match s.session(session_id) {
+            .Some(i) => for v in s.sessions[i].viewers { to.push(v.client) },
+            .None => if session_id.is_empty() { for c in s.clients { to.push(c.id) } },
+        }
+        for client in to { let _ = s.send(client, line, false) }
+    }
+}
+
+/// Stops every turn and ends `serve` and every client.
+pub fn Host.close(h: Host) {
+    change(h) { mut s =>
+        s.closing = true
+        for i in 0..s.sessions.len() { let _ = s.stop(i, false) }
+        for c in 0..s.clients.len() { s.ring.push(s.clients[c].bell) }
+        s.ring.push(WORK_BELL)
+    }
+}
+
+/// Runs queued turns and calls until the host closes and its last turn is over.
+pub fn Host.serve(h: Host)
+    needs {
+        hermes.core.Turns, hermes.core.HostMethods, hermes.core.SessionBook
+        std.sys.Clock, std.tasks.Tasks
+    }
+{
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let (jobs, closing) = change(h) { mut s =>
+                let new = s.jobs.len() - s.jobs_claimed
+                s.jobs_claimed = s.jobs.len()
+                s.sweep(unix_now(), IDLE_SECONDS)
+                (new, s.closing)
+            }
+            // Each task takes its own job from the state.
+            for _i in 0..jobs { running.push_linear(fork { run_job(h) }) }
+            if closing { break () }
+            let _ = wait_bell(h, WORK_BELL, .Some(SWEEP))
+            running = still_running(move running)
+        }
+        Vec.drain_with(move running) { move t => t.join_ok() }
+    }
+}
+
+/// The tasks that go on; the finished ones are done with.
+priv fn still_running(move all: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>>
+    needs { std.tasks.Tasks }
+{
+    let still = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    loop {
+        let .Ok(t) = try all.pop_linear() else { break () }
+        if t.is_finished() { t.join_ok() } else { still.push_linear(move t) }
+    }
+    Vec.drain_with(move all) { move t => t.join_ok() }
+    still
+}
+
+priv fn run_job(h: Host)
+    needs { hermes.core.Turns, hermes.core.HostMethods, hermes.core.SessionBook, std.sys.Clock }
+{
+    let job: Option<Job> = change(h) { mut s =>
+        s.jobs_claimed -= 1
+        (try s.jobs.remove(0)).ok()
+    }
+    let .Some(work) = job else { return }
+    match work {
+        .Turn { request } => {
+            let report = hermes.core.Turns.run(request)
+            let card: Option<hermes.core.SessionCard> = change(h) { mut s =>
+                let i = s.running_turn(request.turn_id)
+                s.finish_turn(request.turn_id, report, unix_now())
+                match i { .Some(n) => .Some(s.sessions[n].card.clone()), .None => .None }
+            }
+            if card is .Some(c) { h.keep(c) }
+        },
+        .Facts { session_id } => find_facts(h, session_id),
+        .Call { client, id, method, params } => {
+            let line = match hermes.core.HostMethods.call(method, params) {
+                .Done { result } => result_frame(id, result),
+                .Refused { code, message, data } => error_frame(id, Refusal { code, message, data }),
+                .NotMine => error_frame(id, not_ported(method)),
+            }
+            change(h) { mut s => let _ = s.send(client, line, true) }
+        },
+    }
+}

@@ -1,0 +1,145 @@
+namespace hermes.llm
+
+pub struct ProxySite {
+    pub home: str
+    pub token: str
+    pub provider: str = "nous"
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8645
+    pub flow: Option<DeviceFlow> = .None
+    pub base_url: str = ""
+}
+
+priv fn proxy_error(status: u16, code: str, message: str) -> http.Outcome {
+    let v = hermes.core.Obj.new()
+    v.text("code",code)
+    v.text("type",code)
+    v.text("message",message)
+    let out = hermes.core.Obj.new()
+    out.put("error",v.done())
+    .Reply(http.Response.text(status,out.encode()).with_content_type("application/json"))
+}
+
+priv fn bearer(row: std.json.Value) -> str {
+    hermes.core.text_or(row,"agent_key",hermes.core.text_or(row,"access_token","")).trim()
+}
+
+priv fn proxy_logins(id: str, auth: std.json.Value) -> Vec<std.json.Value> needs { std.sys.Clock } {
+    let rows = hermes.core.items_at(hermes.core.at(auth,"credential_pool") ?? .Null,id)
+    if (try login_row(auth,id)) is .Ok(singleton) { rows.push(singleton.clone()) }
+    let usable: Vec<std.json.Value> = []
+    let now = std.sys.Clock.wall().ns.to_u64()/1000000000
+    for row in rows {
+        if hermes.core.text_or(row,"auth_type","oauth") != "oauth" || bearer(row) == "" { continue }
+        let status = hermes.core.text_or(row,"last_status","")
+        if status == "dead" || (status == "exhausted" && (hermes.core.uint_at(row,"last_error_reset_at") ?? 0) > now) { continue }
+        usable.push(row.clone())
+    }
+    usable
+}
+
+priv fn forward_proxy(site: ProxySite, req: http.Request, path: str, key: str) -> http.OpenedResponse
+    needs { http.Client } fails { http.ClientError }
+{
+    let url = clean_url(site.base_url)
+    if url == "" { url = if site.provider == "nous" { "https://inference-api.nousresearch.com/v1" } else { "https://cli-chat-proxy.grok.com/v1" } }
+    url.push(path)
+    if req.query().len() > 0 { url.push("?${std.bytes.to_str(req.query()) ?? ""}") }
+    let request = http.ClientRequest.new(req.method(),url).with_bytes_body(req.body_bytes().to_vec())
+        .with_timeout(http.ClientTimeout { connect_ms:15000,idle_ms:300000,total_ms:0 })
+    for name in ["Accept","Content-Type","User-Agent","OpenAI-Organization","OpenAI-Project","OpenAI-Beta","Idempotency-Key","X-Request-ID"] {
+        if req.header(name) is .Some(v) && !v.contains(site.token) { request.headers.set(name,v) ?? () }
+    }
+    request.headers.set("Authorization","Bearer $key") ?? ()
+    http.Client.open(request)?
+}
+
+priv fn proxy_answer(site: ProxySite, req: http.Request, active: view std.sync.Mutex<Vec<ProxyFlight>>, request_id: u64) -> http.Outcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client }
+{
+    let refusal = proxy_refusal(site.host,req.header("Host") ?? "",req.header("Origin"),req.header("Sec-Fetch-Site"),
+        req.header("Authorization") ?? "",site.token)
+    if refusal == "unauthorized" { return proxy_error(401,refusal,"invalid or missing proxy bearer token") }
+    if refusal != "" { return proxy_error(403,refusal,"Request refused: browser requests and foreign Host names are not accepted by this proxy.") }
+    let id = if site.provider == "xai" { "xai-oauth" } else { "nous" }
+    let path = std.bytes.to_str(req.path()) ?? ""
+    let tail = std.text.strip_prefix(path,"/v1") ?? ""
+    let allowed: Vec<str> = ["/chat/completions","/completions","/embeddings","/models"]
+    if id == "xai-oauth" { allowed.push("/responses") }
+    if path != "/health" && !allowed.contains(tail) {
+        return proxy_error(404,"path_not_allowed","Path $path is not forwarded by this proxy. Allowed: ${std.text.join(allowed,", ")}")
+    }
+    let rows = proxy_logins(id,load_auth(site.home) ?? .Null)
+    if path == "/health" {
+        let v = hermes.core.Obj.new()
+        v.text("status","ok")
+        v.text("upstream",if id == "nous" { "Nous Portal" } else { "xAI Grok OAuth" })
+        v.flag("authenticated",!rows.is_empty())
+        return .Reply(http.Response.text(200,v.encode()).with_content_type("application/json"))
+    }
+    if rows.is_empty() { return proxy_error(401,"upstream_auth_failed","Not logged in. Run `hermes auth add $id` first.") }
+    let key = bearer(rows[0])
+    let result = forward_proxy(site,req,tail,key) ?? return proxy_error(502,"upstream_unreachable","upstream connection failed")
+    let retry = ""
+    if result.status == 401 && site.flow is .Some(flow) {
+        let fresh = refresh_login(site.home,id,rows[0],flow,true) ?? .Null
+        retry = bearer(fresh)
+    }
+    if id == "xai-oauth" && (result.status == 429 || (result.status == 401 && (retry == "" || retry == key))) {
+        for row in rows {
+            if bearer(row) != key { retry = bearer(row); break }
+        }
+    }
+    if retry != "" && retry != key {
+        let (_,_,body) = http.OpenedResponse.into_parts(move result)
+        http.Client.close_body_quiet(move body)
+        let second = forward_proxy(site,req,tail,retry) ?? return proxy_error(502,"upstream_unreachable","upstream connection failed")
+        return start_flight(active,request_id,move second)
+    }
+    start_flight(active,request_id,move result)
+}
+
+pub layer Proxy(site: ProxySite): http.Exchange needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let active: std.sync.Mutex<Vec<ProxyFlight>> = std.sync.Mutex.new<Vec<ProxyFlight>>(Vec.new_linear<ProxyFlight>())
+    defer close_flights(move active)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get,"/health",0)?
+        b.add(.Get,"/v1/*path",1)?
+        b.add(.Post,"/v1/*path",2)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        proxy_answer(site,req,active,meta.request_id)
+    }
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let step = pull_flight(active,flight.raw(),mut out)
+        if step == .More && meta.conn_id.raw() != 0 { .Wait } else { step }
+    }
+    fn on_close(meta: http.RequestMeta, _why: http.StreamCloseReason) { close_flight(active,meta.request_id) }
+}
+
+priv layer ProxyTicker: http.Ticker needs { hermes.core.Front } {
+    fn on_tick(_now: u64) -> http.TickAction {
+        if hermes.core.Front.stopped() { .Stop } else { .Continue }
+    }
+}
+
+pub fn serve_proxy(site: ProxySite) needs { std.sys.Net, std.sys.Poll, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process, hermes.core.Front }
+    fails { std.sys.IoError, http.RouteConflict, hermes.core.ModelError }
+{
+    if site.provider != "nous" && site.provider != "xai" { fail auth_error("Unsupported proxy provider.") }
+    if site.token == "" { fail auth_error("Missing proxy token.") }
+    let host = if site.host == "localhost" { "127.0.0.1" } else { proxy_host(site.host) }
+    let addr = std.sys.IpAddr.parse(host) ?? fail auth_error("Invalid proxy bind address.")
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.from_ip(addr,site.port),std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    serve_proxy_on(listener,site)?
+}
+
+pub fn serve_proxy_on(listener: std.os.Fd, site: ProxySite) needs { std.sys.Net, std.sys.Poll, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process, hermes.core.Front }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let options = http.ServeOptions { config:http.Config { max_body:10000000 },tick_ms:.Some(200) }
+    provide { Proxy(site),ProxyTicker,http.SseHub.None,http.WorkerLane.None,http.PipeLane.None } {
+        http.serve_exchange_on(listener,options)?
+    }
+}

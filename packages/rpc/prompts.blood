@@ -1,0 +1,419 @@
+/// Messages, the queue, and what a user can do to a running turn.
+namespace hermes.rpc
+
+/// Refuses a client that has not opened the session: it would never see what its action does.
+priv fn needs_view(s: State, i: u64, client: u64) -> Option<Refusal> {
+    if s.sessions[i].is_watched_by(client) { return .None }
+    .Some(refused_field("permission_denied", "subscription", "resume required"))
+}
+
+priv fn submit(h: Host, client: u64, params: std.json.Value) -> std.json.Value
+    needs { std.sys.Clock, std.sys.Random } fails { Refusal }
+{
+    let input = hermes.core.text_or(params, "submission_id", hermes.core.text_or(params, "input_id", ""))
+    let interrupts = hermes.core.text_at(params, "interrupt_admission_id")
+    let queued = hermes.core.flag_at(params, "queued") ?? false
+    if interrupts is .Some(t) && (t.is_empty() || queued) { fail refused("invalid_params") }
+    let a = new_admission(params, input)?
+    a.first = interrupts is .Some(_)
+    let now = unix_now()
+    with_session(h, params) { mut s, i =>
+        if needs_view(s, i, client) is .Some(why) { return .Err(why) }
+        let is_new = s.sessions[i].input(input) is .None
+        let answer = s.admit(i, a.clone(), now)
+        if is_new && interrupts is .Some(target) && s.sessions[i].running is .Some(r) && r.id == target {
+            let _ = s.stop(i, false)
+        }
+        .Ok(answer)
+    }?
+}
+
+priv fn new_admission(params: std.json.Value, input: str) -> Admission needs { std.sys.Random } fails { Refusal } {
+    let .Some(text) = hermes.core.text_at(params, "text") else { fail refused("invalid_params") }
+    let attachments = hermes.core.items_at(params, "attachments")
+    if input.is_empty() || (text.trim().is_empty() && attachments.is_empty()) { fail refused("invalid_params") }
+    for x in attachments { if !shape_problems("CanonicalAttachment", x).is_empty() { fail refused("invalid_params") } }
+    Admission {
+        id: random_id()?, input_id: input.clone(), sequence: 0, text, attachments
+        hidden: hermes.core.text_at(params, "display_kind") == .Some("hidden")
+        forms: hermes.core.flag_at(params, "clarify_batch") ?? false
+    }
+}
+
+priv fn receipt(h: Host, params: std.json.Value) -> std.json.Value fails { Refusal } {
+    let id = hermes.core.text_or(params, "admission_id", "")
+    let whole = hermes.core.flag_at(params, "include_result") ?? false
+    with_session(h, params) { mut s, i =>
+        let .Some(a) = s.sessions[i].admission(id) else { return .Err(refused("not_found")) }
+        let o = receipt_fields(s, i, a)
+        if whole && a.status == .Terminal {
+            o.text("result", a.answer)
+            o.put("usage", a.usage.clone())
+        }
+        .Ok(hermes.core.Obj.done(move o))
+    }?
+}
+
+/// Cancels queued messages; one that already runs is interrupted. Exactly one way of naming them.
+priv fn cancel(h: Host, params: std.json.Value) -> std.json.Value fails { Refusal } {
+    let names: Vec<str> = []
+    let by_input = false
+    let ways: u64 = 0
+    if hermes.core.text_at(params, "admission_id") is .Some(id) { ways += 1; names.push(id) }
+    if hermes.core.text_at(params, "input_id") is .Some(id) { ways += 1; by_input = true; names.push(id) }
+    for key in ["admission_ids", "input_ids"] {
+        let many = hermes.core.items_at(params, key)
+        if many.is_empty() { continue }
+        ways += 1
+        by_input = key == "input_ids"
+        for m in many { names.push(m.as_str() ?? "") }
+    }
+    if ways != 1 { fail refused("invalid_params") }
+    with_session(h, params) { mut s, i =>
+        let cancelled: Vec<std.json.Value> = []
+        let over: Vec<std.json.Value> = []
+        let last: Option<Admission> = .None
+        for name in names {
+            let .Some(a) = find_admission(s.sessions[i], name, by_input) else { continue }
+            match a.status {
+                .Queued => {
+                    let _ = s.cancel_queued(i, a.id, "cancelled")
+                    cancelled.push(.Str(a.input_id.clone()))
+                },
+                .Started => { let _ = s.stop(i, false) },
+                .Terminal => over.push(.Str(a.input_id.clone())),
+            }
+            last = s.sessions[i].admission(a.id)
+        }
+        let .Some(a) = last else { return .Err(refused("not_found")) }
+        let o = receipt_fields(s, i, a)
+        if names.len() > 1 {
+            o.list("cancelled_input_ids", cancelled)
+            o.list("terminal_input_ids", over)
+        }
+        .Ok(hermes.core.Obj.done(move o))
+    }?
+}
+
+/// The place in the queue of a message that has not started.
+priv fn queued_at(s: State, i: u64, params: std.json.Value) -> Result<u64, Refusal> {
+    let id = hermes.core.text_or(params, "admission_id", "")
+    for q in 0..s.sessions[i].queue.len() { if s.sessions[i].queue[q].id == id { return .Ok(q) } }
+    if s.sessions[i].admission(id) is .Some(_) { .Err(refused("admission_started")) } else { .Err(refused("not_found")) }
+}
+
+/// Edits a queued message: the old one is cancelled, the new one joins the end of the queue.
+priv fn replace_queued(h: Host, client: u64, params: std.json.Value) -> std.json.Value needs { std.sys.Random } fails { Refusal } {
+    let input = hermes.core.text_or(params, "submission_id", "")
+    let a = new_admission(params, input)?
+    with_session(h, params) { mut s, i =>
+        if needs_view(s, i, client) is .Some(why) { return .Err(why) }
+        if s.sessions[i].input(input) is .Some(seen) { return .Ok(s.receipt(i, seen)) }
+        let q = queued_at(s, i, params)?
+        let old = s.sessions[i].queue[q].clone()
+        s.sessions[i].admitted += 1
+        let next = a.clone()
+        next.sequence = s.sessions[i].admitted
+        next.held = old.held
+        s.sessions[i].queue.push(next.clone())
+        let _ = s.cancel_queued(i, old.id, "cancelled")
+        .Ok(s.receipt(i, next))
+    }?
+}
+
+/// Turns a queued message into a steer of the running turn.
+priv fn steer_queued(h: Host, params: std.json.Value) -> std.json.Value fails { Refusal } {
+    with_session(h, params) { mut s, i =>
+        let q = queued_at(s, i, params)?
+        let a = s.sessions[i].queue[q].clone()
+        if !a.attachments.is_empty() || a.text.starts_with("/") { return .Err(refused("unsupported_control")) }
+        if s.sessions[i].running is .None || s.sessions[i].stopping { return .Err(refused("execution_not_ready")) }
+        s.sessions[i].steers.push(a.text.clone())
+        let done = s.cancel_queued(i, a.id, "steered") ?? a
+        .Ok(s.receipt(i, done))
+    }?
+}
+
+/// Runs a queued message next: stops the running turn and lets a held queue go on.
+priv fn send_next(h: Host, params: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { Refusal } {
+    let now = unix_now()
+    with_session(h, params) { mut s, i =>
+        let id = hermes.core.text_or(params, "admission_id", "")
+        // The queue was faster: it runs already.
+        if s.sessions[i].running is .Some(r) && r.id == id { return .Ok(s.receipt(i, r)) }
+        let q = queued_at(s, i, params)?
+        put_first(mut s.sessions[i].queue, q)
+        let _ = s.stop(i, false)
+        s.release_queue(i, now)
+        match s.sessions[i].admission(id) {
+            .Some(a) => .Ok(s.receipt(i, a)),
+            .None => .Err(refused("not_found")),
+        }
+    }?
+}
+
+/// The latest pick goes before the earlier ones, which keep their order.
+priv fn put_first(mut queue: Vec<Admission>, q: u64) {
+    let .Ok(a) = try queue.remove(q) else { return }
+    a.first = true
+    let to = q
+    for n in 0..queue.len() { if queue[n].first { to = n; break () } }
+    let _ = try queue.insert(to, a)
+}
+
+test "the latest pick runs first and the earlier ones after it" {
+    let queue: Vec<Admission> = []
+    for id in ["a", "b", "c", "d"] { queue.push(Admission { id: id.clone(), input_id: "", sequence: 0, text: "" }) }
+    for q in [2u64, 3, 1] { put_first(mut queue, q) }
+    let order = ""
+    for a in queue { order.push("${a.id}${if a.first { "!" } else { "" }} ") }
+    assert order == "a b! d! c! "
+}
+
+priv fn State.release_queue(mut s: State, i: u64, at: f64) {
+    for q in 0..s.sessions[i].queue.len() { s.sessions[i].queue[q].held = false }
+    s.start_next(i, at)
+    s.publish_pending(i)
+}
+
+priv fn resume_queue(h: Host, params: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { Refusal } {
+    let now = unix_now()
+    with_session(h, params) { mut s, i =>
+        s.release_queue(i, now)
+        .Ok(hermes.core.Obj.done(s.handle(i)))
+    }?
+}
+
+/// Whether `execution_generation` names the turn that is running now.
+priv fn names_running_turn(s: State, i: u64, params: std.json.Value) -> bool {
+    s.sessions[i].running is .Some(_) && hermes.core.uint_at(params, "execution_generation") == .Some(s.sessions[i].generation)
+}
+
+priv fn interrupt(h: Host, params: std.json.Value) -> std.json.Value fails { Refusal } {
+    let hold = hermes.core.flag_at(params, "hold_queue") ?? false
+    with_session(h, params) { mut s, i =>
+        if !names_running_turn(s, i, params) { return .Err(stale(s, i, "stale_generation")) }
+        let held = s.stop(i, hold)
+        let o = s.handle(i)
+        if hold { o.flag("hold_stored", held) }
+        .Ok(hermes.core.Obj.done(move o))
+    }?
+}
+
+/// Works text into the running turn at its next step, never by stopping it. A redirect goes the same
+/// way, and says `queued` because the answer being written is not thrown away.
+priv fn steer(h: Host, params: std.json.Value) -> std.json.Value fails { Refusal } {
+    let text = hermes.core.text_or(params, "text", "")
+    if text.trim().is_empty() || hermes.core.uint_at(params, "execution_generation") is .None { fail refused("invalid_params") }
+    if !hermes.core.items_at(params, "attachments").is_empty() { fail not_ported("attachments in session.steer") }
+    with_session(h, params) { mut s, i =>
+        if !names_running_turn(s, i, params) { return .Err(stale(s, i, "stale_generation")) }
+        let taken = !s.sessions[i].stopping
+        if taken { s.sessions[i].steers.push(text.clone()) }
+        let o = hermes.core.Obj.new()
+        o.text("status", if taken { "queued" } else { "rejected" })
+        o.text("text", text)
+        o.uint("execution_generation", s.sessions[i].generation)
+        o.uint("authority_epoch", 1)
+        if !taken { o.flag("delivered", false) }
+        .Ok(hermes.core.Obj.done(move o))
+    }?
+}
+
+// ---- answers
+
+priv fn respond(h: Host, client: u64, params: std.json.Value, kind: QuestionKind, field: str) -> std.json.Value fails { Refusal } {
+    let id = hermes.core.text_or(params, "prompt_id", "")
+    let .Some(answer) = hermes.core.text_at(params, field) else { fail refused("invalid_params") }
+    // It names the jobs to keep of a card that lists some; no card here does.
+    if answer != "deny" && !hermes.core.items_at(params, "include").is_empty() { fail refused("invalid_params") }
+    with_session(h, params) { mut s, i =>
+        if needs_view(s, i, client) is .Some(why) { return .Err(why) }
+        let status = "already_resolved"
+        for q in 0..s.sessions[i].questions.len() {
+            let open = s.sessions[i].questions[q].clone()
+            if open.id != id { continue }
+            if open.kind != kind { return .Err(refused("invalid_params")) }
+            if hermes.core.uint_at(params, "execution_generation") != .Some(open.generation) { return .Err(stale(s, i, "stale_generation")) }
+            if open.settled { continue }
+            if kind == .Approval && !open.choices.contains(answer) { return .Err(refused("invalid_params")) }
+            s.settle(i, q, .Some(answer.clone()), "resolved")
+            status = "resolved"
+        }
+        let o = hermes.core.Obj.new()
+        o.text("status", status)
+        o.text("prompt_id", id)
+        .Ok(hermes.core.Obj.done(move o))
+    }?
+}
+
+/// The open approvals in the legacy form that polling clients read.
+priv fn approvals(h: Host, params: std.json.Value) -> std.json.Value fails { Refusal } {
+    with_session(h, params) { mut s, i =>
+        let rows: Vec<std.json.Value> = []
+        for q in s.sessions[i].questions {
+            if q.settled || q.kind != .Approval { continue }
+            let o = hermes.core.Obj.new()
+            o.text("request_id", q.id)
+            o.text("command", hermes.core.text_or(q.prompt, "command", ""))
+            o.text("description", hermes.core.text_or(q.prompt, "description", ""))
+            o.put("choices", hermes.core.at(q.prompt, "choices") ?? .Null)
+            rows.push(hermes.core.Obj.done(move o))
+        }
+        .Ok(one("approvals", hermes.core.list(rows)))
+    }?
+}
+
+priv fn approval_received(h: Host, params: std.json.Value) -> std.json.Value {
+    let id = hermes.core.text_or(params, "request_id", "")
+    one("acknowledged", .Bool(change(h) { mut s => match s.question(id) { .Some((i, q)) => !s.sessions[i].questions[q].settled, .None => false } }))
+}
+
+/// Someone is filling in the card, so its time starts over.
+priv fn clarify_activity(h: Host, client: u64, params: std.json.Value) -> std.json.Value needs { std.sys.Clock } {
+    let id = hermes.core.text_or(params, "request_id", "")
+    let now = unix_now()
+    let status = change(h) { mut s =>
+        let .Some((i, q)) = s.question(id) else { return "expired" }
+        let open = s.sessions[i].questions[q].clone()
+        let is_question = open.kind == .Clarify || open.kind == .Form
+        if open.settled || !is_question || !s.sessions[i].is_watched_by(client) { return "expired" }
+        if open.deadline is .Some(_) { s.sessions[i].questions[q].deadline = .Some(now + open.seconds.to_f64()) }
+        "ok"
+    }
+    one("status", .Str(status))
+}
+
+// ---- settings of one session
+
+/// `config.get` and `config.set` for what belongs to a session. `.None` for keys of the settings file.
+priv fn session_config(h: Host, params: std.json.Value, write: bool) -> Option<std.json.Value>
+    needs { hermes.core.Settings, hermes.core.SessionBook } fails { Refusal }
+{
+    let key = hermes.core.text_or(params, "key", "")
+    if write && key == "model" { fail refused("use_session_mutation_model") }
+    let mine = match key {
+        "busy" | "verbose" | "show_reasoning" | "yolo" => true,
+        "service_tier" => write,
+        _ => false,
+    }
+    if !mine || session_id_of(params).is_empty() || hermes.core.at(params, "scope") is .Some(.Str("global")) { return .None }
+    let configured = hermes.core.setting_text("display.busy_input_mode", "")
+    let shows = hermes.core.setting_flag("display.show_reasoning", true)
+    let given = hermes.core.at(params, "value") ?? .Null
+    let word = std.text.ascii_lower_str((given.as_str() ?? given.encode()).trim())
+    let answer = with_session(h, params) { mut s, i =>
+        let now = s.sessions[i].option(key) ?? match key {
+            "yolo" => if s.sessions[i].card.yolo { "1" } else { "0" },
+            "busy" => match configured {
+                "interrupt" | "steer" | "queue" => configured.clone(),
+                // In a full-screen composer the next message is written while the agent still talks.
+                _ => if s.sessions[i].card.source == "tui" { "queue" } else { "interrupt" },
+            },
+            "verbose" => "all",
+            "show_reasoning" => if shows { "1" } else { "0" },
+            _ => "0",
+        }
+        if write {
+            let next: Option<str> = match key {
+                "busy" => if word == "interrupt" || word == "steer" || word == "queue" { .Some(word.clone()) } else { .None },
+                "verbose" => next_verbosity(now, word),
+                "service_tier" => if word.is_empty() || word == "null" { .None } else { .Some(word.clone()) },
+                "yolo" => if given.is_null() { .Some(if now == "1" { "0" } else { "1" }) } else { switch_word(word) },
+                _ => switch_word(word),
+            }
+            let .Some(value) = next else { return .Err(refused("invalid_params")) }
+            if key == "yolo" { s.sessions[i].card.yolo = value == "1" } else { s.sessions[i].set_option(key, value) }
+            now = value
+            if key == "yolo" || key == "service_tier" {
+                let o = hermes.core.Obj.new()
+                if key == "yolo" { o.flag("yolo", now == "1") } else { o.text("service_tier", if now == "normal" { "" } else { now }) }
+                s.publish(i, "session.info", hermes.core.Obj.done(move o), .None)
+            }
+        }
+        let o = hermes.core.Obj.new()
+        o.text("key", key)
+        o.text("value", now)
+        o.text("scope", "session")
+        .Ok(hermes.core.Obj.done(move o))
+    }?
+    // One that is not stored yet is saved with its first turn.
+    let id = session_id_of(params)
+    if write && key == "yolo" && hermes.core.SessionBook.find(id) is .Some(_) && h.card(id) is .Some(card) { h.keep(card) }
+    .Some(answer)
+}
+
+priv fn switch_word(word: str) -> Option<str> {
+    match word {
+        "1" | "on" | "true" => .Some("1"),
+        "0" | "off" | "false" => .Some("0"),
+        _ => .None,
+    }
+}
+
+priv fn next_verbosity(now: str, word: str) -> Option<str> {
+    match word {
+        "off" | "new" | "all" | "verbose" => .Some(word.clone()),
+        "cycle" => .Some(match now { "off" => "new", "new" => "all", "all" => "verbose", _ => "off" }),
+        _ => .None,
+    }
+}
+
+/// Answers one question of a form. It can be changed until the last one is answered, which submits them.
+priv fn clarify_lock(h: Host, client: u64, params: std.json.Value) -> std.json.Value fails { Refusal } {
+    let id = hermes.core.text_or(params, "request_id", "")
+    let which = hermes.core.text_or(params, "question_id", "")
+    if id.is_empty() || which.is_empty() { fail refused("invalid_params") }
+    let answer: Option<str> = match hermes.core.at(params, "answer") {
+        .None => .Some(""),
+        .Some(.Null) => .None,
+        .Some(.Str(text)) => .Some(text.clone()),
+        .Some(other) => .Some(other.encode()),
+    }
+    let left: Result<Option<Vec<str>>, Refusal> = change(h) { mut s =>
+        let .Some((i, q)) = s.question(id) else { return .Ok(.None) }
+        let open = s.sessions[i].questions[q].clone()
+        if open.settled || open.kind != .Form || !s.sessions[i].is_watched_by(client) { return .Ok(.None) }
+        let .Some(n) = place_in_form(open, which) else { return .Err(refused("invalid_params")) }
+        lock(mut s.sessions[i].questions[q], n, answer)
+        let rest: Vec<str> = []
+        for k in 0..hermes.core.items_at(open.prompt, "questions").len() {
+            if s.sessions[i].questions[q].answer_at(k) is .None { rest.push("q$k") }
+        }
+        if rest.is_empty() { s.settle(i, q, .None, "resolved") }
+        .Ok(.Some(rest))
+    }
+    let o = hermes.core.Obj.new()
+    let remaining = left?
+    o.text("status", if remaining is .Some(_) { "ok" } else { "expired" })
+    if remaining is .Some(rest) { o.put("remaining", words(rest)) }
+    hermes.core.Obj.done(move o)
+}
+
+priv fn place_in_form(q: Question, id: str) -> Option<u64> {
+    for n in 0..hermes.core.items_at(q.prompt, "questions").len() { if id == "q$n" { return .Some(n) } }
+    .None
+}
+
+priv fn lock(mut q: Question, n: u64, answer: Option<str>) {
+    q.locked.retain { x => x.0 != n }
+    q.locked.push((n, answer.clone()))
+}
+
+/// What was answered to question `n`: `.None` nothing yet, an empty text when it was skipped.
+pub fn Question.answer_at(q: Question, n: u64) -> Option<str> {
+    for (k, answer) in q.locked { if k == n { return .Some(answer.clone() ?? "") } }
+    .None
+}
+
+/// The closing frame of a form: its answers go over the ones given so far. Without any it is a cancel.
+priv fn close_form(mut q: Question, result: Option<std.json.Value>) {
+    q.end = .Cancelled
+    let .Some(r) = result else { return }
+    let .Some(answers) = hermes.core.at(r, "answers") else { return }
+    if !answers.is_object() { return }
+    hermes.core.each_field(answers) { id, v =>
+        if place_in_form(q, id) is .Some(n) { lock(mut q, n, match v { .Str(text) => .Some(text.clone()), _ => .None }) }
+    }
+    q.end = match hermes.core.text_or(r, "outcome", "") { "timed_out" => .TimedOut, "cancelled" => .Cancelled, _ => .Submitted }
+}

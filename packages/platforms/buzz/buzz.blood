@@ -1,0 +1,138 @@
+/// The Buzz adapter: `layer Buzz(config): Adapter`.
+///
+/// Reads and writes go through the `buzz` program. What comes in is pushed over one signed WebSocket,
+/// or asked for every few seconds where that cannot be had; both end in the same `take_in`.
+namespace hermes.platforms.buzz
+
+pub const HINT: str = "You are collaborating in a Buzz workspace (Block's Nostr-based human+agent platform). Markdown IS supported. Users address you by @-mentioning your name or npub in channels; direct messages reach you without a mention. Keep responses conversational."
+
+pub layer Buzz(config: Config): hermes.platforms.kit.Adapter
+    needs { Cli, hermes.socket.Sockets, hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log }
+{
+    let state: std.sync.Shared<std.sync.Mutex<State>> = open_state()
+    defer close_state(move state)
+    let bell: std.sync.Channel<bool> = open_bell()
+    defer close_bell(move bell)
+
+    fn info() -> hermes.platforms.kit.Info {
+        hermes.platforms.kit.Info { name: "buzz", max_length: MAX_LENGTH, can_edit: true, can_delete: true, shows_code_blocks: true, hint: HINT }
+    }
+    fn listen() fails { hermes.platforms.kit.Fatal } { run(config, state, bell)? }
+    fn stop() {
+        std.sync.Shared.with_mutex(state, { mut st => st.is_stopped = true })
+        ring(bell)
+    }
+    fn send(to: hermes.platforms.kit.Target, text: str) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        send_all(config, state, to, to_parts(text).view_of(), [])?
+    }
+    fn send_parts(to: hermes.platforms.kit.Target, parts: Vec<str>) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        send_all(config, state, to, parts.view_of(), [])?
+    }
+    fn edit(to: hermes.platforms.kit.Target, message_id: str, text: str, is_final: bool) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        edit_text(config, state, to, message_id, text, is_final)?
+    }
+    fn delete(to: hermes.platforms.kit.Target, message_id: str) fails { hermes.platforms.kit.SendError } { delete_one(state, to.chat_id, message_id)? }
+    fn send_files(to: hermes.platforms.kit.Target, files: Vec<hermes.platforms.kit.OutFile>) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        send_out(config, state, to, files)?
+    }
+    /// Buzz shows no "typing", so the 👀 is what says that the bot has read a message.
+    fn react(_to: hermes.platforms.kit.Target, message_id: str, outcome: hermes.platforms.kit.Outcome) { if outcome == .Working { react_to(message_id, "👀") } }
+    fn chat_info(chat_id: str) -> hermes.platforms.kit.ChatInfo fails { hermes.platforms.kit.SendError } {
+        let (title, is_dm) = std.sync.Shared.with_mutex(state, { st => (st.title(chat_id), st.find(chat_id) is .Some(i) && st.channels[i].is_dm) })
+        if title == chat_id {
+            let ran = Cli.run(["channels", "get", "--channel", chat_id.clone()], .None)
+            if ran.code == 0 { title = hermes.core.text_or(parse(ran.out), "name", chat_id) }
+        }
+        hermes.platforms.kit.ChatInfo { id: chat_id.clone(), name: title, chat_type: if is_dm { .Dm } else { .Group } }
+    }
+}
+
+priv fn fatal(code: str, message: str, retryable: bool = false) -> hermes.platforms.kit.Fatal {
+    hermes.platforms.kit.Fatal { code: code.clone(), message: message.clone(), retryable }
+}
+
+/// What the settings lack, found before the first call.
+priv fn refusal(c: Config) -> Option<hermes.platforms.kit.Fatal> {
+    if c.relay_url.is_empty() { return .Some(fatal("config_missing", "BUZZ_RELAY_URL must be set")) }
+    if c.cli_path.is_empty() { return .Some(fatal("cli_missing", "buzz CLI binary not found. Put 'buzz' on PATH or set BUZZ_CLI_PATH (https://github.com/block/buzz)")) }
+    if !c.auth_problem.is_empty() { return .Some(fatal("config_invalid", c.auth_problem)) }
+    if c.private_key.is_empty() { return .Some(fatal("config_missing", "BUZZ_PRIVATE_KEY must be set")) }
+    if read_secret(c.private_key) is .None { return .Some(fatal("config_invalid", "BUZZ_PRIVATE_KEY is neither an nsec1… key nor 64 hex digits")) }
+    .None
+}
+
+/// Two gateways with one identity would answer everything twice. The lock goes with the process.
+priv fn claim(c: Config) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { hermes.platforms.kit.Fatal } {
+    let person = match read_secret(c.private_key) { .Some(k) => match public_key(k) { .Some(p) => std.enc.hex_32(p), .None => "" }, .None => "" }
+    let what = "Buzz identity ${hermes.platforms.kit.Unit.Chars.cut(person, 8)}… on ${c.relay_url}"
+    let key = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${c.relay_url}:$person")))
+    let unusable = fatal("lock_dir_unusable", "$what lock cannot be taken: the gateway lock directory ${c.lock_dir} is not usable by this user.", true)
+    if (try std.sys.Fs.make_dir_all(c.lock_dir)) is .Err(_) { fail unusable }
+    match move (try std.sys.Fs.lock_path_within("${c.lock_dir}/buzz-${key[0..16]}.lock", std.time.millis(0))) {
+        .Ok(lock) => move lock,
+        .Err(e) => {
+            if e.kind == .TimedOut { fail fatal("buzz_lock", "$what is already in use by another gateway. Stop the other gateway first.", true) }
+            fail unusable
+        },
+    }
+}
+
+/// Finds out who the bot is and what it watches, and where the last run stopped.
+priv fn start(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>) needs { Cli, std.sys.Fs, std.sys.Clock, std.Log } fails { hermes.platforms.kit.Fatal } {
+    let asked = Cli.run(["users", "get"], .None)
+    if asked.code != 0 { fail fatal("connect_failed", trouble(asked), asked.code == 2) }
+    let found = rows(asked)
+    let key = if found.is_empty() { "" } else { std.text.ascii_lower_str(hermes.core.text_or(found[0], "pubkey", "")) }
+    if key.is_empty() { fail fatal("connect_failed", "buzz users get returned no profile", true) }
+    let me = Bot { npub: npub_of(key) ?? "", name: hermes.core.text_or(found[0], "display_name", "").trim(), key }
+    let ran = Cli.run(["channels", "list"], .None)
+    if ran.code != 0 { fail fatal("connect_failed", trouble(ran), ran.code == 2) }
+    let listed = read_listed(ran)
+    let watch = if c.channels.is_empty() { listed.map({ l => l.id.clone() }) } else { c.channels.clone() }
+    if watch.is_empty() { fail fatal("config_missing", "no Buzz channels to watch. Set BUZZ_CHANNELS or join a channel") }
+    let restored = load_cursors(c, me.key)
+    let now = unix_s()
+    let refused = std.sync.Shared.with_mutex(s, { mut st =>
+        st.me = me
+        st.listed = listed
+        st.channels = []
+        st.restored = restored
+        st.joined_at = now
+        st.refused.clone()
+    })
+    for id in watch { if !refused.contains(id) { seed(s, id, false) } }
+    discover(c, s, true)
+    save_cursors(c, s)
+}
+
+priv fn run(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>)
+    needs { Cli, hermes.socket.Sockets, hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.Log }
+    fails { hermes.platforms.kit.Fatal }
+{
+    if refusal(c) is .Some(why) { fail why }
+    std.sync.Shared.with_mutex(s, { mut st => st.is_stopped = false })
+    let lock = claim(c)?
+    defer std.sys.Fs.Lock.release(move lock)
+    start(c, s)?
+    let is_lost = false
+    scope {
+        let reader = fork { let is_over = receive_all(c, s); ring(bell); is_over }
+        loop {
+            if std.sync.Shared.with_mutex(s, { st => st.is_stopped }) || reader.is_finished() { break }
+            let _ = bell.recv_timeout(30_000_000_000)
+        }
+        if reader.is_finished() { is_lost = !std.tasks.Task.join_ok(move reader) } else { std.tasks.Task.cancel(move reader) }
+    }
+    if is_lost && !std.sync.Shared.with_mutex(s, { st => st.is_stopped }) { fail fatal("ws_auth_failed", "Buzz WebSocket transport did not authenticate (transport=websocket)", true) }
+}
+
+/// Receives until the task is cancelled. False when the settings insist on a WebSocket that cannot be had.
+priv fn receive_all(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>) -> bool
+    needs { Cli, hermes.socket.Sockets, hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.Log }
+{
+    if c.transport != .Poll && follow_relay(c, s) { return true }
+    if c.transport == .WebSocket { return false }
+    hermes.platforms.kit.Inbox.receive(.Connected(std.sync.Shared.with_mutex(s, { st => st.me.shown() })))
+    poll(c, s)
+    true
+}

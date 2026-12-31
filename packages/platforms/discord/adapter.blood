@@ -1,0 +1,190 @@
+/// The Discord adapter: one layer that keeps the kit's contract.
+namespace hermes.platforms.discord
+
+/// How many events are worked on at the same time.
+priv const WORKERS: u64 = 4
+
+/// `Config.load()` first, in a scope that has the environment, then
+/// `provide { Discord(config) } { .. }` around the platform's gateway loop.
+pub layer Discord(config: Config): hermes.platforms.kit.Adapter
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, hermes.socket.Sockets, hermes.core.Settings, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log }
+{
+    let state: std.sync.Shared<std.sync.Mutex<State>> = open_state()
+    defer close_state(move state)
+    let bell: std.sync.Channel<bool> = open_bell()
+    defer close_bell(move bell)
+
+    fn info() -> hermes.platforms.kit.Info {
+        hermes.platforms.kit.Info { name: NAME, max_length: LIMIT, unit: .Chars, can_edit: true, can_delete: true, has_buttons: true, shows_code_blocks: true, max_parts: 8, stamps_prompts: true, hint: HINT }
+    }
+
+    /// Tables grow when they become lists.
+    fn rendered_length(text: str) -> Option<u64> { .Some(hermes.platforms.kit.Unit.Chars.count(hermes.platforms.kit.tables_to_bullets(text))) }
+
+    fn listen() fails { hermes.platforms.kit.Fatal } { run(config, state, bell)? }
+
+    fn stop() { std.sync.Shared.with_mutex(state, { mut st => st.is_stopped = true }) }
+
+    fn send(to: hermes.platforms.kit.Target, text: str) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        if text.trim().is_empty() { fail hermes.platforms.kit.SendError { kind: .Unknown, message: "Refusing to send empty message" } }
+        let sent = send_all(config, state, to, post_title(text), to_parts(text))?
+        // An answer is one even when the gateway does not say later how the turn went.
+        if to.reply_to is .Some(id) { note_answer(config, seen_in(state, to, id), id) }
+        sent
+    }
+
+    fn send_parts(to: hermes.platforms.kit.Target, parts: Vec<str>) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        if parts.is_empty() { return hermes.platforms.kit.Sent {} }
+        send_all(config, state, to, post_title(parts[0]), parts, true)?
+    }
+
+    fn edit(to: hermes.platforms.kit.Target, message_id: str, text: str, is_final: bool) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        edit_text(config, state, to, message_id, text, is_final)?
+    }
+
+    fn delete(to: hermes.platforms.kit.Target, message_id: str) fails { hermes.platforms.kit.SendError } {
+        if (try drop_message(config, room_of(state, to, message_id), message_id)) is .Err(e) { fail e.error.clone() }
+    }
+
+    fn send_files(to: hermes.platforms.kit.Target, files: Vec<hermes.platforms.kit.OutFile>) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } { upload(config, state, to, files)? }
+
+    fn ask(to: hermes.platforms.kit.Target, prompt: hermes.platforms.kit.Prompt) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } { ask_with(config, state, to, prompt)? }
+
+    fn settle(press: hermes.platforms.kit.Press, toast: str, text: Option<str>) fails { hermes.platforms.kit.SendError } { settle_card(config, state, press, toast, text)? }
+
+    /// For a session that moves here: a thread below a text channel or a forum.
+    fn create_thread(chat_id: str, name: str) -> str fails { hermes.platforms.kit.SendError } { handoff_thread(config, state, chat_id, name)? }
+
+    fn typing(to: hermes.platforms.kit.Target) {
+        let place = room(to)
+        if is_digits(place) { show_typing(config, state, place) }
+    }
+
+    fn react(to: hermes.platforms.kit.Target, message_id: str, outcome: hermes.platforms.kit.Outcome) {
+        let place = seen_in(state, to, message_id)
+        note_outcome(config, state, place, message_id, outcome)
+        if !config.reactions { return }
+        if outcome == .Working { react_with(config, place, message_id, "👀", true); return }
+        react_with(config, place, message_id, "👀", false)
+        if outcome == .Success { react_with(config, place, message_id, "✅", true) }
+        if outcome == .Failure { react_with(config, place, message_id, "❌", true) }
+    }
+
+    fn chat_info(chat_id: str) -> hermes.platforms.kit.ChatInfo fails { hermes.platforms.kit.SendError } {
+        match (try channel_of(config, state, chat_id)) {
+            .Ok(ch) => hermes.platforms.kit.ChatInfo { id: ch.id.clone(), name: if ch.name.is_empty() { ch.id.clone() } else { ch.name.clone() }, chat_type: if ch.is_forum() { .Forum } else { (Place { channel: ch }).kind() } },
+            .Err(e) => fail e.error.clone(),
+        }
+    }
+}
+
+/// Connects, and works on what arrives until the connection is given up.
+priv fn run(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, hermes.socket.Sockets, hermes.core.Settings, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log }
+    fails { hermes.platforms.kit.Fatal }
+{
+    if c.token.is_empty() || c.lock_dir.is_empty() { serve(c, s, bell)?; return }
+    let hold = claim_token(c)?
+    defer std.sys.Fs.Lock.release(move hold)
+    serve(c, s, bell)?
+}
+
+/// Two gateways with one token would both answer. The mark ends with this process at the latest.
+priv fn claim_token(c: Config) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { hermes.platforms.kit.Fatal } {
+    let unusable = dead("lock_dir_unusable", "Discord bot token lock cannot be taken: the gateway lock directory ${c.lock_dir} is not usable by this user.", true)
+    if (try std.sys.Fs.make_dir_all(c.lock_dir)).is_err() { fail unusable }
+    let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(c.token)))
+    match move (try std.sys.Fs.lock_path_within("${c.lock_dir}/discord-bot-token-${key[0..16]}", std.time.millis(0))) {
+        .Ok(lock) => move lock,
+        .Err(e) => fail if e.kind == .TimedOut { dead("discord-bot-token_lock", "Discord bot token already in use. Stop the other gateway first.", true) } else { unusable },
+    }
+}
+
+priv fn serve(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, hermes.socket.Sockets, hermes.core.Settings, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log }
+    fails { hermes.platforms.kit.Fatal }
+{
+    let threads = load_threads(c)
+    std.sync.Shared.with_mutex(s, { mut st => st.is_stopped = false; st.is_listening = true; if st.threads.is_empty() { st.threads = threads } })
+    let ended: Result<(), hermes.platforms.kit.Fatal> = scope {
+        let hands = fork { work_all(c, s, bell, WORKERS) }
+        let r = try stay_connected(c, s, bell)
+        std.sync.Shared.with_mutex(s, { mut st => st.is_listening = false })
+        for _ in 0..WORKERS { let _ = bell.try_send(true) }
+        std.tasks.Task.join_ok(move hands)
+        r
+    }
+    hand_over_due(s, true)
+    if ended is .Err(f) { fail f }
+}
+
+priv fn work_all(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>, hands: u64)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, hermes.core.Settings, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log }
+{
+    scope {
+        if hands > 1 {
+            let others = fork { work_all(c, s, bell, hands - 1) }
+            work(c, s, bell)
+            std.tasks.Task.join_ok(move others)
+        } else { work(c, s, bell) }
+    }
+}
+
+/// Works on queued events. After the end of `listen` it finishes what already arrived.
+priv fn work(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, hermes.core.Settings, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log }
+{
+    loop {
+        let (next, is_listening) = std.sync.Shared.with_mutex(s, { mut st => (st.take_work(), st.is_listening) })
+        match next {
+            .Some(w) => {
+                match w.kind {
+                    "SETUP" => set_up(c, s),
+                    "MESSAGE_CREATE" => { let _ = take_message(c, s, w.body) },
+                    "INTERACTION_CREATE" => match hermes.core.uint_at(w.body, "type") ?? 0 { 3 => take_press(c, s, w.body), 2 | 4 => take_slash(c, s, w.body), _ => {} },
+                    "SYNC" => sync_commands(c, s),
+                    "RECOVER" => recover(c, s),
+                    "EXPIRED" => expire_card(c, s, w.body.as_str() ?? ""),
+                    _ => {},
+                }
+                std.sync.Shared.with_mutex(s, { mut st => st.busy = st.busy.filter({ l => l != w.lane }) })
+            },
+            .None => {
+                if !is_listening { return }
+                let _ = bell.recv_timeout(1_000_000_000)
+            },
+        }
+    }
+}
+
+/// After the first ready: looks up who the names in the allowlist are. Names are given up and taken by
+/// others, so every new connection asks again.
+priv fn set_up(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>) needs { http.Client, std.sys.Random, std.tasks.Tasks } {
+    let names = c.account_names()
+    if names.is_empty() { return }
+    let found: Vec<str> = []
+    for guild in std.sync.Shared.with_mutex(s, { st => st.guild_ids.clone() }) {
+        let after = "0"
+        loop {
+            let members = elements((try c.get("/guilds/$guild/members?limit=1000&after=$after")).ok() ?? .Null)
+            for m in members {
+                let user = part(m, "user")
+                after = text_of(user, "id")
+                if names.contains(std.text.ascii_lower_str(text_of(user, "username"))) && !found.contains(after) { found.push(after.clone()) }
+            }
+            if members.len() < 1_000 { break }
+        }
+    }
+    std.sync.Shared.with_mutex(s, { mut st => st.named_ids = found; st.is_set_up = true })
+}
+
+priv fn drop_message(c: Config, channel: str, id: str) needs { http.Client, std.sys.Random, std.tasks.Tasks } fails { ApiError } {
+    let _ = c.call(Call { verb: .Delete, path: "/channels/${snowflake(channel)?}/messages/${snowflake(id)?}" })?
+}
+
+/// Where a person's message is. The one that opened a thread is in the channel around it.
+priv fn seen_in(s: std.sync.Shared<std.sync.Mutex<State>>, to: hermes.platforms.kit.Target, message_id: str) -> str {
+    let place = room(to)
+    if place != message_id { return place }
+    std.sync.Shared.with_mutex(s, { st => st.channel(place).map({ move ch => ch.parent_id.clone() }) }) ?? place
+}

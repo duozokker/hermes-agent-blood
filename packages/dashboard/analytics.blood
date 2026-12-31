@@ -1,0 +1,164 @@
+namespace hermes.dashboard
+
+pub fn analytics(r: Request, key: str, mut db: bsqlite.Database) -> Reply
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,std.sys.IoError } {
+    let days = std.num.parse_u64(r.param("days","30")) ?? return invalid("days","int_parsing",r.param("days"))
+    if days==0 || days>365 { return error(422,"days must be between 1 and 365") }
+    let cutoff = hermes.store.now()-days.to_f64()*86400.0
+    let models = key.ends_with("/models")
+    let o = hermes.core.Obj.new()
+    o.uint("period_days",days)
+    let extra = if models { " AND model IS NOT NULL AND model<>''" } else { "" }
+    let totals = db.query_params("""
+        SELECT coalesce(sum(input_tokens),0) AS total_input,coalesce(sum(output_tokens),0) AS total_output,
+        coalesce(sum(cache_read_tokens),0) AS total_cache_read,coalesce(sum(reasoning_tokens),0) AS total_reasoning,
+        coalesce(sum(estimated_cost_usd),0) AS total_estimated_cost,coalesce(sum(actual_cost_usd),0) AS total_actual_cost,
+        count(*) AS total_sessions,coalesce(sum(api_call_count),0) AS total_api_calls
+        FROM sessions WHERE started_at>?$extra
+        """,[bsqlite.OwnedVal.Real(cutoff)])?
+    let sum = columns(totals,0,"usage")
+    let aux = hermes.store.usage_by(mut db,.Task,cutoff)?
+    if !aux.is_empty() { return pending() }
+    let rows: Vec<std.json.Value> = []
+    if models {
+        let routes = hermes.store.usage_by(mut db,.CallRoute,cutoff)?
+        let calls = !routes.is_empty()
+        if !calls { routes=hermes.store.usage_by(mut db,.Route,cutoff)? }
+        let names = Set.new<str>()
+        for i in 0..routes.len() {
+            let item = columns(routes,i,"usage").done()
+            let model = hermes.core.text_or(item,"model","")
+            let provider = hermes.core.text_or(item,"billing_provider","")
+            names.insert(model.clone())
+            let card = hermes.core.Obj.new()
+            hermes.core.each_field(item) { k,v => if k!="billing_provider" { card.put(k,v.clone()) } }
+            card.text("provider",provider)
+            if calls {
+                let tools = db.query_params("SELECT sum(tool_call_count) FROM sessions WHERE started_at>? AND model=? AND coalesce(billing_provider,'')=?",[
+                    bsqlite.OwnedVal.Real(cutoff),bsqlite.OwnedVal.text(model),bsqlite.OwnedVal.text(provider)])?
+                card.int("tool_calls",tools.rows[0].vals[0].as_i64() ?? 0)
+            }
+            card.put("capabilities",hermes.core.Obj.new().done())
+            rows.push(card.done())
+        }
+        sum.uint("distinct_models",names.len())
+        o.list("models",move rows)
+    } else {
+        let daily: Vec<std.json.Value> = []
+        for d in hermes.store.daily_usage(mut db,cutoff)? {
+            let row = hermes.core.Obj.new()
+            row.text("day",d.day)
+            row.uint("input_tokens",d.tokens.input)
+            row.uint("output_tokens",d.tokens.output)
+            row.uint("cache_read_tokens",d.tokens.cache_read)
+            row.uint("reasoning_tokens",d.tokens.reasoning)
+            row.float("estimated_cost",d.estimated)
+            row.float("actual_cost",d.actual)
+            row.uint("sessions",d.sessions)
+            row.uint("api_calls",d.calls)
+            daily.push(row.done())
+        }
+        o.list("daily",move daily)
+        let groups = hermes.store.usage_by(mut db,.Model,cutoff)?
+        for i in 0..groups.len() { rows.push(columns(groups,i,"usage").done()) }
+        o.list("by_model",move rows)
+        o.list("by_task",[])
+        activity(mut db,cutoff,mut o)?
+    }
+    o.put("totals",sum.done())
+    result(move o)
+}
+
+@derive(Copy)
+priv struct SkillUses {
+    views: u64 = 0
+    edits: u64 = 0
+    last: f64 = 0.0
+}
+
+/// Tool result rows and assistant calls can describe the same invocation.
+/// Take the higher count per session before combining sessions.
+priv fn activity(mut db: bsqlite.Database, cutoff: f64, mut o: hermes.core.Obj) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let counts = Map.new<str,u64>()
+    let results = hermes.store.insights(mut db,.Tools,cutoff,.None)?
+    for row in results.rows {
+        let session = row.vals[0].as_str() ?? continue
+        let name = row.vals[1].as_str() ?? continue
+        counts.insert("$session\0$name",(row.vals[2].as_i64() ?? 0).to_u64())
+    }
+    let calls = Map.new<str,u64>()
+    let skills = Map.new<str,SkillUses>()
+    let messages = db.query_params("""
+        SELECT m.session_id,m.tool_calls,m.timestamp FROM messages m JOIN sessions s ON s.id=m.session_id
+        WHERE s.started_at>=? AND m.role='assistant' AND m.tool_calls IS NOT NULL
+        """,[bsqlite.OwnedVal.Real(cutoff)])?
+    let views: u64 = 0
+    let edits: u64 = 0
+    for row in messages.rows {
+        let session = row.vals[0].as_str() ?? continue
+        let .List(items) = std.json.Value.parse(row.vals[1].as_str() ?? "") ?? continue else { continue }
+        for i in 0..items.len() {
+            let item=items[i]
+            let call = hermes.core.at(item,"function") ?? item.clone()
+            let name = hermes.core.text_at(call,"name") ?? continue
+            let k = "$session\0$name"
+            let n = (calls.get(k) ?? 0)+1
+            calls.insert(k.clone(),n)
+            counts.insert(k.clone(),std.num.max(n,counts.get(k) ?? 0))
+            if name!="skill_view" && name!="skill_manage" { continue }
+            let args = hermes.core.at(call,"arguments") ?? continue
+            if args.as_str() is .Some(raw) { args=std.json.Value.parse(raw) ?? continue }
+            let skill = hermes.core.text_or(args,"name","").trim()
+            if skill.is_empty() { continue }
+            let stat = skills.get(skill) ?? SkillUses {}
+            if name=="skill_view" { stat.views+=1
+                views+=1 }
+            else { stat.edits+=1
+                edits+=1 }
+            stat.last=std.num.max(stat.last,row.vals[2].as_f64() ?? 0.0)
+            skills.insert(skill.clone(),stat)
+        }
+    }
+    let totals=Map.new<str,u64>()
+    let total: u64 = 0
+    for key in counts.keys() {
+        let n=counts.get(key) ?? continue
+        let name = (key.split_once("\0") ?? continue).after.clone()
+        totals.insert(name.clone(),(totals.get(name) ?? 0)+n)
+        total+=n
+    }
+    let names = totals.keys()
+    names.sort_by({ a,b => (totals.get(b) ?? 0).cmp(totals.get(a) ?? 0) })
+    let tools: Vec<std.json.Value> = []
+    for name in names {
+        let row=hermes.core.Obj.new()
+        let n=totals.get(name) ?? 0
+        row.text("tool",name)
+        row.uint("count",n)
+        row.float("percentage",n.to_f64()/total.to_f64()*100.0)
+        tools.push(row.done())
+    }
+    o.list("tools",move tools)
+    let summary=hermes.core.Obj.new()
+    summary.uint("total_skill_loads",views)
+    summary.uint("total_skill_edits",edits)
+    summary.uint("total_skill_actions",views+edits)
+    summary.uint("distinct_skills_used",skills.len())
+    let top: Vec<std.json.Value> = []
+    for name in skills.keys() {
+        let stat=skills.get(name) ?? continue
+        let item=hermes.core.Obj.new()
+        item.text("skill",name)
+        item.uint("view_count",stat.views)
+        item.uint("manage_count",stat.edits)
+        item.uint("total_count",stat.views+stat.edits)
+        item.float("percentage",(stat.views+stat.edits).to_f64()/(views+edits).to_f64()*100.0)
+        item.float("last_used_at",stat.last)
+        top.push(item.done())
+    }
+    top.sort_by({ a,b => (hermes.core.uint_at(b,"total_count") ?? 0).cmp(hermes.core.uint_at(a,"total_count") ?? 0) })
+    let section=hermes.core.Obj.new()
+    section.put("summary",summary.done())
+    section.list("top_skills",move top)
+    o.put("skills",section.done())
+}

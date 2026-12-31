@@ -1,0 +1,130 @@
+namespace hermes.monitor
+
+/// Only counts and boolean states enter metric payloads.
+pub struct Health {
+    pub up: bool
+    pub active_agents: u64
+    pub busy: bool
+    pub drainable: bool
+    pub restart_requested: bool
+}
+
+pub struct Export {
+    pub endpoint: str
+    pub instance: str
+    pub headers_env: std.json.Value = .Null
+    pub metrics_interval: u64 = 60
+    pub logs_interval: u64 = 5
+    pub metrics: bool = true
+    pub diagnostics: bool = true
+    pub warnings: bool = true
+}
+
+pub fn exporter(home: str) -> Option<Export> needs { hermes.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let path = "monitoring.gateway_health_export"
+    let otlp = "monitoring.export.otlp"
+    if !hermes.core.setting_flag("$path.enabled", false) || !hermes.core.setting_flag("$otlp.enabled", false) { return .None }
+    let endpoint = hermes.core.setting_text("$otlp.endpoint", "").trim()
+    let url = http.parse_url(endpoint) ?? return .None
+    if !(url.scheme is .Https) && url.host != "127.0.0.1" && url.host != "::1" && url.host != "localhost" { return .None }
+    let id = hermes.core.setting_text("monitoring.install_id", "").trim()
+    if id.is_empty() {
+        let uuid = std.Uuid.v4() ?? return .None
+        id = uuid.text()
+        hermes.config.change_settings(home, [("monitoring.install_id", .Some(.Str(id.clone())))]) ?? return .None
+    }
+    let digest = std.enc.hex_32(std.crypto.sha256(id))
+    .Some(Export {
+        endpoint, instance: "sha256:${digest[0..24]}", headers_env: hermes.core.Settings.value("$otlp.headers_env") ?? .Null,
+        metrics_interval: std.num.max(1, hermes.core.setting_uint("$path.export_interval_seconds", 60)),
+        logs_interval: std.num.max(1, hermes.core.setting_uint("$path.logs_export_interval_seconds", 5)),
+        metrics: hermes.core.setting_flag("$path.metrics_enabled", true),
+        diagnostics: hermes.core.setting_flag("$path.diagnostic_events_enabled", true),
+        warnings: hermes.core.setting_flag("$path.warning_error_events_enabled", true)
+    })
+}
+
+priv fn bit(v: bool) -> u64 { if v { 1 } else { 0 } }
+
+priv fn category(error: str) -> str {
+    let s = error.lower()
+    for word in ["auth", "token", "unauthorized", "forbidden", "401", "403"] { if s.contains(word) { return "auth_failed" } }
+    if s.contains("rate") && s.contains("limit") { return "rate_limited" }
+    if s.contains("timeout") || s.contains("timed out") { return "timeout" }
+    for word in ["network", "connection", "dns", "socket", "connect call failed", "failed to connect", "cannot connect", "unreachable", "name resolution"] {
+        if s.contains(word) { return "network_error" }
+    }
+    if s.contains("config") || s.contains("missing") || s.contains("invalid") { return "invalid_config" }
+    if s.contains("startup") { return "startup_failed" }
+    if s.contains("fatal") { return "platform_fatal" }
+    "unknown"
+}
+
+priv fn resource(e: Export) -> str {
+    let id = std.json.Value.Str(e.instance.clone()).encode()
+    "{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"hermes-gateway\"}},{\"key\":\"service.instance.id\",\"value\":{\"stringValue\":$id}},{\"key\":\"deployment.environment.name\",\"value\":{\"stringValue\":\"production\"}}]}"
+}
+
+pub fn Export.metrics_json(e: Export, h: Health, ns: u64) -> str {
+    let entries: Vec<str> = []
+    for (name, value) in [("up", bit(h.up)), ("active_agents", h.active_agents), ("busy", bit(h.busy)),
+        ("drainable", bit(h.drainable)), ("restart_requested", bit(h.restart_requested))] {
+        entries.push("{\"name\":\"hermes.gateway.$name\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"$ns\",\"asInt\":\"$value\"}]}}")
+    }
+    "{\"resourceMetrics\":[{\"resource\":${resource(e)},\"scopeMetrics\":[{\"metrics\":[${std.text.join(entries, ",")}]}]}]}"
+}
+
+/// A diagnostic is reduced to an operational class before it enters the export buffer.
+pub fn Export.logs_json(e: Export, errors: [str], ns: u64) -> str {
+    let records: Vec<str> = []
+    for error in errors {
+        records.push("{\"timeUnixNano\":\"$ns\",\"severityText\":\"ERROR\",\"severityNumber\":17,\"body\":{\"stringValue\":\"${category(error)}\"}}")
+    }
+    "{\"resourceLogs\":[{\"resource\":${resource(e)},\"scopeLogs\":[{\"logRecords\":[${std.text.join(records, ",")}]}]}]}"
+}
+
+priv fn post(e: Export, signal: str, body: str) -> bool needs { std.sys.Env, http.Client } {
+    let endpoint = e.endpoint.clone()
+    for suffix in ["/v1/traces", "/v1/metrics", "/v1/logs"] {
+        if endpoint.ends_with(suffix) { endpoint = endpoint[0..endpoint.len() - suffix.len()].clone()
+            break }
+    }
+    if endpoint.ends_with("/") { endpoint = endpoint[0..endpoint.len() - 1].clone() }
+    let req = http.ClientRequest.post("$endpoint/v1/$signal").with_json_body(body).with_timeout(http.ClientTimeout { total_ms: 10000 })
+    for name in hermes.config.key_names(e.headers_env) {
+        let key = hermes.core.text_or(e.headers_env, name, "")
+        let .Some(value) = std.sys.Env.var_non_empty(key) else { continue }
+        req = req.with_header(name, value) ?? return false
+    }
+    let reply = http.Client.execute(req) ?? return false
+    reply.is_ok()
+}
+
+pub fn Export.send_metrics(e: Export, h: Health) -> bool needs { std.sys.Clock, std.sys.Env, http.Client } {
+    e.metrics && post(e, "metrics", e.metrics_json(h, std.sys.Clock.wall().ns.to_u64()))
+}
+
+pub fn Export.send_logs(e: Export, errors: [str], warning: bool) -> bool needs { std.sys.Clock, std.sys.Env, http.Client } {
+    if (warning && !e.warnings) || (!warning && !e.diagnostics) || errors.len() == 0 { return false }
+    post(e, "logs", e.logs_json(errors, std.sys.Clock.wall().ns.to_u64()))
+}
+
+test "health is opt-in and never exports raw diagnostic strings or install ids" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { hermes.core.Settings.None } { assert exporter(tmp.path()).is_none() }
+        let settings: Vec<(str, std.json.Value)> = [("monitoring.install_id", .Str("private-id")),
+            ("monitoring.gateway_health_export.enabled", .Bool(true)), ("monitoring.export.otlp.enabled", .Bool(true)),
+            ("monitoring.export.otlp.endpoint", .Str("http://127.0.0.1:4318"))]
+        provide { hermes.core.Settings.Of(settings) } {
+            let .Some(e) = exporter(tmp.path()) else { fail NotFound {} }
+            assert e.metrics_interval == 60 && e.logs_interval == 5 && e.instance.starts_with("sha256:")
+            let body = e.logs_json(["auth failed user@example.test", "timeout private-id"], 1234)
+            assert !body.contains("private-id") && !body.contains("@example.test") && body.contains("auth_failed")
+            assert std.json.Value.parse(body)?.is_object()
+            let health = Health { up: true, active_agents: 2, busy: true, drainable: false, restart_requested: false }
+            assert std.json.Value.parse(e.metrics_json(health, 1234))?.is_object()
+        }
+    }
+}

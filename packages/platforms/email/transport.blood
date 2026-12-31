@@ -1,0 +1,244 @@
+namespace hermes.platforms.email
+
+priv fn smtp_response(mut r: hermes.platforms.stream.Reader) -> (u64, str) needs { hermes.platforms.stream.Streams } fails { hermes.platforms.stream.Error } {
+    let banner = ""
+    loop {
+        let line = r.line()?
+        if line.len() < 3 || !line.is_char_boundary(3) || banner.len() > 65536 { fail .Protocol }
+        let code = line[0..3].parse_u64() ?? 0
+        banner.push("$line\n")
+        if line.len() == 3 || line.byte(3) != '-' { return (code, banner) }
+    }
+}
+
+priv fn command(mut r: hermes.platforms.stream.Reader, line: str, expected: u64) -> str needs { hermes.platforms.stream.Streams } fails { hermes.platforms.stream.Error } {
+    if !line.is_empty() { hermes.platforms.stream.line(r.id,line)? }
+    let (code, reply) = smtp_response(mut r)?
+    if code != expected { fail .Protocol }
+    reply
+}
+
+priv fn connect(c: Config) -> u64 needs { hermes.platforms.stream.Streams } fails { hermes.platforms.stream.Error } {
+    match (try hermes.platforms.stream.Streams.open(c.smtp)) {
+        .Ok(id) => id,
+        .Err(.Connect) | .Err(.Timeout) => {
+            let ipv4 = c.smtp.clone()
+            ipv4.ipv4_only = true
+            hermes.platforms.stream.Streams.open(ipv4)?
+        },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn login(c: Config, mut r: hermes.platforms.stream.Reader) -> u64 needs { hermes.platforms.stream.Streams } fails { hermes.platforms.stream.Error } {
+    let _ = command(mut r,"",220)?
+    let features = command(mut r,"EHLO localhost",250)?
+    if c.smtp_starttls {
+        let _ = command(mut r,"STARTTLS",220)?
+        r.start_tls()?
+        features = command(mut r,"EHLO localhost",250)?
+    }
+    if features.contains("LOGIN") && !features.contains("PLAIN") {
+        let _ = command(mut r,"AUTH LOGIN",334)?
+        let _ = command(mut r,std.enc.base64_str(c.address,.Standard),334)?
+        hermes.platforms.stream.line(r.id,std.enc.base64_str(c.password,.Standard))?
+    } else {
+        let auth = std.enc.base64_str("\0${c.address}\0${c.password}",.Standard)
+        hermes.platforms.stream.line(r.id,"AUTH PLAIN $auth")?
+    }
+    smtp_response(mut r)?.0
+}
+
+priv fn smtp(c: Config, letter: Letter) needs { hermes.platforms.stream.Streams } fails { hermes.platforms.kit.SendError } {
+    let error = hermes.platforms.kit.SendError { kind: .Transient, message: "SMTP connection to ${c.smtp.host} failed" }
+    let .Ok(id) = try connect(c) else { fail error }
+    defer hermes.platforms.stream.Streams.close(id)
+    let r = hermes.platforms.stream.Reader.new(id)
+    if (login(c, mut r) ?? 0) != 235 { fail hermes.platforms.kit.SendError { kind: .Forbidden, message: "SMTP authentication failed" } }
+    if (try command(mut r, "MAIL FROM:<${c.address}>", 250)) is .Err(_) ||
+       (try command(mut r, "RCPT TO:<${letter.to}>", 250)) is .Err(_) ||
+       (try command(mut r, "DATA", 354)) is .Err(_) { fail error }
+    let body = letter.raw.replace("\r\n.", "\r\n..")
+    if (try hermes.platforms.stream.Streams.write(id,"$body.\r\n")) is .Err(_) || (try command(mut r, "", 250)) is .Err(_) {
+        fail hermes.platforms.kit.SendError { kind: .Uncertain, message: "Email send failed: no SMTP confirmation" }
+    }
+    hermes.platforms.stream.line(id,"QUIT") ?? ()
+}
+
+pub fn standalone(c: Config, to: str, body: str) -> hermes.platforms.kit.Sent needs { hermes.platforms.stream.Streams, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { hermes.platforms.kit.SendError } {
+    if c.address.is_empty() || c.password.is_empty() || c.smtp.host.is_empty() {
+        fail hermes.platforms.kit.SendError { kind: .Forbidden, message: "Email not configured (EMAIL_ADDRESS, EMAIL_PASSWORD, EMAIL_SMTP_HOST required)" }
+    }
+    let letter = compose(c,hermes.platforms.kit.Target { chat_id: to.clone() },Thread {},body,[],true)?
+    smtp(c,letter)?
+    hermes.platforms.kit.Sent { ids: [letter.id.clone()] }
+}
+
+priv struct State {
+    stopped: bool = false
+    initialized: bool = false
+    failures: u64 = 0
+    uids: hermes.platforms.kit.Seen
+    threads: Map<str, Thread>
+}
+
+priv fn open_state() -> std.sync.Shared<std.sync.Mutex<State>> {
+    std.sync.Shared.new_mutex(State { uids: hermes.platforms.kit.Seen.new(2000, std.u64.MAX), threads: Map.new() })
+}
+priv fn close_state(move s: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.release_mutex<State>(move s) }
+priv fn stopped(s: std.sync.Shared<std.sync.Mutex<State>>) -> bool { std.sync.Shared.with_mutex(s, { x => x.stopped }) }
+
+priv fn probe(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>) needs { hermes.platforms.stream.Streams } fails { hermes.platforms.kit.Fatal } {
+    let error = hermes.platforms.kit.Fatal { code: "email_smtp_connect_error", message: "SMTP connection to ${c.smtp.host} failed", retryable: true }
+    let .Ok(id) = try connect(c) else { fail error }
+    defer hermes.platforms.stream.Streams.close(id)
+    let reader = hermes.platforms.stream.Reader.new(id)
+    let .Ok(code) = try login(c, mut reader) else { fail error }
+    hermes.platforms.stream.line(id,"QUIT") ?? ()
+    let permanent = code >= 500 && code < 600
+    let streak = std.sync.Shared.with_mutex(s, { mut x =>
+        if code == 235 { x.failures = 0 }
+        if permanent { x.failures += 1 }
+        let count = x.failures
+        if count == 5 { x.failures = 0 }
+        count
+    })
+    if code != 235 {
+        let reason = if permanent { "(consecutive failure $streak/5)" } else { "(temporary 4xx rejection; will retry)" }
+        fail hermes.platforms.kit.Fatal { code: "email_auth_error", retryable: streak < 5, message: "SMTP authentication failed for ${c.address}: $code $reason. Check EMAIL_PASSWORD (for Gmail/Outlook this must be an app password, not the account password)." }
+    }
+}
+
+priv struct Response { lines: Vec<str> = [], literal: str = "" }
+
+priv fn imap(mut reader: hermes.platforms.stream.Reader, cmd: str, cap: u64 = 0) -> Response needs { hermes.platforms.stream.Streams } fails { hermes.platforms.stream.Error } {
+    hermes.platforms.stream.line(reader.id,"a $cmd")?
+    let response = Response {}
+    loop {
+        let line = reader.line()?
+        if line.starts_with("a OK") { return response }
+        if line.starts_with("a ") || line.starts_with("* BYE") { fail .Protocol }
+        if line.ends_with("}") {
+            let at = std.text.rfind(line,"{") ?? line.len()
+            if at >= line.len()-1 { fail .Protocol }
+            let size = line[at+1..line.len()-1].parse_u64() ?? std.u64.MAX
+            let bytes = reader.literal(size,cap)?
+            response.literal = std.text.from_utf8_lossy(bytes.view_of())
+        } else {
+            if response.lines.len() >= 4096 { fail .Limit }
+            response.lines.push(line.clone())
+        }
+    }
+}
+
+priv fn quoted(value: str) -> str { "\"${value.replace("\\","\\\\").replace("\"","\\\"")}\"" }
+
+priv fn inbox(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, baseline: bool) needs { hermes.platforms.stream.Streams, std.sys.Random, std.sys.Fs, hermes.platforms.kit.Inbox, std.Log, std.sys.Process, hermes.platforms.kit.Access } fails { hermes.platforms.stream.Error } {
+    let id = hermes.platforms.stream.Streams.open(c.imap)?
+    defer hermes.platforms.stream.Streams.close(id)
+    let reader = hermes.platforms.stream.Reader.new(id)
+    if !reader.line()?.starts_with("* OK") { fail .Protocol }
+    if c.imap_starttls {
+        let _ = imap(mut reader,"STARTTLS")?
+        reader.start_tls()?
+    }
+    let caps = imap(mut reader,"CAPABILITY")?
+    let _ = imap(mut reader,"LOGIN ${quoted(c.address)} ${quoted(c.password)}")?
+    if caps.lines.any({ line => line.starts_with("* CAPABILITY ") && line.split(" ").contains("ID") }) {
+        if (try imap(mut reader, "ID (\"name\" \"hermes-agent\" \"version\" ${quoted(c.version)} \"vendor\" \"NousResearch\" \"support-email\" \"noreply@nousresearch.com\")")) is .Err(_) { std.Log.debug("[Email] IMAP ID command not accepted") }
+    }
+    let _ = imap(mut reader, "SELECT INBOX")?
+    let search = imap(mut reader, if baseline { "UID SEARCH ALL" } else { "UID SEARCH UNSEEN" })?
+    for line in search.lines {
+        if !line.starts_with("* SEARCH ") { continue }
+        let list = line[9..line.len()].clone()
+        for uid in list.split(" ") {
+            if (uid.parse_u64() ?? 0) == 0 { continue }
+            if std.sync.Shared.with_mutex(s, { x => x.uids.contains(uid,0) }) { continue }
+            if !baseline {
+                let peek = imap(mut reader, "UID FETCH $uid (BODY.PEEK[HEADER.FIELDS (FROM AUTHENTICATION-RESULTS AUTO-SUBMITTED PRECEDENCE X-AUTO-RESPONSE-SUPPRESS LIST-UNSUBSCRIBE)]<0.65537>)", 65537)?
+                let fields = if peek.literal.len() > 65536 { Map.new<str,str>() } else { headers(peek.literal) }
+                let allowed = try preflight(c,fields)
+                if allowed is .Ok(.Some(sender)) {
+                    let msg = imap(mut reader,"UID FETCH $uid (RFC822)", 268435456)?
+                    if parse(c,msg.literal,sender) is .Some((event, thread)) {
+                        std.sync.Shared.with_mutex(s, { mut x => x.threads.insert(sender.clone(),thread.clone()) })
+                        hermes.platforms.kit.Inbox.receive(.Message(event.clone()))
+                    }
+                } else {
+                    if fields.is_empty() { std.Log.warn("[Email] Unusable pre-authorization headers for UID $uid, skipping") }
+                    else if allowed is .Err(e) {
+                        let hint = match e.reason {
+                            "no Authentication-Results header" => " If your mail server does not stamp Authentication-Results, set platforms.email.require_authenticated_sender: false (or EMAIL_TRUST_FROM_HEADER=true) to accept the risk.",
+                            "no Authentication-Results from trusted authserv-id" => " Check that platforms.email.authserv_id (EMAIL_AUTHSERV_ID) names your mail server.",
+                            _ => "",
+                        }
+                        std.Log.warn("[Email] Dropping sender with unauthenticated From (${e.reason}).$hint")
+                    } else { std.Log.debug("[Email] Dropping unauthorized or automated sender at dispatch") }
+                    let _ = imap(mut reader,"UID STORE $uid +FLAGS.SILENT (\\Seen)")?
+                }
+            }
+            std.sync.Shared.with_mutex(s, { mut x => x.uids.add(uid,0) })
+        }
+    }
+    hermes.platforms.stream.line(id,"a LOGOUT") ?? ()
+}
+
+pub layer Email(config: Config): hermes.platforms.kit.Adapter needs { hermes.platforms.stream.Streams, hermes.platforms.kit.Inbox, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.Log, std.sys.Process, hermes.platforms.kit.Access } {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = open_state()
+    defer close_state(move state)
+
+    fn info() -> hermes.platforms.kit.Info {
+        hermes.platforms.kit.Info { name: "email", max_length: 50000, hint: "You are communicating via email. Write clear, well-structured responses suitable for email. Use plain text formatting (no markdown). Keep responses concise but complete. You can send file attachments — include MEDIA:/absolute/path/to/file in your response. The subject line is preserved for threading. Do not include greetings or sign-offs unless contextually appropriate." }
+    }
+    fn chat_info(chat: str) -> hermes.platforms.kit.ChatInfo { hermes.platforms.kit.ChatInfo { id: chat.clone(), name: chat.clone(), chat_type: .Dm } }
+    fn stop() { std.sync.Shared.with_mutex(state, { mut x => x.stopped = true }) }
+    fn listen() fails { hermes.platforms.kit.Fatal } {
+        if !config.ready() { fail hermes.platforms.kit.Fatal { code: "email_missing_configuration", message: "Not configured — missing ${std.text.join(config.missing(), ", ")}. Set it via `hermes gateway setup` (env) or platforms.email in config.yaml.", retryable: false } }
+        for endpoint in [config.imap.clone(), config.smtp.clone()] {
+            if !endpoint.verify && endpoint.host != "127.0.0.1" && endpoint.host != "::1" && endpoint.host != "localhost" {
+                std.Log.warn("TLS verification disabled for non-loopback host ${endpoint.host}")
+            }
+        }
+        if config.require_authenticated_sender && config.authserv_id.is_empty() {
+            std.Log.warn("[Email] authserv-id is not configured; refusing to trust Authentication-Results")
+        }
+        let cold = std.sync.Shared.with_mutex(state, { mut x => x.stopped = false; !x.initialized })
+        if cold {
+            if (try inbox(config, state, true)) is .Err(_) { fail hermes.platforms.kit.Fatal { code: "email_imap_connect_error", message: "IMAP connection failed", retryable: true } }
+            std.sync.Shared.with_mutex(state, { mut x => x.initialized = true })
+        }
+        probe(config, state)?
+        hermes.platforms.kit.Inbox.receive(.Connected(config.address.clone()))
+        while !stopped(state) {
+            if (try inbox(config, state, false)) is .Err(_) { fail hermes.platforms.kit.Fatal { code: "email_imap_fetch_failed", message: "IMAP fetch failed", retryable: true } }
+            for _ in 0..std.num.clamp(config.poll_interval,1,86400)*10 {
+                if stopped(state) || (try std.tasks.sleep(std.time.millis(100))) is .Err(_) { return }
+            }
+        }
+    }
+    fn send(to: hermes.platforms.kit.Target, text: str) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        let parts = hermes.platforms.kit.chunk(text,50000)
+        deliver(config,state,to,parts,[])?
+    }
+    fn send_parts(to: hermes.platforms.kit.Target, parts: Vec<str>) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } { deliver(config,state,to,parts,[])? }
+    fn send_files(to: hermes.platforms.kit.Target, files: Vec<hermes.platforms.kit.OutFile>) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        if files.is_empty() { return hermes.platforms.kit.Sent {} }
+        deliver(config,state,to,[files[0].caption.clone()],files)?
+    }
+}
+
+priv fn deliver(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, to: hermes.platforms.kit.Target, parts: Vec<str>, files: Vec<hermes.platforms.kit.OutFile>) -> hermes.platforms.kit.Sent
+    needs { hermes.platforms.stream.Streams, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { hermes.platforms.kit.SendError } {
+    let thread = std.sync.Shared.with_mutex(s, { x => x.threads.get(to.chat_id) ?? Thread {} })
+    let ids: Vec<str> = []
+    for i in 0..parts.len() {
+        let letter = compose(c, to, thread, parts[i], files)?
+        if (try smtp(c,letter)) is .Err(e) {
+            let start = if e.kind == .Uncertain { i+1 } else { i }
+            fail hermes.platforms.kit.SendError { kind: e.kind, message: e.message.clone(), sent: ids, rest: parts.slice(start,parts.len()) }
+        }
+        ids.push(letter.id.clone())
+    }
+    hermes.platforms.kit.Sent { ids }
+}

@@ -1,0 +1,176 @@
+namespace hermes.rooms
+
+priv const FILES:str="""
+    CREATE TABLE IF NOT EXISTS hosted_room_attachment_blobs(
+        blob_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL UNIQUE, size INTEGER NOT NULL,
+        ref_count INTEGER NOT NULL, created_at REAL NOT NULL);
+    CREATE TABLE IF NOT EXISTS hosted_room_attachments(
+        attachment_id TEXT PRIMARY KEY,upload_id TEXT NOT NULL,room_id TEXT NOT NULL,event_id TEXT,
+        kind TEXT NOT NULL,name TEXT NOT NULL,size INTEGER NOT NULL,mime TEXT NOT NULL,sha256 TEXT NOT NULL,
+        blob_id TEXT NOT NULL,recipient_member_ids_json TEXT NOT NULL DEFAULT '[]',viewer_access INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL,created_at REAL NOT NULL,updated_at REAL NOT NULL,expires_at REAL,catalog_name TEXT,
+        UNIQUE(room_id,upload_id),FOREIGN KEY(blob_id) REFERENCES hosted_room_attachment_blobs(blob_id));
+    """
+priv const COLUMNS:str="attachment_id,kind,name,size,mime,sha256,state,created_at,event_id,blob_id,recipient_member_ids_json,viewer_access,expires_at"
+
+priv fn meta(row:[bsqlite.OwnedVal],replay:bool=false) -> std.json.Value {
+    let o=hermes.core.Obj.new()
+    for (i,k) in [(0u64,"attachment_id"),(1u64,"kind"),(2u64,"name"),(4u64,"mime"),(5u64,"sha256"),(6u64,"state")] {
+        o.text(k,row[i].as_str() ?? "")
+    }
+    o.int("size",row[3].as_i64() ?? 0)
+    o.float("created_at",hermes.store.real(row[7]))
+    o.text_opt("event_id",row[8].as_str())
+    o.flag("idempotent",replay)
+    hermes.core.Obj.done(move o)
+}
+
+priv fn blob_path(c:Config,blob:str) -> str fails {hermes.store.Error} {
+    if !blob.starts_with("blob_") || blob.len()!=37 {fail hermes.store.Error.Invalid("invalid blob id")}
+    let _=hermes.store.room_key(blob,"blob_id")?
+    std.path.join(std.path.parent(c.path) ?? ".","hosted-room-attachments/blobs/$blob")
+}
+
+priv fn validate(kind:str,name:str,mime:str,data:[u8]) fails {hermes.store.Error} {
+    if name.is_empty() || std.text.char_count(name)>255 || name=="." || name==".." || name.contains("/") ||
+        name.contains("\\") || name.contains("\u{0}") || name.contains("\n") || name.contains("\r") {
+        fail hermes.store.Error.Invalid("attachment name must be a bounded basename")
+    }
+    let parts=mime.split("/")
+    if mime.len()>127 || parts.len()!=2 {fail hermes.store.Error.Invalid("attachment mime is invalid")}
+    for part in parts {
+        if part.is_empty() {fail hermes.store.Error.Invalid("attachment mime is invalid")}
+        for (i,ch) in part.char_indices() {
+            if (ch>='a' && ch<='z') || (ch>='0' && ch<='9') || (i>0 && "!#$&^_.+-".contains(std.text.from_scalar(ch))) {continue}
+            fail hermes.store.Error.Invalid("attachment mime is invalid")
+        }
+    }
+    if data.is_empty() || data.len()>15000000 {fail hermes.store.Error.Invalid("invalid_params")}
+    if kind=="image" {
+        if !["image/png","image/jpeg","image/gif","image/bmp","image/webp"].to_vec().contains(mime) || std.mime.sniff(data)!=mime {
+            fail hermes.store.Error.Invalid("image bytes do not match the declared MIME type")
+        }
+    } else if kind=="pdf" {
+        if mime!="application/pdf" || data.len()<5 || (std.bytes.to_str(data[0..5]) ?? "")!="%PDF-" {fail hermes.store.Error.Invalid("PDF bytes do not match application/pdf")}
+    } else if kind=="file" {
+        if mime.starts_with("image/") || mime=="application/pdf" {fail hermes.store.Error.Invalid("image and PDF MIME types require their matching kind")}
+        if mime.starts_with("text/") && (std.bytes.to_str(data) ?? "\u{0}").contains("\u{0}") {fail hermes.store.Error.Invalid("text bytes do not match the declared MIME type")}
+    } else {fail hermes.store.Error.Invalid("attachment kind must be image, pdf, or file")}
+}
+
+pub fn store_blob(path:str,data:[u8]) needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let fd=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,data)?
+}
+
+pub fn upload(mut db:bsqlite.Database,c:Config,id:str,p:std.json.Value) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Random} fails {bsqlite.Error,hermes.store.Error} {
+    let token=key(p,"upload_id")?
+    let raw=field(p,"data_base64")
+    if raw.len()>20000000 {fail hermes.store.Error.Invalid("invalid_params")}
+    let bytes=std.enc.base64_decode_vec(raw,.Standard) ?? fail hermes.store.Error.Invalid("invalid_params")
+    let name=field(p,"name").trim()
+    let kind=field(p,"kind")
+    let mime=std.text.ascii_lower_str(field(p,"mime").trim())
+    validate(kind,name,mime,bytes)?
+    let hash=std.enc.hex_str(std.crypto.sha256(bytes))
+    let now=hermes.store.now()
+    db.transaction_immediate(|mut tx:bsqlite.Database| -> std.json.Value {
+        if field(state(mut tx,id)?,"authority_gateway_id")!=c.gateway {fail hermes.store.Error.Invalid("stale hosted room authority")}
+        let _=tx.exec(FILES)?
+        let args=[bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(token)]
+        let query="SELECT $COLUMNS FROM hosted_room_attachments WHERE room_id=? AND upload_id=?"
+        let old=tx.query_params(query,args)?
+        if !old.is_empty() {
+            let item=meta(old.rows[0].vals,true)
+            if field(item,"sha256")!=hash || field(item,"name")!=name || field(item,"mime")!=mime || field(item,"kind")!=kind {
+                fail hermes.store.Error.Invalid("upload_id was already used for different attachment content")
+            }
+            return item
+        }
+        let usage=tx.query_params("SELECT count(*),sum(size) FROM hosted_room_attachments WHERE room_id=? AND state='uploaded'",[bsqlite.OwnedVal.text(id)])?
+        if (usage.rows[0].vals[0].as_i64() ?? 0)>=64 || (usage.rows[0].vals[1].as_i64() ?? 0)+bytes.len().to_i64()>104857600 {fail hermes.store.Error.Invalid("room pending attachment capacity exhausted")}
+        let blobs=tx.query_params("SELECT blob_id FROM hosted_room_attachment_blobs WHERE sha256=?",[bsqlite.OwnedVal.text(hash)])?
+        let blob=""
+        if blobs.is_empty() {
+            blob="blob_${hermes.store.uuid()?.replace("-","")}"
+            let _=tx.exec_params("INSERT INTO hosted_room_attachment_blobs(blob_id,sha256,size,ref_count,created_at) VALUES(?,?,?,1,?)",
+                [bsqlite.OwnedVal.text(blob),bsqlite.OwnedVal.text(hash),.Int(bytes.len().to_i64()),.Real(now)])?
+        } else {
+            blob=blobs.rows[0].vals[0].as_str() ?? ""
+            let _=tx.exec_params("UPDATE hosted_room_attachment_blobs SET ref_count=ref_count+1 WHERE blob_id=?",[bsqlite.OwnedVal.text(blob)])?
+        }
+        let aid="att_${hermes.store.uuid()?.replace("-","")}"
+        let _=tx.exec_params("""
+            INSERT INTO hosted_room_attachments(attachment_id,upload_id,room_id,kind,name,size,mime,sha256,blob_id,state,created_at,updated_at,expires_at,catalog_name)
+            VALUES(?,?,?,?,?,?,?,?,?,'uploaded',?,?,?,?)
+            """,[bsqlite.OwnedVal.text(aid),bsqlite.OwnedVal.text(token),bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(kind),
+            bsqlite.OwnedVal.text(name),.Int(bytes.len().to_i64()),bsqlite.OwnedVal.text(mime),bsqlite.OwnedVal.text(hash),bsqlite.OwnedVal.text(blob),
+            .Real(now),.Real(now),.Real(now+3600.0),bsqlite.OwnedVal.text(std.text.ascii_lower_str(name))])?
+        let result=meta(tx.query_params(query,args)?.rows[0].vals)
+        if blobs.is_empty() {store_blob(blob_path(c,blob)?,bytes) ?? fail hermes.store.Error.Invalid("attachment storage unavailable")}
+        result
+    })?
+}
+
+pub fn bind_uploads(mut tx:bsqlite.Database,id:str,ev:hermes.store.RoomEvent)
+    needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error,hermes.store.Error} {
+    let .Some(items)=ev.payload.get_view("attachments") else {return}
+    if !items.is_array() || items.len()>8 {fail hermes.store.Error.Invalid("invalid attachment manifest")}
+    if items.len()==0 {return}
+    let _=tx.exec(FILES)?
+    let seen:Vec<str> = []
+    let total:u64=0
+    let members=hermes.core.items_at(state(mut tx,id)?,"members")
+    let recipients=hermes.core.list(members.map {m=>std.json.Value.Str(field(m,"member_id"))}).encode()
+    for entry in hermes.core.items_at(ev.payload,"attachments") {
+        let aid=key(entry,"attachment_id")?
+        if seen.contains(aid) || entry.len()!=5 {fail hermes.store.Error.Invalid("invalid attachment manifest")}
+        seen.push(aid.clone())
+        let rows=tx.query_params("SELECT $COLUMNS FROM hosted_room_attachments WHERE room_id=? AND attachment_id=?",[bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(aid)])?
+        if rows.is_empty() {fail hermes.store.Error.Invalid("unknown attachment")}
+        let row=rows.rows[0].vals
+        let actual=meta(row)
+        for k in ["name","kind","mime","attachment_id"] {
+            if field(actual,k)!=field(entry,k) {fail hermes.store.Error.Invalid("attachment manifest does not match uploaded content")}
+        }
+        total+=number(actual,"size")
+        if number(actual,"size")!=number(entry,"size") || total>25000000 {fail hermes.store.Error.Invalid("invalid attachment size")}
+        if field(actual,"event_id")==ev.id {continue}
+        if field(actual,"state")!="uploaded" || hermes.store.real(row[12])<=hermes.store.now() {fail hermes.store.Error.Invalid("attachment is not available for this event")}
+        let _=tx.exec_params("""
+            UPDATE hosted_room_attachments SET state='committed',event_id=?,recipient_member_ids_json=?,viewer_access=1,updated_at=?,expires_at=NULL
+            WHERE attachment_id=? AND state='uploaded'
+            """,[bsqlite.OwnedVal.text(ev.id),bsqlite.OwnedVal.text(recipients),.Real(hermes.store.now()),bsqlite.OwnedVal.text(aid)])?
+    }
+}
+
+pub fn download(mut db:bsqlite.Database,c:Config,id:str,p:std.json.Value,member:str="") -> std.json.Value
+    needs {std.sys.Fs} fails {bsqlite.Error,hermes.store.Error} {
+    let event=key(p,"event_id")?
+    let aid=key(p,"attachment_id")?
+    db.transaction(|mut tx:bsqlite.Database| -> std.json.Value {
+        let denied=hermes.store.Error.Invalid("permission_denied")
+        if field(state(mut tx,id)?,"authority_gateway_id")!=c.gateway || tx.query("SELECT name FROM sqlite_master WHERE name='hosted_room_attachments'")?.is_empty() {fail denied}
+        let rows=tx.query_params("SELECT $COLUMNS FROM hosted_room_attachments WHERE room_id=? AND attachment_id=? AND event_id=? AND state='committed'",
+            [bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(aid),bsqlite.OwnedVal.text(event)])?
+        if rows.is_empty() {fail denied}
+        let row=rows.rows[0].vals
+        if member.is_empty() {
+            if row[11].as_i64()!=.Some(1) {fail denied}
+        } else {
+            let allowed=std.json.Value.parse(row[10].as_str() ?? "") ?? fail denied
+            let found=false
+            for i in 0..allowed.len() {if allowed.at_view(i) is .Some(m) && m.as_str()==.Some(member.clone()) {found=true}}
+            if !found {fail denied}
+        }
+        let path=blob_path(c,row[9].as_str() ?? "")?
+        let data=std.sys.Fs.read(path) ?? fail hermes.store.Error.Invalid("attachment bytes unavailable")
+        if row[5].as_str()!=.Some(std.enc.hex_str(std.crypto.sha256(data))) {fail hermes.store.Error.Invalid("attachment content changed")}
+        let result=meta(row)
+        if member.is_empty() {hermes.store.replace_field(result,"data_base64",.Some(.Str(std.enc.base64_str(data,.Standard))))}
+        else {hermes.store.replace_field(result,"path",.Some(.Str(path.clone())))}
+    })?
+}

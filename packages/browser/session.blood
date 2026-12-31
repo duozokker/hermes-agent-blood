@@ -1,0 +1,441 @@
+namespace hermes.browser
+
+pub struct Session {
+    priv endpoint: str
+    pub harness: Option<Harness> = .None
+    priv socket: hermes.socket.Connection
+    priv local: bool
+    priv lost: bool = false
+    priv reconnect_failures: u64 = 0
+    priv seq: u64 = 0
+    priv child: Option<std.sys.IoChild> = .None
+    priv profile: Option<std.r#test.TempDir> = .None
+    priv shared_dir: str = ""
+    priv holder: Option<std.sys.Fs.Lock> = .None
+    pub target: str = ""
+    pub driven_target: str = ""
+    pub sid: str = ""
+    pub timeout: u64 = 30
+    pub refs: Map<str, u64> = Map.new()
+    pub console: Vec<std.json.Value> = []
+    pub downloads: Vec<std.json.Value> = []
+    priv download_dir: str = ""
+    // Only tabs created by this client or in its disposable profile are evictable.
+    pub owned_tabs: Map<str, u64> = Map.new()
+    pub pages: Map<str, str> = Map.new()
+    priv pending: Map<u64, str> = Map.new()
+    pub frames: Map<str, str> = Map.new()
+    pub documents: Map<str, Frame> = Map.new()
+    pub dialogs: Vec<std.json.Value> = []
+    pub activate_hidden: bool = false
+    pub scripted_endpoint: bool = false
+    pub fallback: str = ""
+    pub dialog_policy: str = "must_respond"
+    priv dialog_seq: u64 = 0
+    pub dialog_timeout_s: u64 = 300
+    pub recent_dialogs: Vec<std.json.Value> = []
+    priv dialog_deadlines: Map<str, u64> = Map.new()
+    priv loaded: bool = false
+}
+
+priv fn disconnected() -> Error {
+    Error { message: "WebSocket error talking to CDP. The browser may have disconnected — try '/browser connect' again." }
+}
+
+pub fn connect(endpoint: str, local: bool = false) -> Session needs { hermes.socket.Sockets } fails { Error } {
+    let dial = hermes.socket.Dial { url: endpoint.clone(), local, max_bytes: 33554432 }
+    let socket = hermes.socket.Sockets.open(dial) ?? fail disconnected()
+    Session { socket, local, endpoint: endpoint.clone() }
+}
+
+priv fn Session.disconnected_error(mut s: Session) -> Error {
+    s.lost = true
+    disconnected()
+}
+
+/// Recover only at the start of the next explicit action. Never replay a
+/// command whose reply was lost, or route it through a stale frame binding.
+pub fn Session.recover(mut s: Session)
+    needs { hermes.socket.Sockets, std.sys.Clock, Guard, hermes.core.Front } fails { Error } {
+    if !s.lost { return }
+    let dial = hermes.socket.Dial { url: s.endpoint.clone(), local: s.local, max_bytes: 33554432 }
+    while s.reconnect_failures < 5 {
+        if hermes.core.Front.stopped() { fail Error { message: "Stopped" } }
+        if Guard.human_has_control() { fail Error { message: HUMAN_CONTROL } }
+        if move (try hermes.socket.Sockets.open(dial)) is .Ok(socket) {
+            let old = std.mem.replace(mut s.socket, move socket)
+            hermes.socket.Sockets.close(move old, 1000)
+            s.lost = false
+            s.reconnect_failures = 0
+            s.sid = ""
+            s.target = ""
+            s.driven_target = ""
+            s.loaded = false
+            s.refs = Map.new()
+            s.frames = Map.new()
+            s.pages = Map.new()
+            s.documents = Map.new()
+            s.pending = Map.new()
+            s.dialogs.clear()
+            s.dialog_deadlines = Map.new()
+            return
+        }
+        s.reconnect_failures += 1
+        if s.reconnect_failures < 5 {
+            std.sys.Clock.sleep(std.time.millis((500 << (s.reconnect_failures - 1)).to_i64()))
+        }
+    }
+    fail disconnected()
+}
+
+priv fn Session.send(mut s: Session, method: str, params: std.json.Value, sid: str) -> u64
+    needs { hermes.socket.Sockets } fails { Error } {
+    s.seq += 1
+    let o = hermes.core.Obj.new()
+    o.uint("id", s.seq)
+    o.text("method", method)
+    o.put("params", params.clone())
+    if !sid.is_empty() { o.text("sessionId", sid) }
+    hermes.socket.Sockets.send(mut s.socket, hermes.core.Obj.encode(move o)) ?? fail s.disconnected_error()
+    s.seq
+}
+
+pub fn field(key: str, value: str) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text(key, value)
+    hermes.core.Obj.done(move o)
+}
+
+pub fn params(raw: str) -> std.json.Value { std.json.Value.parse(raw) ?? .Null }
+
+priv fn Session.event(mut s: Session, event: std.json.Value)
+    needs { hermes.socket.Sockets, std.sys.Clock, Guard } fails { Error } {
+    let p = hermes.core.at(event, "params") ?? .Null
+    let sid = hermes.core.text_or(event, "sessionId", "")
+    match hermes.core.text_or(event, "method", "") {
+        "Fetch.requestPaused" => {
+            let req = hermes.core.at(p, "request") ?? .Null
+            let o = hermes.core.Obj.new()
+            o.text("requestId", hermes.core.text_or(p, "requestId", ""))
+            let check = try Guard.check(hermes.core.text_or(req, "url", ""))
+            let method = if check.is_err() {
+                o.text("errorReason", "BlockedByClient")
+                "Fetch.failRequest"
+            } else { "Fetch.continueRequest" }
+            let _ = s.send(method, hermes.core.Obj.done(move o), sid)?
+        },
+        "Page.loadEventFired" if sid == s.sid => { s.loaded = true },
+        "Page.frameAttached" => s.track_frame(hermes.core.text_or(p, "frameId", ""), hermes.core.text_or(p, "parentFrameId", ""), .Null, sid),
+        "Page.frameNavigated" => {
+            if sid == s.sid { s.refs = Map.new() }
+            let f = hermes.core.at(p, "frame") ?? .Null
+            s.track_frame(hermes.core.text_or(f, "id", ""), hermes.core.text_or(f, "parentId", ""), f, sid)
+        },
+        "Page.frameDetached" if hermes.core.text_or(p, "reason", "") != "swap" => {
+            let id = hermes.core.text_or(p, "frameId", "")
+            let _ = s.documents.remove(id)
+            let _ = s.frames.remove(id)
+        },
+        "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" => {
+            if s.console.len() >= 200 { s.console = s.console.slice(1, 200) }
+            s.console.push(p.clone())
+        },
+        "Browser.downloadWillBegin" | "Browser.downloadProgress" => {
+            if s.downloads.len() >= 100 { s.downloads = s.downloads.slice(1, 100) }
+            s.downloads.push(p.clone())
+        },
+        "Target.attachedToTarget" => {
+            let info = hermes.core.at(p, "targetInfo") ?? .Null
+            let child = hermes.core.text_or(p, "sessionId", "")
+            let target = hermes.core.text_or(info, "targetId", "")
+            let kind = hermes.core.text_or(info, "type", "")
+            if kind == "page" {
+                s.pages.insert(target.clone(), child.clone())
+                if s.child.is_some() { s.owned_tabs.insert(target.clone(), std.sys.Clock.now()) }
+            }
+            if kind == "iframe" {
+                s.track_frame(target, "", info, child, true)
+                let _ = s.send("Page.enable", params("{}"), child)?
+                let _ = s.send("Runtime.enable", params("{}"), child)?
+                let _ = s.send("Target.setAutoAttach", params(r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}"#), child)?
+            }
+            // Never resume a new page before the request interceptor is acknowledged.
+            let request = s.send("Fetch.enable", params("{}"), child)?
+            s.pending.insert(request, child.clone())
+        },
+        "Target.detachedFromTarget" => {
+            let child = hermes.core.text_or(p, "sessionId", "")
+            if child == s.sid {
+                s.sid = ""
+                s.target = ""
+                s.refs = Map.new()
+            }
+            for key in s.pages.keys_view().to_vec() {
+                if (s.pages.get(key) ?? "") == child {
+                    let _ = s.pages.remove(key)
+                    let _ = s.owned_tabs.remove(key)
+                }
+            }
+            for key in s.frames.keys_view().to_vec() {
+                if (s.frames.get(key) ?? "") == child { let _ = s.frames.remove(key) }
+            }
+        },
+        "Page.javascriptDialogClosed" => {
+            for dialog in s.dialogs.clone() {
+                if hermes.core.text_or(dialog, "sessionId", "") == sid { s.retire(dialog, "remote") }
+            }
+        },
+        "Page.javascriptDialogOpening" => {
+            s.dialog_seq += 1
+            let id = "d-${s.dialog_seq}"
+            let prompt = hermes.core.text_or(p, "defaultPrompt", "")
+            let kind = hermes.core.text_or(p, "type", "")
+            let d = hermes.core.Obj.new()
+            d.text("id", id)
+            d.text("type", kind)
+            d.text("message", hermes.core.text_or(p, "message", ""))
+            d.text("default_prompt", prompt)
+            d.float("opened_at", std.sys.Clock.wall().ns.to_f64() / 1000000000.0)
+            d.put("frame_id", hermes.core.at(p, "frameId") ?? .Null)
+            d.text("sessionId", sid)
+            let dialog = hermes.core.Obj.done(move d)
+            if s.dialog_policy == "must_respond" {
+                s.dialog_deadlines.insert(id, http.read_deadline(std.sys.Clock.now(), s.dialog_timeout_s * 1000))
+                s.dialogs.push(dialog)
+            } else {
+                s.retire(dialog, "auto_policy")
+                let accept = s.dialog_policy == "auto_accept"
+                let response = hermes.core.Obj.new()
+                response.flag("accept", accept)
+                if kind == "prompt" { response.text("promptText", if accept { prompt.clone() } else { "" }) }
+                let _ = s.send("Page.handleJavaScriptDialog", hermes.core.Obj.done(move response), sid)?
+            }
+        },
+        _ => (),
+    }
+}
+
+pub fn Session.retire(mut s: Session, dialog: std.json.Value, by: str) needs { std.sys.Clock } {
+    let id = hermes.core.text_or(dialog, "id", "")
+    let _ = s.dialog_deadlines.remove(id)
+    s.dialogs = s.dialogs.filter { d => hermes.core.text_or(d, "id", "") != id }
+    let record = hermes.core.Obj.new()
+    for key in ["id", "type", "message", "opened_at", "frame_id"] {
+        record.put(key, hermes.core.at(dialog, key) ?? .Null)
+    }
+    record.float("closed_at", std.sys.Clock.wall().ns.to_f64() / 1000000000.0)
+    record.text("closed_by", by)
+    if s.recent_dialogs.len() >= 20 { s.recent_dialogs = s.recent_dialogs.slice(1, 20) }
+    s.recent_dialogs.push(hermes.core.Obj.done(move record))
+}
+
+pub fn Session.expire_dialogs(mut s: Session, now: u64)
+    needs { std.sys.Clock, hermes.socket.Sockets } fails { Error } {
+    if s.dialogs.is_empty() { return }
+    for dialog in s.dialogs.clone() {
+        let id = hermes.core.text_or(dialog, "id", "")
+        if now < (s.dialog_deadlines.get(id) ?? std.u64.MAX) { continue }
+        s.retire(dialog, "watchdog")
+        let _ = s.send("Page.handleJavaScriptDialog", params(r#"{"accept":false}"#), hermes.core.text_or(dialog, "sessionId", ""))?
+    }
+}
+
+priv fn Session.receive(mut s: Session, id: u64, deadline: u64, pump: bool = false) -> std.json.Value
+    needs { hermes.socket.Sockets, std.sys.Clock, Guard, hermes.core.Front } fails { Error } {
+    loop {
+        if hermes.core.Front.stopped() { fail Error { message: "Stopped" } }
+        let now = std.sys.Clock.now()
+        if !Guard.human_has_control() { s.expire_dialogs(now)? }
+        if now >= deadline {
+            if id == 0 && pump { return .Null }
+            fail Error { message: "CDP call timed out" }
+        }
+        let wait_ms = std.num.min(250, (deadline - now + 999999) / 1000000)
+        let raw = match (hermes.socket.Sockets.next(mut s.socket, wait_ms) ?? fail s.disconnected_error()) {
+            .Text(t) => t.clone(),
+            .Closed { .. } => fail s.disconnected_error(),
+            _ => continue,
+        }
+        let v = std.json.Value.parse(raw) ?? fail Error { message: "Invalid CDP response" }
+        if hermes.core.uint_at(v, "id") is .Some(reply) {
+            if s.pending.remove(reply) is .Some(child) {
+                if v.get_view("error").is_some() { fail Error { message: "Failed to enable browser URL checks" } }
+                let _ = s.send("Runtime.runIfWaitingForDebugger", params("{}"), child)?
+                continue
+            }
+            if reply != id { continue }
+            if hermes.core.at(v, "error") is .Some(e) {
+                fail Error { message: hermes.core.text_or(e, "message", "CDP command failed") }
+            }
+            return hermes.core.at(v, "result") ?? params("{}")
+        }
+        s.event(v)?
+        if id == 0 && !pump && s.loaded { return .Null }
+        if hermes.core.text_or(v, "method", "") == "Page.javascriptDialogOpening" && !s.dialogs.is_empty() {
+            fail Error { message: "A native dialog is open. Call browser_dialog to accept or dismiss it." }
+        }
+    }
+}
+
+/// Keep Fetch.requestPaused moving while the Python child waits on the browser.
+pub fn Session.pump(mut s: Session, ms: u64)
+    needs { hermes.socket.Sockets, std.sys.Clock, Guard, hermes.core.Front } fails { Error } {
+    let _ = s.receive(0, http.read_deadline(std.sys.Clock.now(), ms), true)?
+}
+
+pub fn Session.enable_exec(mut s: Session, python: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, hermes.core.Front } fails { Error } {
+    if s.harness.is_some() { return }
+    if s.child.is_none() && s.holder.is_none() && !s.scripted_endpoint { fail Error { message: "No browser configured for browser_exec" } }
+    let h = Harness.open(python, s.endpoint)?
+    let old = std.mem.replace(mut s.harness, .Some(move h))
+    if move old is .Some(previous) { previous.close() }
+}
+
+pub fn Session.command(mut s: Session, method: str, p: std.json.Value, sid: str = "", timeout: u64 = 0) -> std.json.Value
+    needs { hermes.socket.Sockets, std.sys.Clock, Guard, hermes.core.Front } fails { Error } {
+    if hermes.core.Front.stopped() { fail Error { message: "Stopped" } }
+    if Guard.human_has_control() { fail Error { message: HUMAN_CONTROL } }
+    check_params(method, p)?
+    let seconds = std.num.clamp(if timeout == 0 { s.timeout } else { timeout }, 1, 300)
+    let deadline = http.read_deadline(std.sys.Clock.now(), seconds * 1000)
+    if method == "Input.dispatchMouseEvent" && hermes.core.text_or(p, "type", "") == "mousePressed" { s.loaded = false }
+    let id = s.send(method, p, sid)?
+    s.receive(id, deadline)?
+}
+
+pub fn Session.page(mut s: Session, method: str, p: std.json.Value) -> std.json.Value
+    needs { hermes.socket.Sockets, std.sys.Clock, Guard, hermes.core.Front } fails { Error } {
+    let sid = s.sid.clone()
+    if sid.is_empty() { fail Error { message: "No attached page" } }
+    s.command(method, p, sid)?
+}
+
+pub fn Session.navigate(mut s: Session, url: str) needs { hermes.socket.Sockets, std.sys.Clock, Guard, hermes.core.Front } fails { Error } {
+    s.loaded = false
+    let result = s.page("Page.navigate", field("url", url))?
+    if hermes.core.text_at(result, "errorText") is .Some(error) { fail Error { message: error.clone() } }
+    if result.get_view("loaderId").is_some() && !(hermes.core.flag_at(result, "isDownload") ?? false) { s.wait_load()? }
+}
+
+/// For actions known to navigate. A plain click may not load a new document.
+pub fn Session.wait_load(mut s: Session) needs { hermes.socket.Sockets, std.sys.Clock, Guard, hermes.core.Front } fails { Error } {
+    if !s.loaded {
+        let timeout = std.num.clamp(s.timeout, 1, 300)
+        let _ = s.receive(0, http.read_deadline(std.sys.Clock.now(), timeout * 1000))?
+    }
+}
+
+pub fn Session.close(move s: Session) needs { hermes.socket.Sockets, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    if move s.holder.take() is .Some(lease) {
+        let dir = s.shared_dir.clone()
+        let gate = std.sys.Fs.lock_path("$dir/startup") catch {
+            std.sys.IoError { .. } => {
+                lease.release()
+                s.finish(false)
+                return
+            },
+        }
+        defer gate.release()
+        lease.release()
+        let last = std.sys.Fs.try_lock_path("$dir/holders") ?? .None
+        if move last is .Some(exclusive) {
+            defer exclusive.release()
+            s.finish(true)
+        } else { s.finish(false) }
+        return
+    }
+    let owned = s.child.is_some()
+    s.finish(owned)
+}
+
+priv fn Session.finish(move s: Session, stop: bool) needs { hermes.socket.Sockets, std.sys.Process, std.sys.Fs } {
+    if stop { let _ = s.send("Browser.close", params("{}"), "") ?? 0 }
+    let Session { socket, child, profile, harness, holder, .. } = move s
+    if move holder is .Some(lock) { lock.release() }
+    if move harness is .Some(h) { h.close() }
+    hermes.socket.Sockets.close(move socket, 1000)
+    if move child is .Some(c) {
+        if stop {
+            let _ = c.wait_within(1500000000) ?? .None
+            finish_child(move c)
+        } else {
+            match c.detach() {
+                .Ok(_) => (),
+                .Err(std.sys.IoDetachError { child, .. }) => finish_child(move child),
+            }
+        }
+    }
+    if move profile is .Some(dir) { dir.close_quiet() }
+}
+
+pub fn Session.hold(mut s: Session, dir: str, move lease: std.sys.Fs.Lock, move owner: Option<std.sys.IoChild>)
+    needs { std.sys.Process, std.sys.Fs } {
+    s.shared_dir = dir.clone()
+    if move std.mem.replace(mut s.holder, .Some(move lease)) is .Some(previous) { previous.release() }
+    if move std.mem.replace(mut s.child, move owner) is .Some(previous) { finish_child(move previous) }
+}
+
+pub fn Session.own(mut s: Session, move child: std.sys.IoChild, move profile: std.r#test.TempDir) needs { std.sys.Process, std.sys.Fs } {
+    let prior = std.mem.replace(mut s.child, .Some(move child))
+    if move prior is .Some(c) { finish_child(move c) }
+    let old = std.mem.replace(mut s.profile, .Some(move profile))
+    if move old is .Some(p) { p.close_quiet() }
+}
+
+/// Only the host chooses a download directory. Chrome uses GUIDs, never untrusted filenames.
+pub fn Session.allow_downloads(mut s: Session, directory: str)
+    needs { hermes.socket.Sockets, std.sys.Clock, Guard, hermes.core.Front } fails { Error } {
+    let o = hermes.core.Obj.new()
+    o.text("behavior", "allowAndName")
+    o.text("downloadPath", directory)
+    o.flag("eventsEnabled", true)
+    let _ = s.command("Browser.setDownloadBehavior", hermes.core.Obj.done(move o))?
+    s.download_dir = directory.clone()
+    s.downloads.clear()
+}
+
+/// A filename suggested by a page is never used as a path.
+pub fn Session.completed_downloads(s: Session) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    if s.download_dir.is_empty() { return paths }
+    for event in s.downloads {
+        if hermes.core.text_or(event, "state", "") != "completed" { continue }
+        let guid = hermes.core.text_or(event, "guid", "")
+        if guid.is_empty() || guid.len() > 64 { continue }
+        let valid = true
+        for i in 0..guid.len() {
+            let c = guid.byte(i)
+            if !(c == 45 || (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)) { valid = false }
+        }
+        if !valid { continue }
+        let path = std.path.join(s.download_dir, guid)
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind is .File { paths.push(path) }
+    }
+    paths
+}
+
+pub fn cleanup(move session: Option<Session>) needs { hermes.socket.Sockets, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    if move session is .Some(s) { s.close() }
+}
+
+test "killed Chromium gives a model error and removes its private profile" {
+    provide { std.sys.Host, tls.Disabled, http.LiteralLookup, hermes.socket.Sockets.Live, hermes.core.Settings.None, Policy(true, []), hermes.core.Front.Silent, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let .Some(path) = executable() else {
+            std.r#test.skip("browser death: no installed Chromium binary in PATH or Playwright cache")
+            return
+        }
+        let s = launch(Launch { executable_path: path.clone(), offline: true })?
+        let dir = match s.profile {
+            .Some(p) => p.path(),
+            .None => "",
+        }
+        if move s.child.take() is .Some(child) { finish_child(move child) }
+        let state: Option<Session> = .Some(move s)
+        let result = run(mut state, "browser_cdp", field("method", "Target.getTargets"))
+        cleanup(move state)
+        assert !dir.is_empty()
+        assert !std.sys.Fs.exists(dir)?
+        assert result.is_error && result.text.contains("disconnected")
+    }
+}

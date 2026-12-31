@@ -1,0 +1,144 @@
+namespace hermes.store
+
+@derive(Copy)
+pub struct Retention {
+    pub auto_prune: bool = false
+    pub retention_days: i64 = 90
+    pub min_interval_hours: u64 = 24
+    pub auto_archive: bool = false
+    pub auto_archive_days: i64 = 3
+    pub vacuum_after_prune: bool = true
+    pub min_vacuum_interval_days: u64 = 30
+}
+
+pub fn retention_settings(sessions: std.json.Value) -> Retention {
+    let c=Retention {}
+    c.auto_prune=hermes.core.flag_at(sessions,"auto_prune") ?? c.auto_prune
+    c.auto_archive=hermes.core.flag_at(sessions,"auto_archive") ?? c.auto_archive
+    c.retention_days=(hermes.core.at(sessions,"retention_days") ?? .Null).as_i64() ?? c.retention_days
+    c.auto_archive_days=(hermes.core.at(sessions,"auto_archive_days") ?? .Null).as_i64() ?? c.auto_archive_days
+    c.min_interval_hours=hermes.core.uint_at(sessions,"min_interval_hours") ?? c.min_interval_hours
+    c.vacuum_after_prune=hermes.core.flag_at(sessions,"vacuum_after_prune") ?? c.vacuum_after_prune
+    c.min_vacuum_interval_days=hermes.core.uint_at(sessions,"min_vacuum_interval_days") ?? c.min_vacuum_interval_days
+    c
+}
+
+pub struct Maintenance {
+    pub archived: Vec<str> = []
+    pub removed: Vec<str> = []
+    pub closed: Vec<str> = []
+    pub vacuumed: bool = false
+}
+
+priv fn due(mut db: bsqlite.Database, key: str, interval: f64, stamp: f64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT value FROM state_meta WHERE key=?",[bsqlite.OwnedVal.text(key)])?
+    rows.is_empty() || (std.num.parse_f64(rows.rows[0].vals[0].as_str() ?? "") ?? 0.0)+interval<=stamp
+}
+
+priv fn stamp_run(mut db: bsqlite.Database, key: str, stamp: f64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT OR REPLACE INTO state_meta(key,value) VALUES(?,?)",[bsqlite.OwnedVal.text(key),bsqlite.OwnedVal.text("$stamp")])?
+}
+
+priv fn sweep(mut db: bsqlite.Database, cfg: Retention, stamp: f64) -> Maintenance needs { std.sys.Fs } fails { bsqlite.Error } {
+    let report = Maintenance {}
+    let interval = cfg.min_interval_hours.to_f64()*3600.0
+    let archive = cfg.auto_archive && cfg.auto_archive_days>=0 && due(mut db,"last_auto_archive",interval,stamp)?
+    let prune = cfg.auto_prune && cfg.retention_days>=0 && due(mut db,"last_auto_prune",interval,stamp)?
+    if !archive && !prune { return report }
+    let rows = db.query_params("""
+        SELECT s.id,s.source,s.started_at,s.ended_at,s.last_activity_at,s.title,s.archived,s.parent_session_id,
+            max(m.timestamp),count(m.id)
+        FROM sessions s LEFT JOIN messages m ON m.session_id=s.id
+        WHERE s.pinned=0 AND s.turn_started_at IS NULL
+          AND s.id NOT IN (SELECT conversation_id FROM session_turn_leases WHERE expires_at>?1)
+          AND s.id NOT IN (SELECT session_id FROM compression_locks WHERE expires_at>?1)
+          AND s.id NOT IN (SELECT target_session_id FROM session_admissions)
+          AND s.id NOT IN (SELECT session_id FROM worker_executions)
+        GROUP BY s.id ORDER BY s.started_at DESC
+        """,[bsqlite.OwnedVal.Real(stamp)])?
+    let eligible = Set.new<str>()
+    for row in rows.rows { eligible.insert(row.vals[0].as_str() ?? "") }
+    for row in rows.rows {
+        let v = row.vals
+        let id = v[0].as_str() ?? ""
+        let chain = lineage(mut db,id)?
+        if chain.is_empty() || chain[chain.len()-1] != id || !chain.all({ name => eligible.contains(name) }) { continue }
+        let source = v[1].as_str() ?? ""
+        let age = stamp-std.f64.max(std.f64.max(real(v[2]),real(v[3])),std.f64.max(real(v[4]),real(v[8])))
+        let empty = v[5].as_str().map_or(true,{ move s => s.is_empty() }) && v[9].as_i64() == .Some(0)
+        let transient = match source { "cron" | "kanban" | "subagent" | "tool" | "recovered" => true, _ => false }
+        let expired = age>cfg.retention_days.to_f64()*86400.0
+        let ghost = empty && (transient || source=="tui") && age>86400.0
+        if prune && (ghost || (expired && !v[3].is_null())) && chain.len()==1 {
+            let key = bsqlite.OwnedVal.text(id)
+            if !db.query_params("SELECT 1 FROM sessions WHERE parent_session_id=? LIMIT 1",[key.clone()])?.is_empty() { continue }
+            let _ = db.exec_params("DELETE FROM messages WHERE session_id=?",[key.clone()])?
+            let _ = db.exec_params("DELETE FROM sessions WHERE id=?",[key])?
+            report.removed.push(id)
+            continue
+        }
+        if prune && expired && v[3].is_null() && (transient || source=="cli" || source=="acp" || source=="api_server") {
+            let _ = db.exec_params("UPDATE sessions SET ended_at=?,end_reason='startup_orphan_reap' WHERE id=?",
+                [bsqlite.OwnedVal.Real(stamp),bsqlite.OwnedVal.text(id)])?
+            report.closed.push(id.clone())
+        }
+        if archive && age>cfg.auto_archive_days.to_f64()*86400.0 && v[6].as_i64()==.Some(0) {
+            for part in chain {
+                let _ = db.exec_params("UPDATE sessions SET archived=1,auto_archived=1 WHERE id=?",[bsqlite.OwnedVal.text(part)])?
+                report.archived.push(part.clone())
+            }
+        }
+    }
+    if archive { stamp_run(mut db,"last_auto_archive",stamp)? }
+    if prune { prune_tombstones(mut db,stamp)?; stamp_run(mut db,"last_auto_prune",stamp)? }
+    report
+}
+
+/// The host dispatches removal hooks after commit. Only a sole maintenance holder may vacuum.
+pub fn maintain(mut db: bsqlite.Database, cfg: Retention, exclusive: bool = false, sessions_dir: str = "") -> Maintenance needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    if cfg.auto_prune && cfg.retention_days<0 { std.sys.Stdio.eprintln("state.db auto-maintenance skipped: sessions.retention_days=${cfg.retention_days} is outside the allowed range (a whole number of days >= 0); set sessions.auto_prune: false to disable pruning") }
+    let stamp = now()
+    let report = db.transaction_immediate(|mut tx: bsqlite.Database| -> Maintenance { sweep(mut tx,cfg,stamp)? })?
+    remove_session_files(sessions_dir,report.removed)
+    if exclusive && cfg.vacuum_after_prune && !report.removed.is_empty() && due(mut db,"last_vacuum",cfg.min_vacuum_interval_days.to_f64()*86400.0,stamp)? {
+        let free = real(db.query("PRAGMA freelist_count")?.rows[0].vals[0])
+        let pages = real(db.query("PRAGMA page_count")?.rows[0].vals[0])
+        let path=db.query("PRAGMA database_list")?.rows[0].vals[2].as_str() ?? ""
+        if free>pages*0.25 && !path.is_empty() && (holders(path) ?? ["unknown"]).is_empty() {
+            let _ = db.exec("VACUUM")?
+            stamp_run(mut db,"last_vacuum",stamp)?
+            report.vacuumed = true
+        }
+    }
+    report
+}
+
+/// Resolve names exactly as the writers do, then inspect one directory listing for the whole batch.
+pub fn remove_session_files(dir: str, ids: [str]) needs { std.sys.Fs } {
+    if ids.is_empty() || dir.is_empty() { return }
+    let names=Set.new<str>()
+    for id in ids {
+        if id.is_empty() { continue }
+        names.insert(rescue_stem(id))
+        names.insert(rescue_stem(id,true))
+    }
+    let files=std.sys.Fs.list(dir) ?? return
+    for entry in files {
+        let name=entry.name
+        let remove=false
+        if name.ends_with(".json") || name.ends_with(".jsonl") {
+            let end=name.len()-(if name.ends_with(".json") { 5u64 } else { 6u64 })
+            let stem=name[0..end].clone()
+            remove=names.contains(stem)
+            if name.ends_with(".json") {
+                if stem.starts_with("session_") && names.contains(stem[8..end]) { remove=true }
+                if stem.starts_with("request_dump_") {
+                    for (at,c) in stem.char_indices() {
+                        if at>13 && c=='_' && names.contains(stem[13..at]) { remove=true; break }
+                    }
+                }
+            }
+        }
+        if remove { std.sys.Fs.remove(std.path.join(dir,name)) ?? () }
+    }
+}

@@ -1,0 +1,156 @@
+namespace hermes.llm.wire
+
+priv const GOOGLE_TOKEN: str = "https://oauth2.googleapis.com/token"
+priv const GOOGLE_SCOPE: str = "https://www.googleapis.com/auth/cloud-platform"
+
+pub fn cloud_setting(name: str) -> str needs { std.sys.Env } {
+    (std.sys.Env.var(name) ?? "").trim().clone()
+}
+
+pub fn cloud_segment(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != 45 && !std.text.is_ascii_alnum(c) { return false }
+    }
+    true
+}
+
+pub struct VertexAuth {
+    project: str
+    zone: str
+    vertex_file: str
+    google_file: str
+    adc: str
+}
+
+/// Capture the profile environment before the gateway starts sharing the model.
+pub fn VertexAuth.for_profile(multiplexed: bool) -> VertexAuth needs { std.sys.Env, hermes.core.Settings } {
+    let project = cloud_setting("VERTEX_PROJECT_ID")
+    let zone = cloud_setting("VERTEX_REGION")
+    if project == "" { project = hermes.core.setting_text("vertex.project_id","").trim().clone() }
+    if zone == "" { zone = hermes.core.setting_text("vertex.region","").trim().clone() }
+    let dir = cloud_setting("CLOUDSDK_CONFIG")
+    let home = cloud_setting("HOME")
+    if dir == "" && home != "" { dir = "$home/.config/gcloud" }
+    VertexAuth {
+        project, zone: if zone == "" { "global" } else { zone }
+        vertex_file: cloud_setting("VERTEX_CREDENTIALS_PATH"), google_file: cloud_setting("GOOGLE_APPLICATION_CREDENTIALS")
+        adc: if multiplexed || dir == "" { "" } else { "$dir/application_default_credentials.json" }
+    }
+}
+
+pub fn VertexAuth.explicit(a: VertexAuth) -> bool needs { std.sys.Fs } {
+    a.project != "" || (a.vertex_file != "" && (try std.sys.Fs.read(a.vertex_file)).is_ok())
+}
+
+pub fn vertex_base_url(project: str, zone: str) -> str fails { hermes.core.ModelError } {
+    if !cloud_segment(zone) || !cloud_segment(project) { fail hermes.llm.auth_error("Invalid Vertex project or region") }
+    let prefix = if zone == "global" { "" } else { "$zone-" }
+    "https://${prefix}aiplatform.googleapis.com/v1beta1/projects/$project/locations/$zone/endpoints/openapi"
+}
+
+pub struct VertexToken {
+    fingerprint: str = ""
+    token: str = ""
+    expires: u64 = 0
+}
+
+pub fn vertex_cache() -> std.sync.Mutex<VertexToken> { std.sync.Mutex.new<VertexToken>(VertexToken {}) }
+
+/// OpenSSL receives the private key over a pipe. Only the unsigned JWT and signature touch disk.
+priv fn sign_vertex(message: str, pem: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { hermes.core.ModelError }
+{
+    let id = std.Uuid.v4() ?? fail hermes.llm.auth_error("Unable to create Vertex signing directory")
+    let root = "/tmp/${id.text()}"
+    std.sys.Fs.create_dir_mode(root,448) ?? fail hermes.llm.auth_error("Unable to create Vertex signing directory")
+    defer { let _ = try std.sys.Fs.remove_tree(root) }
+    std.sys.Fs.write_atomic("$root/input",message) ?? fail hermes.llm.auth_error("Unable to prepare Vertex assertion")
+    let cmd = std.sys.command("/usr/bin/openssl")
+    cmd.args = ["dgst","-sha256","-sign","/dev/stdin","-passin","pass:","-out","$root/signature","$root/input"]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 10000000000
+    let child = std.sys.spawn_stdin(cmd) ?? fail hermes.llm.auth_error("Vertex service accounts require OpenSSL")
+    let sent = try child.write_all(pem)
+    let exit = std.sys.PipeChild.close_exit(move child) ?? fail hermes.llm.auth_error("Vertex signing failed")
+    if sent.is_err() || exit != .Code(0) { fail hermes.llm.auth_error("Unable to sign the Vertex service account assertion") }
+    let bytes = std.sys.Fs.read("$root/signature") ?? fail hermes.llm.auth_error("Missing Vertex signature")
+    std.enc.base64_str(bytes,.UrlNoPad)
+}
+
+priv fn vertex_exchange(doc: std.json.Value, now: u64) -> http.ClientResponse
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, http.Client } fails { hermes.core.ModelError }
+{
+    if hermes.core.text_at(doc,"type") == .Some("authorized_user") {
+        let fields: Vec<(str,str)> = [("grant_type","refresh_token")]
+        for key in ["client_id","client_secret","refresh_token"] {
+            let value = hermes.core.text_or(doc,key,"")
+            if value == "" { fail hermes.llm.auth_error("Vertex ADC is missing $key") }
+            fields.push((key.clone(),value))
+        }
+        return hermes.llm.post_form(GOOGLE_TOKEN,fields)?
+    }
+    let pem = hermes.core.text_or(doc,"private_key","")
+    let email = hermes.core.text_or(doc,"client_email","")
+    if email == "" || pem == "" { fail hermes.llm.auth_error("Invalid Vertex service account") }
+    let header = hermes.core.Obj.new()
+    header.text("alg","RS256")
+    header.text("typ","JWT")
+    header.text_opt("kid",hermes.core.text_at(doc,"private_key_id"))
+    let claims = hermes.core.Obj.new()
+    claims.text("iss",email)
+    claims.text("scope",GOOGLE_SCOPE)
+    claims.text("aud",GOOGLE_TOKEN)
+    claims.uint("iat",now)
+    claims.uint("exp",now+3600)
+    let h = std.enc.base64_str(hermes.core.Obj.encode(move header),.UrlNoPad)
+    let c = std.enc.base64_str(hermes.core.Obj.encode(move claims),.UrlNoPad)
+    let signature = sign_vertex("$h.$c",pem)?
+    hermes.llm.post_form(GOOGLE_TOKEN,[("grant_type","urn:ietf:params:oauth:grant-type:jwt-bearer"),("assertion","$h.$c.$signature")])?
+}
+
+priv fn VertexAuth.path(a: VertexAuth) -> str needs { std.sys.Fs } {
+    for p in [a.vertex_file.clone(),a.google_file.clone()] {
+        if p != "" && (std.sys.Fs.exists(p) ?? false) { return p.clone() }
+    }
+    a.adc.clone()
+}
+
+priv fn VertexAuth.refresh(a: VertexAuth, path: str, route: hermes.llm.Route, mut cache: VertexToken) -> hermes.llm.Route
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, http.Client } fails { hermes.core.ModelError }
+{
+    let raw = std.sys.Fs.read_text(path) ?? fail hermes.llm.auth_error("Could not load Vertex credentials")
+    let doc = std.json.Value.parse(raw) ?? fail hermes.llm.auth_error("Invalid Vertex credentials file")
+    let project = if a.project != "" { a.project.clone() } else { hermes.core.text_or(doc,"project_id",hermes.core.text_or(doc,"quota_project_id","")) }
+    let out = route.clone()
+    out.base_url = vertex_base_url(project,a.zone)?
+    let fingerprint = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw).view_of()))
+    let now = std.sys.Clock.wall().ns.to_u64()/1000000000
+    if cache.fingerprint != fingerprint || cache.expires < now + 300 {
+        let response = vertex_exchange(doc,now)?
+        let grant = std.json.Value.parse(response.text() ?? "") ?? .Null
+        let token = hermes.core.text_or(grant,"access_token","")
+        if response.status != 200 || token.trim() == "" { fail hermes.llm.auth_error("Vertex token exchange failed") }
+        let ttl = hermes.core.uint_at(grant,"expires_in") ?? 0
+        cache = VertexToken { fingerprint, token, expires:now+std.num.min(ttl,86400) }
+    }
+    out.api_key = cache.token.clone()
+    out
+}
+
+/// One lock per profile covers the file snapshot and exchange, so waiters see rotations in order.
+pub fn VertexAuth.authorize(a: VertexAuth, route: hermes.llm.Route, cache: std.sync.Mutex<VertexToken>) -> hermes.llm.Route
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, http.Client } fails { hermes.core.ModelError }
+{
+    let result = cache.with({ mut state =>
+        let path = a.path()
+        let attempt = try a.refresh(path,route,mut state)
+        if attempt.is_err() && path == a.adc {
+            let replacement = a.path()
+            if replacement != path { return try a.refresh(replacement,route,mut state) }
+        }
+        attempt
+    })
+    result?
+}

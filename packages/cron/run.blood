@@ -1,0 +1,258 @@
+/// One run of a job, from its claim to its last mark: script, monitor, prompt, turn, saved
+/// document, delivery.
+namespace hermes.cron
+
+/// What the work itself came to, before anybody is told.
+priv struct Ran {
+    ok: bool
+    /// The document for the job's output folder; empty saves nothing.
+    doc: str = ""
+    answer: str = ""
+    error: str = ""
+    /// The class of a provider's failure.
+    cause: str = ""
+    /// The agent itself called the run a failure.
+    declared: bool = false
+    /// The model was never reached, so a repeat cannot do anything twice.
+    unreachable: bool = false
+    closed_for: Option<u64> = .None
+}
+
+priv const EMPTY_ANSWER: str = "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
+priv const LOST_CLAIM: str = "Fire claim ownership lost before terminal completion."
+/// The mark `keep_ticking` leaves for the jobs it cannot wait for.
+priv const GATEWAY_STOPS: str = "Interrupted by gateway shutdown before the run finished (tool subprocess was killed mid-flight)."
+priv const POLL_MS: u64 = 100
+
+priv fn owner_of(job: Record) -> str { (job.record_at("fire_claim") ?? Record.new()).text_or("by", "") }
+
+priv fn stamp(place: Place) -> str needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } { wall_text(moment(place).now.wall(), " ") }
+
+priv fn head(job: Record, title: str, at: str) -> str { "# Cron Job: $title\n\n**Job ID:** ${job.text_or("id", "")}\n**Run Time:** $at\n" }
+
+priv fn quiet(doc: str) -> Ran { Ran { ok: true, doc: doc.clone(), answer: SILENT.clone() } }
+
+/// A job that delivers what its script prints.
+priv fn script_only(place: Place, job: Record, run_id: str) -> Ran
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, hermes.core.Settings, hermes.core.CommandGuard } {
+    let got = run_script(place, job, job.filled("script") ?? "", run_id)
+    let text = hermes.core.CommandGuard.redact(got.text)
+    let top = "${head(job, job_name(job), stamp(place))}**Mode:** no_agent (script)\n"
+    if !got.ok { return Ran { ok: false, doc: "$top**Status:** script failed\n\n$text\n", error: text } }
+    if !wakes(got.text) { return quiet("$top**Status:** silent (wakeAgent=false)\n") }
+    if got.text.trim().is_empty() { return quiet("$top**Status:** silent (empty output)\n") }
+    Ran { ok: true, doc: "$top\n---\n\n$text\n", answer: text }
+}
+
+/// Everything between the claim and the result. It ends by itself when the run is asked to stop.
+priv fn work(place: Place, job: Record, run_id: str) -> Ran
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings, hermes.core.CommandGuard, hermes.core.Turns,
+        http.Client, hermes.net.Targets,
+    }
+{
+    let id = job.text_or("id", "")
+    let script = job.filled("script")
+    let script_job = job.flag_or("no_agent", false)
+    if script_job && script.is_none() || runs_nothing(job) {
+        let why = if script_job { NO_SCRIPT } else { NOTHING_TO_RUN }
+        let _ = try pause_job(place, id, .Some("Auto-paused by scheduler: $why"))
+        return Ran { ok: false, doc: "${head(job, job_name(job), stamp(place))}**Status:** blocked (unrunnable job) — auto-paused\n\n$why\n", error: why.clone() }
+    }
+    if script_job { return script_only(place, job, run_id) }
+
+    let extras = Extras { ask: job.text_or("manual_run_prompt", "") }
+    let news: Option<Sighting> = .None
+    if has_monitor(job) {
+        let seen = look(place, job, run_id)
+        let top = "${head(job, job_name(job), stamp(place))}**Mode:** monitor\n"
+        if !seen.ok {
+            let why = hermes.core.CommandGuard.redact(seen.text)
+            return Ran { ok: false, doc: "$top**Status:** monitor source failed\n\n$why\n", error: why }
+        }
+        if seen.news.is_none() { return quiet("$top**Status:** no_change (agent run suppressed)\n") }
+        extras.watched = seen.text.clone()
+        news = seen.news.clone()
+    }
+    if script is .Some(name) {
+        let got = run_script(place, job, name, run_id)
+        // A script that keeps the agent asleep has seen the change on its behalf.
+        let asleep = got.ok && (got.text.is_empty() || !wakes(got.text))
+        if asleep {
+            if news is .Some(s) { let _ = try keep_sighting(place, id, owner_of(job), s) }
+            return quiet(if got.text.is_empty() { "" } else { "${head(job, job_name(job), stamp(place))}\nScript gate returned `wakeAgent=false` — agent skipped.\n" })
+        }
+        extras.script = .Some(got)
+    }
+    if news is .Some(s) && (try keep_sighting(place, id, owner_of(job), s)) is .Ok(false) { return quiet("") }
+
+    let prompt = match (try build_prompt(place, job, extras)) {
+        .Ok(text) => text,
+        .Err(e) => return Ran { ok: false, error: e.why.clone(), doc: "${head(job, job_name(job), stamp(place))}**Status:** BLOCKED\n\nThe assembled prompt (job prompt, plus any skill content or run data) tripped the cron injection scanner and the agent was NOT run.\n\n**Scanner result:** ${e.why}\n\nEdit the job prompt, or audit the skill(s) attached to this job, for the pattern named above or invisible-unicode markers. If the content is legitimate and the match is a false positive, rephrase it to avoid the threat pattern." },
+    }
+    ask_agent(place, job, run_id, prompt)
+}
+
+/// The toolsets a run without a user never gets.
+priv fn withheld() -> Vec<str> needs { hermes.core.Settings } {
+    let out: Vec<str> = ["messaging", "clarify"]
+    if !hermes.core.setting_flag("cron.allow_agent_scheduling", false) { out.push("cronjob") }
+    let r = Record.new()
+    r.put("off", hermes.core.Settings.value("agent.disabled_toolsets") ?? .Null)
+    for name in r.texts_at("off") { if !out.contains(name) { out.push(name.clone()) } }
+    out
+}
+
+priv fn ask_agent(place: Place, job: Record, run_id: str, prompt: str) -> Ran
+    needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings, hermes.core.CommandGuard, hermes.core.Turns } {
+    let at = stamp(place)
+    let sets: Option<Vec<str>> = if job.get("enabled_toolsets") is .List { .. } { .Some(job.texts_at("enabled_toolsets")) } else { .None }
+    let turn = hermes.core.TurnRequest {
+        turn_id: "$JOB_TURN$run_id", text: prompt.clone(), platform: "cron", workdir: job_dir(job) ?? ".",
+        session_id: "cron_${job.text_or("id", "")}_${at.replace("-", "").replace(":", "").replace(" ", "_")}",
+        model: job.filled("model") ?? hermes.core.setting_text("cron.model", ""),
+        provider: job.filled("provider") ?? hermes.core.setting_text("cron.model_provider", ""),
+        effort: job.filled("reasoning_effort"), toolsets: sets, without_toolsets: withheld(),
+    }
+    let r = hermes.core.Turns.run(turn)
+    let asked = hermes.core.CommandGuard.redact(prompt)
+    let answer = hermes.core.CommandGuard.redact(if r.text.trim() == NO_ANSWER { "" } else { r.text })
+    let plan = "**Schedule:** ${job.text_or("schedule_display", "N/A")}\n\n"
+    let error = ""
+    if idle_note(place, run_id) is .Some(note) {
+        error = "Cron job '${job_name(job)}' $note"
+    } else if r.ending == .Interrupted {
+        error = "Cron job '${job_name(job)}' was stopped: interrupted"
+    } else if r.ending == .Failed {
+        error = if !r.error.is_empty() { hermes.core.CommandGuard.redact(r.error) } else if !answer.trim().is_empty() { answer.clone() } else { "agent reported failure" }
+    }
+    if error.is_empty() {
+        let doc = framed("${head(job, job_name(job), at)}$plan", asked, answer)
+        let lines = std.text.lines(answer)
+        if !lines.is_empty() && lines[0].trim() == "[CRON_FAILURE]" {
+            let why = answer[answer.find("[CRON_FAILURE]") ?? 0..][14..].trim()
+            return Ran { ok: false, doc, error: if why.is_empty() { "Cron agent reported failure." } else { why }, declared: true }
+        }
+        return Ran { ok: true, doc, answer }
+    }
+    let reached = r.usage.input + r.usage.output > 0
+    let doc = "${head(job, "${job_name(job)} (FAILED)", at)}$plan## Prompt\n\n${one_newline(asked)}\n\n## Error\n\n```\n$error\n```\n"
+    Ran {
+        ok: false, doc, error, cause: r.reason.clone(), closed_for: r.closed_for
+        unreachable: r.ending == .Failed && !reached && passes(r.reason) && !has_monitor(job) && job.filled("script").is_none()
+            && job.filled("manual_run_prompt").is_none() && !is_extra(job)
+    }
+}
+
+/// Whether a failure is followed by an automatic re-run, which makes a notice pointless.
+priv fn comes_again(place: Place, id: str, instant: Option<str>) -> bool needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } {
+    let .Some(job) = (find_job(place, id) ?? .None) else { return false }
+    let repeat = job.record_at("repeat") ?? Record.new()
+    let times = repeat.uint_at("times") ?? 0
+    let counted: u64 = if is_retry(job, instant) { 0 } else { 1 }
+    if times > 0 && (repeat.uint_at("completed") ?? 0) + counted >= times { return false }
+    retry_at(job, moment(place)).is_some()
+}
+
+/// The message about a run, and the incident a failure belongs to. An empty message sends nothing.
+priv fn compose(place: Place, job: Record, ran: Ran, output: Option<str>) -> (str, Option<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } {
+    let id = job.text_or("id", "")
+    if ran.ok {
+        let _ = try resolve_incidents(place, id, false)
+        return (if is_silent(ran.answer) { "" } else { ran.answer.clone() }, .None)
+    }
+    // Without the ledger the user is told all the same.
+    let kind: Option<str> = if ran.declared { .Some("agent") } else { .None }
+    let incident = (try note_failure(place, id, ran.error, kind, output)).ok() ?? Record.new()
+    let at = moment(place)
+    if is_told(incident, at) { return ("", incident.filled("id")) }
+    let text = if ran.declared { plain_notice(place, job, ran.error) } else { failure_notice(place, job, ran.error, ran.cause) }
+    text.push(streak_words(job))
+    if !ran.declared { text.push(hold_words(job, ran.closed_for ?? 0, at)) }
+    (text, incident.filled("id"))
+}
+
+/// Runs a claimed job to its end and writes down how it went.
+pub fn run_job(place: Place, job: Record, run_id: str, instant: Option<str>)
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, hermes.core.Settings, hermes.core.CommandGuard,
+        hermes.core.Turns, hermes.core.Courier, http.Client, hermes.net.Targets,
+    }
+    fails { Refused }
+{
+    defer forget_marks(place, run_id)
+    let (id, owner) = (job.text_or("id", ""), owner_of(job))
+    if !count_start(place, id)? { return close_run(place, run_id, "failed", .Some("Dispatch claim rejected; execution was not started."), .None)? }
+    if !start_run(place, run_id)? { return }
+    let (done, ours) = watched_work(place, job, run_id)
+    if !ours || !still_ours(place, job) { return close_run(place, run_id, "failed", .Some(LOST_CLAIM), .None)? }
+    let stop = cancel_reason(place, run_id)
+    let ran = if stop == .Some(GATEWAY_STOPS) { Ran { ok: false, doc: done.doc.clone(), error: GATEWAY_STOPS } } else { done }
+    if stop is .Some(reason) && reason != GATEWAY_STOPS {
+        let why = "Cancelled: $reason"
+        let _ = finish_job(place, id, owner, Outcome { ok: false, error: .Some(why.clone()), status: .Some("cancelled"), instant: instant.clone() })?
+        return close_run(place, run_id, "cancelled", .Some(why), .None)?
+    }
+    let output: Option<str> = if ran.doc.is_empty() { .None } else { .Some(save_output(place, id, ran.doc)?) }
+    let (text, incident) = compose(place, job, ran, output)
+    let lane = lane_of(job, !ran.ok)
+    let quiet = text.trim().is_empty()
+    let outcome = if !ran.ok && text.is_empty() { "suppressed_acked" } else { "suppressed" }
+    if quiet || lane == "local" || ran.unreachable && comes_again(place, id, instant) {
+        // Nothing to send, or not here.
+    } else if is_homeless(job, !ran.ok) {
+        outcome = "not_configured"
+        if incident is .Some(i) { let _ = try set_incident(place, i, "alerted") }
+    } else {
+        let sent = job.clone()
+        sent.text_or_null("_failure_incident_id", incident)
+        enqueue(place, run_id, sent, text, !ran.ok)?
+        outcome = "queued"
+    }
+    let blank = ran.ok && ran.answer.trim().is_empty()
+    let ok = ran.ok && !blank
+    let error: Option<str> = if blank { .Some(EMPTY_ANSWER) } else if ran.ok { .None } else { .Some(ran.error.clone()) }
+    let end = Outcome {
+        ok, error: error.clone(), silent: ok && quiet, unreachable: ran.unreachable, hold_seconds: ran.closed_for, instant: instant.clone()
+        status: if ok && outcome == "queued" { .Some("delivery_queued") } else { .None }
+    }
+    if !finish_job(place, id, owner, end)? { return close_run(place, run_id, "failed", .Some(LOST_CLAIM), .None)? }
+    close_run(place, run_id, if ok { "completed" } else { "failed" }, error, .Some(outcome.clone()))?
+    if outcome == "queued" {
+        let _ = drain(place, 1, run_id)?
+        // The gateway's own tick may have sent it before the run was closed.
+        settle(place, id, run_id)?
+    }
+}
+
+/// Renews the job's claims. Trouble with the file is not a lost claim.
+priv fn still_ours(place: Place, job: Record) -> bool needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } {
+    let id = job.text_or("id", "")
+    if job.record_at("run_claim") is .Some(claim) { let _ = try renew_claim(place, id, "run_claim", claim.text_or("by", "")) }
+    renew_claim(place, id, "fire_claim", owner_of(job)) catch { _ => true }
+}
+
+/// Does the work while its claims stay fresh. The second value is false when another process took
+/// the job over; the work is then told to stop.
+priv fn watched_work(place: Place, job: Record, run_id: str) -> (Ran, bool)
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, hermes.core.Settings, hermes.core.CommandGuard,
+        hermes.core.Turns, http.Client, hermes.net.Targets,
+    }
+{
+    scope {
+        let doing = fork { work(place, job, run_id) }
+        let ours = true
+        let timer = std.time.Timer.start()
+        let renewed: u64 = 0
+        while !doing.is_finished() {
+            std.tasks.sleep(std.time.millis(POLL_MS.to_i64())) ?? ()
+            if !ours || timer.elapsed_ms() < renewed + HEARTBEAT_SECONDS.to_u64() * 1000 { continue }
+            renewed = timer.elapsed_ms()
+            ours = still_ours(place, job)
+            if !ours { let _ = try leave_mark(place, run_id, "cancel", "another process took this job over") }
+        }
+        (doing.join_ok(), ours)
+    }
+}

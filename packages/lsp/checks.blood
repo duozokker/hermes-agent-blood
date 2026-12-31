@@ -1,0 +1,227 @@
+namespace hermes.lsp
+
+/// One queue per (session, server, workspace). New edits inherit the oldest
+/// undelivered baseline for that file. No process or disk I/O inside this mutex.
+pub struct Checks {
+    priv state: std.sync.Shared<std.sync.Mutex<Queue>>
+    priv wake: std.sync.Channel<bool>
+}
+
+priv struct Entry {
+    edit: Edit
+    ticket: u64
+    pending: bool = true
+    block: str = ""
+}
+
+priv struct Queue {
+    entries: Map<str, Entry> = Map.new()
+    seq: u64 = 0
+}
+
+pub fn Checks.new() -> Checks {
+    Checks { state: std.sync.Shared.new_mutex(Queue {}), wake: std.sync.Channel.new<bool>(1) }
+}
+
+pub fn Checks.stop(q: Checks) { q.wake.close() }
+
+pub fn Checks.release(move q: Checks) {
+    let Checks { state, wake } = move q
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Channel.release(move wake)
+}
+
+priv fn Checks.enqueue(q: Checks, edit: Edit) -> u64 {
+    let ticket = std.sync.Shared.with_mutex(q.state) { mut s =>
+        s.seq += 1
+        let latest = edit.clone()
+        if s.entries.shift_remove(edit.path) is .Some(old) { latest.before = old.edit.before.clone() }
+        if s.entries.len() >= 32 {
+            let oldest = s.entries.keys_view()[0].clone()
+            let _ = s.entries.shift_remove(oldest)
+        }
+        s.entries.insert(edit.path.clone(), Entry { edit: latest, ticket: s.seq })
+        s.seq
+    }
+    let _ = q.wake.try_send(true)
+    ticket
+}
+
+/// Called on a successful write_file / patch with the original write start time in ns.
+pub fn Checks.after_edit(q: Checks, edit: Edit, started: u64, mut output: hermes.core.Obj) needs { std.sys.Clock } {
+    if q.wake.is_closed() { return }
+    let ticket = q.enqueue(edit)
+    while !q.collect(edit.path, ticket, mut output) {
+        let now = std.sys.Clock.now()
+        if now < started || now-started >= 80000000 || q.wake.is_closed() { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn Checks.collect(q: Checks, path: str, ticket: u64, mut output: hermes.core.Obj) -> bool {
+    let reply: Option<str> = std.sync.Shared.with_mutex(q.state) { mut s =>
+        let .Some(entry) = s.entries.get_view(path) else { return Option.Some("") }
+        if entry.ticket != ticket { return Option.Some("") }
+        if entry.block.is_empty() { return Option.None }
+        let .Some(done) = s.entries.shift_remove(path) else { return Option.Some("") }
+        Option.Some(done.block.clone())
+    }
+    let .Some(block) = reply else { return false }
+    if !block.is_empty() { output.text("lsp_diagnostics", note(path, block)) }
+    true
+}
+
+/// Drain once, at the next tool result or user turn. Ignore edits since superseded on disk.
+pub fn Checks.drain(q: Checks) -> Vec<str> needs { std.sys.Fs } {
+    let ready = std.sync.Shared.with_mutex(q.state) { mut s =>
+        let taken: Vec<Entry> = []
+        let keys = s.entries.keys_view().to_vec()
+        for key in keys {
+            if s.entries.get_view(key) is .Some(entry) && !entry.block.is_empty() {
+                if s.entries.shift_remove(key) is .Some(done) { taken.push(done.clone()) }
+            }
+        }
+        taken
+    }
+    let notes: Vec<str> = []
+    for entry in ready {
+        let path = entry.edit.path
+        let disk = std.sys.Fs.read_text(path) ?? continue
+        if disk_text(disk) == disk_text(entry.edit.after) { notes.push(note(path, entry.block, true)) }
+    }
+    notes
+}
+
+priv fn Checks.next(q: Checks) -> Option<Entry> {
+    std.sync.Shared.with_mutex(q.state) { mut s =>
+        let keys = s.entries.keys_view().to_vec()
+        for key in keys {
+            if s.entries.get_view(key) is .Some(candidate) && candidate.pending {
+                let .Some(entry) = s.entries.remove(key) else { continue }
+                let active = entry.clone()
+                active.pending = false
+                s.entries.insert(key.clone(), active.clone())
+                return Option.Some(active.clone())
+            }
+        }
+        Option.None
+    }
+}
+
+priv fn Checks.finish(q: Checks, work: Entry, block: str) {
+    std.sync.Shared.with_mutex(q.state) { mut s =>
+        let path = work.edit.path
+        if s.entries.get_view(path) is .Some(entry) && entry.ticket == work.ticket {
+            if block.is_empty() { let _ = s.entries.shift_remove(path) }
+            else { s.entries.insert(path.clone(), Entry { edit: work.edit.clone(), ticket: work.ticket, pending: false, block: block.clone() }) }
+        }
+    }
+}
+
+priv fn Checks.connected(q: Checks, cfg: Config, server: Server, first_edit: Entry)
+    needs { std.sys.Clock, Wire } fails { Error } {
+    let c = client(server.root, server.options)
+    if (try c.initialize()) is .Err(reason) { q.finish(first_edit, ""); fail reason }
+    let work = first_edit.clone()
+    let budget = if cfg.wait_ms > 0 { cfg.wait_ms } else if cfg.wait_mode == "full" { 10000u64 } else { 5000u64 }
+    let wait = std.num.max(budget, cfg.warmup_ms)
+    loop {
+        if q.wake.is_closed() { return }
+        let verdict = try c.check_edit(work.edit, wait)
+        match verdict {
+            .Ok(block) => q.finish(work, block),
+            .Err(reason) => { q.finish(work, ""); fail reason },
+        }
+        wait = budget
+        loop {
+            if q.wake.is_closed() { return }
+            if q.next() is .Some(next) { work = next.clone(); break }
+            let seconds = if cfg.idle_seconds == 0 { 600 } else { std.num.min(86400, cfg.idle_seconds) }
+            if q.wake.recv_timeout(seconds*1000000000) is .Err(.Timeout) && cfg.idle_seconds != 0 { return }
+        }
+    }
+}
+
+/// Fork once in the session scope. An idle process exits and is started again on demand.
+/// A broken server stays disabled until its retry delay or a fresh worker.
+pub fn Checks.worker(q: Checks, cfg: Config, server: Server, env: ServerEnv)
+    needs { std.sys.Process, std.sys.Clock } {
+    if !cfg.enabled { q.stop(); return }
+    let broken: Option<u64> = .None
+    while !q.wake.is_closed() {
+        let .Some(work) = q.next() else { let _ = q.wake.recv() ?? return; continue }
+        if broken is .Some(since) && (cfg.retry_seconds == 0 || (std.sys.Clock.now()-since)/1000000000 < cfg.retry_seconds) {
+            q.finish(work, "")
+            continue
+        }
+        let .Ok(pipe) = try Pipe.open(server.root, server.command, env) else {
+            broken = .Some(std.sys.Clock.now())
+            q.finish(work, "")
+            continue
+        }
+        let result = provide { Stdio(pipe, q.wake) } { try q.connected(cfg, server, work) }
+        pipe.close()
+        if result.is_err() { broken = .Some(std.sys.Clock.now()) }
+    }
+}
+
+test "a superseding write keeps the oldest baseline and only its own late report" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("file.py")?
+        let q = Checks.new()
+        defer q.release()
+        let edit = Edit { path, language: "python", before: .Some("A"), after: "B" }
+        let _ = q.enqueue(edit)
+        let .Some(one) = q.next() else { fail NotFound {} }
+        edit.before = .Some("B")
+        edit.after = "C"
+        let _ = q.enqueue(edit)
+        q.finish(one, "obsolete")
+        let .Some(two) = q.next() else { fail NotFound {} }
+        assert two.edit.before == .Some("A")
+        q.finish(two, "fresh")
+        std.sys.write_text(edit.path, "C")?
+        let notes = q.drain()
+        assert notes.len() == 1 && notes[0].ends_with("fresh") && q.drain().is_empty()
+        q.stop()
+    }
+}
+
+test "missing executable never delays a completed write past its budget" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hermes.core.Settings.None } {
+        let q = Checks.new()
+        defer q.release()
+        let server = Server { root: "/", id: "fake", command: ["/missing-language-server"], language: "python" }
+        let env = server_env(hermes.core.ToolContext { session_id: "s", call_id: "", workdir: "/" })
+        scope {
+            let worker = fork { q.worker(Config { enabled: true }, server, env) }
+            let out = hermes.core.Obj.new()
+            out.flag("success", true)
+            q.after_edit(Edit { path: "/a.py", language: "python", after: "ok" }, std.sys.Clock.now(), mut out)
+            assert hermes.core.Obj.encode(move out) == r#"{"success":true}"#
+            q.stop()
+            worker.join_ok()
+        }
+    }
+}
+
+test "an inline verdict adds one diagnostics field to a successful edit result" {
+    let q = Checks.new()
+    defer q.release()
+    let edit = Edit { path: "a.py", language: "python", after: "missing" }
+    let ticket = q.enqueue(edit)
+    let out = hermes.core.Obj.new()
+    out.flag("success", true)
+    assert !q.collect(edit.path, ticket, mut out)
+    let .Some(work) = q.next() else { fail NotFound {} }
+    let error = std.json.Value.parse(r#"{"message":"unknown"}"#)?
+    q.finish(work, report(edit.path, "", edit.after, [], [error]))
+    assert q.collect(edit.path, ticket, mut out)
+    let result = hermes.core.Obj.done(move out)
+    assert hermes.core.flag_at(result, "success") == .Some(true)
+    assert hermes.core.text_or(result, "lsp_diagnostics", "") ==
+        "LSP diagnostics introduced by this edit:\n<diagnostics file=\"a.py\">\nERROR [1:1] unknown\n</diagnostics>"
+    q.stop()
+}

@@ -1,0 +1,351 @@
+/// The contract between the gateway and every messaging platform.
+///
+/// How the parts fit: an adapter is one layer, `layer Telegram(config: Config): Adapter needs { Inbox, .. }`.
+/// The gateway runs each platform in its own `provide` scope, forks `Adapter.listen()`, takes events
+/// from its `Inbox`, and answers through the functions in `deliver.blood` and `live.blood`.
+///
+/// Rules for an adapter:
+///
+/// 1. `listen` connects, sends `Connected`, then hands over events until `stop` is called or its task
+///    is cancelled. It may be called again on the same layer after it ended: that is a reconnect, and
+///    a reconnect never throws away what the server still has queued.
+/// 2. `listen` retries network trouble itself. It fails only with `Fatal`: `retryable` means "build me
+///    again later", otherwise the user has to change something, and the message says what.
+/// 3. Drop what the platform repeats before calling `Inbox.receive`, and record an update as done only
+///    after `receive` returned: a crash in between may repeat an event, a restart may not (`Receipts`).
+/// 4. Events of one chat are handed over in the order they were written.
+/// 5. Check the sender before any download or other work for them: ask `Access` first, then the
+///    platform's own allowlist.
+/// 6. `send` takes Markdown as the model wrote it. The adapter converts it, splits it at the platform's
+///    limit with `chunk`, and answers with the ids of every message in order.
+/// 7. `send`, `edit` and the rest try once, plus short waits the platform's own rules ask for. Backing
+///    off, falling back to plain text and telling the user are the caller's job (`deliver`).
+/// 8. A request that may have reached the platform fails with `Uncertain` and is never repeated by
+///    anyone. A refusal with a wait fails with `RateLimited` and `retry_after_ms`.
+/// 9. When a part of a split message is out and the next part fails, `SendError.sent` holds the ids and
+///    `rest` the parts that certainly did not arrive. Nothing that is visible is sent twice.
+/// 10. `edit` with `is_final: false` may skip or shorten the text to stay inside the platform's edit
+///     budget. With `is_final: true` it shows everything, splitting when it has to. "Nothing changed"
+///     is a success.
+/// 11. `ask` shows a `Prompt` with native buttons; a press comes back as `Pressed` with the prompt's
+///     kind, id and the button's value, and `settle` answers it. Without buttons fail `Unsupported`:
+///     the caller then sends `Prompt.as_text`, and the user's next message is the answer.
+/// 12. An operation the platform lacks fails `Unsupported`; the default bodies already do.
+/// 13. No error text, log line or event carries a token.
+///
+/// `contract.blood` checks these rules against an adapter and its fake server.
+namespace hermes.platforms.kit
+
+@derive(Copy, Eq, Show)
+pub enum ChatType { Dm, Group, Channel, Thread, Forum }
+
+pub fn ChatType.name(t: ChatType) -> str {
+    match t { .Dm => "dm", .Group => "group", .Channel => "channel", .Thread => "thread", .Forum => "forum" }
+}
+
+/// Where a message came from. The fields are upstream's `SessionSource`: session keys and stored
+/// routes are built from them.
+@derive(Eq)
+pub struct Source {
+    pub platform: str
+    /// The adapter verified a role or account name for this message only.
+    pub admitted: bool = false
+    pub chat_id: str
+    pub chat_name: Option<str> = .None
+    pub chat_type: ChatType = .Dm
+    pub user_id: Option<str> = .None
+    pub user_name: Option<str> = .None
+    pub thread_id: Option<str> = .None
+    pub chat_topic: Option<str> = .None
+    /// A stable second id, such as a Signal UUID.
+    pub user_id_alt: Option<str> = .None
+    pub chat_id_alt: Option<str> = .None
+    pub is_bot: bool = false
+    /// The server, workspace or guild around the chat.
+    pub scope_id: Option<str> = .None
+    pub parent_chat_id: Option<str> = .None
+    pub message_id: Option<str> = .None
+    /// Everyone in the chat shares one session although the sender is known.
+    pub shared_session: bool = false
+}
+
+/// The place an answer to this message goes.
+pub fn Source.target(s: Source) -> Target {
+    Target { chat_id: s.chat_id.clone(), thread_id: s.thread_id.clone(), reply_to: s.message_id.clone(), chat_type: s.chat_type }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MessageType { Text, Location, Photo, Video, Audio, Voice, Document, Sticker, Command }
+
+pub fn MessageType.name(t: MessageType) -> str {
+    match t {
+        .Text => "text", .Location => "location", .Photo => "photo", .Video => "video", .Audio => "audio",
+        .Voice => "voice", .Document => "document", .Sticker => "sticker", .Command => "command",
+    }
+}
+
+/// A received file, already in the media cache.
+@derive(Eq)
+pub struct Attachment {
+    pub path: str
+    pub mime: str
+    /// The sender's file name. For display only, never a path.
+    pub name: str = ""
+    /// The file's text is already part of the message text.
+    pub inlined: bool = false
+}
+
+/// The message this one replies to.
+@derive(Eq)
+pub struct Quote {
+    pub message_id: str
+    pub text: Option<str> = .None
+    pub author_id: Option<str> = .None
+    pub author_name: Option<str> = .None
+    /// The quoted message is the bot's own.
+    pub own: bool = false
+}
+
+/// One message from a person, the same shape on every platform.
+@derive(Eq)
+pub struct Inbound {
+    pub source: Source
+    pub text: str
+    pub kind: MessageType = .Text
+    pub message_id: str = ""
+    pub attachments: Vec<Attachment> = []
+    pub reply: Option<Quote> = .None
+    /// Skills bound to the chat or topic.
+    pub skills: Vec<str> = []
+    /// A system prompt for this chat. Used for the call, never stored.
+    pub channel_prompt: Option<str> = .None
+    /// Group chatter the bot saw without being addressed, for context.
+    pub channel_context: Option<str> = .None
+    /// Something the adapter has to say about the message, such as a file it could not fetch.
+    pub note: Option<str> = .None
+    /// Whether the bot was addressed; `.None` when the platform does not say.
+    pub reply_expected: Option<bool> = .None
+    /// Context only: store it, do not answer.
+    pub observed: bool = false
+    /// Set when this is a new version of a message that was already delivered.
+    pub edit_revision: Option<str> = .None
+    /// Unix time in milliseconds.
+    pub sent_at_ms: u64 = 0
+    /// The platform's updates this message was made of. For the adapter only: rule 3 records them.
+    pub receipts: Vec<str> = []
+}
+
+/// A press on a button of a `Prompt`.
+@derive(Eq)
+pub struct Press {
+    /// Who pressed, and where. `source.message_id` is the message with the buttons.
+    pub source: Source
+    pub kind: PromptKind
+    pub prompt_id: str
+    /// The `value` of the pressed button.
+    pub value: str
+    /// The platform's handle for answering this press.
+    pub token: str = ""
+}
+
+@derive(Eq)
+pub enum Event {
+    /// The platform accepted the bot. `account` is its public name.
+    Connected { account: str },
+    Message { message: Inbound },
+    Pressed { press: Press },
+}
+
+/// Where an adapter puts what it receives.
+pub shareable service Inbox {
+    /// Returns when the event is safely queued. It never waits for an answer.
+    fn receive(event: Event);
+}
+
+/// The gateway's word on who may write: pairings and its own lists, which an adapter cannot see.
+pub shareable service Access default Access.Unknown {
+    /// `.None`: the adapter decides by its own lists.
+    fn admits(source: Source) -> Option<bool>;
+    /// `.None`: this person has no topic mode in this chat. Else the topic they used last, `""` for none.
+    fn last_topic(_source: Source) -> Option<str> { .None }
+    /// The platform says this topic no longer exists: nothing may be led there any more.
+    fn topic_gone(_chat_id: str, _thread_id: str) {}
+    /// The topics in the settings as they are now, for one that was added after the start.
+    fn topics_now() -> Option<std.json.Value> { .None }
+    /// Writes the number of a topic from the settings back to them. `false`: the adapter has to remember it.
+    fn keep_topic(_chat_id: str, _name: str, _thread_id: str) -> bool { false }
+    /// What a picture shows. `.None`: nobody can look.
+    fn look(_question: str, _picture: [u8], _mime: str) -> Option<str> { .None }
+}
+
+/// Lets the side model for `vision` look at pictures.
+pub layer Access.Looking: Access needs { Access, hermes.core.SideModel } {
+    fn look(question: str, picture: [u8], mime: str) -> Option<str> { ask_vision(question, picture, mime) }
+    ..
+}
+
+priv fn ask_vision(question: str, picture: [u8], mime: str) -> Option<str> needs { hermes.core.SideModel } {
+    let (words, link, shown) = (hermes.core.Obj.new(), hermes.core.Obj.new(), hermes.core.Obj.new())
+    words.text("type", "text")
+    words.text("text", question)
+    link.text("url", "data:$mime;base64,${std.enc.base64_str(picture, .Standard)}")
+    shown.text("type", "image_url")
+    shown.put("image_url", hermes.core.Obj.done(move link))
+    let parts: Vec<std.json.Value> = [hermes.core.Obj.done(move words), hermes.core.Obj.done(move shown)]
+    let answer: Option<str> = try hermes.core.SideModel.ask("vision", [hermes.core.Message { role: .User, content: .Parts(parts) }])
+    let said = (answer ?? "").trim()
+    if said.is_empty() { .None } else { .Some(said) }
+}
+
+pub layer Access.Unknown: Access { fn admits(_source: Source) -> Option<bool> { .None } }
+
+/// The reading side of `Inbox.Queue`.
+pub shareable service InboxReader {
+    /// The next event, or `.None` when `wait_ms` passed without one.
+    fn next(wait_ms: u64) -> Option<Event>;
+}
+
+/// An inbox in memory.
+pub layer Inbox.Queue: Inbox, InboxReader {
+    let queue: std.sync.Channel<Event> = open_queue()
+    defer close_queue(move queue)
+
+    fn receive(event: Event) { put(queue, event) }
+    fn next(wait_ms: u64) -> Option<Event> { take(queue, wait_ms) }
+}
+
+priv fn open_queue() -> std.sync.Channel<Event> { std.sync.Channel.new<Event>(0) }
+priv fn close_queue(move queue: std.sync.Channel<Event>) { std.sync.Channel.release<Event>(move queue) }
+priv fn put(queue: std.sync.Channel<Event>, event: Event) { let _ = queue.try_send(event.clone()) }
+priv fn take(queue: std.sync.Channel<Event>, wait_ms: u64) -> Option<Event> {
+    match queue.recv_timeout(wait_ms * 1_000_000) { .Ok(event) => .Some(event), .Err(_) => .None }
+}
+
+/// Where something is sent.
+@derive(Eq)
+pub struct Target {
+    pub chat_id: str
+    pub thread_id: Option<str> = .None
+    pub reply_to: Option<str> = .None
+    pub chat_type: ChatType = .Dm
+    /// Ring the user's phone. Off for progress messages.
+    pub notify: bool = false
+}
+
+/// The ids of what was sent, oldest first. Empty when there was nothing visible to send.
+@derive(Eq, Show)
+pub struct Sent {
+    pub ids: Vec<str> = []
+    /// For the log: what went out differently than asked, such as a voice message without a converter.
+    pub notes: Vec<str> = []
+}
+
+/// The newest message: the one that later edits belong to.
+pub fn Sent.last(s: Sent) -> Option<str> { if s.ids.is_empty() { .None } else { .Some(s.ids[s.ids.len() - 1].clone()) } }
+
+@derive(Copy, Eq, Show)
+pub enum SendErrorKind {
+    TooLong,
+    /// The platform refused the markup; plain text may pass.
+    BadFormat,
+    Forbidden, NotFound, RateLimited,
+    /// The request never reached the platform.
+    Transient,
+    /// The request may have reached the platform.
+    Uncertain,
+    Unsupported, Unknown,
+}
+
+@derive(Show)
+pub struct SendError {
+    pub kind: SendErrorKind
+    pub message: str
+    pub retry_after_ms: Option<u64> = .None
+    /// The parts that are already visible.
+    pub sent: Vec<str> = []
+    /// The parts that certainly are not, ready for `send_parts`.
+    pub rest: Vec<str> = []
+}
+
+pub fn SendError.unsupported(what: str) -> SendError {
+    SendError { kind: .Unsupported, message: "$what is not supported on this platform" }
+}
+
+/// `listen` ended and cannot help itself.
+@derive(Show)
+pub struct Fatal {
+    /// A stable name such as `telegram_auth_error`.
+    pub code: str
+    pub message: str
+    pub retryable: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileKind { Image, Animation, Voice, Audio, Video, Document }
+
+/// A file to send: `at` is a local path or an http(s) URL.
+@derive(Eq)
+pub struct OutFile {
+    pub at: str
+    pub kind: FileKind
+    pub caption: str = ""
+    pub name: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome { Working, Success, Failure, Cancelled }
+
+/// What the gateway needs to know about a platform before it writes to it.
+pub struct Info {
+    pub name: str
+    pub max_length: u64 = 4096
+    pub unit: Unit = .Chars
+    /// A growing answer may hold this much in one message when the finished one may; `0` is `max_length`.
+    pub stream_length: u64 = 0
+    pub can_edit: bool = false
+    pub can_delete: bool = false
+    pub has_buttons: bool = false
+    /// Settling with empty text preserves the words, closes the prompt and stamps the outcome.
+    pub stamps_prompts: bool = false
+    pub shows_code_blocks: bool = false
+    /// Splitting into more messages than this makes the answer a file; `0` is no cap.
+    pub max_parts: u64 = 0
+    /// The most bytes of one such file; a longer answer makes several.
+    pub max_reply_file: u64 = 8_388_608
+    /// The hint for the system prompt.
+    pub hint: str = ""
+}
+
+pub struct ChatInfo { pub id: str, pub name: str, pub chat_type: ChatType }
+
+pub shareable service Adapter {
+    fn info() -> Info;
+    fn listen() fails { Fatal };
+    /// Ends `listen` soon. Safe to call twice and before `listen`.
+    fn stop();
+    fn send(to: Target, text: str) -> Sent fails { SendError };
+    /// How long the platform counts `text` once its markup is converted, where that differs from the text
+    /// itself. A growing answer is cut by this, so that a finished message stays one message.
+    fn rendered_length(_text: str) -> Option<u64> { .None }
+    /// How many messages `text` takes, where that is not its length by `max_length`.
+    fn message_count(_text: str) -> Option<u64> { .None }
+    /// Sends the `rest` of a failed `send`, already converted and split.
+    fn send_parts(_to: Target, _parts: Vec<str>) -> Sent fails { SendError } { fail SendError.unsupported("Resuming a message") }
+    fn edit(_to: Target, _message_id: str, _text: str, _is_final: bool) -> Sent fails { SendError } { fail SendError.unsupported("Editing") }
+    /// Shows unfinished text that goes away by itself once a message follows. The same `draft_id` changes it.
+    fn draft(_to: Target, _draft_id: u64, _text: str) fails { SendError } { fail SendError.unsupported("Drafts") }
+    fn delete(_to: Target, _message_id: str) fails { SendError } { fail SendError.unsupported("Deleting") }
+    /// Shows "typing" for a few seconds. Never fails: it is only a hint.
+    fn typing(_to: Target) {}
+    /// Sends files in order, as an album where the platform has them.
+    fn send_files(_to: Target, _files: Vec<OutFile>) -> Sent fails { SendError } { fail SendError.unsupported("Sending files") }
+    fn ask(_to: Target, _prompt: Prompt) -> Sent fails { SendError } { fail SendError.unsupported("Buttons") }
+    /// Answers a press: `toast` goes to the person who pressed, `text` replaces the prompt and its buttons.
+    fn settle(_press: Press, _toast: str, _text: Option<str>) fails { SendError } { fail SendError.unsupported("Buttons") }
+    /// Shows how far the answer to a message is.
+    fn react(_to: Target, _message_id: str, _outcome: Outcome) {}
+    fn chat_info(chat_id: str) -> ChatInfo fails { SendError };
+    /// Opens a thread or topic and answers its id.
+    fn create_thread(_chat_id: str, _name: str) -> str fails { SendError } { fail SendError.unsupported("Creating a thread") }
+    fn rename_thread(_chat_id: str, _thread_id: str, _name: str) fails { SendError } { fail SendError.unsupported("Renaming a thread") }
+}

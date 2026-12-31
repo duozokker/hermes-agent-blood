@@ -1,0 +1,188 @@
+/// Reactions: questions that are answered with an emoji, and the marks on a message in progress.
+namespace hermes.platforms.matrix
+
+priv const KEYCAPS: [str; 10] = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
+
+/// Clients differ in whether they send the mark that makes an emoji colourful.
+priv fn plain_emoji(key: str) -> str { key.replace("\u{FE0F}", "").trim() }
+
+/// The emoji of a button: fixed ones for approvals, the first word of the label or the number otherwise.
+priv fn emoji_for(kind: hermes.platforms.kit.PromptKind, b: hermes.platforms.kit.Button, index: u64) -> str {
+    match kind {
+        .Approval => match b.value { "once" => "✅", "session" => "🌀", "always" => "♾️", _ => "❌" },
+        .Confirm => match b.value { "once" => "✅", "always" => "🔒", _ => "❌" },
+        .Clarify => if b.value == hermes.platforms.kit.OTHER { "✏️" } else { KEYCAPS[index].clone() },
+    }
+}
+
+/// How to answer an approval, by typing and by reaction. A card that offers only "deny" does not say how to approve.
+priv fn approval_help(values: Vec<str>) -> str {
+    let lines: Vec<str> = []
+    if values.contains("always") {
+        lines.push("Reply `!approve session` to approve this pattern for the session, `!approve always` to approve permanently, `!approve` to execute once, or `!deny` to cancel.\n")
+    } else if values.contains("session") {
+        lines.push("Reply `!approve session` to approve this pattern for the session, `!approve` to execute once, or `!deny` to cancel.\n")
+    } else if values.contains("once") {
+        lines.push("Reply `!approve` to execute once, or `!deny` to cancel.\n")
+    }
+    lines.push("You can also click the reaction to approve:")
+    for v in values {
+        lines.push(match v { "once" => "✅ = approve once", "session" => "🌀 = approve for this session", "always" => "♾️ = approve always", _ => "❎ = deny" })
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn question_text(p: hermes.platforms.kit.Prompt) -> str {
+    if p.buttons.is_empty() { return p.text.clone() }
+    if p.kind == .Approval { return "${p.text}\n\n${approval_help(p.buttons.map({ b => b.value.clone() }))}" }
+    let lines: Vec<str> = [p.text.clone(), "", "React to choose."]
+    // The numbered choices stand in the text already.
+    for b in p.buttons { if p.kind == .Confirm || b.value == hermes.platforms.kit.OTHER { lines.push("- ${b.label}") } }
+    std.text.join(lines, "\n")
+}
+
+priv fn add_reaction(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, room: str, event_id: str, emoji: str) -> Option<str>
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+{
+    let relates = object([("rel_type", text_value("m.annotation")), ("event_id", text_value(event_id)), ("key", text_value(emoji))])
+    (try post_event(c, s, room, "m.reaction", object([("m.relates_to", relates)]))).ok()
+}
+
+/// Sends a question and puts the bot's own reactions under it, so that an answer is one tap.
+priv fn ask_with_reactions(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, to: hermes.platforms.kit.Target, p: hermes.platforms.kit.Prompt) -> hermes.platforms.kit.Sent
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+    fails { hermes.platforms.kit.SendError }
+{
+    if p.kind == .Clarify && p.buttons.len() > KEYCAPS.len() + 1 { fail hermes.platforms.kit.SendError.unsupported("A question with more than ten choices") }
+    let sent = send_all(c, s, to, to_parts(c, question_text(p)).view_of(), [])?
+    let event_id = sent.last() ?? ""
+    if p.buttons.is_empty() { return sent }
+    let choices: Vec<(str, str)> = []
+    for i in 0..p.buttons.len() { choices.push((emoji_for(p.kind, p.buttons[i], i), p.buttons[i].value.clone())) }
+    let until_ms = if p.kind == .Approval { now_ms() + c.approval_timeout_s * 1_000 } else { std.u64.MAX }
+    // Known before the first reaction stands there: somebody may be quick.
+    std.sync.Shared.with_mutex(s, { mut st =>
+        let place = author_key(to.chat_id, to.thread_id)
+        let requester = st.authors.get(to.reply_to ?? place) ?? st.authors.get(place) ?? ""
+        if st.questions.len() >= 200 { st.questions = st.questions[1..st.questions.len()].to_vec() }
+        st.questions.push(Question { room: to.chat_id.clone(), event_id: event_id.clone(), thread: to.thread_id.clone(), kind: p.kind, id: p.id.clone(), text: p.text.clone(), choices: choices.clone(), requester, until_ms })
+    })
+    for choice in choices {
+        // A server that slows reactions down costs a button; the typed answer still works.
+        let .Some(seed) = add_reaction(c, s, to.chat_id, event_id, choice.0) else { continue }
+        std.sync.Shared.with_mutex(s, { mut st =>
+            for i in 0..st.questions.len() { if st.questions[i].event_id == event_id { st.questions[i].seeds.push(seed.clone()) } }
+        })
+    }
+    sent
+}
+
+/// Takes a question out; the bot's reactions under it go a little later.
+priv fn close_question(mut st: State, c: Config, event_id: str, now: u64) {
+    for q in st.questions {
+        if q.event_id != event_id { continue }
+        for seed in q.seeds { st.chores.push((now + 5 * c.second_ms, .Redact { room: q.room.clone(), event_id: seed.clone(), reason: "approval resolved" })) }
+    }
+    st.questions = st.questions.filter({ q => q.event_id != event_id })
+}
+
+/// What becomes of a reaction to a question.
+priv enum Reading { NotOurs, Refused { why: str }, Expired, Chosen { press: hermes.platforms.kit.Press } }
+
+priv fn read_reaction(c: Config, st: State, e: Event, now: u64, is_allowed: bool) -> Reading {
+    let relates = hermes.core.at(e.content, "m.relates_to") ?? .Null
+    let target = hermes.core.text_or(relates, "event_id", "")
+    let key = plain_emoji(hermes.core.text_or(relates, "key", ""))
+    for q in st.questions {
+        if q.event_id != target || q.room != e.room { continue }
+        if now > q.until_ms { return .Expired }
+        if !is_allowed { return .Refused("Only an authorized Matrix user can use these controls.") }
+        if c.approval_by_requester && !q.requester.is_empty() && q.requester != e.sender {
+            return .Refused("Only the user who requested this action can use these controls.")
+        }
+        for choice in q.choices {
+            if plain_emoji(choice.0) != key && !(choice.0 == "❌" && key == "❎") { continue }
+            let source = hermes.platforms.kit.Source {
+                platform: "matrix", chat_id: e.room.clone(), user_id: .Some(e.sender.clone()), thread_id: q.thread.clone(), message_id: .Some(target.clone())
+            }
+            return .Chosen(hermes.platforms.kit.Press { source, kind: q.kind, prompt_id: q.id.clone(), value: choice.1.clone(), token: e.id.clone() })
+        }
+        return .Refused(if q.kind == .Approval { "That reaction is not valid for this approval prompt." } else { "That reaction is not one of the available choices." })
+    }
+    .NotOurs
+}
+
+priv fn handle_reaction(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, e: Event)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Clock, std.sys.Random }
+{
+    let now = now_ms()
+    let target = hermes.core.text_or(hermes.core.at(e.content, "m.relates_to") ?? .Null, "event_id", "")
+    if !std.sync.Shared.with_mutex(s, { st => st.questions.any({ q => q.event_id == target }) }) { return }
+    let room = room_of(c, s, e.room)
+    let source = source_of(room, e, .None)
+    let is_allowed = hermes.platforms.kit.Access.admits(source) ?? c.is_allowed(e.sender)
+    let reading = std.sync.Shared.with_mutex(s, { mut st =>
+        let r = read_reaction(c, st, e, now, is_allowed)
+        if r is .Expired { close_question(mut st, c, target, now) }
+        if r is .Chosen(press) {
+            let p = press.clone()
+            p.source = source.clone()
+            p.source.thread_id = press.source.thread_id.clone()
+            p.source.message_id = .Some(target.clone())
+            let earlier = st.batch.take_chat(e.room)
+            hand_over(mut st, earlier)
+            hermes.platforms.kit.Inbox.receive(.Pressed(p))
+        }
+        r
+    })
+    let answer = match reading {
+        .Refused(why) => why.clone(),
+        .Expired => "This approval prompt has expired. Run the command again if you still want to approve it.",
+        _ => return,
+    }
+    let _ = try send_all(c, s, hermes.platforms.kit.Target { chat_id: e.room.clone(), reply_to: .Some(target) }, [answer], [])
+}
+
+/// Shows the outcome under the question. Matrix has no pop-ups: what the presser should read alone is a reply.
+priv fn settle_press(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, press: hermes.platforms.kit.Press, toast: str, text: Option<str>)
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+    fails { hermes.platforms.kit.SendError }
+{
+    let event_id = press.source.message_id.clone() ?? ""
+    let to = hermes.platforms.kit.Target { chat_id: press.source.chat_id.clone(), thread_id: press.source.thread_id.clone(), reply_to: .Some(event_id.clone()) }
+    let .Some(outcome) = text else {
+        if !toast.is_empty() { let _ = send_all(c, s, to, [toast.clone()], [])? }
+        return
+    }
+    let now = now_ms()
+    let asked = std.sync.Shared.with_mutex(s, { mut st =>
+        let found: Option<str> = .None
+        for q in st.questions { if q.event_id == event_id { found = .Some(q.text.clone()) } }
+        close_question(mut st, c, event_id, now)
+        found
+    })
+    // After a restart only the outcome is known.
+    let shown = match asked { .Some(t) => "${without_deadline(t)}\n\n— $outcome", .None => outcome.clone() }
+    let _ = edit_text(c, s, to, event_id, shown, false)?
+}
+
+/// The question without the line that promises a deadline, which is over.
+priv fn without_deadline(text: str) -> str {
+    std.text.join(text.split("\n\n").filter({ p => !p.starts_with("If you don't answer within ") }), "\n\n")
+}
+
+/// 👀 while the answer is in work, then how it ended. The 👀 goes last, so that the message never stands without a mark.
+priv fn mark_progress(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, room: str, event_id: str, outcome: hermes.platforms.kit.Outcome)
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+{
+    let key = "$room $event_id"
+    if outcome == .Working {
+        if add_reaction(c, s, room, event_id, "👀") is .Some(id) { std.sync.Shared.with_mutex(s, { mut st => st.eyes.set(key, id) }) }
+        return
+    }
+    let due = now_ms() + 5 * c.second_ms
+    std.sync.Shared.with_mutex(s, { mut st =>
+        if st.eyes.take(key) is .Some(id) { st.chores.push((due, .Redact { room: room.clone(), event_id: id, reason: "processing complete" })) }
+    })
+    if outcome != .Cancelled { let _ = add_reaction(c, s, room, event_id, if outcome == .Success { "✅" } else { "❌" }) }
+}

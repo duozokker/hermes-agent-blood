@@ -1,0 +1,171 @@
+namespace hermes.lsp
+
+@derive(Show, Eq, Copy)
+pub enum Error { Closed, Timeout, Protocol, Flood, Refused }
+
+pub service Wire {
+    fn send(text: str, until: u64) fails { Error };
+    fn read(mut input: std.bytes.Bytes, until: u64) fails { Error };
+}
+
+pub struct Pipe { priv child: std.sync.Shared<std.sync.Mutex<std.sys.IoChild>> }
+
+/// Prepare once on the session thread. The worker only receives scrubbed lines.
+pub struct ServerEnv { priv lines: Vec<str> }
+
+pub fn server_env(ctx: hermes.core.ToolContext) -> ServerEnv
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, hermes.core.Settings } {
+    let child = hermes.terminal.child_env(hermes.terminal.read_env(), ctx)
+    ServerEnv { lines: hermes.terminal.env_lines(child) }
+}
+
+pub fn Pipe.open(root: str, command: Vec<str>, env: ServerEnv) -> Pipe needs { std.sys.Process } fails { Error } {
+    if command.is_empty() || command[0].is_empty() { fail .Refused }
+    let cmd = std.sys.command(command[0])
+    cmd.args = command.slice(1, command.len())
+    cmd.cwd = root.clone()
+    cmd.env = .Some(env.lines.clone())
+    let opts = std.sys.SpawnOptions.piped()
+    // Capturing stderr would let a noisy server fill IoChild's internal buffer.
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(cmd, opts) ?? fail Error.Closed
+    Pipe { child: std.sync.Shared.new_mutex(move child) }
+}
+
+pub fn Pipe.close(move pipe: Pipe) needs { std.sys.Process } {
+    let Pipe { child } = move pipe
+    std.sync.Shared.release_mutex_with(move child) { move io => io.abort() }
+}
+
+pub fn remaining(until: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= until || std.tasks.scope_cancelled() { fail .Timeout }
+    until-now
+}
+
+pub layer Stdio(pipe: Pipe, wake: std.sync.Channel<bool>): Wire needs { std.sys.Clock } {
+    fn send(text: str, until: u64) fails { Error } {
+        let bytes = std.bytes.of_str(text)
+        let at: u64 = 0
+        while at < bytes.len() {
+            if wake.is_closed() { fail Error.Closed }
+            let _ = remaining(until)?
+            let step = std.sync.Shared.with_mutex(pipe.child) { mut io => try io.write_some(bytes[at..bytes.len()]) }
+            match step {
+                .Ok(n) => { if n == 0 { fail Error.Closed }; at += n },
+                .Err(e) if e.kind == .WouldBlock => std.sys.Clock.sleep(std.time.millis(1)),
+                .Err(_) => fail Error.Closed,
+            }
+        }
+    }
+
+    fn read(mut input: std.bytes.Bytes, until: u64) fails { Error } {
+        while !wake.is_closed() {
+            let ns = std.num.min(remaining(until)?, 50000000)
+            let step = std.sync.Shared.with_mutex(pipe.child) { mut io => try io.read_stdout_within(mut input, ns) }
+            match step {
+                .Ok(n) if n > 0 => return,
+                .Err(e) if e.kind == .TimedOut => continue,
+                _ => fail Error.Closed,
+            }
+        }
+        fail Error.Closed
+    }
+}
+
+pub fn frame(body: str) -> str { "Content-Length: ${body.len()}\r\n\r\n$body" }
+
+/// Keep partial UTF-8 bytes until the complete declared body is present.
+pub struct Reader {
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv at: u64 = 0
+}
+
+pub fn Reader.next(mut r: Reader, until: u64) -> jsonrpc.Message
+    needs { std.sys.Clock, Wire } fails { Error } {
+    let end = loop {
+        let _ = remaining(until)?
+        let pos = std.bytes.find(r.input.view_of(), r.at, r.input.len(), "\r\n\r\n")
+        if pos-r.at > 8192 { fail Error.Flood }
+        if pos != r.input.len() { break pos }
+        Wire.read(mut r.input, until)?
+    }
+    let header = std.text.from_utf8_slice(r.input.view_range(r.at, end)) ?? fail Error.Protocol
+    let size: Option<u64> = .None
+    for line in header.split("\r\n") {
+        let pair = line.split_once(":") ?? fail Error.Protocol
+        if std.text.eq_ignore_ascii_case(pair.before.trim(), "content-length") {
+            if size.is_some() { fail Error.Protocol }
+            size = .Some(std.num.parse_u64(pair.after.trim()) ?? fail Error.Protocol)
+        }
+    }
+    let .Some(n) = size else { fail Error.Protocol }
+    if n > 4194304 { fail Error.Flood }
+    let stop = end + 4 + n
+    while r.input.len() < stop {
+        let _ = remaining(until)?
+        Wire.read(mut r.input, until)?
+    }
+    let message = jsonrpc.parse_message_bytes(r.input.view_range(end+4, stop)) ?? fail Error.Protocol
+    r.at = stop
+    if r.at >= 65536 || r.at == r.input.len() {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(r.input.view_range(stop, r.input.len()))
+        r.input = move rest
+        r.at = 0
+    }
+    message
+}
+
+test "stdio frames survive an installed echo process and a silent process times out" {
+    provide { std.sys.Host, hermes.core.Settings.None } {
+        let q = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move q)
+        let env = server_env(hermes.core.ToolContext { session_id: "s", call_id: "", workdir: "/" })
+        let echo = Pipe.open("/", ["cat"], env)?
+        defer echo.close()
+        provide { Stdio(echo, q) } {
+            let buffer = Reader {}
+            let until = deadline(3000)
+            Wire.send(frame(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#), until)?
+            assert buffer.next(until)? is .Notification { .. }
+        }
+        let silent = Pipe.open("/", ["sleep", "10"], env)?
+        defer silent.close()
+        provide { Stdio(silent, q) } {
+            let buffer = Reader {}
+            assert (try buffer.next(deadline(75))) is .Err(.Timeout)
+            q.close()
+            assert (try buffer.next(deadline(45000))) is .Err(.Closed)
+        }
+    }
+}
+
+test "language server gets public settings but no provider or configured credentials" {
+    let own = std.sys.EnvMap.from([
+        ("OPENAI_API_KEY", "synthetic-provider"),
+        ("LSP_FIXTURE_PRIVATE", "synthetic-configured"),
+        ("LSP_FIXTURE_PUBLIC", "ordinary-setting")
+    ])?
+    let model = std.json.Value.parse(r#"{"api_key_env":"LSP_FIXTURE_PRIVATE"}"#)?
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Fixed(move own), hermes.core.Settings.Of([("model", model)]) } {
+            let env = server_env(hermes.core.ToolContext { session_id: "s", call_id: "", workdir: "/" })
+            let pipe = Pipe.open("/", ["/usr/bin/printenv", "LSP_FIXTURE_PUBLIC", "LSP_FIXTURE_PRIVATE", "OPENAI_API_KEY"], env)?
+            defer pipe.close()
+            let wake = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move wake)
+            let buf = std.bytes.Bytes.new()
+            provide { Stdio(pipe, wake) } {
+                let until = deadline(3000)
+                loop {
+                    if (try Wire.read(mut buf, until)) is .Err(.Closed) { break }
+                    let _ = remaining(until)?
+                }
+            }
+            let output = std.text.from_utf8_lossy(buf.view_of())
+            assert !output.contains("synthetic-configured")
+            assert output == "ordinary-setting\n"
+        }
+    }
+}

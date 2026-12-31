@@ -1,0 +1,112 @@
+namespace hermes
+
+priv fn stored_prompt(mut db: bsqlite.Database, id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("""
+        SELECT coalesce(p.prompt,s.system_prompt) FROM sessions s
+        LEFT JOIN system_prompts p ON p.hash=s.system_prompt_hash WHERE s.id=?
+        """, [bsqlite.OwnedVal.text(id)])?
+    if rows.is_empty() { return .None }
+    rows.rows[0].vals[0].as_str()
+}
+
+/// Only build once. Another opener may have won the race while we read the workspace.
+pub fn session_prompt(path: str, inputs: hermes.prompt.Inputs, skills: hermes.skills.Profile, keys: [str], requested: str = "") -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, hermes.core.Tools, std.sys.Env, hermes.core.Settings, hermes.skills.Runtime, hermes.core.Front } fails { bsqlite.Error } {
+    let db = hermes.store.open_existing(path)?
+    defer bsqlite.Database.close(move db)
+    let id = inputs.session_id
+    if stored_prompt(mut db, id)? is .Some(saved) { return saved.clone() }
+    let i = inputs.clone()
+    // The host's storage key is private unless --pass-session-id is requested.
+    i.session_id = ""
+    for spec in hermes.core.Tools.specs() { i.tools.push(spec.name.clone()) }
+    if i.tools.contains("skill_view") { i.skills = hermes.skills.index(skills) }
+    let parts = hermes.prompt.build(i).parts
+    let text = parts.text()
+    if !i.safe_worker {
+        let loaded: Vec<str> = []
+        let preload = hermes.skills.preload(skills, mut loaded, requested)
+        if !preload.is_empty() { text.push("\n\n$preload") }
+    }
+    let built = hide_keys(text, keys)
+    let _ = db.exec_params("""
+        UPDATE sessions SET system_prompt=? WHERE id=? AND system_prompt IS NULL AND system_prompt_hash IS NULL
+        """, [bsqlite.OwnedVal.text(built), bsqlite.OwnedVal.text(id)])?
+    // Keep the split point, never a second copy of the prompt. Only the winning writer
+    // knows where its stable block ends, even if the workspace changed during startup.
+    let length = std.text.char_count(hide_keys(parts.stable, keys))
+    let _ = db.exec_params("""
+        INSERT OR IGNORE INTO state_meta(key,value)
+        SELECT 'cache-prefix:'||id, ? FROM sessions WHERE id=? AND system_prompt=?
+        """, [bsqlite.OwnedVal.text("$length"), bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(built)])?
+    stored_prompt(mut db, id)? ?? fail bsqlite.Error.Io
+}
+
+/// What subagents need from this program. `Tools` here is the registry before the bridge hides anything.
+priv layer Kin(inputs: hermes.prompt.Inputs, skills: hermes.skills.Profile, keys: Vec<str>): hermes.core.Children needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, hermes.core.Tools, hermes.core.Settings,
+} {
+    fn prompt(tools: Vec<str>, workdir: str) -> str {
+        let i = inputs.clone()
+        i.session_id = ""
+        i.platform = "subagent"
+        i.tools = tools.clone()
+        i.cwd = workdir.clone()
+        i.skip_context_files = true
+        i.skip_memory = true
+        if tools.contains("skill_view") { i.skills = hermes.skills.index(skills) }
+        hide_keys(hermes.prompt.build(i).parts.text(), keys)
+    }
+    fn sees_images(model: str) -> bool { hermes.web.native_images(model) }
+    fn unlisted_tools() -> Vec<str> { hermes.core.Tools.specs().map({ s => s.name.clone() }) }
+}
+
+priv fn stable_prefix(home: str, id: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    if home.is_empty() || id.is_empty() { return "" }
+    let db = hermes.store.open_existing(hermes.store.choose_path(home)) ?? return ""
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("""
+        SELECT substr(coalesce(p.prompt,s.system_prompt),1,CAST(m.value AS INTEGER))
+        FROM sessions s JOIN state_meta m ON m.key='cache-prefix:'||s.id
+        LEFT JOIN system_prompts p ON p.hash=s.system_prompt_hash WHERE s.id=?
+        """, [bsqlite.OwnedVal.text(id)]) ?? return ""
+    if rows.is_empty() { return "" }
+    rows.rows[0].vals[0].as_str() ?? ""
+}
+
+test "a session restores the same system prompt after the workspace changes" {
+    provide { std.sys.Host, hermes.core.Tools.None, hermes.core.Settings.None, hermes.skills.Runtime.Offline, hermes.core.Front.Silent } {
+        let t = std.r#test.TempDir.new_in("/tmp", "hermes-prompt")?
+        defer { t.close_quiet() }
+        let path = t.join("state.db")?
+        let inputs = hermes.prompt.Inputs { home: t.path(), cwd: t.path(), session_id: "s", date: "Thursday" }
+        let skills = hermes.skills.Profile { home: t.path() }
+        let dir = t.join("skills/sample")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/SKILL.md", "---\nname: sample\ndescription: Test preload.\n---\n\nFrozen instructions.")?
+        let first = provide { hermes.store.Live(path, hermes.store.Options {}) } {
+            hermes.core.SessionBook.save(hermes.core.SessionCard { id: "s" })
+            session_prompt(path, inputs, skills, [], "sample,sample")?
+        }
+        assert first.contains("Thursday")
+        assert first.split("Frozen instructions.").len() == 2
+        std.sys.write_text("$dir/SKILL.md", "Edited instructions.")?
+        inputs.date = "Friday"
+        std.sys.write_text(t.join("SOUL.md")?, "Changed identity")?
+        assert session_prompt(path, inputs, skills, [])? == first
+    }
+}
+
+test "a subagent of a one-shot run is not told about steering, one of a conversation is" {
+    provide { std.sys.Host, hermes.core.Settings.None, hermes.core.Tools.None } {
+        let t = std.r#test.TempDir.with_prefix("kin")?
+        defer t.close_quiet()
+        let inputs = hermes.prompt.Inputs { home: t.path(), cwd: t.path(), session_id: "s", date: "Thursday" }
+        for oneshot in [false, true] {
+            let i = inputs.clone()
+            i.oneshot = oneshot
+            let text = provide { Kin(i, hermes.skills.Profile { home: t.path() }, []) } { hermes.core.Children.prompt(["terminal"], t.path()) }
+            assert text.contains("## Mid-turn user steering") != oneshot
+        }
+    }
+}

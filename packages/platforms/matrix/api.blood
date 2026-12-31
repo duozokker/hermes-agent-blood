@@ -1,0 +1,110 @@
+/// The Matrix client-server API: one request, one answer. No error here holds the token.
+namespace hermes.platforms.matrix
+
+/// Why a request gave no result. `status` is `0` when there was no answer, `code` is the server's `errcode`.
+pub struct ApiError { status: u64, code: str, error: hermes.platforms.kit.SendError }
+
+priv fn api_error(status: u64, code: str, kind: hermes.platforms.kit.SendErrorKind, message: str, retry_after_ms: Option<u64> = .None) -> ApiError {
+    ApiError { status, code: code.clone(), error: hermes.platforms.kit.SendError { kind, message: message.clone(), retry_after_ms } }
+}
+
+/// The server will not take this account again without somebody changing something.
+pub fn ApiError.is_rejection(e: ApiError) -> bool {
+    e.code == "M_UNKNOWN_TOKEN" || e.code == "M_MISSING_TOKEN" || e.code == "M_FORBIDDEN" || e.status == 401 || e.status == 403
+}
+
+priv fn enc(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+/// The JSON of an answer. A page that is not the server's JSON is no refusal: the request may have been
+/// carried out behind it.
+priv fn result_of(reply: hermes.platforms.kit.Reply) -> std.json.Value fails { ApiError } {
+    let body = reply.json()
+    if reply.is_ok() && body is .Object { .. } { return body }
+    let status = reply.status.to_u64()
+    let code = hermes.core.text_or(body, "errcode", "")
+    let text = hermes.core.text_or(body, "error", "The server answered with status $status")
+    if status == 429 || code == "M_LIMIT_EXCEEDED" {
+        fail api_error(status, code, .RateLimited, text, .Some(hermes.core.uint_at(body, "retry_after_ms") ?? reply.retry_after_ms ?? 1_000))
+    }
+    if reply.is_ok() || status >= 500 || (code.is_empty() && status != 401 && status != 403 && status != 404) {
+        fail api_error(status, code, .Uncertain, "The server answered with status $status")
+    }
+    fail api_error(status, code, match code {
+        "M_TOO_LARGE" => .TooLong, "M_NOT_FOUND" => .NotFound, "M_FORBIDDEN" | "M_UNKNOWN_TOKEN" | "M_MISSING_TOKEN" => .Forbidden,
+        _ => match status { 401 | 403 => .Forbidden, 404 => .NotFound, 413 => .TooLong, _ => .Unknown },
+    }, text)
+}
+
+priv fn patient(wait_ms: u64) -> http.ClientTimeout { http.ClientTimeout { connect_ms: 10_000, headers_ms: wait_ms, total_ms: wait_ms, idle_ms: wait_ms } }
+
+/// One request below `/_matrix/client/v3`. `token` may be empty for a login.
+fn Config.request(c: Config, token: str, method: http.Method, path: str, body: Option<std.json.Value> = .None, wait_ms: u64 = 45_000) -> std.json.Value
+    needs { http.Client }
+    fails { ApiError }
+{
+    let request = http.ClientRequest.new(method, "${c.homeserver}/_matrix/client/v3/$path").with_timeout(patient(wait_ms))
+    if body is .Some(b) { request = request.with_json_body(b.encode()) }
+    if !token.is_empty() {
+        request = match move (try request.with_bearer(token)) { .Ok(r) => move r, .Err(_) => fail api_error(0, "M_UNKNOWN_TOKEN", .Forbidden, "The access token has characters HTTP does not allow") }
+    }
+    match (try hermes.platforms.kit.call(request, 268_435_456)) {
+        .Ok(reply) => result_of(reply)?,
+        .Err(e) => fail ApiError { status: 0, code: "", error: e.send_error() },
+    }
+}
+
+/// The token to use: the configured one, else one from a login with the password.
+priv fn token_of(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { http.Client } fails { ApiError } {
+    let known = std.sync.Shared.with_mutex(s, { st => st.token.clone() })
+    if !known.is_empty() { return known }
+    let token = c.access_token.clone()
+    let own = c.user_id.clone()
+    if token.is_empty() {
+        let fields: Vec<(str, std.json.Value)> = [
+            ("type", .Str("m.login.password")), ("identifier", object([("type", .Str("m.id.user")), ("user", .Str(c.user_id.clone()))])),
+            ("password", .Str(c.password.clone())), ("initial_device_display_name", .Str("Hermes Agent")),
+        ]
+        if !c.device_id.is_empty() { fields.push(("device_id", .Str(c.device_id.clone()))) }
+        let answer = c.request("", .Post, "login", .Some(object(fields)))?
+        token = hermes.core.text_or(answer, "access_token", "")
+        own = hermes.core.text_or(answer, "user_id", own)
+    }
+    std.sync.Shared.with_mutex(s, { mut st => st.token = token.clone(); if st.own.is_empty() { st.own = own.clone() } })
+    token
+}
+
+priv fn call(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, method: http.Method, path: str, body: Option<std.json.Value> = .None, wait_ms: u64 = 45_000) -> std.json.Value
+    needs { http.Client }
+    fails { ApiError }
+{
+    c.request(token_of(c, s)?, method, path, body, wait_ms)?
+}
+
+priv fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    for f in fields { o.put(f.0, f.1.clone()) }
+    hermes.core.Obj.done(move o)
+}
+
+/// Every request that changes a room carries its own id: the server carries out each id once.
+priv fn fresh_id() -> str needs { std.sys.Clock, std.sys.Random } { "hermes-${hermes.platforms.kit.wall_ms()}-${std.rand.below(1_000_000_000) ?? 0}" }
+
+/// Puts an event into a room and answers its id.
+priv fn post_event(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, room: str, kind: str, content: std.json.Value) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    hermes.core.text_or(call(c, s, .Put, "rooms/${enc(room)}/send/$kind/${fresh_id()}", .Some(content.clone()))?, "event_id", "")
+}
+
+priv fn redact(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, room: str, event_id: str, reason: str = "")
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    let fields: Vec<(str, std.json.Value)> = if reason.is_empty() { [] } else { [("reason", .Str(reason.clone()))] }
+    let _ = call(c, s, .Put, "rooms/${enc(room)}/redact/${enc(event_id)}/${fresh_id()}", .Some(object(fields)))?
+}

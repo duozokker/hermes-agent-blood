@@ -1,0 +1,114 @@
+namespace hermes.store
+
+test "retention archives idle sessions and keeps pinned open and busy rows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("retention")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open(std.path.join(tmp.path(),"state.db"))?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("""
+            INSERT INTO sessions(id,source,started_at,ended_at,pinned,turn_started_at) VALUES
+              ('pinned','cli',1,2,1,NULL),('live','cli',1,2,0,3),('expired','cli',1,2,0,NULL),
+              ('open','cli',1,NULL,0,NULL),('ghost','tui',1,NULL,0,NULL),('empty','cron',1,NULL,0,NULL)
+            """)?
+        assert maintain(mut db,Retention {})?.removed.is_empty()
+        assert maintain(mut db,Retention { auto_prune: true, retention_days: -1 })?.removed.is_empty()
+        let cfg = Retention { auto_prune: true, auto_archive: true }
+        let report = maintain(mut db,cfg)?
+        assert report.removed.len() == 3 && report.closed.len() == 1
+        assert report.archived.len() == 1 && report.archived[0] == "open"
+        assert db.query("SELECT id FROM sessions WHERE archived=0")?.len() == 2
+        assert db.query("SELECT key FROM state_meta WHERE key IN ('last_auto_archive','last_auto_prune')")?.len() == 2
+        assert maintain(mut db,cfg)?.removed.is_empty()
+    }
+}
+
+test "the stale-open and transient cutoffs differ and cleanup matches literal session files only" {
+    provide { std.sys.Host } {
+        let tmp=std.r#test.TempDir.with_prefix("sweep")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=tmp.path()
+        let db=open(std.path.join(dir,"state.db"))?
+        defer bsqlite.Database.close(move db)
+        let stamp=now()
+        for source in ["cli","cron","kanban","acp","api_server","subagent","tool","recovered"] {
+            let _=db.exec_params("INSERT INTO sessions(id,source,title,started_at) VALUES(?1,?1,?1,1)",[bsqlite.OwnedVal.text(source)])?
+        }
+        for source in ["tui","cron","kanban","subagent","tool","recovered"] {
+            let _=db.exec_params("""
+                INSERT INTO sessions(id,source,started_at) VALUES('gone-'||?1,?1,?2),('young-'||?1,?1,?3)
+                """,[bsqlite.OwnedVal.text(source),.Real(stamp-86401.0),.Real(stamp-86300.0)])?
+        }
+        let report=maintain(mut db,Retention { auto_prune:true })?
+        assert report.closed.len()==8 && report.removed.len()==6
+        assert db.query("SELECT id FROM sessions WHERE end_reason='startup_orphan_reap' AND ended_at IS NOT NULL")?.len()==8
+        assert db.query("SELECT id FROM sessions WHERE id LIKE 'young-%' AND ended_at IS NULL")?.len()==6
+        for file in ["a_b.json","a_b.jsonl","session_a_b.json","request_dump_a_b_23.json","request_dump_a_bc_23.json","a_b.txt","session_a_b.jsonl"] {
+            std.sys.write_text(std.path.join(dir,file),"text")?
+        }
+        remove_session_files(dir,["a_b","../x"])
+        for file in ["a_b.json","a_b.jsonl","session_a_b.json","request_dump_a_b_23.json"] { assert !std.sys.Fs.exists(std.path.join(dir,file))? }
+        for file in ["request_dump_a_bc_23.json","a_b.txt","session_a_b.jsonl"] { assert std.sys.Fs.exists(std.path.join(dir,file))? }
+    }
+}
+
+test "profile retention respects the three-day, ninety-day and daily thresholds and reports negative settings" {
+    provide { std.sys.Host } {
+        let tmp=std.r#test.TempDir.with_prefix("thresholds")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db=open(std.path.join(tmp.path(),"state.db"))?
+        defer bsqlite.Database.close(move db)
+        let t=now()
+        let _=db.exec_params("""
+            INSERT INTO sessions(id,source,started_at,ended_at) VALUES
+              ('fresh','cli',1,?1-259000),('idle','cli',1,?1-259300),
+              ('old','cli',1,?1-7776100),('keep','cli',1,?1-7775900)
+            """,[bsqlite.OwnedVal.Real(t)])?
+        let defaults=retention_settings(.Null)
+        assert !defaults.auto_archive && !defaults.auto_prune && defaults.min_interval_hours==24
+        assert defaults.vacuum_after_prune && defaults.min_vacuum_interval_days==30
+        provide { std.sys.Stdio.Capture } {
+            let bad=retention_settings(std.json.Value.parse(r#"{"auto_prune":true,"retention_days":-1}"#)?)
+            assert maintain(mut db,bad)?.removed.is_empty()
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("sessions.retention_days=-1 is outside the allowed range")
+        }
+        let cfg=retention_settings(std.json.Value.parse(r#"{"auto_archive":true,"auto_prune":true}"#)?)
+        let report=maintain(mut db,cfg)?
+        assert report.archived.len()==2 && report.archived.contains("idle") && report.archived.contains("keep")
+        assert report.removed.len()==1 && report.removed[0]=="old"
+        let _=db.exec("UPDATE sessions SET ended_at=1 WHERE id='fresh'")?
+        for age in [86300.0f64,86500.0] {
+            let _=db.exec_params("UPDATE state_meta SET value=? WHERE key='last_auto_prune'",[bsqlite.OwnedVal.text("${t-age}")])?
+            assert maintain(mut db,cfg)?.removed.is_empty()==(age<86400.0)
+        }
+    }
+}
+
+test "vacuum is throttled and file removal follows committed delete or prune" {
+    provide { std.sys.Host } {
+        let tmp=std.r#test.TempDir.with_prefix("vacuum")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=tmp.path()
+        let db=open(std.path.join(dir,"state.db"))?
+        defer bsqlite.Database.close(move db)
+        let e=begin_epoch(mut db,"first")?
+        create(mut db,NewSession { id:"explicit" })?
+        let file=std.path.join(dir,"session_explicit.json")
+        std.sys.write_text(file,"{}")?
+        let stale: Option<Vec<str>> = try delete_sessions(mut db,e-1,"default",["explicit"],true,false,dir)
+        assert stale.is_none() && std.sys.Fs.exists(file)?
+        let _=delete_sessions(mut db,e,"default",["explicit"],true,false,dir)?
+        assert !std.sys.Fs.exists(file)?
+        let cfg=Retention { auto_prune:true,min_interval_hours:0 }
+        let path=std.path.join(dir,"old.jsonl")
+        for i in 0..2 {
+            let _=db.exec_params("INSERT INTO sessions(id,source,started_at,ended_at,system_prompt) VALUES('old','cli',1,2,?)",
+                [bsqlite.OwnedVal.text(std.text.repeat("x",1048576))])?
+            std.sys.write_text(path,"x")?
+            let report=maintain(mut db,cfg,true,dir)?
+            assert report.removed.len()==1 && !std.sys.Fs.exists(path)?
+            assert report.vacuumed==(i==0)
+            assert db.query("SELECT value FROM state_meta WHERE key='last_vacuum'")?.len()==1
+        }
+    }
+}

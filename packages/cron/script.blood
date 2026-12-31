@@ -1,0 +1,219 @@
+/// Running a job's script: where it may live, what runs it, and how it ends.
+namespace hermes.cron
+
+priv const DEFAULT_TIMEOUT: u64 = 3600
+priv const SLICE_NS: u64 = 50_000_000
+/// A script that ended may leave a child holding its pipe: silence this long means done.
+priv const QUIET_MS: u64 = 250
+
+/// What a script printed, or why it did not finish.
+pub struct Printed {
+    pub ok: bool
+    pub text: str
+}
+
+priv fn refused(text: str) -> Printed { Printed { ok: false, text: text.clone() } }
+
+pub fn scripts_dir(place: Place) -> str { std.path.join(place.home, "scripts") }
+
+/// The script as a real path inside the profile's `scripts` folder.
+pub fn script_path(place: Place, name: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let dir = scripts_dir(place)
+    ensure_dir(place, dir)?
+    dir = std.sys.Fs.resolve(dir) ?? dir
+    if name.contains("\u{0}") { fail Refused { why: "Blocked: script path contains a NUL byte: '${name.replace("\u{0}", "\\x00")}'" } }
+    let path = place.expand(name)
+    if !path.starts_with("/") { path = std.path.join(dir, path) }
+    path = std.path.normalize(path)
+    path = std.sys.Fs.resolve(path) ?? path
+    if !path.starts_with("$dir/") { fail Refused { why: "Blocked: script path resolves outside the scripts directory ($dir): '$name'" } }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail Refused { why: "Script not found: $path. Cron scripts are looked up only in this profile's folder ($dir); if the job was copied from another profile, copy the script there too, or edit the job with `hermes cron edit`." }
+    }
+    if !is_file(path) { fail Refused { why: "Script path is not a file: $path" } }
+    path
+}
+
+/// `python`, `python3`, `python3.12`; not `pythonw`.
+priv fn is_python(path: str) -> bool {
+    let name = std.text.ascii_lower_str((std.path.file_name(path) ?? path.clone()))
+    if name.ends_with(".exe") { name = name[..name.len() - 4].clone() }
+    if !name.starts_with("python") { return false }
+    let version = name[6..].clone()
+    if version.is_empty() { return true }
+    for i in 0..version.len() { if version.byte(i) != '.' && !std.text.is_ascii_digit(version.byte(i)) { return false } }
+    true
+}
+
+/// The Python a job asked for, by full path.
+priv fn interpreter_path(place: Place, asked: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let path = place.expand(asked)
+    if !path.starts_with("/") {
+        fail Refused { why: "Interpreter must be an absolute or ~-prefixed path (got '$asked'). Bare names like 'python3' are not stable across PATH changes." }
+    }
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => fail Refused { why: "Interpreter not found: $asked" } }
+    if !(stat.kind is .File) { fail Refused { why: "Interpreter path is not a file: $path" } }
+    if stat.mode & 0o111 == 0 { fail Refused { why: "Interpreter is not executable: $path" } }
+    if !is_python(path) || !is_python(std.sys.Fs.resolve(path) ?? path) {
+        fail Refused { why: "Interpreter must be a Python executable (python, python3, python3.12, ...): $path" }
+    }
+    path
+}
+
+/// The program a name stands for on this process's `PATH`.
+priv fn on_path(place: Place, name: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in place.var("PATH").split(":") {
+        let path = std.path.join(dir, name)
+        if dir.starts_with("/") && is_file(path) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn runner(place: Place, path: str, asked: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".sh") || lower.ends_with(".bash") {
+        if on_path(place, "bash") is .Some(bash) { return bash }
+        if is_file("/bin/bash") { return "/bin/bash" }
+        fail Refused { why: "Cannot run .sh/.bash script '${(std.path.file_name(path) ?? path.clone())}': bash not found on PATH. On Windows, install Git for Windows (which ships Git Bash) or rewrite the script as Python (.py)." }
+    }
+    if asked.trim().len() > 0 { return interpreter_path(place, asked.trim())? }
+    if on_path(place, "python3") is .Some(python) { return python }
+    fail Refused { why: "Script execution failed: python3 not found on PATH" }
+}
+
+/// What a script starts with: what the terminal gives a command, so no credentials.
+priv fn script_env(place: Place, dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, hermes.core.Settings } {
+    let own: Vec<hermes.terminal.EnvVar> = []
+    for e in place.env.entries_bytes() {
+        let .Ok(name) = (try e.key.to_str()) else { continue }
+        let .Ok(value) = (try e.value.to_str()) else { continue }
+        if name != "HERMES_CRON_SCRIPT" { own.push(hermes.terminal.EnvVar { name, value }) }
+    }
+    let ctx = hermes.core.ToolContext { session_id: "", call_id: "", platform: "cron", workdir: dir.clone() }
+    let out = hermes.terminal.env_lines(hermes.terminal.child_env(own, ctx))
+    out.push("HERMES_CRON_SCRIPT=1")
+    out
+}
+
+priv fn timeout_seconds(place: Place) -> u64 needs { hermes.core.Settings } {
+    if place.number("HERMES_CRON_SCRIPT_TIMEOUT") is .Some(n) && n >= 1.0 { return n.to_u64() }
+    let set = hermes.core.setting_uint("cron.script_timeout_seconds", DEFAULT_TIMEOUT)
+    if set == 0 { DEFAULT_TIMEOUT } else { set }
+}
+
+/// Runs the job's script `name` to its end, its time limit, or until run `run_id` is cancelled.
+pub fn run_script(place: Place, job: Record, name: str, run_id: str) -> Printed
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, hermes.core.Settings }
+{
+    match (try launch(place, job, name)) {
+        .Ok((child, path)) => watch(place, move child, path, run_id),
+        .Err(e) => refused(e.why),
+    }
+}
+
+priv fn launch(place: Place, job: Record, name: str) -> (std.sys.IoChild, str)
+    needs { std.sys.Fs, std.sys.Process, hermes.core.Settings } fails { Refused }
+{
+    let path = script_path(place, name)?
+    let cmd = std.sys.command(runner(place, path, job.text_or("interpreter", ""))?)
+    cmd.args = [path.clone()]
+    let own_dir = std.path.parent(path) ?? scripts_dir(place)
+    cmd.cwd = job_dir(job) ?? own_dir
+    cmd.env = .Some(script_env(place, cmd.cwd))
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true
+    }) catch { e => fail Refused { why: "Script execution failed: ${io_text(e)}" } }
+    (move child, path)
+}
+
+/// The job's folder while it exists.
+pub fn job_dir(job: Record) -> Option<str> needs { std.sys.Fs } {
+    let .Some(dir) = job.filled("workdir") else { return .None }
+    if is_dir(dir) { .Some(dir) } else { .None }
+}
+
+/// Of a longer output the first and the last mebibyte are kept, so a script that never stops talking
+/// cannot fill the memory. Notices and prompts show far less than that.
+priv const KEPT_END: u64 = 1_048_576
+
+/// Drops the middle once the text is `slack` bytes too long, and says how much that was.
+priv fn drop_middle(mut b: std.bytes.Bytes, slack: u64) -> u64 {
+    if b.len() <= 2 * KEPT_END + slack { return 0 }
+    let short = std.bytes.Bytes.new()
+    short.push_bytes(b.view_range(0, KEPT_END))
+    short.push_bytes(b.view_range(b.len() - KEPT_END, b.len()))
+    let dropped = b.len() - short.len()
+    b = short
+    dropped
+}
+
+priv fn printed_text(b: std.bytes.Bytes, dropped: u64) -> str {
+    if dropped == 0 { return std.text.from_utf8_lossy(b.view_of()).trim() }
+    let (head, tail) = (std.text.from_utf8_lossy(b.view_range(0, KEPT_END)), std.text.from_utf8_lossy(b.view_range(KEPT_END, b.len())))
+    "$head\n[$dropped bytes left out]\n$tail".trim()
+}
+
+priv fn watch(place: Place, move child: std.sys.IoChild, path: str, run_id: str) -> Printed
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, hermes.core.Settings }
+{
+    let limit = timeout_seconds(place)
+    let timer = std.time.Timer.start()
+    let (out, err) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (out_cut, err_cut) = (0u64, 0u64)
+    let (out_open, err_open) = (true, true)
+    let exit: Option<std.sys.Exit> = .None
+    let heard = 0u64
+    let why = ""
+    loop {
+        if exit is .None {
+            if cancel_reason(place, run_id) is .Some(reason) { why = "Script cancelled: $reason" }
+            else if timer.elapsed_ms() >= limit * 1000 { why = "Script timed out after ${limit}s: $path" }
+            if !why.is_empty() {
+                hermes.terminal.kill_tree(child.pid().to_u64(), 0)
+                break
+            }
+            exit = child.try_wait() ?? .Some(.Unknown)
+            if exit is .Some(_) { heard = timer.elapsed_ms() }
+        } else if !out_open && !err_open || timer.elapsed_ms() - heard > QUIET_MS { break }
+        let before = out.len() + err.len()
+        if out_open { out_open = more(try child.read_stdout_within(mut out, SLICE_NS)) }
+        if err_open { err_open = more(try child.read_stderr_within(mut err, if out.len() + err.len() > before { 0 } else { SLICE_NS / 10 })) }
+        if out.len() + err.len() > before { heard = timer.elapsed_ms() }
+        out_cut += drop_middle(mut out, KEPT_END)
+        err_cut += drop_middle(mut err, KEPT_END)
+        if !out_open && !err_open && exit is .None { exit = child.wait_within(SLICE_NS) ?? .Some(.Unknown) }
+    }
+    match child.detach() {
+        .Ok(_) => {},
+        .Err(std.sys.IoDetachError { child, error: _ }) => child.abort(),
+    }
+    if !why.is_empty() { return refused(why) }
+    out_cut += drop_middle(mut out, 0)
+    err_cut += drop_middle(mut err, 0)
+    let (stdout, stderr) = (printed_text(out, out_cut), printed_text(err, err_cut))
+    let code: i64 = match exit ?? .Unknown {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 0 - number.to_i64(),
+        .Unknown => -1,
+    }
+    if code == 0 { return Printed { ok: true, text: stdout } }
+    let parts = "Script exited with code $code"
+    if !stderr.is_empty() { parts.push("\nstderr:\n$stderr") }
+    if !stdout.is_empty() { parts.push("\nstdout:\n$stdout") }
+    refused(parts)
+}
+
+/// Whether the pipe may still bring something after this read.
+priv fn more(read: Result<u64, std.sys.IoError>) -> bool {
+    match read { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut }
+}
+
+/// `{"wakeAgent": false}` on the last line of a script's output tells the run to stop there.
+pub fn wakes(output: str) -> bool {
+    let last = ""
+    for l in std.text.lines(output) { if !l.trim().is_empty() { last = l.trim() } }
+    match (try std.json.decode<std.json.Value>(last)) {
+        .Ok(gate) => hermes.core.at(gate, "wakeAgent") != .Some(.Bool(false)),
+        .Err(_) => true,
+    }
+}

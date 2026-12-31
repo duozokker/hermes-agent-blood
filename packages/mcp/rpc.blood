@@ -1,0 +1,311 @@
+/// JSON-RPC as MCP uses it, over whichever transport a server speaks.
+namespace hermes.mcp
+
+@derive(Copy, Eq, Show)
+pub enum FaultKind {
+    /// Nothing left this process, so the call can be sent later without doing anything twice.
+    Unsent,
+    /// Sent, and no answer came back.
+    Lost,
+    TimedOut,
+    /// The user stopped the turn.
+    Interrupted,
+    /// The server answered with a JSON-RPC error.
+    Refused,
+    /// The server answered with an HTTP error.
+    Http,
+    /// The server no longer knows this session.
+    Expired,
+    Protocol,
+}
+
+pub struct Fault {
+    pub kind: FaultKind
+    pub message: str
+    pub code: i64 = 0
+    pub status: u16 = 0
+    /// The scopes a 403 `insufficient_scope` answer asks for; empty when it names none.
+    pub missing_scope: Option<str> = .None
+    pub retry_after_ms: Option<u64> = .None
+    /// Trying again cannot help until the user changes something.
+    pub is_final: bool = false
+}
+
+/// Whether a write may have happened although nobody confirmed it.
+pub fn Fault.is_reply_lost(f: Fault) -> bool {
+    match f.kind {
+        .Lost | .TimedOut | .Interrupted => true,
+        .Http => f.status >= 500,
+        _ => false,
+    }
+}
+
+/// How long one request may take, and whether the user's stop request ends it.
+@derive(Copy)
+pub struct Limits {
+    pub timeout_ms: u64
+    pub stoppable: bool = true
+}
+
+pub enum Link {
+    Child { io: ChildLink },
+    Remote { http: RemoteLink },
+    Events { sse: SseLink },
+    /// Not connected.
+    Gone,
+}
+
+/// Ends the connection. A child process gets `grace_ns` to leave by itself.
+pub fn Link.close(move l: Link, grace_ns: u64) needs { std.sys.Process, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    match move l {
+        .Child { io } => ChildLink.stop(move io, grace_ns),
+        .Remote { http } => http.goodbye(),
+        .Events { sse } => SseLink.close(move sse),
+        .Gone => {},
+    }
+}
+
+/// One connection. It is used by one call at a time.
+pub linear struct Conn {
+    pub link: Link
+    pub next_id: u64 = 1
+    /// The server said its tool list changed.
+    pub tools_changed: bool = false
+}
+
+/// The token to send from now on. A local server has none.
+pub fn Conn.set_bearer(mut c: Conn, token: str) needs { std.sys.Process, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    let link = match move std.mem.replace<Link>(mut c.link, .Gone) {
+        .Remote { http } => {
+            let next = http
+            next.bearer = .Some(token.clone())
+            Link.Remote(move next)
+        },
+        .Events { sse } => {
+            let next = move sse
+            next.set_bearer(token)
+            Link.Events(move next)
+        },
+        .Child { io } => Link.Child(move io),
+        .Gone => Link.Gone,
+    }
+    Conn.put(mut c, move link)
+}
+
+/// What one incoming message means for the request that waits.
+priv enum Step {
+    Done { result: std.json.Value },
+    Failed { fault: Fault },
+    /// A message to send back, because the server asked something.
+    Answer { frame: str },
+    Nothing,
+}
+
+/// The server asks the client: `sampling/createMessage`, `elicitation/create`, `roots/list`.
+/// The answer is a result, or a code and a message.
+pub enum Answer {
+    Result { value: std.json.Value },
+    Error { code: i64, message: str },
+}
+
+priv fn request_frame(id: u64, method: str, params: std.json.Value) -> str {
+    let o = hermes.core.Obj.new()
+    o.text("jsonrpc", "2.0")
+    o.uint("id", id)
+    o.text("method", method)
+    if !(params is .Null) { o.put("params", params.clone()) }
+    hermes.core.Obj.encode(move o)
+}
+
+priv fn notice_frame(method: str, params: std.json.Value) -> str {
+    let o = hermes.core.Obj.new()
+    o.text("jsonrpc", "2.0")
+    o.text("method", method)
+    if !(params is .Null) { o.put("params", params.clone()) }
+    hermes.core.Obj.encode(move o)
+}
+
+priv fn cancel_frame(id: u64, reason: str) -> str {
+    let o = hermes.core.Obj.new()
+    o.uint("requestId", id)
+    o.text("reason", reason)
+    notice_frame("notifications/cancelled", hermes.core.Obj.done(move o))
+}
+
+/// Whether the message answers request `id`. Used by readers to know when to stop.
+priv fn answers(message: std.json.Value, id: u64) -> bool {
+    hermes.core.at(message, "method") is .None && hermes.core.uint_at(message, "id") == .Some(id)
+}
+
+priv fn take(message: std.json.Value, id: u64, mut tools_changed: bool, answer: (str, std.json.Value) -> Answer) -> Step {
+    if hermes.core.text_at(message, "method") is .Some(method) {
+        let params = hermes.core.at(message, "params") ?? .Null
+        let .Some(asked) = hermes.core.at(message, "id") else {
+            if method == "notifications/tools/list_changed" { tools_changed = true }
+            return .Nothing
+        }
+        let o = hermes.core.Obj.new()
+        o.text("jsonrpc", "2.0")
+        o.put("id", move asked)
+        let reply = if method == "ping" { Answer.Result(hermes.core.Obj.done(hermes.core.Obj.new())) } else { answer(method, params) }
+        match reply {
+            .Result { value } => o.put("result", value),
+            .Error { code, message: why } => {
+                let e = hermes.core.Obj.new()
+                e.int("code", code)
+                e.text("message", why)
+                o.put("error", hermes.core.Obj.done(move e))
+            },
+        }
+        return .Answer(hermes.core.Obj.encode(move o))
+    }
+    if !answers(message, id) { return .Nothing }
+    if hermes.core.at(message, "error") is .Some(e) {
+        let code = (hermes.core.at(e, "code") ?? .Null).as_i64() ?? 0
+        return .Failed(Fault { kind: .Refused, code, message: hermes.core.text_or(e, "message", "Unknown error") })
+    }
+    .Done(hermes.core.at(message, "result") ?? .Null)
+}
+
+/// Sends a request and waits for its answer, answering what the server asks meanwhile.
+pub fn Conn.request(mut c: Conn, method: str, params: std.json.Value, limits: Limits, answer: (str, std.json.Value) -> Answer) -> std.json.Value
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, http.Client, std.tasks.Tasks, hermes.core.Front }
+    fails { Fault }
+{
+    let id = c.next_id
+    c.next_id += 1
+    let frame = request_frame(id, method, params)
+    let changed = false
+    let (link, outcome) = Link.exchange(move std.mem.replace<Link>(mut c.link, .Gone), id, frame, limits, mut changed, answer)
+    Conn.put(mut c, move link)
+    if changed { c.tools_changed = true }
+    outcome?
+}
+
+/// Puts a link into a connection that has none.
+priv fn Conn.put(mut c: Conn, move link: Link) needs { std.sys.Process, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    Link.close(move std.mem.replace<Link>(mut c.link, move link), 0)
+}
+
+priv fn Link.exchange(
+    move l: Link, id: u64, frame: str, limits: Limits, mut changed: bool, answer: (str, std.json.Value) -> Answer,
+) -> (Link, Result<std.json.Value, Fault>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, http.Client, std.tasks.Tasks, hermes.core.Front }
+{
+    match move l {
+        .Child { io } => {
+            let r = try io.exchange(id, frame, limits, mut changed, answer)
+            (Link.Child(move io), r)
+        },
+        .Remote { http } => {
+            let r = try http.exchange(id, frame, limits, mut changed, answer)
+            (Link.Remote(move http), r)
+        },
+        .Events { sse } => {
+            let r = try sse.exchange(id, frame, limits, mut changed, answer)
+            (Link.Events(move sse), r)
+        },
+        .Gone => (Link.Gone, Result.Err(Fault { kind: .Unsent, message: "The server is not connected" })),
+    }
+}
+
+pub fn Conn.notify(mut c: Conn, method: str, params: std.json.Value)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, http.Client, std.tasks.Tasks }
+    fails { Fault }
+{
+    let frame = notice_frame(method, params)
+    let (link, outcome) = Link.send(move std.mem.replace<Link>(mut c.link, .Gone), frame)
+    Conn.put(mut c, move link)
+    outcome?
+}
+
+priv fn Link.send(move l: Link, frame: str) -> (Link, Result<(), Fault>) needs { std.sys.Clock, http.Client, std.tasks.Tasks } {
+    match move l {
+        .Child { io } => {
+            let r = try io.send(frame, 10_000)
+            (Link.Child(move io), r)
+        },
+        .Remote { http } => {
+            let r = try http.post_quiet(frame)
+            (Link.Remote(move http), r)
+        },
+        .Events { sse } => {
+            let r = try sse.post(frame)
+            (Link.Events(move sse), r)
+        },
+        .Gone => (Link.Gone, Result.Ok(())),
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn timed_out(limits: Limits) -> Fault {
+    Fault { kind: .TimedOut, message: "MCP call timed out after ${limits.timeout_ms / 1000}.${limits.timeout_ms % 1000 / 100}s" }
+}
+
+priv fn interrupted() -> Fault { Fault { kind: .Interrupted, message: "User sent a new message" } }
+
+pub fn Conn.close(move c: Conn, grace_ns: u64) needs { std.sys.Process, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    let Conn { link, .. } = move c
+    Link.close(move link, grace_ns)
+}
+
+/// Records the protocol version for the headers of later requests.
+pub fn Conn.agree_on(mut c: Conn, version: str) needs { std.sys.Process, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    let link = match move std.mem.replace<Link>(mut c.link, .Gone) {
+        .Remote { http } => {
+            http.version = .Some(version.clone())
+            Link.Remote(move http)
+        },
+        other => move other,
+    }
+    Conn.put(mut c, move link)
+}
+
+/// Whether the server's process or event stream is gone. Other remote servers tell only when asked.
+pub fn Conn.has_exited(mut c: Conn) -> bool needs { std.sys.Process, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    let gone = false
+    let link = match move std.mem.replace<Link>(mut c.link, .Gone) {
+        .Child { io } => {
+            gone = io.has_exited()
+            Link.Child(move io)
+        },
+        .Events { sse } => {
+            gone = sse.is_cut
+            Link.Events(move sse)
+        },
+        other => move other,
+    }
+    Conn.put(mut c, move link)
+    gone
+}
+
+pub fn Conn.last_words(mut c: Conn) -> str needs { std.sys.Process, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    let words = ""
+    let link = match move std.mem.replace<Link>(mut c.link, .Gone) {
+        .Child { io } => {
+            words = io.last_words()
+            Link.Child(move io)
+        },
+        other => move other,
+    }
+    Conn.put(mut c, move link)
+    words
+}
+
+/// The child's process id, or 0 for a remote server.
+pub fn Conn.pid(c: Conn) -> u32 {
+    match c.link { .Child { io } => io.pid(), _ => 0 }
+}
+
+/// Closes the input of a child process, which asks it to end.
+pub fn Conn.hang_up(mut c: Conn) needs { std.sys.Process, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    let link = match move std.mem.replace<Link>(mut c.link, .Gone) {
+        .Child { io } => {
+            io.hang_up()
+            Link.Child(move io)
+        },
+        other => move other,
+    }
+    Conn.put(mut c, move link)
+}

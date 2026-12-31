@@ -1,0 +1,259 @@
+/// Messages that came while the bot was away. Discord does not send them again, so after a new connection
+/// the chosen channels are read, and what nobody answered is worked on now. A ledger next to the
+/// profile's other gateway files keeps what was answered, and how often a message was tried.
+namespace hermes.platforms.discord
+
+@derive(Eq)
+pub struct Recovery {
+    /// Channel ids; `*` is every text channel.
+    channels: Vec<str>
+    window_ms: u64 = 21_600_000
+    /// Messages read in one go.
+    limit: u64 = 100
+    max_dispatches: u64 = 10
+    /// How often one message is worked on, whatever became of it.
+    max_attempts: u64 = 3
+}
+
+priv const LEDGER: str = """
+CREATE TABLE IF NOT EXISTS discord_messages (
+    message_id TEXT PRIMARY KEY, channel_id TEXT, thread_id TEXT, parent_channel_id TEXT,
+    author_id TEXT, created_at TEXT, status TEXT NOT NULL,
+    replied INTEGER NOT NULL DEFAULT 0, emoji_ack INTEGER NOT NULL DEFAULT 0,
+    outage_response INTEGER NOT NULL DEFAULT 0, response_message_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0, last_attempt_at TEXT, last_error TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS discord_recovery_scans (
+    scan_id TEXT PRIMARY KEY, started_at TEXT NOT NULL, completed_at TEXT, status TEXT NOT NULL,
+    channels TEXT NOT NULL, window_seconds REAL NOT NULL, limit_count INTEGER NOT NULL,
+    scanned INTEGER NOT NULL DEFAULT 0, missed INTEGER NOT NULL DEFAULT 0,
+    dispatched INTEGER NOT NULL DEFAULT 0, error TEXT
+);
+CREATE TABLE IF NOT EXISTS discord_recovery_cursors (
+    channel_id TEXT PRIMARY KEY, last_message_id TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+"""
+
+/// The time, `ms_ago` back, as the ledger writes it: texts of it sort by time.
+priv fn clock_text(ms_ago: u64 = 0) -> str needs { std.sys.Clock } { time_text(std.sys.Clock.wall().ns / 1_000_000 - ms_ago.to_i64()) }
+priv fn time_text(unix_ms: i64) -> str {
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: unix_ms / 1_000 * 1_000_000_000 }).replace("Z", "")
+    "$whole.${"${1_000 + unix_ms % 1_000}"[1..4]}000+00:00"
+}
+
+priv fn cell(text: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(text) }
+
+/// Runs one statement and answers its rows. `.None` when the ledger cannot be used.
+priv fn ledger(c: Config, sql: str, params: Vec<bsqlite.OwnedVal>) -> Option<Vec<Vec<bsqlite.OwnedVal>>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    // The home may be gone: then its profile was removed, and it is not created again.
+    if (try std.sys.Fs.stat(c.hermes_home)) is .Err(_) { return .None }
+    let _ = try std.sys.Fs.create_dir_mode("${c.hermes_home}/gateway", 0o700)
+    let path = "${c.hermes_home}/gateway/discord_message_recovery.db"
+    // Only the owner may read who wrote to the bot.
+    if (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)) is .Ok(file) { let _ = try std.sys.Fs.close(move file) }
+    (try ledger_at(path, sql, params)).ok()
+}
+
+priv fn ledger_at(path: str, sql: str, params: Vec<bsqlite.OwnedVal>) -> Vec<Vec<bsqlite.OwnedVal>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(1))
+    let _ = db.exec(LEDGER)?
+    if sql.starts_with("SELECT") { return db.query_params(sql, params)?.rows.map({ r => r.vals.clone() }) }
+    let _ = db.exec_params(sql, params)?
+    []
+}
+
+/// Notes a message and what becomes of it. A scan that only sees a message changes neither an answered
+/// one nor the time of a claim, so that a turn that died can expire.
+priv fn note_message(c: Config, id: str, ch: Channel, author: str, status: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let thread = if ch.is_thread() { cell(ch.id) } else { bsqlite.OwnedVal.Null }
+    let parent = if ch.is_thread() { cell(ch.parent_id) } else { bsqlite.OwnedVal.Null }
+    let _ = ledger(c, "INSERT INTO discord_messages (message_id, channel_id, thread_id, parent_channel_id, author_id, created_at, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET channel_id=excluded.channel_id, thread_id=excluded.thread_id, parent_channel_id=excluded.parent_channel_id, author_id=COALESCE(excluded.author_id, discord_messages.author_id), created_at=COALESCE(discord_messages.created_at, excluded.created_at), updated_at=CASE WHEN discord_messages.status='responded' OR excluded.status='discovered' THEN discord_messages.updated_at ELSE excluded.updated_at END, status=CASE WHEN discord_messages.status='responded' OR excluded.status='discovered' THEN discord_messages.status ELSE excluded.status END",
+        [cell(id), cell(ch.id), thread, parent, if author.is_empty() { bsqlite.OwnedVal.Null } else { cell(author) }, cell(time_text(sent_at_ms(id).to_i64())), cell(status), cell(clock_text())])
+}
+
+/// The bot answered this message. The next scan of its channel starts behind it.
+priv fn note_answer(c: Config, channel: str, id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if c.recovery is .None || !is_digits(id) { return }
+    let now = clock_text()
+    let _ = ledger(c, "INSERT INTO discord_messages (message_id, channel_id, status, replied, updated_at) VALUES (?, ?, 'responded', 1, ?) ON CONFLICT(message_id) DO UPDATE SET status='responded', replied=1, outage_response=0, updated_at=excluded.updated_at", [cell(id), cell(channel), cell(now)])
+    let _ = ledger(c, "INSERT INTO discord_recovery_cursors (channel_id, last_message_id, updated_at) VALUES (?, ?, ?) ON CONFLICT(channel_id) DO UPDATE SET last_message_id=excluded.last_message_id, updated_at=excluded.updated_at", [cell(channel), cell(id), cell(now)])
+}
+
+/// What the gateway says about the turn of a message.
+priv fn note_outcome(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, channel: str, id: str, outcome: hermes.platforms.kit.Outcome) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if c.recovery is .None || !is_digits(id) { return }
+    match outcome {
+        .Success => note_answer(c, channel, id),
+        .Working => note_message(c, id, std.sync.Shared.with_mutex(s, { st => st.channel(channel) }) ?? Channel { id: channel.clone() }, "", "processing"),
+        .Failure | .Cancelled => {
+            let _ = ledger(c, "UPDATE discord_messages SET status=?, updated_at=? WHERE message_id=? AND status<>'responded'", [cell(if outcome == .Failure { "failed" } else { "cancelled" }), cell(clock_text()), cell(id)])
+        },
+    }
+}
+
+/// Whether the text only says that the bot is away.
+pub fn is_down_notice(text: str) -> bool {
+    let line = std.text.join(std.text.ascii_lower_str(text).split_whitespace(), " ")
+    // Bytes, because a step may end inside a letter.
+    let t = std.bytes.of_str(line)
+    for who in ["hermes", "agent", "gateway", "bmo"] {
+        for verb in ["is", "was", "appears to be", "is currently", "was currently"] {
+            for how in ["down", "offline", "unavailable", "not running"] {
+                let phrase = "$who $verb $how"
+                let words = std.bytes.of_str(phrase)
+                for end in words.len()..t.len() + 1 {
+                    let at = end - words.len()
+                    if t[at..end] == words && (at == 0 || !is_word(t[at - 1])) && (end == t.len() || !is_word(t[end])) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether the bot answered this message in Discord. Only a reply names the message it answers; anything
+/// else the bot wrote there may belong to another one.
+priv fn has_answer(c: Config, me: str, m: std.json.Value) -> bool needs { http.Client, std.sys.Random, std.tasks.Tasks } {
+    let id = text_of(m, "id")
+    for place in [text_of(m, "channel_id"), text_of(part(m, "thread"), "id")] {
+        if place.is_empty() { continue }
+        for x in elements((try c.get("/channels/$place/messages?limit=25&after=$id")).ok() ?? .Null) {
+            if text_of(part(x, "author"), "id") == me && text_of(part(x, "message_reference"), "message_id") == id && !is_down_notice(text_of(x, "content")) { return true }
+        }
+    }
+    false
+}
+
+/// Whether the ledger leaves this message to a scan: not answered, not in work, not tried too often.
+/// Without a ledger nothing is, or a message would run at every connect.
+priv fn is_open(c: Config, r: Recovery, id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    // A claim older than ten minutes belongs to a turn that died.
+    let sql = "SELECT (status='responded' AND replied<>0 AND outage_response=0) OR (status IN ('queued', 'processing') AND updated_at>=?) OR attempts>=? FROM discord_messages WHERE message_id=?"
+    let .Some(rows) = ledger(c, sql, [cell(clock_text(600_000)), .Int(r.max_attempts.to_i64()), cell(id)]) else { return false }
+    rows.is_empty() || (rows[0][0] is .Int(n) && n == 0)
+}
+
+/// The newest messages of a channel since `floor`, oldest first. The channel's own mark can only bring
+/// the start closer.
+priv fn unread(c: Config, r: Recovery, ch: Channel, floor: u64) -> Vec<std.json.Value> needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let marks = ledger(c, "SELECT last_message_id FROM discord_recovery_cursors WHERE channel_id=?", [cell(ch.id)]) ?? []
+    let mark: u64 = if marks.is_empty() { 0 } else { (marks[0][0].as_str() ?? "").parse_u64() ?? 0 }
+    let from = if mark > floor { mark } else { floor }
+    let out: Vec<std.json.Value> = []
+    let before = "9223372036854775807"
+    loop {
+        let found = page(c, ch.id, before, r.limit - out.len())
+        let is_done = found.len() < 100
+        for x in found {
+            before = text_of(x, "id")
+            if (before.parse_u64() ?? 0) <= from { is_done = true; break }
+            // A message read this way does not say its server.
+            let fields: Vec<(str, std.json.Value)> = []
+            hermes.core.each_field(x, { k, v => if k != "guild_id" { fields.push((k.clone(), v.clone())) } })
+            if !ch.guild_id.is_empty() { fields.push(("guild_id", .Str(ch.guild_id.clone()))) }
+            out.push(object(fields))
+        }
+        if is_done || out.len() >= r.limit { break }
+    }
+    out.reverse()
+    out
+}
+
+/// The channels to read: those in the list, or every text channel.
+priv fn roots(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, r: Recovery) -> Vec<Channel> needs { http.Client, std.sys.Random, std.tasks.Tasks } {
+    let out: Vec<Channel> = []
+    if r.channels.contains("*") {
+        for guild in std.sync.Shared.with_mutex(s, { st => st.guild_ids.clone() }) {
+            for v in elements((try c.get("/guilds/$guild/channels")).ok() ?? .Null) {
+                let ch = read_channel(v, guild)
+                if ch.kind == 0 || ch.kind == 5 { out.push(ch) }
+            }
+        }
+        return out
+    }
+    for id in r.channels { if (try channel_of(c, s, id)) is .Ok(ch) { if !out.any({ x => x.id == ch.id }) { out.push(ch.clone()) } } }
+    out
+}
+
+/// The threads of a channel that have something newer than `floor`.
+priv fn threads_of(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, r: Recovery, ch: Channel, floor: u64) -> Vec<Channel> needs { http.Client, std.sys.Random, std.tasks.Tasks } {
+    let out: Vec<Channel> = []
+    if ch.is_dm() || ch.is_thread() || ch.guild_id.is_empty() { return out }
+    for path in ["/guilds/${ch.guild_id}/threads/active", "/channels/${ch.id}/threads/archived/public?limit=${if r.limit > 100 { 100 } else { r.limit }}"] {
+        for v in hermes.core.items_at((try c.get(path)).ok() ?? .Null, "threads") {
+            let thread = read_channel(v, ch.guild_id)
+            let last: Option<u64> = try text_of(v, "last_message_id").parse_u64()
+            if thread.parent_id != ch.id || (last ?? std.u64.MAX) <= floor || out.any({ x => x.id == thread.id }) { continue }
+            std.sync.Shared.with_mutex(s, { mut st => st.add_channel(thread) })
+            out.push(thread)
+        }
+    }
+    out
+}
+
+/// Reads the channels and hands over what is open, as if it had just arrived.
+priv fn recover(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, hermes.core.Settings, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log }
+{
+    let .Some(r) = c.recovery.clone() else { return }
+    let old = clock_text(2_592_000_000)
+    for x in [("discord_messages", "updated_at"), ("discord_recovery_scans", "COALESCE(completed_at, started_at)"), ("discord_recovery_cursors", "updated_at")] {
+        if ledger(c, "DELETE FROM ${x.0} WHERE ${x.1} < ?", [cell(old)]) is .None { return }
+    }
+    let scan = "${std.sys.Clock.wall().ns / 1_000_000}"
+    let _ = ledger(c, "INSERT OR REPLACE INTO discord_recovery_scans (scan_id, started_at, status, channels, window_seconds, limit_count) VALUES (?, ?, 'running', ?, ?, ?)",
+        [cell(scan), cell(clock_text()), cell(hermes.core.list(r.channels.map({ x => std.json.Value.Str(x.clone()) })).encode()), .Real(r.window_ms.to_f64() / 1_000.0), .Int(r.limit.to_i64())])
+    let counts = scan_all(c, s, r)
+    let _ = ledger(c, "UPDATE discord_recovery_scans SET completed_at=?, status=?, scanned=?, missed=?, dispatched=? WHERE scan_id=?",
+        [cell(clock_text()), cell(if r.channels.is_empty() { "skipped" } else { "success" }), .Int(counts.0), .Int(counts.1), .Int(counts.2), cell(scan)])
+}
+
+/// Answers how many messages were read, were open, and went to the gateway.
+priv fn scan_all(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, r: Recovery) -> (i64, i64, i64)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, hermes.core.Settings, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log }
+{
+    let (scanned, missed, dispatched) = (0i64, 0i64, 0i64)
+    let start = std.sys.Clock.wall().ns / 1_000_000 - 1_420_070_400_000 - r.window_ms.to_i64()
+    let floor = if start > 0 { start.to_u64() << 22 } else { 0 }
+    let me = std.sync.Shared.with_mutex(s, { st => st.me.clone() })
+    let lists: Vec<Vec<(Channel, std.json.Value)>> = []
+    for root in roots(c, s, r) {
+        let list: Vec<(Channel, std.json.Value)> = []
+        let places = [root.clone()].to_vec()
+        for t in threads_of(c, s, r, root, floor) { places.push(t.clone()) }
+        for ch in places { if list.len() < r.limit { for m in unread(c, r, ch, floor) { list.push((ch.clone(), m.clone())) } } }
+        lists.push(list)
+    }
+    // One of each channel in turn: a busy channel must not use up the limit of the others.
+    for i in 0..r.limit {
+        if !lists.any({ l => i < l.len() }) { break }
+        for l in lists {
+            if i >= l.len() { continue }
+            if scanned >= r.limit.to_i64() || dispatched >= r.max_dispatches.to_i64() || std.sync.Shared.with_mutex(s, { st => st.is_stopped }) { return (scanned, missed, dispatched) }
+            let (ch, m) = l[i].clone()
+            scanned += 1
+            let (id, author) = (text_of(m, "id"), text_of(part(m, "author"), "id"))
+            note_message(c, id, ch, author, "discovered")
+            let now = now_ms()
+            if author == me || std.sync.Shared.with_mutex(s, { st => st.seen.contains(id, now) }) || !is_open(c, r, id) || has_answer(c, me, m) { continue }
+            missed += 1
+            // The socket may have brought it meanwhile.
+            if std.sync.Shared.with_mutex(s, { mut st => st.seen.repeats(id, now) }) { continue }
+            let _ = ledger(c, "UPDATE discord_messages SET status='queued', attempts=attempts+1, last_attempt_at=?, updated_at=? WHERE message_id=?", [cell(clock_text()), cell(clock_text()), cell(id)])
+            if take_message(c, s, with_member(c, ch, m, author), true) { dispatched += 1 }
+        }
+    }
+    (scanned, missed, dispatched)
+}
+
+/// The roles of the author, which a message read this way does not carry.
+priv fn with_member(c: Config, ch: Channel, m: std.json.Value, author: str) -> std.json.Value needs { http.Client, std.sys.Random, std.tasks.Tasks } {
+    if c.allowed_roles.is_empty() || ch.guild_id.is_empty() || !is_digits(author) { return m.clone() }
+    let fields: Vec<(str, std.json.Value)> = []
+    hermes.core.each_field(m, { k, v => if k != "member" { fields.push((k.clone(), v.clone())) } })
+    fields.push(("member", (try c.get("/guilds/${ch.guild_id}/members/$author")).ok() ?? .Null))
+    object(fields)
+}

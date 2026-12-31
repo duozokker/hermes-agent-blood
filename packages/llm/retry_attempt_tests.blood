@@ -1,0 +1,152 @@
+namespace hermes.llm
+
+priv layer AttemptNotices(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): hermes.core.Front {
+    fn emit(event: hermes.core.Event) {
+        if event is .Notice(line) { std.sync.Shared.with_mutex(log) { mut lines => lines.push(line.clone()) } }
+        if event is .Extra { kind,data } && kind == "fallback" {
+            std.sync.Shared.with_mutex(log) { mut lines => lines.push(hermes.core.text_or(data,"message","")) }
+        }
+    }
+    fn approve(_command: str, _rule: str, _why: str) -> hermes.core.Approval { .Deny }
+    fn stopped() -> bool { false }
+}
+
+/// Upstream's chat against the same 500 with Retry-After: 1 and model.streaming: false
+/// (the streaming transport has a separate, once-a-minute diagnostic POST).
+test "one turn spends exactly the configured attempts and outage cycles on HTTP 500" {
+    let target = ResolvedRoute { provider:"custom",model:"example",mode:.ChatCompletions,
+        route:Route { base_url:"https://fake.test/v1",api_key:"fake-only",session:"retry-test" } }
+    for expected in [1u64,3,18] {
+        let log = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move log)
+        let settings: Vec<(str,std.json.Value)> = []
+        if expected == 1 { settings.push(("agent.api_max_retries",std.json.Value.from_u64(1))) }
+        if expected != 18 { settings.push(("agent.auto_recovery_cycles",std.json.Value.from_u64(0))) }
+        provide { std.sys.Host,std.tasks.PoolTasks,hermes.core.Settings.Of(settings),hermes.core.Tools.None,AttemptNotices(log),
+            hermes.core.Children.None,hermes.agent.Subagents.None,hermes.core.CommandGuard.AskUnlessReadOnly,hermes.core.Compactor.None,hermes.core.Journal.None,http.Client.Stub(.empty()),OutageStore.None } {
+            provide { std.sys.Clock.Test,ChatWire,PersistentFallbackModel([target.clone()]) } {
+                let headers = http.ClientHeaders.new()
+                headers.set("Retry-After","1")?
+                let body = r#"{"error":{"message":"Internal Server Error","type":"server_error"}}"#
+                http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post,.Exact("/v1/chat/completions"),500,move headers,std.bytes.of_str(body)))
+                let history: Vec<hermes.core.Message> = []
+                let result = hermes.agent.take_turn(mut history,"test",hermes.agent.TurnOptions { model:"example",provider:"custom" })
+                assert result.end == .Failed
+                let .Some(e) = result.error else { fail NotFound {} }
+                assert e.status == 500 && e.reason == "server_error"
+                // The chat wire adds one request a minute that does not stream, to see a masked error.
+                assert http.ClientStubCtrl.request_count() == expected + 1
+                assert e.tries == std.num.min(expected,3)
+                if expected == 18 {
+                    let lines = std.sync.Shared.with_mutex(log) { mut rows => rows.clone() }
+                    let start: u64 = 0
+                    while start < lines.len() && !lines[start].starts_with("⏳ Automatic recovery gave up after 5 cycles") { start += 1 }
+                    assert start >= 5 && start+29 < lines.len()
+                    for i in 0..5 {
+                        assert lines[start-5+i] == "⏳ Provider temporarily unavailable — retrying automatically in 1s (cycle ${i+1}/5); press Esc to stop"
+                    }
+                    for i in 0..6 {
+                        let j = start+1+i*5
+                        assert lines[j] == "⚠️  Attempt 1/3 failed: HTTP 500: Internal Server Error"
+                        assert lines[j+1] == "⏳ Retrying in 1.0s (attempt 1/3)..."
+                        assert lines[j+2] == "⚠️  Attempt 2/3 failed: HTTP 500: Internal Server Error"
+                        assert lines[j+3] == "⏳ Retrying in 1.0s (attempt 2/3)..."
+                        if i < 5 { assert lines[j+4] == "⚠️  Attempt 3/3 failed: HTTP 500: Internal Server Error" }
+                    }
+                }
+                assert http.ClientStubCtrl.open_body_count() == 0
+            }
+        }
+    }
+}
+
+test "model failures count both fallback routes and keep the last provider's verdict" {
+    let first = ResolvedRoute { provider:"first",model:"one",mode:.ChatCompletions,route:Route { base_url:"https://fake.test/first" } }
+    let next = ResolvedRoute { provider:"custom",model:"two",mode:.ChatCompletions,route:Route { base_url:"https://fake.test/next" } }
+    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.Clock.Test,hermes.core.Settings.None,
+        hermes.core.Front.Silent,http.Client.Stub(.empty()),ChatWire,FallbackModel([first,next]) } {
+        http.ClientStubCtrl.on_post("/first/chat/completions",429,r#"{"error":{"message":"Rate limit"}}"#)
+        http.ClientStubCtrl.on_post("/next/chat/completions",401,r#"{"error":{"message":"invalid_grant"}}"#)
+        let req = hermes.core.ModelRequest { model:"one",messages:[] }
+        let .Err(e) = try hermes.core.Model.send(req,{ _ => true }) else { fail NotFound {} }
+        assert e.message == "invalid_grant"
+        assert e.tries == 2 && e.reason == "auth_permanent" && e.status == 401
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "the fallback event names both routes, masks credentials and shows the reset time" {
+    let a = ResolvedRoute { provider:"first",model:"one",mode:.ChatCompletions,route:Route { base_url:"https://first.test/v1",api_key:"fake-a",headers:[("X-Private","fake-b")] } }
+    let b = ResolvedRoute { provider:"next",model:"two",mode:.ChatCompletions,route:Route { base_url:"https://other.test/v2" } }
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.Clock.Test,hermes.core.Settings.None,
+        AttemptNotices(log),http.Client.Stub(.empty()),ChatWire,FallbackModel([a,b]) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions",429,r#"{"error":{"message":"Rate limit fake-a fake-b. Try again in 5s"}}"#)
+        let chunk = r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#
+        http.ClientStubCtrl.on_post("/v2/chat/completions",200,"data: $chunk\n\ndata: [DONE]\n\n")
+        let req = hermes.core.ModelRequest { model:"one",messages:[] }
+        assert hermes.core.Model.send(req,{ _ => true })?.message.plain() == "ok"
+        let lines = std.sync.Shared.with_mutex(log) { mut rows => rows.clone() }
+        assert lines.len() == 1
+        assert lines[0] == "⚠️ Model fallback: one via first could not respond (rate limit: Rate limit *** ***. Try again in 5s); using two via next. Primary retry eligible in ~5 s; recovery is not guaranteed."
+    }
+}
+
+priv layer RetryHeaders: Wire needs { std.sys.Clock } {
+    fn send(target: ResolvedRoute, _req: hermes.core.ModelRequest, _on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        if target.model == "busy" || (target.model == "brief" && std.sys.Clock.now() == 0) {
+            let now = std.sys.Clock.wall().ns.to_u64()/1000000000
+            fail hermes.core.ModelError { kind:.RateLimit,status:429,message:"limited",retry_after_ms:.Some(1000),reset_at:.Some(now+780) }
+        }
+        hermes.core.ModelReply { message:hermes.core.Message.text(.Assistant,target.model),finish:.Stop }
+    }
+}
+
+test "provider replay refusal suppresses same-route retries and outage cycles but allows fallback" {
+    let a = ResolvedRoute { provider:"first",model:"denied",mode:.ChatCompletions,route:Route { base_url:"https://first.test" } }
+    let b = ResolvedRoute { provider:"next",model:"ok",mode:.ChatCompletions,route:Route { base_url:"https://other.test/v2" } }
+    let req = hermes.core.ModelRequest { model:"denied",messages:[] }
+    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.Clock.Test,hermes.core.Settings.None,hermes.core.Front.Silent,http.Client.Stub(.empty()),ChatWire } {
+        let headers = http.ClientHeaders.new()
+        headers.set("X-Should-Retry","false")?
+        let body = r#"{"error":{"message":"offline"}}"#
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post,.Exact("/chat/completions"),500,move headers,std.bytes.of_str(body)))
+        let chunk = r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#
+        http.ClientStubCtrl.on_post("/v2/chat/completions",200,"data: $chunk\n\ndata: [DONE]\n\n")
+        provide { FallbackModel([a.clone()]) } {
+            let .Err(e) = try hermes.core.Model.send(req,{ _ => true }) else { fail NotFound {} }
+            assert e.tries == 1 && e.retry_forbidden && http.ClientStubCtrl.request_count() == 1 && e.reason == "server_error" && std.sys.Clock.now() == 0
+        }
+        provide { FallbackModel([a,b]) } {
+            assert hermes.core.Model.send(req,{ _ => true })?.message.plain() == "ok" && std.sys.Clock.now() == 0
+            assert http.ClientStubCtrl.request_count() == 3
+        }
+    }
+    for code in [0u16,408,500,529] {
+        let v = verdict(code,"failure",true)
+        assert v.reason == "server_error" && !v.retryable && v.should_fallback
+    }
+    assert verdict(400,"bad request",true).reason == "format_error"
+    assert verdict(500,"context length",true).should_compress
+}
+
+test "the rate-limit wait replays only after failure, with reset time independent of delay" {
+    assert reset_notice(0) == "" && reset_notice(90) == " Resets in ~2m."
+    assert reset_notice(3720) == " Resets in ~1h 2m." && reset_notice(86400) == " Resets in ~1.0d."
+    for model in ["brief","busy"] {
+        let log = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move log)
+        let r = ResolvedRoute { provider:"first",model:model.clone(),mode:.ChatCompletions,route:Route { base_url:"https://first.test" } }
+        provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.Clock.Test,hermes.core.Settings.None,AttemptNotices(log),RetryHeaders,FallbackModel([r]) } {
+            let result = try hermes.core.Model.send(hermes.core.ModelRequest { model:model.clone(),messages:[] },{ _ => true })
+            let lines = std.sync.Shared.with_mutex(log) { mut rows => rows.clone() }
+            if model == "brief" { assert result.is_ok() && lines.is_empty() }
+            else {
+                assert result.is_err() && lines.len() == 4
+                assert lines[1] == "⏱️ Rate limited. Resets in ~13m. Waiting 1.0s (attempt 2/3)..."
+                assert lines[3] == "⏱️ Rate limited. Resets in ~13m. Waiting 1.0s (attempt 3/3)..."
+            }
+        }
+    }
+}

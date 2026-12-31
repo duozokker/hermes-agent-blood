@@ -1,0 +1,120 @@
+namespace hermes.kanban
+
+pub struct Lease {
+    pub id: str
+    pub run: i64
+    pub lock: str
+    pub profile: str
+}
+
+pub fn lease(t: std.json.Value) -> Lease {
+    Lease { id: field(t,"id"),run:number(t,"current_run_id"),lock:field(t,"claim_lock"),profile:field(t,"assignee") }
+}
+
+pub fn owns(c: Lease,t: std.json.Value) -> bool {
+    c.run>0 && !c.lock.is_empty() && c.id==field(t,"id") && field(t,"status")=="running" &&
+        c.run==number(t,"current_run_id") && c.lock==field(t,"claim_lock")
+}
+
+pub struct Limits {
+    pub ttl: i64 = 900
+    pub grace: i64 = 30
+    pub busy_ms: i64 = 120000
+    pub log_limit: u64 = 2097152
+    pub log_backups: u64 = 1
+    pub stale_timeout: i64 = 14400
+    pub failures: i64 = 2
+    pub max_in_progress: u64 = 8
+    pub per_profile: u64 = 0
+    pub max_spawn: u64 = 8
+    pub restricted: bool = false
+    pub profiles: Vec<str> = []
+    pub review: bool = true
+    pub reconcile: bool = true
+    pub default_assignee: str = ""
+}
+
+pub fn claim(mut db: bsqlite.Database,id: str,owner: str,limits: Limits = Limits {},expected: str = "",scope: Option<Board> = .None) -> Option<Lease>
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
+    if owner.is_empty() { fail Refused { message:"claim lock is required" } }
+    write_txn(mut db,|mut tx: bsqlite.Database| -> Option<Lease> {
+        let t = task(mut tx,id)?
+        let profile = field(t,"assignee")
+        let source = field(t,"status")
+        if source!="ready" && !(limits.review && source=="review") { return .None }
+        if loop_held(mut tx,id)? {
+            let _ = tx.exec_params("UPDATE tasks SET status='triage' WHERE id=? AND claim_lock IS NULL",[sql(id)])?
+            return .None
+        }
+        if !expected.is_empty() && expected!=profile { return .None }
+        if (limits.restricted || !limits.profiles.is_empty()) && !limits.profiles.contains(profile) { return .None }
+        if !satisfied(mut tx,id)? {
+            let _ = tx.exec_params("UPDATE tasks SET status='todo' WHERE id=? AND status='ready'",[sql(id)])?
+            let obj=hermes.core.Obj.new()
+            obj.text("reason","parents_not_done")
+            event(mut tx,id,"claim_rejected",hermes.core.Obj.done(move obj))?
+            return .None
+        }
+        let fallback = if scope is .Some(b) { field(metadata(b),"default_workdir") } else { "" }
+        let path=workspace_key(t,fallback)
+        let busy = rows(mut tx,"SELECT assignee,workspace_kind,workspace_path FROM tasks WHERE status='running'",[])?
+        if busy.len()>=limits.max_in_progress { return .None }
+        let count: u64 = 0
+        for other in busy {
+            if field(other,"assignee")==profile { count+=1 }
+            if !path.is_empty() && path==workspace_key(other,fallback) { return .None }
+        }
+        if limits.per_profile>0 && count>=limits.per_profile { return .None }
+        let reservation=if field(t,"workspace_kind")=="dir" { nullable(path) } else { value(t,"workspace_path") }
+        let expires = now()+std.num.max(limits.ttl,1)
+        if tx.exec_params("""
+            UPDATE tasks SET status='running',workspace_path=?,claim_lock=?,claim_expires=?,started_at=coalesce(started_at,?)
+            WHERE id=? AND status=? AND claim_lock IS NULL
+            """,[reservation,sql(owner),.Int(expires),.Int(now()),sql(id),sql(source)])?!=1 { return .None }
+        let _ = tx.exec_params("""
+            INSERT INTO task_runs(task_id,profile,step_key,status,claim_lock,claim_expires,max_runtime_seconds,started_at)
+            VALUES(?,?,?,'running',?,?,?,?)
+            """,[sql(id),nullable(profile),value(t,"current_step_key"),sql(owner),.Int(expires),value(t,"max_runtime_seconds"),.Int(now())])?
+        let run = tx.last_insert_rowid()
+        let _ = tx.exec_params("UPDATE tasks SET current_run_id=? WHERE id=?",[bsqlite.OwnedVal.Int(run),sql(id)])?
+        let obj = select_fields(t,["assignee","model_override","provider_override"])
+        obj.text("lock",owner)
+        obj.int("expires",expires)
+        obj.int("run_id",run)
+        if source=="review" { obj.text("source_status","review") }
+        event(mut tx,id,"claimed",hermes.core.Obj.done(move obj),run)?
+        .Some(Lease { id:id.clone(),run,lock:owner.clone(),profile })
+    })?
+}
+
+pub fn heartbeat(mut db: bsqlite.Database,c: Lease,note: str = "",ttl: i64 = 900) -> bool
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    write_txn(mut db,|mut tx: bsqlite.Database| -> bool {
+        let until = now()+std.num.max(ttl,1)
+        if tx.exec_params("""
+            UPDATE tasks SET last_heartbeat_at=?,claim_expires=? WHERE id=? AND status='running' AND claim_lock=? AND current_run_id=?
+            """,[bsqlite.OwnedVal.Int(now()),.Int(until),sql(c.id),sql(c.lock),.Int(c.run)])?!=1 { return false }
+        let _ = tx.exec_params("UPDATE task_runs SET last_heartbeat_at=?,claim_expires=? WHERE id=?",
+            [bsqlite.OwnedVal.Int(now()),.Int(until),.Int(c.run)])?
+        let obj = hermes.core.Obj.new()
+        obj.text("note",note)
+        event(mut tx,c.id,"heartbeat",hermes.core.Obj.done(move obj),c.run)?
+        true
+    })?
+}
+
+pub fn register(mut db: bsqlite.Database,c: Lease,pid: i64,started: str) -> bool
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    if pid<=1 { return false }
+    write_txn(mut db,|mut tx: bsqlite.Database| -> bool {
+        if tx.exec_params("""
+            UPDATE tasks SET worker_pid=?,worker_started_at=? WHERE id=? AND status='running' AND claim_lock=? AND current_run_id=?
+            """,[bsqlite.OwnedVal.Int(pid),sql(started),sql(c.id),sql(c.lock),.Int(c.run)])?!=1 { return false }
+        let _ = tx.exec_params("UPDATE task_runs SET worker_pid=?,worker_started_at=? WHERE id=?",
+            [bsqlite.OwnedVal.Int(pid),sql(started),.Int(c.run)])?
+        let obj = hermes.core.Obj.new()
+        obj.int("pid",pid)
+        event(mut tx,c.id,"worker_registered",hermes.core.Obj.done(move obj),c.run)?
+        true
+    })?
+}

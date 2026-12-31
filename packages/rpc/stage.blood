@@ -1,0 +1,248 @@
+/// What a running turn does on the host: show events, ask the user, look for a stop or a steer.
+namespace hermes.rpc
+
+/// Seconds an unanswered question holds its turn, as upstream defaults to.
+priv const APPROVAL_SECONDS: u64 = 300
+priv const CLARIFY_SECONDS: u64 = 90
+priv const SECRET_SECONDS: u64 = 120
+/// What the model reads when nobody saw the question, in upstream's words.
+priv const UNDELIVERED: str = "[clarify prompt could not be delivered]"
+/// How much of a tool's output an event carries; the transcript has the rest.
+priv const RESULT_BYTES: u64 = 4096
+
+/// Answers `hermes.core.Stage` for every turn `Host.serve` runs. Provide it around the `Turns` layer.
+pub layer HostStage(host: Host): hermes.core.Stage needs { hermes.core.Settings, std.sys.Clock, std.sys.Random } {
+    fn emit(turn_id: str, event: hermes.core.Event) {
+        change(host) { mut s =>
+            let .Some(i) = s.running_turn(turn_id) else { return }
+            if s.sessions[i].stopping && event is .Text { .. } { return }
+            show(mut s, i, event)
+        }
+    }
+
+    fn approve(turn_id: str, command: str, _rule: str, why: str) -> hermes.core.Approval {
+        let choices: Vec<str> = ["once", "deny", "session", "always"]
+        let o = hermes.core.Obj.new()
+        o.text("command", command)
+        o.text("description", why)
+        let limit = hermes.core.setting_uint("approvals.timeout", APPROVAL_SECONDS)
+        match ask_user(host, turn_id, .Approval, move o, choices, limit) {
+            .Some("once") => .Once,
+            .Some("session") => .Session,
+            .Some("always") => .Always,
+            _ => .Deny,
+        }
+    }
+
+    fn stopped(turn_id: str) -> bool {
+        change(host) { mut s =>
+            match s.running_turn(turn_id) { .Some(i) => s.sessions[i].stopping, .None => true }
+        }
+    }
+
+    fn take_steer(turn_id: str) -> Option<str> {
+        change(host) { mut s =>
+            let .Some(i) = s.running_turn(turn_id) else { return .None }
+            if s.sessions[i].steers.is_empty() { return .None }
+            let text = std.text.join(s.sessions[i].steers, "\n\n")
+            s.sessions[i].steers = []
+            .Some(text)
+        }
+    }
+
+    fn clarify(turn_id: str, question: str, choices: [str]) -> Option<str> {
+        let o = hermes.core.Obj.new()
+        o.text("question", question)
+        o.flag("multi_select", false)
+        ask_user(host, turn_id, .Clarify, move o, choices.to_vec(), clarify_seconds())
+    }
+
+    fn ask_form(turn_id: str, questions: [hermes.core.Question]) -> Option<hermes.core.FormReply> {
+        let (sent_forms, watched, able) = change(host) { mut s =>
+            let .Some(i) = s.running_turn(turn_id) else { return (false, false, false) }
+            let able = false
+            for v in s.sessions[i].viewers { if s.can_answer(v.client, .Form) { able = true } }
+            (match s.sessions[i].running { .Some(a) => a.forms, .None => false }, !s.sessions[i].viewers.is_empty(), able)
+        }
+        .Some(if sent_forms && !watched { hermes.core.FormReply { end: .Undelivered, notice: UNDELIVERED } }
+            else if sent_forms && able { whole_form(host, turn_id, questions) }
+            else { card_by_card(host, turn_id, questions) })
+    }
+
+    fn ask_secret(turn_id: str, prompt: str) -> Option<str> {
+        let o = hermes.core.Obj.new()
+        o.text("env_var", "")
+        o.text("prompt", prompt)
+        ask_user(host, turn_id, .Secret, move o, [], SECRET_SECONDS)
+    }
+}
+
+/// Sends one agent event the way clients expect it.
+priv fn show(mut s: State, i: u64, event: hermes.core.Event) {
+    let o = hermes.core.Obj.new()
+    let kind = match event {
+        .Text { value } => { o.text("text", value); "message.delta" },
+        .Reasoning { value } => {
+            if s.sessions[i].option("show_reasoning") == .Some("0") { return }
+            o.text("text", value)
+            "reasoning.delta"
+        },
+        .ToolStarted { call_id, name, arguments } => {
+            o.text("tool_id", call_id)
+            o.text("name", name)
+            if (try std.json.Value.parse(arguments)) is .Ok(args) && args.is_object() { o.put("args", args) }
+            o.text("args_text", arguments)
+            "tool.start"
+        },
+        .ToolFinished { call_id, name, output, is_error, ms } => {
+            o.text("tool_id", call_id)
+            o.text("name", name)
+            o.float("duration_s", ms.to_f64() / 1000.0)
+            o.text("result_text", hermes.core.clip(output, RESULT_BYTES))
+            if is_error { o.flag("is_error", true) }
+            "tool.complete"
+        },
+        .Notice { value } => { o.text("kind", "notice"); o.text("text", value); "status.update" },
+        .Status { value } => { o.text("kind", "status"); o.text("text", value); "status.update" },
+        .Extra { kind, data } => {
+            // Anything a client could not know would only be noise on its stream.
+            if event_shape(kind) is .Some(_) { s.publish(i, kind, data.clone(), .None) }
+            return
+        },
+        // The host sends its own start and end, with what clients need to settle the message.
+        .TurnStarted { .. } | .TurnFinished { .. } => return,
+    }
+    s.publish(i, kind, hermes.core.Obj.done(move o), .None)
+}
+
+priv fn clarify_seconds() -> u64 needs { hermes.core.Settings } {
+    hermes.core.setting_uint("clarify.timeout", hermes.core.setting_uint("agent.clarify_timeout", CLARIFY_SECONDS))
+}
+
+/// Every question at once, for the clients that show forms.
+priv fn whole_form(h: Host, turn_id: str, questions: [hermes.core.Question]) -> hermes.core.FormReply
+    needs { hermes.core.Settings, std.sys.Clock, std.sys.Random }
+{
+    let rows: Vec<std.json.Value> = []
+    for n in 0..questions.len() {
+        let o = hermes.core.Obj.new()
+        o.text("qid", "q$n")
+        o.text("question", questions[n].text)
+        if !questions[n].choices.is_empty() { o.put("choices", words(questions[n].choices)) }
+        o.flag("multi_select", questions[n].many)
+        rows.push(hermes.core.Obj.done(move o))
+    }
+    let prompt = hermes.core.Obj.new()
+    prompt.list("questions", rows)
+    let .Some(done) = settled_question(h, turn_id, .Form, move prompt, [], clarify_seconds()) else {
+        return hermes.core.FormReply { end: .Cancelled }
+    }
+    let answers: Vec<Option<str>> = []
+    for n in 0..questions.len() { answers.push(done.answer_at(n)) }
+    hermes.core.FormReply { answers, end: done.end, notice: if done.end == .Undelivered { UNDELIVERED } else { "" } }
+}
+
+/// One card per question. The first one nobody answers ends it.
+priv fn card_by_card(h: Host, turn_id: str, questions: [hermes.core.Question]) -> hermes.core.FormReply
+    needs { hermes.core.Settings, std.sys.Clock, std.sys.Random }
+{
+    let out = hermes.core.FormReply {}
+    let seconds = clarify_seconds()
+    for q in questions {
+        let o = hermes.core.Obj.new()
+        o.text("question", q.text)
+        o.flag("multi_select", q.many)
+        let done = settled_question(h, turn_id, .Clarify, move o, q.choices.clone(), seconds)
+        out.end = match done { .Some(d) => d.end, .None => .Cancelled }
+        if out.end == .TimedOut { out.notice = "[user did not respond within ${seconds / 60}m]" }
+        if out.end != .Submitted { break }
+        out.answers.push(.Some(match done { .Some(d) => d.answer ?? "", .None => "" }))
+    }
+    out
+}
+
+/// Shows a question and waits for the answer: `.None` when the user stopped the turn, let it run out
+/// or nobody can see it. `seconds` of 0 waits for ever.
+priv fn ask_user(h: Host, turn_id: str, kind: QuestionKind, move prompt: hermes.core.Obj, choices: Vec<str>, seconds: u64) -> Option<str>
+    needs { std.sys.Clock, std.sys.Random }
+{
+    // Read now, not when the turn began: switching it on or off counts for the running turn too.
+    let unasked = change(h) { mut s =>
+        match s.running_turn(turn_id) {
+            .Some(i) => kind == .Approval && !s.sessions[i].stopping && s.sessions[i].card.yolo,
+            .None => false,
+        }
+    }
+    if unasked { return .Some("once") }
+    match settled_question(h, turn_id, kind, move prompt, choices, seconds) { .Some(q) => q.answer, .None => .None }
+}
+
+/// The question after it was answered or given up; `.None` when it could not be put.
+priv fn settled_question(h: Host, turn_id: str, kind: QuestionKind, move prompt: hermes.core.Obj, choices: Vec<str>, seconds: u64) -> Option<Question>
+    needs { std.sys.Clock, std.sys.Random }
+{
+    let .Ok(unique) = try fresh_id() else { return .None }
+    let id = if kind.request() is .Some(_) { "srq-${unique[0..12]}" } else { unique }
+    let now = unix_now()
+    let deadline: Option<f64> = if seconds == 0 { .None } else { .Some(now + seconds.to_f64()) }
+    let open: Option<u64> = change(h) { mut s =>
+        let .Some(i) = s.running_turn(turn_id) else { return .None }
+        if s.sessions[i].stopping { return .None }
+        if kind == .Secret && !can_answer_requests(s, i) { return .None }
+        let .Some(bell) = s.take_bell() else { return .None }
+        let generation = s.sessions[i].generation
+        if kind.request() is .Some(_) {
+            prompt.text("session_id", s.sessions[i].card.id)
+        } else {
+            prompt.text("kind", if kind == .Approval { "approval" } else { "clarify" })
+            prompt.text("prompt_id", id)
+            prompt.uint("execution_generation", generation)
+            let shown: Vec<std.json.Value> = []
+            for c in choices { shown.push(.Str(c.clone())) }
+            prompt.list("choices", shown)
+            if deadline is .Some(d) {
+                prompt.uint("timeout_s", seconds)
+                prompt.float("created_at", now)
+                prompt.float("deadline_at", d)
+            }
+        }
+        s.ask(i, Question {
+            id: id.clone(), kind, generation, bell, seconds, deadline, choices: choices.clone()
+            prompt: hermes.core.Obj.done(prompt.clone())
+        })
+        .Some(bell)
+    }
+    let .Some(bell) = open else { return .None }
+    loop {
+        let settled: Option<Option<Question>> = change(h) { mut s =>
+            let .Some((i, q)) = s.question(id) else { return .Some(.None) }
+            if !s.sessions[i].questions[q].settled {
+                let late = match s.sessions[i].questions[q].deadline {
+                    .Some(d) => unix_now() >= d,
+                    .None => false,
+                }
+                if !late { return .None }
+                s.settle(i, q, .None, "timeout")
+            }
+            s.bells_in_use[bell] = false
+            .Some((try s.sessions[i].questions.remove(q)).ok())
+        }
+        if settled is .Some(done) { return done }
+        let left: Option<f64> = change(h) { mut s =>
+            let .Some((i, q)) = s.question(id) else { return .None }
+            s.sessions[i].questions[q].deadline
+        }
+        let limit: Option<std.time.Duration> = match left {
+            .Some(d) => .Some(std.time.millis(((d - unix_now()) * 1000.0).max(1.0).to_i64())),
+            .None => .None,
+        }
+        let _ = wait_bell(h, bell, limit)
+    }
+}
+
+priv fn can_answer_requests(s: State, i: u64) -> bool {
+    for v in s.sessions[i].viewers {
+        if s.can_answer(v.client, .Secret) { return true }
+    }
+    false
+}

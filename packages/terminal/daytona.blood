@@ -1,0 +1,149 @@
+/// The `daytona` backend. The wire format is that of Daytona's own client, version 0.225.
+namespace hermes.terminal
+
+priv const DAYTONA_API: str = "https://app.daytona.io/api"
+
+/// How long a sandbox may take to wake up, and to be built from its image.
+priv const WAKE_S: u64 = 60
+priv const BUILD_S: u64 = 300
+
+/// Mebibytes as whole gibibytes, at least one.
+priv fn gib(own: [EnvVar], key: str, fallback: str) -> u64 needs { hermes.core.Settings } {
+    std.num.max(((std.text.parse_u64(option_text(own, key, fallback)) ?? 0).saturating_add(1023)) / 1024, 1)
+}
+
+/// Finds, wakes or makes the sandbox of this session.
+pub fn daytona_place(own: [EnvVar], ctx: hermes.core.ToolContext) -> Result<Place, Trouble>
+    needs { http.Client, std.sys.Clock, hermes.core.Settings, hermes.core.Front }
+{
+    let key = env_get(own, "DAYTONA_API_KEY").trim()
+    if key.len() == 0 {
+        return .Err(Trouble { reason: "Daytona needs an API key and DAYTONA_API_KEY is not set. Add it to ~/.hermes/.env or run `hermes setup terminal`." })
+    }
+    let base = env_get(own, "DAYTONA_API_URL").trim()
+    if base.len() == 0 { base = env_get(own, "DAYTONA_SERVER_URL").trim() }
+    if base.len() == 0 { base = DAYTONA_API.clone() }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let keep = option_flag(own, "container_persistent", true)
+    let task = cloud_task(own, ctx, keep)
+
+    let labels = hermes.core.Obj.new()
+    labels.text("hermes_task_id", task)
+    labels.text("code-toolbox-language", "python")
+    let image = hermes.core.Obj.new()
+    image.text("dockerfileContent", "FROM ${option_text(own, "daytona_image", DOCKER_IMAGE)}\n")
+    let wish = hermes.core.Obj.new()
+    wish.text("name", "hermes-$task")
+    wish.put("env", hermes.core.Obj.done(hermes.core.Obj.new()))
+    wish.put("labels", hermes.core.Obj.done(move labels))
+    let target = env_get(own, "DAYTONA_TARGET").trim()
+    if target.len() > 0 { wish.text("target", target) }
+    wish.uint("cpu", std.num.max((std.num.parse_f64(option_text(own, "container_cpu", "1")) ?? 1.0).to_u64(), 1))
+    wish.uint("memory", gib(own, "container_memory", "5120"))
+    // The most the provider gives.
+    wish.uint("disk", std.num.min(gib(own, "container_disk", "51200"), 10))
+    // Hermes decides when it sleeps.
+    wish.uint("autoStopInterval", 0)
+    wish.list("volumes", [])
+    wish.put("buildInfo", hermes.core.Obj.done(move image))
+    let c = Cloud { backend: "daytona", task, keep, base, key, wish: hermes.core.Obj.done(move wish) }
+    match (try c.daytona_open()) {
+        .Err(no) => .Err(Trouble {
+            reason: "Daytona: ${no.why}"
+            hint: "Check DAYTONA_API_KEY and the state of the sandbox at Daytona, then retry, $LOCAL_WAY_OUT"
+        }),
+        .Ok(open) => {
+            let home = (open.ask("echo \"$$HOME\"", 30) ?? "").trim()
+            let cwd = cloud_cwd(own, "/root")
+            if (cwd == "~" || cwd == "/home/daytona") && home.starts_with("/") { cwd = home }
+            .Ok(Place { backend: "daytona", cloud: .Some(open), cwd })
+        },
+    }
+}
+
+pub fn Cloud.daytona_url(c: Cloud, id: str, more: str = "") -> str { "${c.base}/sandbox/${encoded(id)}$more" }
+
+/// The sandbox that is there, or a new one.
+pub fn Cloud.daytona_open(c: Cloud) -> Cloud needs { http.Client, std.sys.Clock, hermes.core.Front } fails { Refused } {
+    let out = c.clone()
+    let found: std.json.Value = .Null
+    if c.keep {
+        found = c.fetch_json(.Get, c.daytona_url("hermes-${c.task}"), .None, 30, TRIES) ?? .Null
+        if found is .Null {
+            // One from before sandboxes had names.
+            let labels = hermes.core.Obj.new()
+            labels.text("hermes_task_id", c.task)
+            let page = c.fetch_json(.Get, "${c.base}/sandbox?labels=${encoded(hermes.core.Obj.encode(move labels))}&limit=1", .None, 30, TRIES) ?? .Null
+            let items = hermes.core.items_at(page, "items")
+            if items.len() > 0 { found = items[0].clone() }
+        }
+        // One that does not wake up is given up for a new one.
+        if !(found is .Null) { found = c.daytona_wake(found) ?? .Null }
+    }
+    if found is .Null { found = c.daytona_await(c.fetch_json(.Post, "${c.base}/sandbox", .Some(c.wish.clone()), WAKE_S)?, BUILD_S)? }
+    out.id = hermes.core.text_or(found, "id", "")
+    let proxy = hermes.core.text_or(found, "toolboxProxyUrl", "")
+    if proxy.len() == 0 { proxy = hermes.core.text_or(c.fetch_json(.Get, c.daytona_url(out.id, "/toolbox-proxy-url"), .None, 30, TRIES)?, "url", "") }
+    while proxy.ends_with("/") { proxy = proxy[0..proxy.len() - 1].clone() }
+    if out.id.len() == 0 || proxy.len() == 0 { fail Refused { status: 502, why: "the answer about the sandbox lacks its id or its address" } }
+    out.inside = "$proxy/${out.id}"
+    out
+}
+
+/// Starts a sandbox that sleeps, or waits for one that is on its way.
+pub fn Cloud.daytona_wake(c: Cloud, sandbox: std.json.Value) -> std.json.Value needs { http.Client, std.sys.Clock, hermes.core.Front } fails { Refused } {
+    if hermes.core.text_or(sandbox, "state", "") == "started" { return sandbox.clone() }
+    if hermes.core.text_or(sandbox, "state", "") is "creating" | "starting" | "restoring" | "pending_build" | "building_snapshot" | "pulling_snapshot" {
+        return c.daytona_await(sandbox, BUILD_S)?
+    }
+    let id = hermes.core.text_or(sandbox, "id", "")
+    c.daytona_await(c.fetch_json(.Post, c.daytona_url(id, "/start"), .None, WAKE_S)?, WAKE_S)?
+}
+
+/// Waits until it runs.
+pub fn Cloud.daytona_await(c: Cloud, first: std.json.Value, seconds: u64) -> std.json.Value needs { http.Client, std.sys.Clock, hermes.core.Front } fails { Refused } {
+    let now = first.clone()
+    let id = hermes.core.text_or(first, "id", "")
+    let timer = std.time.Timer.start()
+    let pause = 100u64
+    loop {
+        let state = hermes.core.text_or(now, "state", "")
+        if state == "started" { return now }
+        if state is "error" | "build_failed" | "destroyed" {
+            fail Refused { status: 409, why: "Sandbox $id entered error state: $state, error reason: ${hermes.core.text_or(now, "errorReason", "None")}" }
+        }
+        if timer.elapsed_ms() > seconds * 1000 { fail Refused { status: 0, why: "Sandbox $id did not start within ${seconds}s (last state: $state)" } }
+        if hermes.core.Front.stopped() { fail Refused { status: 409, why: STOPPED } }
+        std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+        pause = std.num.min(pause * 3 / 2, 1000)
+        now = c.fetch_json(.Get, c.daytona_url(id), .None, 30, TRIES)?
+    }
+}
+
+pub fn Cloud.daytona_ask(c: Cloud, script: str, seconds: u64) -> str needs { http.Client, std.sys.Clock } fails { Refused } {
+    let o = hermes.core.Obj.new()
+    o.text("command", "bash -c ${quote(script)}")
+    o.uint("timeout", seconds)
+    hermes.core.text_or(c.fetch_json(.Post, "${c.inside}/process/execute", .Some(hermes.core.Obj.done(move o)), seconds + 5)?, "result", "")
+}
+
+pub fn Cloud.daytona_state(c: Cloud) -> str needs { http.Client, std.sys.Clock } fails { Refused } {
+    hermes.core.text_or(c.fetch_json(.Get, c.daytona_url(c.id), .None, 30, TRIES)?, "state", "")
+}
+
+pub fn Cloud.daytona_pulse(c: Cloud) -> Pulse needs { http.Client, std.sys.Clock, hermes.core.Front } {
+    let now = match (try c.fetch_json(.Get, c.daytona_url(c.id), .None, 30, TRIES)) {
+        .Ok(v) => v.clone(),
+        .Err(no) => return if no.status == 404 { .Gone } else { .Trouble { why: no.why } },
+    }
+    if !(hermes.core.text_or(now, "state", "") is "stopped" | "archived") { return .Awake }
+    match (try c.daytona_wake(now)) {
+        .Ok(_) => .Awake,
+        .Err(no) => .Trouble { why: no.why },
+    }
+}
+
+/// A sleeping sandbox keeps its files; one nobody needs again is deleted.
+pub fn Cloud.daytona_close(c: Cloud) needs { http.Client, std.sys.Clock } {
+    let _ = if c.keep { try c.fetch(.Post, c.daytona_url(c.id, "/stop"), .None, 30) } else { try c.fetch(.Delete, c.daytona_url(c.id), .None, 30) }
+}

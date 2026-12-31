@@ -1,0 +1,205 @@
+namespace hermes.platforms.a2a
+
+priv fn error(status: u16,id: std.json.Value,code: i64,msg: str) -> http.Outcome {
+    .Reply(http.Response.json(status,problem(id,code,msg)))
+}
+priv fn base_url(c: Config,req: http.Request) -> str {
+    if !c.public_url.is_empty() { return c.public_url.clone() }
+    let host = (req.header("x-forwarded-host") ?? req.header("host") ?? "${c.host}:${c.port}").split(",")[0].trim()
+    let scheme = (req.header("x-forwarded-proto") ?? "http").split(",")[0].trim()
+    "$scheme://$host/"
+}
+priv fn get(c: Config,req: http.Request,a: Agent,path: str,authed: bool) -> http.Outcome needs { State,std.sys.Clock } {
+    let base = base_url(c,req)
+    match path {
+        "/.well-known/agent-card.json"|"/.well-known/agent.json" => .Reply(http.Response.json(200,a.card(c,base))),
+        "/metrics" => {
+            if !authed { return error(401,.Null,-32050,"unauthorized") }
+            let v: std.json.Value = .Null
+            State.use_store({ mut s => v=s.snapshot() })
+            .Reply(http.Response.json(200,v))
+        },
+        ""|"/"|"/health" => {
+            let o = hermes.core.Obj.new()
+            o.text("status","ok")
+            o.text("agent",a.name)
+            if authed { o.list("served_agents",c.routes().map({ route => route.summary(base) })) }
+            .Reply(http.Response.json(200,hermes.core.Obj.done(move o)))
+        },
+        _ => .Reply(http.Response.json(404,obj([("error",.Str("not found"))]))),
+    }
+}
+priv fn request(c: Config,meta: http.RequestMeta,req: http.Request,client: Caller) -> http.Outcome
+    needs { State,std.sys.Clock,std.sys.Random,std.sys.Fs,hermes.platforms.kit.Inbox }
+{
+    if c.local() {
+        if !c.host_ok(req.header("host") ?? "") { return error(403,.Null,-32050,"Host must be a loopback name or the A2A_PUBLIC_URL host (no A2A token configured)") }
+        if !client.same_user { return error(403,.Null,-32050,"caller runs as another OS user (no A2A token configured); configure A2A_BEARER_TOKEN or A2A_PEER_TOKENS to accept it") }
+    }
+    let identity = c.identity(req.header("authorization") ?? "",client.ip)
+    let agents = c.routes()
+    let agent = agents[0].clone()
+    let path = std.bytes.to_str(req.path()) ?? "/"
+    for a in agents {
+        if !a.path.is_empty() && (path==a.path || path.starts_with("${a.path}/")) {
+            agent=a.clone()
+            path=path[a.path.len()..path.len()].clone()
+            break
+        }
+    }
+    while path.ends_with("/") { path=path[0..path.len()-1].clone() }
+    if req.method()==.Get { return get(c,req,agent,path,identity.is_some()) }
+    let .Some(peer) = identity else { return error(401,.Null,-32050,"unauthorized") }
+    if c.local() {
+        let refusal=browser(req)
+        if !refusal.is_empty() { return error(403,.Null,-32050,refusal) }
+    }
+    if req.body_bytes().len()>1048576 { return error(413,.Null,-32700,"payload too large") }
+    let body = if req.body_bytes().is_empty() { "{}" } else { std.bytes.to_str(req.body_bytes()) ?? "" }
+    let v = std.json.Value.parse(body) ?? return error(400,.Null,-32700,"parse error")
+    if !(v is .Object { .. }) { return error(400,.Null,-32602,"JSON-RPC request must be an object") }
+    let id = field(v,"id")
+    let p = field(v,"params")
+    if p is .Null { p=obj([]) }
+    if !(p is .Object { .. }) { return error(200,id,-32602,"params must be an object") }
+    let version = (req.header("a2a-version") ?? "").trim()
+    if !version.is_empty() && version!="1.0" && version!="1.0.0" { return error(200,id,-32602,"unsupported A2A-Version: $version") }
+    let tenant = text(p,"tenant")
+    if !tenant.is_empty() {
+        if agent.slug.is_empty() { for a in agents { if tenant==a.tenant { agent=a.clone(); break } } }
+        if !agent.tenant.is_empty() && tenant!=agent.tenant { return error(400,id,-32602,"tenant '$tenant' does not match routed agent ${agent.slug}") }
+    }
+    let allowed=false
+    State.use_store({ mut s => allowed=s.allow(peer,c.rate,now()) })
+    if !allowed { return error(429,id,-32051,"rate limit exceeded") }
+    if !c.trust(peer) { return error(403,id,-32052,"peer '$peer' not trusted") }
+    let method=text(v,"method")
+    let op=operation(method)
+    if op.is_empty() { return error(200,id,-32601,"method not found: $method") }
+    let stream = op=="stream" || op=="subscribe"
+    let task=""
+    let first=false
+    if op=="send" || op=="stream" {
+        let input=""
+        let ctx=""
+        State.use_store({ mut s =>
+            let (t,body_text)=s.submit(c,agent.slug,peer,p,if agent.local { .None } else { .Some(agent.clone()) })
+            task=t.id.clone()
+            ctx=t.ctx.clone()
+            first=t.state=="TASK_STATE_WORKING"
+            input=body_text.clone()
+            if stream { s.count("streams_started") }
+        })
+        if task.is_empty() { return error(200,id,-32603,"failed to prepare task") }
+        if first && agent.local {
+            let source = hermes.platforms.kit.Source { platform:"a2a",chat_id:ctx.clone(),chat_name:.Some("a2a:$peer"),user_id:.Some(peer.clone()),user_name:.Some(peer.clone()) }
+            hermes.platforms.kit.Inbox.receive(.Message(hermes.platforms.kit.Inbound { source,text:inbound(peer,input),message_id:task.clone() }))
+        }
+    } else {
+        let result: std.json.Value = .Null
+        State.use_store({ mut s => result=s.query(op,id,p,agent.slug,c.owner(peer)); s.trim() })
+        if !stream || result.get_view("error").is_some() { return .Reply(http.Response.json(200,result)) }
+        task=text(field(result,"result"),"id")
+    }
+    let key=meta.conn_id.raw()
+    State.use_store({ mut s =>
+        s.flights.insert(key,Flight { task:task.clone(),request:id.clone(),stream,wrap:method=="SendMessage",first:stream && first,last:now() })
+    })
+    let head = if stream { http.ResponseHead.sse() } else { http.ResponseHead.ok().with_content_type("application/json") ?? http.ResponseHead.ok() }
+    .Pull { head,flight:http.FlightId.new(key) }
+}
+
+priv fn poll_reply(mut s: Store,key: u64,mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Random,std.sys.Clock } {
+    let .Some(f)=s.flights.remove(key) else { return .Abort }
+    for t in s.tasks {
+        if t.id!=f.task { continue }
+        let step: http.PullStep = .Wait
+        if f.first {
+            out.push_str(t.events(f.request,true))
+            f.first=false
+            step=.More
+        } else if t.state!="TASK_STATE_WORKING" {
+            if f.stream { out.push_str(t.events(f.request,false)) }
+            else {
+                let payload = if f.wrap { obj([("task",t.render())]) } else { t.render() }
+                out.push_str(envelope(f.request,payload).encode())
+            }
+            return .Done
+        } else if f.stream && now()>=f.last+5000 {
+            out.push_str(": keepalive\n\n")
+            f.last=now()
+            step=.More
+        }
+        s.flights.insert(key,f.clone())
+        return step
+    }
+    .Abort
+}
+
+pub layer Endpoint(c: Config): http.Exchange,http.Ticker needs { State,std.sys.Clock,std.sys.Random,std.sys.Fs,hermes.platforms.kit.Inbox } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get,"/",1)?
+        b.add(.Post,"/",2)?
+        b.add(.Get,"/*path",3)?
+        b.add(.Post,"/*path",4)?
+    }
+    fn handle(meta: http.RequestMeta,mut req: http.Request,_body: http.CompletedBody) -> http.Outcome {
+        let auth=req.header("authorization") ?? ""
+        let who = if c.local() || (!c.bearer.is_empty() && !auth.is_empty()) { caller(meta.conn_id.raw()) } else { Caller {} }
+        request(c,meta,req,who)
+    }
+    fn pull(_meta: http.RequestMeta,flight: http.FlightId,mut out: std.bytes.Bytes) -> http.PullStep {
+        let step: http.PullStep = .Abort
+        State.use_store({ mut s => step=poll_reply(mut s,flight.raw(),mut out) })
+        step
+    }
+    fn on_close(meta: http.RequestMeta,_reason: http.StreamCloseReason) {
+        State.use_store({ mut s => let _ = s.flights.remove(meta.conn_id.raw()) })
+    }
+    fn on_tick(_at: u64) -> http.TickAction {
+        let stop=false
+        State.use_store({ mut s => stop=s.stopped; s.sweep(c,now()) })
+        if stop { .Stop } else { .Continue }
+    }
+}
+priv fn fatal(msg: str) -> hermes.platforms.kit.Fatal {
+    hermes.platforms.kit.Fatal { code:"CONNECT_FAILED",message:msg.clone(),retryable:false }
+}
+pub layer A2A(c: Config): hermes.platforms.kit.Adapter needs { Profiles,http.Client,hermes.net.Targets,std.tasks.Tasks,State,hermes.platforms.kit.Inbox,hermes.core.CommandGuard,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Net,std.sys.Poll } {
+    fn info() -> hermes.platforms.kit.Info { hermes.platforms.kit.Info { name:"a2a",max_length:1048576 } }
+    fn listen() fails { hermes.platforms.kit.Fatal } {
+        let .Some(addr)=c.address() else { fail fatal("A2A requires an IPv4 bind address") }
+        let cfg=http.ServerConfig { addr,port:c.port,tick_ms:.Some(50),drain_ms:500,max_conns:64,config:http.Config { max_body:1048577,write_ms:c.timeout_ms+10000 } }
+        let (server,handle)=http.BoundServer.bind(cfg) catch { _ => fail fatal("Cannot bind A2A to ${c.host}:${c.port}") }
+        let port=handle.port()
+        handle.release()
+        State.use_store({ mut s => s.port=port; s.stopped=false })
+        hermes.platforms.kit.Inbox.receive(.Connected(c.account.clone()))
+        provide { Sockets, Endpoint(c),http.SseHub.None,http.WorkerLane.None,http.PipeLane.None } {
+            scope {
+                let worker=fork { deliver(c) }
+                let owners=fork { forward_pending(c) }
+                let result: Option<()>=try server.run()
+                State.use_store({ mut s => s.stopped=true })
+                worker.join_ok()
+                owners.join_ok()
+                if result.is_none() { fail fatal("A2A listener stopped") }
+            }
+        }
+    }
+    fn stop() { State.use_store({ mut s => s.stopped=true }) }
+    fn send(to: hermes.platforms.kit.Target,body: str) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        if to.notify {
+            let reply=outbound(body)
+            State.use_store({ mut s =>
+                let id=""
+                for t in s.tasks { if t.forward_ms==0 && t.ctx==to.chat_id && t.state=="TASK_STATE_WORKING" { id=t.id.clone(); break } }
+                if !id.is_empty() { s.finish(c.home,id,"TASK_STATE_COMPLETED",reply) }
+            })
+        }
+        hermes.platforms.kit.Sent { ids:["${now()}"] }
+    }
+    fn chat_info(chat_id: str) -> hermes.platforms.kit.ChatInfo fails { hermes.platforms.kit.SendError } {
+        hermes.platforms.kit.ChatInfo { id:chat_id.clone(),name:chat_id.clone(),chat_type:.Dm }
+    }
+}

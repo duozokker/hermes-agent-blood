@@ -1,0 +1,419 @@
+namespace hermes.llm
+
+/// Milliseconds, capped before conversion to avoid overflow on untrusted headers.
+pub fn retry_after_ms(header: str, body: str, now: std.time.Timestamp) -> Option<u64> {
+    if (try std.num.parse_f64(header.trim())) is .Ok(n) && n >= 0.0 {
+        return .Some((std.num.min(n,600.0)*1000.0).to_u64())
+    }
+    if http.parse_date_at(header.trim(),now) is .Some(t) {
+        if t.ns <= now.ns { return .Some(0) }
+        return .Some(std.num.min((t.ns / 1000000 - now.ns / 1000000).to_u64(),600000))
+    }
+    if (try std.json.Value.parse(body)) is .Ok(v) {
+        for obj in [v.clone(),hermes.core.at(v,"error") ?? .Null] {
+            for name in ["retry_after","resets_in_seconds"] {
+                if hermes.core.at(obj,name) is .Some(val) {
+                    let s = val.as_str() ?? val.encode()
+                    if (try std.num.parse_f64(s)) is .Ok(n) && n >= 0.0 { return .Some((std.num.min(n,600.0)*1000.0).to_u64()) }
+                }
+            }
+        }
+    }
+    let text = std.text.ascii_lower_str(body)
+    for marker in ["try again in ","resets in ","reset in ","retry after "] {
+        if (try text.split_once(marker)) is .Ok(pair) {
+            let tail = pair.after.trim()
+            let i: u64 = 0
+            while i < tail.len() && ((tail.byte(i) >= 48 && tail.byte(i) <= 57) || tail.byte(i) == 46) { i += 1 }
+            if (try std.num.parse_f64(tail[0..i])) is .Ok(n) && n >= 0.0 {
+                let unit = tail[i..tail.len()].trim()
+                let factor: f64 = if unit.starts_with("ms") { 1.0 } else if unit.starts_with("m") { 60000.0 } else if unit.starts_with("h") { 3600000.0 } else { 1000.0 }
+                return .Some(std.num.min(n*factor,600000.0).to_u64())
+            }
+        }
+    }
+    .None
+}
+
+pub fn backoff_ms(attempt: u64, base_ms: u64, seed: u64) -> u64 {
+    let delay = std.num.min(base_ms,60000)
+    let i: u64 = 1
+    while i < attempt && delay > 0 && delay < 60000 {
+        delay = std.num.min(60000,delay*2)
+        i += 1
+    }
+    let rng = std.rand.seeded(seed)
+    delay + rng.next() % (delay/2 + 1)
+}
+
+/// One adapter call. A multi-wire client can dispatch here without rebuilding the retry loop.
+pub shareable service Wire {
+    fn send(target: ResolvedRoute, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError };
+}
+
+/// One request in the format the target speaks.
+pub fn send_wire(target: ResolvedRoute, habits: std.sync.Mutex<Habits>, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply
+    needs { http.Client, std.sys.Clock } fails { hermes.core.ModelError }
+{
+    let route = target.route.clone()
+    match target.mode {
+        .ChatCompletions => send_chat(route,habits,req,on)?,
+        .AnthropicMessages => wire.send_messages(route,habits,req,on)?,
+        .CodexResponses => wire.send_responses(route,habits,req,on)?,
+        .BedrockConverse => wire.send_converse(route,habits,req,on)?,
+        .GeminiNative => provide { wire.GeminiModel(route) } { hermes.core.Model.send(req,on)? },
+        .CodexAppServer => fail hermes.core.ModelError { kind:.BadRequest, message:"The Codex app server runtime is not ported yet" },
+    }
+}
+
+pub layer ChatWire: Wire needs { http.Client, std.sys.Clock } {
+    let habits: std.sync.Mutex<Habits> = std.sync.Mutex.new(Habits.new())
+
+    fn send(target: ResolvedRoute, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        send_wire(target,habits,req,on)?
+    }
+}
+
+pub fn fallback_entries(value: std.json.Value) -> Vec<RouteOptions> {
+    let out: Vec<RouteOptions> = []
+    if value is .List { items } {
+        for i in 0..items.len() { out.push(route_options(items[i])) }
+    } else if value is .Object { .. } { out.push(route_options(value)) }
+    out
+}
+
+pub fn add_route(mut routes: Vec<ResolvedRoute>, r: ResolvedRoute) {
+    for prev in routes {
+        if prev.provider == r.provider && prev.model == r.model && prev.route.base_url == r.route.base_url { return }
+    }
+    routes.push(r.clone())
+}
+
+pub fn add_fallbacks(mut routes: Vec<ResolvedRoute>, entries: [RouteOptions], auth: std.json.Value, failure: str = "")
+    needs { hermes.core.Settings, std.sys.Env, std.sys.Clock }
+{
+    for entry in entries {
+        if entry.provider == "" || entry.model == "" { continue }
+        let opts = entry.clone()
+        if opts.api_key == "" && opts.key_env != "" && (std.sys.Env.var(opts.key_env) ?? "").trim() == "" { opts.key_env = "" }
+        let .Ok(r) = try resolve_route(opts,auth) else { continue }
+        if routes.is_empty() && failure != "" {
+            let backup = r.clone()
+            backup.diagnostics.push("$failure. Falling back to ${entry.provider.lower()}/${entry.model}")
+            routes.push(move backup)
+        } else { add_route(mut routes,r) }
+    }
+}
+
+pub fn resolve_chain(opts: RouteOptions, auth: std.json.Value) -> Vec<ResolvedRoute>
+    needs { hermes.core.Settings, std.sys.Env, std.sys.Clock } fails { hermes.core.ModelError }
+{
+    let routes: Vec<ResolvedRoute> = []
+    let primary = try resolve_named_at_url(opts,auth)
+    let failure = ""
+    match primary {
+        .Ok(r) => routes.push(r.clone()),
+        .Err(e) => {
+            if e.kind != .Auth { fail e.clone() }
+            let why = if e.status == 429 { "rate-limited (429)" } else { "auth failed" }
+            failure = "Primary provider $why (${e.message})"
+        },
+    }
+    let dropped: Vec<str> = []
+    for path in ["fallback_providers","fallback_model"] {
+        let v = hermes.core.Settings.value(path) ?? .Null
+        fallback_problems(path,v,mut dropped)
+        add_fallbacks(mut routes,fallback_entries(v),auth,failure)
+    }
+    if !dropped.is_empty() && !routes.is_empty() { routes[0].diagnostics.push(fallback_warning(dropped)) }
+    if routes.is_empty() && primary is .Err(e) { fail e.clone() }
+    routes
+}
+
+pub fn wait_ms(ms: u64) needs { std.sys.Clock, hermes.core.Front } fails { hermes.core.ModelError } {
+    let left = ms
+    while left > 0 {
+        if hermes.core.Front.stopped() { fail hermes.core.ModelError { kind:.Cancelled, message:"Stopped by the user" } }
+        let step = std.num.min(left,250)
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        left -= step
+    }
+}
+
+/// The layer owns leases and deadlines. The mutex is released for every network call and wait.
+pub struct RouteState {
+    priv commands: Map<str,Option<CommandKey>>
+    priv warnings: Vec<str> = []
+    priv pools: Map<str,CredentialPool>
+    priv cooldowns: Map<str,(u64,u64)>
+}
+
+pub fn RouteState.new() -> RouteState {
+    RouteState { commands:Map.new(), pools:Map.new(), cooldowns:Map.new() }
+}
+
+priv fn now_seconds() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64()/1000000000 }
+
+/// A present, empty slot means this route is minting. Other commands, leases
+/// and cooldowns can proceed while the subprocess runs.
+priv fn command_token(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, id: str, cmd: CommandKey) -> str
+    needs { std.sys.Process, std.sys.Clock, hermes.core.Front } fails { hermes.core.ModelError }
+{
+    loop {
+        let acquired = std.sync.Shared.with_mutex<RouteState,Option<CommandKey>>(cache,{ mut state =>
+            let current = state.commands.lookup(id) ?? .Some(cmd.clone())
+            if current.is_some() { state.commands.insert(id.clone(),.None) }
+            current
+        })
+        let .Some(source) = acquired else { wait_ms(10)?; continue }
+        let key = source.clone()
+        let result = try key.get()
+        std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state => state.commands.insert(id.clone(),.Some(key.clone())) })
+        return result?
+    }
+}
+
+priv fn lease(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, id: str, pool: CredentialPool) -> Option<(u64,str)>
+    needs { std.sys.Clock }
+{
+    std.sync.Shared.with_mutex<RouteState,Option<(u64,str)>>(cache,{ mut state =>
+        let current = state.pools.remove(id) ?? pool.clone()
+        let chosen = current.acquire(now_seconds(),std.sys.Clock.now())
+        let result: Option<(u64,str)> = if chosen is .Some(i) { .Some((i,current.entries[i].token.clone())) } else { .None }
+        state.pools.insert(id.clone(),move current)
+        result
+    })
+}
+
+priv fn release(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, id: str, chosen: Option<(u64,str)>, hint_ms: u64 = 0, code: u64 = 0, reason: str = "")
+    needs { std.sys.Clock }
+{
+    if chosen is .Some(pair) {
+        std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state =>
+            if state.pools.remove(id) is .Some(p) {
+                let current = p.clone()
+                let until = if reason == "" { 0u64 } else { current.cool_until(pair.0,now_seconds(),hint_ms,code,reason) }
+                current.release(pair.0,until)
+                state.pools.insert(id.clone(),move current)
+            }
+        })
+    }
+}
+
+priv fn bench(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, id: str, reset_ms: u64, auxiliary: bool) -> u64
+    needs { std.sys.Clock }
+{
+    std.sync.Shared.with_mutex<RouteState,u64>(cache,{ mut state =>
+        let prior = state.cooldowns.get(id) ?? (0,30)
+        let backoff = std.num.min(14400,prior.1*2)
+        let delay = if auxiliary { 600 } else if reset_ms > 0 { (std.num.min(reset_ms,86400000)+999)/1000 } else { backoff }
+        state.cooldowns.insert(id.clone(),(now_seconds()+delay,backoff))
+        delay
+    })
+}
+
+pub fn send_chain(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: [ResolvedRoute], req: hermes.core.ModelRequest, retries: u64, task: str, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply
+    needs { std.sys.Fs, std.sys.Process, Wire, std.sys.Clock, hermes.core.Front, hermes.core.Settings } fails { hermes.core.ModelError }
+{
+    let progress = SendProgress {}
+    send_from(cache,routes,0,req,retries,task,mut progress,on)?
+}
+
+/// Count wire calls in one outage cycle. Keep diagnostics until the whole turn fails.
+pub struct SendProgress {
+    pub last: u64 = 0
+    pub tries: u64 = 0
+    pub pending: Vec<str> = []
+}
+
+pub fn SendProgress.report(p: SendProgress, error: hermes.core.ModelError) -> hermes.core.ModelError needs { hermes.core.Front } {
+    for line in p.pending { hermes.core.Front.emit(.Notice(line.clone())) }
+    error.clone()
+}
+
+pub fn SendProgress.attempt(mut p: SendProgress, e: hermes.core.ModelError, attempt: u64, limit: u64) {
+    let detail = if e.status > 0 && !e.message.starts_with("HTTP ") { "HTTP ${e.status}: ${e.message}" } else { e.message.clone() }
+    p.pending.push("⚠️  Attempt $attempt/$limit failed: $detail")
+}
+
+pub fn SendProgress.failure(p: SendProgress, error: hermes.core.ModelError) -> hermes.core.ModelError {
+    let e = error.clone()
+    e.tries = p.tries
+    if e.reason == "" { e.reason = verdict(e.status,e.message,e.retry_forbidden).reason }
+    e
+}
+
+pub fn send_from(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: [ResolvedRoute], start: u64, req: hermes.core.ModelRequest,
+    retries: u64, task: str, mut progress: SendProgress, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply
+    needs { std.sys.Fs, std.sys.Process, Wire, std.sys.Clock, hermes.core.Front, hermes.core.Settings } fails { hermes.core.ModelError }
+{
+    walk_routes(cache,routes,start,req,retries,task,mut progress,on) catch { error => fail progress.failure(error) }
+}
+
+priv fn walk_routes(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: [ResolvedRoute], start: u64, req: hermes.core.ModelRequest,
+    retries: u64, task: str, mut progress: SendProgress, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply
+    needs { std.sys.Fs, std.sys.Process, Wire, std.sys.Clock, hermes.core.Front, hermes.core.Settings } fails { hermes.core.ModelError }
+{
+    let auxiliary = task != ""
+    let base_ms: u64 = if auxiliary { 1000 } else { 2000 }
+    for i in start..routes.len() {
+        progress.last = i
+        let target = routes[i].clone()
+        for line in target.diagnostics {
+            let show = std.sync.Shared.with_mutex<RouteState,bool>(cache,{ mut state =>
+                if state.warnings.contains(line) { false } else { state.warnings.push(line.clone()); true }
+            })
+            if show { hermes.core.Front.emit(.Notice(line.clone())) }
+        }
+        let request = req.clone()
+        if target.model != "" { request.model = target.model.clone() }
+        else { target.set_model(request.model) }
+        if auxiliary { side_body(mut request,target.mode) }
+        if target.provider == "nous" { target.route.data_use_policy = nous_data_use(request.messages) }
+        request.model = wire_model(target.provider,request.model)
+        let id = "${target.provider}|${target.route.base_url}|${target.model}"
+        let next = i+1 < routes.len()
+        if target.provider == "nous" && target.home != "" {
+            let remaining = nous_cooldown(target.home)
+            if remaining > 0 {
+                if next { continue }
+                fail hermes.core.ModelError { kind:.RateLimit, status:429, retry_after_ms:.Some(remaining*1000),
+                    message:"Your Nous account has hit its rate limit; it resets in ${seconds_label(remaining)}." }
+            }
+        }
+        let previous = std.sync.Shared.with_mutex<RouteState,Option<(u64,u64)>>(cache,{ mut state => state.cooldowns.lookup(id) })
+        if previous is .Some(c) && c.0 > now_seconds() {
+            if next { continue }
+            if auxiliary { fail hermes.core.ModelError { kind:.Billing,status:402,message:"payment / credit error" } }
+        }
+        let repaired: Vec<str> = []
+        let attempt: u64 = 0
+        let rotated: u64 = 0
+        let chosen: Option<(u64,str)> = .None
+        defer release(cache,id,chosen)
+        loop {
+            if hermes.core.Front.stopped() { fail hermes.core.ModelError { kind:.Cancelled, message:"Stopped by the user" } }
+            if target.command is .Some(cmd) {
+                target.route.api_key = command_token(cache,"$id|${cmd.identity}",cmd)?
+            }
+            if !target.credentials.entries.is_empty() && chosen.is_none() {
+                chosen = lease(cache,id,target.credentials)
+                if chosen is .Some(pair) { target.route.api_key = pair.1.clone() }
+                else if next { break () }
+                else { fail hermes.core.ModelError { kind:.RateLimit, message:"No available credentials for provider '${target.provider}'." } }
+            }
+            let emitted = false
+            progress.tries += 1
+            let result = try Wire.send(target,request,{ d =>
+                emitted = true
+                on(d)
+            })
+            match result {
+                .Ok(reply) => {
+                    for line in reply.notices { hermes.core.Front.emit(.Notice(line.clone())) }
+                    if previous.is_some() {
+                        std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state =>
+                            let _ = state.cooldowns.remove(id)
+                        })
+                        if next {
+                            let old = routes[i+1]
+                            hermes.core.Front.emit(.Status("✅ Primary model restored: ${request.model} via ${target.provider}; fallback ${old.model} via ${old.provider} is no longer active."))
+                        }
+                    }
+                    return reply.clone()
+                },
+                .Err(raw) => {
+                    let e = raw.clone()
+                    if !target.route.api_key.is_empty() { e.message = e.message.replace(target.route.api_key,"***") }
+                    if emitted || e.kind == .Cancelled { fail e.clone() }
+                    if !repaired.contains("output_budget") && lower_output(mut request,target,e,auxiliary) {
+                        repaired.push("output_budget")
+                        continue
+                    }
+                    if e.kind == .ContextOverflow || e.kind == .PayloadTooLarge { fail e.clone() }
+                    let v = verdict(e.status,e.message,e.retry_forbidden)
+                    if e.reason != "" { v.reason = e.reason.clone() }
+                    let refused = e.retry_forbidden && v.reason == "server_error"
+                    if refused { v.should_fallback = true }
+                    if !repaired.contains(v.reason) && repair_request(mut request,e,v.reason) {
+                        repaired.push(v.reason.clone())
+                        continue
+                    }
+                    if v.reason == "usage_window" && !hermes.core.setting_flag("fallback.on_usage_window",false) { fail e.clone() }
+                    let hint = e.retry_after_ms ?? retry_after_ms("",e.message,std.sys.Clock.wall()) ?? 0
+                    let rotate = v.should_rotate_credential && chosen.is_some()
+                    let sibling = rotate && rotated+1 < target.credentials.entries.len()
+                    if sibling && e.kind == .RateLimit && attempt == 0 && hint < 60000 && retries > 0 {
+                        attempt += 1
+                        wait_ms(if hint > 0 { hint } else { backoff_ms(1,base_ms,std.sys.Clock.now()) })?
+                        continue
+                    }
+                    if !sibling && next && e.status == 400 && e.message.lower().contains("model is not supported when using codex with a chatgpt account") {
+                        hermes.core.Front.emit(.Status("🚫 This account is not entitled to ${target.model} via ${target.provider}; it will be skipped until restart. Switch to an entitled model via /model or `hermes model`."))
+                        std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state =>
+                            state.cooldowns.insert(id.clone(),(std.u64.MAX,0))
+                        })
+                    }
+                    let immediate = v.should_fallback || e.kind == .RateLimit || e.kind == .Auth || e.kind == .Billing
+                    let coding = !auxiliary && coding_overload(target,e)
+                    let limit = if coding { std.num.max(retries,7) } else { retries }
+                    let attempts = limit+1
+                    let threshold = hermes.core.setting_uint("fallback.min_switch_reset_seconds",0)
+                    let short = i == 0 && e.kind == .RateLimit && hint > 0 && hint/1000 < threshold
+                    let same_route = if auxiliary { retry_side(task,e) } else { e.is_retryable() && (!(next && immediate) || short || coding) }
+                    if !refused && !sibling && same_route && attempt < limit {
+                        attempt += 1
+                        let delay = if auxiliary { side_delay(attempt) }
+                            else { retry_delay(target,e,attempt,base_ms,hint,std.sys.Clock.now(),true) }
+                        let seconds = std.text.fmt_f64_fixed_ties_even(delay.to_f64()/1000.0,1)
+                        let line = if e.kind == .RateLimit {
+                            let reset = reset_notice((e.reset_at ?? 0).saturating_sub(now_seconds()))
+                            "⏱️ Rate limited.$reset Waiting ${seconds}s (attempt ${attempt+1}/$attempts)..."
+                        } else { "⏳ Retrying in ${seconds}s (attempt $attempt/$attempts)..." }
+                        if !auxiliary {
+                            progress.attempt(e,attempt,attempts)
+                            if delay > 60000 && e.kind != .RateLimit { hermes.core.Front.emit(.Notice(line.clone())) } else { progress.pending.push(move line) }
+                        }
+                        wait_ms(delay)?
+                        continue
+                    }
+                    if rotate {
+                        release(cache,id,chosen,hint,e.status.to_u64(),v.reason)
+                        chosen = .None
+                        if sibling { rotated += 1; continue }
+                    }
+                    if auxiliary && e.kind == .Billing { let _ = bench(cache,id,0,true) }
+                    if !next || (!immediate && !e.is_retryable() && e.kind != .ModelNotFound) {
+                        let error = e.clone()
+                        if error.kind == .Auth {
+                            let host = route_host(target.route.base_url)
+                            if host != "" && provider(target.provider) is .Some(p) && p.id != "custom" && route_host(p.base_url) != host && !error.message.contains("(endpoint:") {
+                                error.message.push(" (endpoint: $host)")
+                            }
+                        }
+                        fail error
+                    }
+                    let other = routes[i+1]
+                    let reason = fallback_detail(v.reason,e.message,target.route)
+                    let suffix = ""
+                    if !auxiliary && i == 0 && (e.kind == .Billing || (e.kind == .RateLimit && v.reason != "upstream_rate_limit")) {
+                        let seconds = bench(cache,id,hint,false)
+                        suffix = " Primary retry eligible in ~$seconds s; recovery is not guaranteed."
+                    }
+                    announce_fallback("⚠️ Model fallback: ${request.model} via ${target.provider} could not respond ($reason); using ${other.model} via ${other.provider}.$suffix")
+                    break ()
+                },
+            }
+        }
+    }
+    fail hermes.core.ModelError { kind:.ModelNotFound, message:"No LLM provider configured" }
+}
+
+pub layer FallbackModel(routes: Vec<ResolvedRoute>): hermes.core.Model
+    needs { std.sys.Fs, std.sys.Process, Wire, hermes.core.Settings, std.sys.Clock, hermes.core.Front }
+{
+    let cache: std.sync.Shared<std.sync.Mutex<RouteState>> = std.sync.Shared.new_mutex<RouteState>(RouteState.new())
+    fn send(req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        provide { OutageStore.None } { recover_turn(cache,routes,req,on)? }
+    }
+}

@@ -1,0 +1,286 @@
+/// A command that runs a file it wrote itself: `curl -o j URL; sh j`, or the same with `cat > j`.
+///
+/// First the files that a writer leaves behind are noted, then each later command start is held
+/// against them, so the time stays linear.
+namespace hermes.safety
+
+priv struct RunPatterns {
+    fetch: Rx, cat: Rx, segment_end: Rx, target: Rx, remote_name: Rx, url: Rx,
+    /// Groups: the program word, its name, its flags, the file.
+    run: Rx,
+    /// Groups: the reading program and its flags, the file it gets, the piped file, the program it is
+    /// piped to and its arguments.
+    content: Rx,
+    /// One group per way PowerShell runs a file's text.
+    powershell: Rx,
+    lookup: Rx, redirect: Rx, arguments: Rx, stdin: Rx,
+}
+
+priv const RUN_PARTS: str = r##"H	[^\S\n]
+SHELLS	bash|sh|zsh|ksh|dash
+SCRIPT_PROGRAMS	python[0-9.]*+|perl|ruby|node|php|pwsh|powershell|cmd
+FILE	['"]?(?:\./)?([^\s;&|<>'"`()]++)
+TOOL	['"]?{{PIPE_PATH_PREFIX}}({{SHELLS}}|{{SCRIPT_PROGRAMS}})(?:\.exe)?['"]?
+CARRIER	(?:['"]?{{PIPE_PATH_PREFIX}}(?:{{SHELLS}}|pwsh|powershell|cmd|su)(?:\.exe)?['"]?(?:{{H}}++[^\s'";&|)`]++)*?{{H}}++[-/](?:[a-z]*c|command){{H}}++['"]{{H}}*+{{LINE_WRAPPERS}})?
+RUN_START	[;&|\n(]\s*+(?:(?:[{!]|if|then|do|else|elif|while|until){{H}}++)*+(?:\w++=\S*+{{H}}++)*+{{LINE_WRAPPERS}}{{CARRIER}}
+RUN_END	(?=[\s;&|)`'"]|$)
+PS_READ	\b(?:gc|get-content|cat|type)(?:{{H}}++-\w++)*+{{H}}++['"]?([^\s;&|<>'"`()]++)"##
+
+priv fn run_patterns(shared: Map<str, str>) -> RunPatterns fails { BadPattern } {
+    let parts = shared.clone()
+    for (name, pattern) in table_rows(RUN_PARTS) { parts.insert(name.clone(), pattern.clone()) }
+    // A run never crosses a line: `command -v bash` and `bash job.sh` on two lines are two commands.
+    parts.insert("LINE_WRAPPERS", expand(shared, "{{PIPE_WRAPPERS}}").replace(r"\s++", r"[^\S\n]++"))
+    RunPatterns {
+        fetch: rxi(r"\b(?:curl|wget)\b")?,
+        cat: rx(r"\bcat\b")?,
+        segment_end: rx(r"[\n;&|]")?,
+        target: rxi(r##"(?:\s-[a-z]*o\s*+|\s--output(?:-document)?(?:=|\s++)|>[>|]?\s*+)['"]?([^\s;&|<>'"`()]++)"##)?,
+        // `curl -O` saves under the last name in the URL.
+        remote_name: rx(r"\s(?:-([A-Za-z]++)|--remote-name(?:-all)?)(?=\s|$)")?,
+        url: rxi(r##"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*+://[^\s;&|<>'"`()]++"##)?,
+        run: rxi(expand(parts, r##"{{RUN_START}}(?:({{TOOL}}){{H}}++((?:-\S++{{H}}++)*+)(?:<{{H}}*+)?|(?:source|\.|call){{H}}++)?{{FILE}}{{RUN_END}}"##))?,
+        content: rxi(expand(parts, r##"{{RUN_START}}(?:(?:(?:eval|source|\.|{{TOOL}}((?:{{H}}++(?![$`<'"])[^\s;&|)`]++)*?)){{H}}++)?['"]?(?:\$\(\s*+(?:cat\s++|<\s*+)|`\s*+cat\s++|<\(\s*+cat\s++){{FILE}}|cat{{H}}++{{FILE}}['"]?{{H}}*+\|(?!\|)&?\s*+{{LINE_WRAPPERS}}{{TOOL}}{{RUN_END}}((?:{{H}}++[^\s;&|)`]++)*+))"##))?,
+        powershell: rxi(expand(parts, r##"\b(?:iex|invoke-expression)\b(?:{{H}}++-command\b)?(?:[($'"]|{{H}})*+{{PS_READ}}|\[scriptblock\]::create\((?:[($'"]|{{H}})*+{{PS_READ}}|{{PS_READ}}['"]?(?:{{H}}++-\w++)*+{{H}}*+\|{{H}}*+(?:iex|invoke-expression)\b|(?<=["'{;(]){{H}}*+[.&]{{H}}++['"]?([^\s;&|<>'"`()]++)"##))?,
+        lookup: rxi(r"\bcommand(?:\s+-[a-uw-zA-UW-Z]+)*\s+-[a-zA-Z]*[vV]")?,
+        redirect: rx(r"\d*+[<>]++&?+\s*+[^\s<>]*+")?,
+        arguments: rx(r"\G(?:[^\n;&|)`]|(?<=[<>])&)*+")?,
+        stdin: rx(r"(?<![<\S])0?<(?![<(&])\s*+([^\s<>]++)")?,
+    }
+}
+
+/// The last name in a path. A `cd` between the write and the run changes the rest.
+priv fn file_name(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    base_name(path[0..end])
+}
+
+/// Files a command wrote, each with the offset its write ends at.
+priv struct Written { at: Map<str, u64>, first: u64 }
+
+priv fn note_written(mut w: Written, name: str, at: u64) {
+    if w.at.contains_str(name) { return }
+    w.at.insert(name.clone(), at)
+    if at < w.first { w.first = at }
+}
+
+priv fn was_written(w: Written, path: str, before: u64) -> bool {
+    match w.at.lookup_str(file_name(path)) { .Some(at) => before >= at, .None => false }
+}
+
+priv fn written_files(p: RunPatterns, text: str, downloads: bool) -> Written fails { Halt } {
+    let w = Written { at: Map.new(), first: text.len() }
+    let pos: u64 = 0
+    let writer = if downloads { p.fetch } else { p.cat }
+    while find_at(writer, text, pos)? is .Some(m) {
+        let end = match find_at(p.segment_end, text, m.hi)? { .Some(e) => e.lo, .None => text.len() }
+        let segment = text[0..end].clone()
+        let at = m.hi
+        while groups_at(p.target, segment, at)? is .Some(g) {
+            if g[1] is .Some(file) {
+                note_written(mut w, file_name(text[file.lo..file.hi]), file.hi)
+                at = file.hi
+            }
+        }
+        if std.text.ascii_lower_str(text[m.lo..m.hi].clone()) == "curl" && saves_by_url(p, segment, m.hi)? {
+            at = m.hi
+            while find_at(p.url, segment, at)? is .Some(u) {
+                let url = segment[u.lo..u.hi].clone()
+                let cut_at = url.len()
+                for mark in ["?", "#"] {
+                    let i = url.find(mark) ?? continue
+                    if i < cut_at { cut_at = i }
+                }
+                let name = file_name(url[0..cut_at])
+                if name.len() > 0 { note_written(mut w, name, end) }
+                at = u.hi
+            }
+        }
+        pos = end
+    }
+    w
+}
+
+priv fn saves_by_url(p: RunPatterns, segment: str, from: u64) -> bool fails { Halt } {
+    let at = from
+    while groups_at(p.remote_name, segment, at)? is .Some(g) {
+        let whole = g[0] ?? break
+        match g[1] { .Some(letters) => if segment[letters.lo..letters.hi].contains("O") { return true }, .None => return true }
+        at = whole.hi
+    }
+    false
+}
+
+/// How a program reads its command line, as far as finding its script needs.
+@derive(Copy, Eq)
+priv enum Program { Shell, Python, Node, Ruby, Php, PowerShell, Cmd, Other }
+
+priv fn program_kind(name: str) -> Program {
+    if among(name, SHELLS) { return .Shell }
+    if name.starts_with("python") { return .Python }
+    match name { "node" => .Node, "ruby" => .Ruby, "php" => .Php, "pwsh" => .PowerShell, "powershell" => .PowerShell, "cmd" => .Cmd, _ => .Other }
+}
+
+priv fn only_letters(text: str, set: str) -> bool {
+    for i in 0..text.len() { if !one_of(text.byte(i), set) { return false } }
+    true
+}
+
+/// A flag that makes the program check the script's syntax and stop. `perl -c` is none: it runs `BEGIN`
+/// blocks.
+priv fn checks_only(program: Program, flag: str) -> bool {
+    if !flag.starts_with("-") { return false }
+    let letters = flag[1..flag.len()]
+    match program {
+        .Shell => letters.contains("n") && only_letters(letters, "nvx"),
+        .Node => flag == "-c" || flag == "--check",
+        .Ruby => (letters.starts_with("c") || letters.starts_with("wc")) && only_letters(letters, "cw"),
+        .Php => flag == "-l",
+        _ => false,
+    }
+}
+
+priv fn is_word_text(text: str) -> bool {
+    for i in 0..text.len() { if !(std.text.is_ascii_alnum(text.byte(i)) || text.byte(i) == '_' || text.byte(i) >= 0x80) { return false } }
+    true
+}
+
+/// An option whose value is the next word.
+priv fn takes_value(program: Program, flag: str) -> bool {
+    if flag.len() < 2 { return false }
+    let letters = flag[1..flag.len()].clone()
+    match program {
+        .Shell => {
+            if !one_of(letters.byte(letters.len() - 1), "oO") { return false }
+            for i in 0..letters.len() { if !std.text.is_ascii_alpha(letters.byte(i)) { return false } }
+            true
+        },
+        .Python => flag == "-W" || flag == "-X",
+        .Node => among(flag, "-r --require --import"),
+        .Ruby => flag == "-r" || flag == "-I",
+        .PowerShell => {
+            let name = std.text.ascii_lower_str(letters)
+            name == "ep" || ((name.starts_with("ex") || name.starts_with("w") || name.starts_with("config")) && is_word_text(name))
+        },
+        _ => false,
+    }
+}
+
+priv struct SplitArgs { flags: Vec<str>, rest: Vec<str> }
+
+/// The options of a program, and its words from the first operand on.
+priv fn split_args(p: RunPatterns, program: Program, args: str) -> SplitArgs fails { Halt } {
+    let spaced = replace_matches(p.redirect, args, 0, " ")?
+    let words: Vec<str> = []
+    for w in spaced.split_whitespace() { words.push(w.clone()) }
+    let split = SplitArgs { flags: [], rest: [] }
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].clone()
+        let option = match program {
+            .Shell => w.starts_with("-") || w.starts_with("+"),
+            .Cmd => w.starts_with("/") || std.text.ascii_lower_str(w) == "call",
+            _ => w.starts_with("-"),
+        }
+        if !option { break }
+        i += if takes_value(program, w) { 2 } else { 1 }
+        split.flags.push(w)
+    }
+    while i < words.len() {
+        split.rest.push(words[i].clone())
+        i += 1
+    }
+    split
+}
+
+priv fn all_check(program: Program, flags: Vec<str>) -> bool {
+    for f in flags { if !checks_only(program, f) { return false } }
+    flags.len() > 0
+}
+
+priv fn group_text(g: Vec<Option<regex.Span>>, i: u64, text: str) -> str {
+    match g[i] { .Some(s) => text[s.lo..s.hi].clone(), .None => "" }
+}
+
+/// `bash -o pipefail job.sh`: the file is the real operand, or what stdin is read from.
+priv fn operand_ran(p: RunPatterns, w: Written, text: str, program: Program, args_at: u64, run_at: u64) -> bool fails { Halt } {
+    let span = find_at(p.arguments, text, args_at)? ?? return false
+    let args = text[span.lo..span.hi].clone()
+    let split = split_args(p, program, args)?
+    if all_check(program, split.flags) { return false }
+    let operand = if split.rest.len() > 0 {
+        split.rest[0].clone()
+    } else {
+        let g = groups_at(p.stdin, args, 0)? ?? return false
+        group_text(g, 1, args)
+    }
+    was_written(w, strip_quotes(operand).replace("\\", "/"), run_at)
+}
+
+/// Whether a program that is handed a file's text runs it. `bash -n <(cat f)` and
+/// `cat f | python3 -m json.tool` do not.
+priv fn runs_content(p: RunPatterns, g: Vec<Option<regex.Span>>, text: str) -> bool fails { Halt } {
+    let piped = g[4] is .Some(_)
+    let program = program_kind(std.text.ascii_lower_str(group_text(g, if piped { 5 } else { 1 }, text)))
+    let split = split_args(p, program, group_text(g, if piped { 6 } else { 2 }, text))?
+    if all_check(program, split.flags) { return false }
+    if split.rest.len() == 0 { return true }
+    if !piped { return false }
+    for f in split.flags {
+        if f == "-" { return true }
+        if program is .Shell && f.contains("s") && f.starts_with("-") {
+            let letters = true
+            for i in 1..f.len() { letters = letters && std.text.is_ascii_alpha(f.byte(i)) }
+            if letters { return true }
+        }
+    }
+    false
+}
+
+/// Whether `text` runs a file that it wrote before, by a download or by `cat`.
+priv fn runs_written_file(r: Rules, text: str, downloads: bool) -> bool fails { Halt } {
+    let p = r.runs
+    let w = written_files(p, text, downloads)?
+    if w.at.len() == 0 { return false }
+    let at = w.first
+    while groups_at(p.run, text, at)? is .Some(g) {
+        let whole = g[0] ?? break
+        at = whole.hi
+        // The program can itself be the download: `./node.exe --version`.
+        let word = strip_quotes(group_text(g, 1, text))
+        let ran = word.contains("/") && was_written(w, word, whole.lo)
+        let program = program_kind(std.text.ascii_lower_str(group_text(g, 2, text)))
+        if !ran && was_written(w, group_text(g, 4, text), whole.lo) {
+            let flags: Vec<str> = []
+            for f in group_text(g, 3, text).split_whitespace() { flags.push(f.clone()) }
+            ran = !all_check(program, flags)
+        }
+        if !ran && g[1] is .Some(prog) { ran = operand_ran(p, w, text, program, prog.hi, whole.lo)? }
+        if ran && !hits(p.lookup, text[whole.lo..whole.hi])? { return true }
+    }
+    at = w.first
+    while groups_at(p.content, text, at)? is .Some(g) {
+        let whole = g[0] ?? break
+        at = whole.hi
+        let file = group_text(g, if g[4] is .Some(_) { 4 } else { 3 }, text)
+        if was_written(w, file, whole.lo) && runs_content(p, g, text)? { return true }
+    }
+    at = w.first
+    while groups_at(p.powershell, text, at)? is .Some(g) {
+        let whole = g[0] ?? break
+        at = whole.hi
+        for i in 1..5 {
+            if g[i] is .Some(_) && was_written(w, group_text(g, i, text).replace("\\", "/"), whole.lo) { return true }
+        }
+    }
+    false
+}
+
+priv fn strip_quotes(word: str) -> str {
+    let from: u64 = 0
+    let to = word.len()
+    while from < to && one_of(word.byte(from), "'\"") { from += 1 }
+    while to > from && one_of(word.byte(to - 1), "'\"") { to -= 1 }
+    word[from..to].clone()
+}

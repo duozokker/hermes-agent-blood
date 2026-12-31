@@ -1,0 +1,245 @@
+/// Say `needs { hermes.socket.Sockets }`; the app answers it with `Sockets.Live` over its TLS library, a
+/// test with `Sockets.Live` over `tls.Unaudited`. A connection belongs to one task. When another task has
+/// something to send, it puts it on a channel that the reading task empties between two calls of `next`.
+namespace hermes.socket
+
+pub struct Dial {
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    pub protocol: Option<str> = .None
+    /// Offered after `protocol`, which must be set then: some servers take a ticket this way. The server has
+    /// to choose `protocol` itself; any other answer ends the attempt.
+    pub also: Vec<str> = []
+    /// Plain `ws://` and private addresses. Only for a server the user configured, never for an address
+    /// that came from a model, a page or a chat.
+    pub local: bool = false
+    pub connect_ms: u64 = 15_000
+    pub ping_ms: u64 = 0
+    pub pong_timeout_ms: u64 = 0
+    pub max_bytes: u64 = 16_777_216
+}
+
+/// Timers travel with the connection across calls to next, including short polls.
+pub struct Connection {
+    priv wire: http.WsConn
+    priv ping_ms: u64
+    priv pong_timeout_ms: u64
+    priv wake: u64
+    priv awaiting: bool = false
+}
+
+priv fn ping_deadline(ms: u64) -> u64 needs { std.sys.Clock } {
+    if ms==0 { std.u64.MAX } else { http.read_deadline(std.sys.Clock.now(),ms) }
+}
+
+pub enum Incoming {
+    Text { text: str },
+    Binary { data: Vec<u8> },
+    /// Nothing arrived in time. The connection is fine: send a heartbeat or look at the outgoing queue.
+    Quiet,
+    /// The other side ended it; `1006` when it did so without a word. Drop the connection with `close`.
+    Closed { code: u16, reason: str },
+}
+
+/// Holds no URL and no header: some platforms put a token there.
+@derive(Eq, Show)
+pub struct SocketError {
+    /// The HTTP status when the server refused the upgrade, else `0`.
+    pub status: u16 = 0
+    pub message: str
+}
+
+pub shareable service Sockets {
+    fn open(dial: Dial) -> Connection fails { SocketError };
+    /// Waits up to `wait_ms` for one message. Pings are answered on the way and not reported.
+    fn next(mut c: Connection, wait_ms: u64) -> Incoming fails { SocketError };
+    fn send(mut c: Connection, text: str) fails { SocketError };
+    fn send_binary(mut c: Connection, data: Vec<u8>) fails { SocketError };
+    /// Says goodbye with `code` and frees the connection, waiting two seconds at most. `1000` is a normal
+    /// end; some servers keep the session for a resume only after another code, such as Discord after `4000`.
+    fn close(move c: Connection, code: u16);
+}
+
+priv const SEND_MS: u64 = 30_000
+
+priv fn transport_text(e: http.FetchError) -> str {
+    match e {
+        .Timeout {} => "timed out",
+        .Cancelled {} => "cancelled",
+        .Insecure { .. } => "plain ws:// is not allowed here",
+        .PrivateAddress { .. } => "the address is private",
+        .BadUrl { .. } | .BadAddress { .. } | .UnsupportedAddress { .. } => "the address is not valid",
+        .NoAddress { .. } => "the host name was not found",
+        .Tls { .. } => "the secure connection failed",
+        _ => "the connection broke",
+    }
+}
+
+priv fn error_of(e: http.WsConnError) -> SocketError {
+    match e {
+        .Protocol(.BadUpgrade { status, .. }) => SocketError { status, message: "the server refused the connection (HTTP $status)" },
+        .Protocol(.BadUrl { .. }) => SocketError { message: "the address is not valid" },
+        .Protocol(.TooLarge { .. }) => SocketError { message: "a message was too large" },
+        .Protocol(.InvalidState) => SocketError { message: "the connection is closed" },
+        .Protocol(_) => SocketError { message: "the server broke the WebSocket protocol" },
+        .Transport(t) => SocketError { message: transport_text(t) },
+    }
+}
+
+// This resolver supplies the actual dial addresses, including when the caller
+// installed plain DNS. Local CDP endpoints may use loopback without relaxing DNS.
+priv layer DialLookup(local: bool): http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let name = std.text.ascii_lower_str(host)
+        if name.ends_with(".") { name = name[0..name.len()-1].clone() }
+        if metadata_host(name) { fail http.FetchError.PrivateAddress { host:host.clone(), addr:"" } }
+        if local && name=="localhost" { return ["127.0.0.1"] }
+        let literal = if name.starts_with("[") && name.ends_with("]") { name[1..name.len()-1].clone() } else { name.clone() }
+        if http.parse_ip(literal) is .Some(ip) {
+            if metadata(ip) { fail http.FetchError.PrivateAddress { host:host.clone(), addr:"" } }
+            if local && (ip is .V6 { hi,lo } && hi==0 && lo==1 || ip is .V4(v) && v>>24==127) { return [literal] }
+        }
+        let ips = http.HostLookup.resolve(host)?
+        for addr in ips {
+            let .Some(ip) = http.parse_ip(addr) else { fail http.FetchError.BadAddress { addr:addr.clone() } }
+            if metadata(ip) { fail http.FetchError.PrivateAddress { host:host.clone(), addr:"" } }
+        }
+        ips
+    }
+}
+
+/// The http library offers one subprotocol at most, so an upgrade with several is dialled here, under the
+/// same rules: no plain `ws://` and no private address unless the server is the user's own.
+priv fn connect_offering(dial: Dial, config: http.WsDialConfig) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { http.WsConnError }
+{
+    let url = http.ws_parse_url(dial.url) catch { e => fail http.WsConnError.Protocol(e) }
+    let secure = url.scheme is .Https
+    if !secure && !dial.local { fail http.WsConnError.Transport(http.FetchError.Insecure { url: "" }) }
+    let nonce = random_bytes(16)?
+    let key: [u8; 16] = [0u8; 16]
+    for i in 0u64..16 { key[i] = nonce[i] }
+    let host = if url.port == http.default_port(url.scheme) { url.host.clone() } else { "${url.host}:${url.port}" }
+    let client = http.WsClient.connect(host, url.target, key, dial.headers, dial.protocol, config.client) catch { e => fail http.WsConnError.Protocol(e) }
+    let first = "\r\nSec-WebSocket-Protocol: ${dial.protocol ?? ""}"
+    let offer = first.clone()
+    for name in dial.also {
+        if name.is_empty() || http.token_end(name, 0, name.len()) != name.len() {
+            fail http.WsConnError.Protocol(http.WsError.BadHeader { why: "invalid Sec-WebSocket-Protocol token" })
+        }
+        offer.push(", $name")
+    }
+    let request = std.text.from_utf8_lossy(client.tx_view())
+    if !request.contains("$first\r\n") { fail http.WsConnError.Protocol(http.WsError.BadHeader { why: "no first subprotocol" }) }
+    client.consume_tx(request.len())
+    client.push_unsent_tx(request.replace("$first\r\n", "$offer\r\n"))
+    let until = http.read_deadline(std.sys.Clock.now(), dial.connect_ms)
+    let sock = dial_socket(url, secure, dial.local, until) catch { e => fail http.WsConnError.Transport(e) }
+    http.WsConn.from_socket(move sock, move client, until)?
+}
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { http.WsConnError } {
+    let raw = std.sys.Random.bytes(n) ?? []
+    if raw.len() != n { fail http.WsConnError.Transport(http.FetchError.NoAddress { host: "" }) }
+    raw
+}
+
+priv fn dial_socket(url: http.Url, secure: bool, local: bool, until: u64) -> http.Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { http.FetchError }
+{
+    let addrs = http.HostLookup.resolve(url.host)?
+    // Every answer is checked before the first one is tried.
+    for addr in addrs { if !local && http.is_private(addr) { fail http.FetchError.PrivateAddress { host: url.host.clone(), addr: "" } } }
+    for addr in addrs {
+        let now = std.sys.Clock.now()
+        if now >= until { fail http.FetchError.Timeout {} }
+        let left = until - now
+        let to = std.sys.SocketAddr.parse_ip(addr, url.port) ?? continue
+        let wait = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        let fd = std.sys.Net.connect(to, .Some(wait)) ?? continue
+        if !secure { return http.Socket.from_fd(move fd) catch { e => fail http.FetchError.Network { err: e } } }
+        return secure_socket(move fd, url.host, until)?
+    }
+    fail http.FetchError.NoAddress { host: url.host.clone() }
+}
+
+priv fn secure_socket(move fd: std.os.Fd, host: str, until: u64) -> http.Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { http.FetchError }
+{
+    let bad = http.FetchError.Tls { err: tls.Error.Protocol { rule: .InternalError, at: .ClientHello } }
+    let seed = std.sys.Random.bytes(32) ?? []
+    let server_name = tls.ServerName.parse(host) ?? { std.sys.Net.close(move fd) ?? (); fail bad }
+    let roots = tls.TrustStore.system() ?? { std.sys.Net.close(move fd) ?? (); fail bad }
+    if seed.len() != 32 || (try std.sys.Net.set_nonblocking(fd, true)).is_err() { std.sys.Net.close(move fd) ?? (); fail bad }
+    let now = std.sys.Clock.now()
+    let hello = tls.ClientConfig { server_name, roots, alpn: ["http/1.1"] }
+    let hs = tls.io.Handshake.client(move hello, move fd, tls.array32(seed.view_of()), std.sys.Clock.wall(), now / 1_000_000, (until - std.num.min(now, until)) / 1_000_000) ?? fail bad
+    http.Socket.handshake(move hs, until) catch {
+        std.sys.IoError { kind, .. } if kind is .TimedOut => fail http.FetchError.Timeout {},
+        _ => fail bad,
+    }
+}
+
+pub layer Sockets.Live: Sockets
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+{
+    fn open(dial: Dial) -> Connection fails { SocketError } {
+        let config = http.WsDialConfig {
+            allow_insecure: dial.local, allow_private_ips: dial.local, connect_timeout_ms: dial.connect_ms
+            client: http.WsClientConfig { max_frame_bytes: dial.max_bytes, max_message_bytes: dial.max_bytes }
+        }
+        let result = provide { DialLookup(dial.local) } {
+            if dial.also.is_empty() { try http.WsConn.connect(dial.url, dial.headers, dial.protocol, config) } else { try connect_offering(dial, config) }
+        }
+        match move result {
+            .Ok(c) => Connection { wire:move c, ping_ms:dial.ping_ms, pong_timeout_ms:dial.pong_timeout_ms, wake:ping_deadline(dial.ping_ms) },
+            .Err(e) => fail error_of(e),
+        }
+    }
+
+    fn next(mut c: Connection, wait_ms: u64) -> Incoming fails { SocketError } {
+        let deadline = http.read_deadline(std.sys.Clock.now(), wait_ms)
+        loop {
+            let event = try c.wire.next_event(std.num.min(deadline,c.wake))
+            if event is .Ok(.Some(_)) {
+                c.awaiting = false
+                c.wake = ping_deadline(c.ping_ms)
+            }
+            match event {
+                .Ok(.Some(.Message(.Text(text)))) => return .Text(text.clone()),
+                .Ok(.Some(.Message(.Binary(data)))) => return .Binary(data.clone()),
+                .Ok(.Some(.Closed(.Clean(.Status { code, reason })))) => return .Closed { code, reason: reason.clone() },
+                .Ok(.Some(.Closed(.Clean(.NoStatus)))) => return .Closed { code: 1005, reason: "" },
+                .Ok(.Some(.Closed(.Abnormal))) | .Ok(.None) => return .Closed { code: 1006, reason: "" },
+                .Ok(.Some(_)) => {},
+                .Err(.Transport(.Timeout {})) => {
+                    let now = std.sys.Clock.now()
+                    if now<c.wake { return .Quiet }
+                    if c.awaiting { fail SocketError { message:"timed out waiting for a WebSocket pong" } }
+                    if (try c.wire.send_ping(b"",http.read_deadline(now,SEND_MS))) is .Err(e) { fail error_of(e) }
+                    c.awaiting = c.pong_timeout_ms>0
+                    c.wake = ping_deadline(if c.awaiting { c.pong_timeout_ms } else { c.ping_ms })
+                    if now>=deadline { return .Quiet }
+                },
+                .Err(e) => fail error_of(e),
+            }
+        }
+    }
+
+    fn send(mut c: Connection, text: str) fails { SocketError } {
+        let deadline = http.read_deadline(std.sys.Clock.now(), SEND_MS)
+        if (try c.wire.send_text(text, deadline)) is .Err(e) { fail error_of(e) }
+    }
+
+    fn send_binary(mut c: Connection, data: Vec<u8>) fails { SocketError } {
+        let deadline = http.read_deadline(std.sys.Clock.now(), SEND_MS)
+        if (try c.wire.send_binary(data.view_of(), deadline)) is .Err(e) { fail error_of(e) }
+    }
+
+    fn close(move c: Connection, code: u16) {
+        let Connection { wire, .. } = move c
+        http.WsConn.close(move wire, http.WsClose.try_new(code, "") ?? http.WsClose.normal(), 2_000)
+    }
+}

@@ -1,0 +1,606 @@
+namespace hermes.platforms.signal
+
+// Registration metadata for the gateway. Redact only the model-facing
+// session description. Routing, quotes and author checks need the original IDs.
+pub const PII_SAFE: bool = true
+pub const DISPLAY_TIER: str = "low"
+
+pub struct Config {
+    pub http_url: str
+    pub account: str
+    pub media: hermes.platforms.kit.MediaPolicy
+    pub allowed: Vec<str> = ["*"]
+    pub groups: Vec<str> = []
+    pub require_mention: bool = false
+    pub ignore_stories: bool = true
+    pub reactions: bool = true
+}
+
+pub fn Config.load() -> Config needs { hermes.core.Settings, std.sys.Env } {
+    let url = hermes.platforms.kit.text_option("signal", "http_url", "SIGNAL_HTTP_URL")
+    while url.ends_with("/") { url = url[0..url.len()-1].clone() }
+    let users = hermes.platforms.kit.list_option("signal", "allowed_users", "SIGNAL_ALLOWED_USERS")
+    if users.is_empty() && std.sys.Env.var("SIGNAL_ALLOWED_USERS") is .None && hermes.platforms.kit.option("signal", "allowed_users") is .None { users.push("*") }
+    Config {
+        http_url: url, account: hermes.platforms.kit.text_option("signal", "account", "SIGNAL_ACCOUNT")
+        media: hermes.platforms.kit.MediaPolicy.load(), allowed: users
+        groups: hermes.platforms.kit.list_option("signal", "group_allowed_users", "SIGNAL_GROUP_ALLOWED_USERS")
+        require_mention: hermes.platforms.kit.flag_option("signal", "require_mention", "SIGNAL_REQUIRE_MENTION", false)
+        ignore_stories: hermes.platforms.kit.flag_option("signal", "ignore_stories", "SIGNAL_IGNORE_STORIES", true)
+        reactions: hermes.platforms.kit.flag_option("signal", "reactions", "SIGNAL_REACTIONS", true)
+    }
+}
+
+priv struct State {
+    stopped: bool = false
+    cursor: str = ""
+    activity: u64 = 0
+    seen: hermes.platforms.kit.Seen
+    sent: hermes.platforms.kit.Seen
+    contacts: Map<str, str>
+    authors: std.OrderedMap<str, hermes.platforms.kit.Source>
+    eyes: hermes.platforms.kit.Seen
+    typing: Map<str, (u64, u64)>
+    next_token: u64 = 0
+    interval: u64 = 4000
+}
+
+priv fn open_state() -> std.sync.Shared<std.sync.Mutex<State>> {
+    std.sync.Shared.new_mutex(State {
+        seen: hermes.platforms.kit.Seen.new(), sent: hermes.platforms.kit.Seen.new(512), eyes: hermes.platforms.kit.Seen.new()
+        contacts: Map.new(), authors: std.OrderedMap.new(), typing: Map.new()
+    })
+}
+priv fn close_state(move s: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.release_mutex<State>(move s) }
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now()/1_000_000 }
+priv fn stopped(s: std.sync.Shared<std.sync.Mutex<State>>) -> bool { std.sync.Shared.with_mutex(s, { x => x.stopped }) }
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { hermes.core.at(v, key) ?? .Null }
+priv fn first(v: std.json.Value, keys: str) -> str {
+    for k in keys.split(" ") {
+        let x = hermes.core.text_or(v, k, "")
+        if !x.is_empty() { return x }
+    }
+    ""
+}
+
+priv fn limit_error(err: std.json.Value) -> hermes.platforms.kit.SendError {
+    let seconds = hermes.core.uint_at(err, "retryAfterSeconds") ?? 0
+    for r in hermes.core.items_at(field(field(err, "data"), "response"), "results") {
+        seconds = std.num.max(seconds, hermes.core.uint_at(r, "retryAfterSeconds") ?? 0)
+    }
+    if seconds == 0 { seconds = 4 }
+    hermes.platforms.kit.SendError { kind: .RateLimited, message: "Rate limit exceeded for recipient", retry_after_ms: .Some(std.num.min(seconds, 86400)*1000) }
+}
+
+priv fn response_limit(method: str) -> u64 {
+    // Attachment replies contain up to 100 MiB of base64-encoded data plus the RPC envelope.
+    if method == "getAttachment" { 4*((104857600+2)/3)+65536 } else { 16777216 }
+}
+
+priv fn rpc(c: Config, method: str, move params: hermes.core.Obj, timeout: u64 = 30000) -> std.json.Value
+    needs { http.Client, std.sys.Clock } fails { hermes.platforms.kit.SendError } {
+    let payload = hermes.core.Obj.new()
+    params.text("account", c.account)
+    payload.text("jsonrpc", "2.0")
+    payload.text("method", method)
+    payload.put("params", hermes.core.Obj.done(move params))
+    payload.text("id", "${method}_${std.sys.Clock.wall().ns/1_000_000}")
+    let limit = response_limit(method)
+    let request = http.ClientRequest.post("${c.http_url}/api/v1/rpc").with_json_body(hermes.core.Obj.encode(move payload))
+        .with_max_response_bytes(limit).with_timeout(http.ClientTimeout { total_ms: timeout, idle_ms: timeout, headers_ms: timeout })
+    let response = match (try hermes.platforms.kit.call(request, limit)) { .Ok(v) => v, .Err(e) => fail e.send_error() }
+    if response.status == 429 { fail hermes.platforms.kit.SendError { kind: .RateLimited, message: "HTTP 429", retry_after_ms: response.retry_after_ms } }
+    let data = response.json()
+    if hermes.core.at(data, "error") is .Some(err) {
+        let message = std.text.ascii_lower_str(hermes.core.text_or(err, "message", ""))
+        if field(err, "code").encode() == "-5" || message.contains("[429]") || message.contains("ratelimit") || message.contains("retry after") || message.contains("retrylaterexception") {
+            fail limit_error(err)
+        }
+        fail hermes.platforms.kit.SendError { kind: .Unknown, message: "RPC $method failed" }
+    }
+    let result = field(data, "result")
+    if !response.is_ok() || result is .Null { fail hermes.platforms.kit.SendError { kind: .Uncertain, message: "RPC $method failed" } }
+    for r in hermes.core.items_at(result, "results") {
+        let kind = hermes.core.text_or(r, "type", "SUCCESS")
+        if kind == "RATE_LIMIT_FAILURE" { fail limit_error(r) }
+        if kind != "SUCCESS" || hermes.core.flag_at(r, "success") == .Some(false) {
+            fail hermes.platforms.kit.SendError { kind: .Unknown, message: "Recipient delivery failed" }
+        }
+    }
+    result
+}
+
+priv fn route(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, chat: str, resolve: bool = true) -> hermes.core.Obj needs { http.Client, std.sys.Clock } {
+    let params = hermes.core.Obj.new()
+    if chat.starts_with("group:") { params.text("groupId", chat[6..chat.len()].trim()); return params }
+    let id = chat.clone()
+    if resolve && chat.starts_with("+") && chat.len() >= 8 && chat.len() <= 16 {
+        let cached = std.sync.Shared.with_mutex(s, { x => x.contacts.lookup(chat) })
+        if cached is .None {
+            let query = hermes.core.Obj.new()
+            query.flag("allRecipients", true)
+            if (rpc(c, "listContacts", move query) ?? .Null) is .List { items } {
+                for i in 0..items.len() {
+                    let number = first(items[i], "number recipient")
+                    let uuid = first(items[i], "uuid serviceId")
+                    if uuid.is_empty() { uuid = first(field(items[i], "profile"), "serviceId uuid") }
+                    if !number.is_empty() && !uuid.is_empty() {
+                        std.sync.Shared.with_mutex(s, { mut x => x.contacts.insert(number.clone(), uuid.clone()) })
+                    }
+                }
+            }
+        }
+        id = std.sync.Shared.with_mutex(s, { x => x.contacts.get(chat) ?? chat.clone() })
+    }
+    params.list("recipient", [.Str(id)])
+    params
+}
+
+priv fn attachment(c: Config, file: std.json.Value) -> Option<(hermes.platforms.kit.Attachment, hermes.platforms.kit.MessageType)>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let id = hermes.core.text_or(file, "id", "")
+    let cap = if c.media.max_inbound_bytes == 0 { 104857600 } else { std.num.min(c.media.max_inbound_bytes, 104857600) }
+    if id.is_empty() || (hermes.core.uint_at(file, "size") ?? 0) > cap { return .None }
+    let params = hermes.core.Obj.new()
+    params.text("id", id)
+    let .Ok(reply) = try rpc(c, "getAttachment", move params) else { return .None }
+    let encoded = reply.as_str() ?? hermes.core.text_or(reply, "data", "")
+    if encoded.is_empty() || encoded.len() > ((cap+2)/3)*4 { return .None }
+    let .Ok(bytes) = try std.enc.base64_decode_vec(encoded, .Standard) else { return .None }
+    if bytes.len() > cap { return .None }
+    let mime = hermes.core.text_or(file, "contentType", "application/octet-stream")
+    let (kind, message): (hermes.platforms.kit.FileKind, hermes.platforms.kit.MessageType) = if mime.starts_with("audio/") {
+        if hermes.core.flag_at(file, "isVoiceNote") == .Some(false) { (.Audio, .Audio) } else { (.Voice, .Voice) }
+    } else if mime.starts_with("image/") { (.Image, .Photo) } else if mime.starts_with("video/") { (.Video, .Video) } else { (.Document, .Document) }
+    let .Ok(saved) = try hermes.platforms.kit.save_media(bytes.view_of(), kind, hermes.core.text_or(file, "filename", ""), mime, c.media) else { return .None }
+    if mime.starts_with("audio/") && bytes.len() > 2 && bytes[0] == 255 && (bytes[1] == 241 || bytes[1] == 249) {
+        return .Some((remux(c,saved), message))
+    }
+    .Some((saved, message))
+}
+
+priv fn inbound(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, event: std.json.Value)
+    needs { hermes.platforms.kit.Access, hermes.platforms.kit.Inbox, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let env = hermes.core.at(event, "envelope") ?? event.clone()
+    let sender = first(env, "sourceNumber sourceUuid source")
+    let uuid = hermes.core.text_or(env, "sourceUuid", "")
+    if sender.is_empty() || (c.ignore_stories && hermes.core.at(env, "storyMessage") is .Some(_)) { return }
+    let sync = hermes.core.at(env, "syncMessage") is .Some(_)
+    let data = if sync { field(field(env, "syncMessage"), "sentMessage") }
+        else { hermes.core.at(env, "dataMessage") ?? field(field(env, "editMessage"), "dataMessage") }
+    let group = field(data, "groupInfo")
+    let gid = hermes.core.text_or(group, "groupId", "")
+    let is_group = !gid.is_empty()
+    let time = now()
+    if sync {
+        if !is_group && first(data, "destinationNumber destination") != c.account { return }
+        let stamp = field(data, "timestamp").encode()
+        if std.sync.Shared.with_mutex(s, { x => x.sent.contains(stamp, time) }) { return }
+    } else if sender == c.account { return }
+    if is_group && !c.groups.contains("*") && !c.groups.contains(gid) { return }
+    let chat = if is_group { "group:$gid" } else { sender.clone() }
+    let ms = hermes.core.uint_at(env, "timestamp") ?? hermes.core.uint_at(data, "timestamp") ?? 0
+    let id = if ms == 0 { "" } else { "$ms" }
+    let key = "$chat/$sender/$id"
+    if ms > 0 && std.sync.Shared.with_mutex(s, { x => x.seen.contains(key, time) }) { return }
+    let name = hermes.core.text_or(env, "sourceName", sender)
+    let source = hermes.platforms.kit.Source {
+        platform: "signal", chat_id: chat.clone(), user_id: .Some(sender.clone()), user_name: .Some(name.clone())
+        user_id_alt: hermes.core.text_at(env, "sourceUuid"), chat_id_alt: hermes.core.text_at(group, "groupId")
+        chat_type: if is_group { .Group } else { .Dm }
+        chat_name: if is_group { hermes.core.text_at(group, "groupName") } else { .Some(name) }, message_id: .Some(id.clone())
+    }
+    let text = hermes.core.text_or(data, "message", "")
+    let mentions = hermes.core.items_at(data, "mentions")
+    let mentioned = text.contains("@${c.account}")
+    for i in 0..mentions.len() {
+        let m = mentions[mentions.len()-1-i]
+        let who = first(m, "number uuid")
+        if who == c.account { mentioned = true }
+        if !text.contains("￼") { continue }
+        let at = hermes.platforms.kit.Unit.Chars.fit(text, hermes.core.uint_at(m, "start") ?? 0)
+        let end = at + hermes.platforms.kit.Unit.Chars.fit(text[at..text.len()], hermes.core.uint_at(m, "length") ?? 1)
+        if text[at..end] == "￼" { text = "${text[0..at]}@$who${text[end..text.len()]}" }
+    }
+    if is_group {
+        if c.require_mention && !mentioned { return }
+        text = text.replace("@${c.account}", "").replace("  ", " ").trim()
+    }
+    // A wildcard permits text to reach the gateway for pairing. A download
+    // needs an actual grant, either from the gateway or a named local user.
+    let allowed = hermes.platforms.kit.Access.admits(source) ?? (c.allowed.contains(sender) || (!uuid.is_empty() && c.allowed.contains(uuid)))
+    let files: Vec<hermes.platforms.kit.Attachment> = []
+    let kind: hermes.platforms.kit.MessageType = .Text
+    if allowed {
+        for file in hermes.core.items_at(data, "attachments") {
+            if attachment(c, file) is .Some((a, k)) {
+                files.push(a.clone())
+                if kind == .Text || k == .Voice || k == .Audio || (k == .Photo && kind != .Voice && kind != .Audio) { kind = k }
+            }
+        }
+    }
+    if text.trim().is_empty() && files.is_empty() { return }
+    let quote = field(data, "quote")
+    let reply: Option<hermes.platforms.kit.Quote> = .None
+    if hermes.core.at(quote, "id") is .Some(q) {
+        let qid = q.as_str() ?? q.encode()
+        let author = first(quote, "author authorNumber authorUuid authorAci authorServiceId authorServiceIdString")
+        reply = .Some(hermes.platforms.kit.Quote {
+            message_id: qid.clone(), text: hermes.core.text_at(quote, "text")
+            author_id: if author.is_empty() { .None } else { .Some(author.clone()) }
+            author_name: match hermes.core.text_at(quote, "authorName") { .Some(n) => .Some(n.clone()), .None => hermes.core.text_at(quote, "authorProfileName") }
+            own: author == c.account || std.sync.Shared.with_mutex(s, { x => x.sent.contains(qid, time) })
+        })
+    }
+    std.sync.Shared.with_mutex(s, { mut x =>
+        if allowed && ms > 0 {
+            x.authors.insert("$chat/$id", source.clone())
+            if x.authors.len() > 2000 { let oldest = x.authors.key_at(0) ?? ""; let _ = x.authors.remove(oldest) }
+            if sender.starts_with("+") && !uuid.is_empty() { x.contacts.insert(sender.clone(), uuid.clone()) }
+        }
+    })
+    hermes.platforms.kit.Inbox.receive(.Message(hermes.platforms.kit.Inbound { source, text, message_id: id, sent_at_ms: ms, attachments: files, kind, reply }))
+    if ms > 0 { std.sync.Shared.with_mutex(s, { mut x => x.seen.add(key, time) }) }
+}
+
+
+pub fn healthy(url: str) -> bool needs { http.Client } {
+    let r = http.ClientRequest.get("$url/api/v1/check").with_timeout(http.ClientTimeout { total_ms: 10000 })
+    (try hermes.platforms.kit.call(r)) is .Ok(response) && response.status == 200
+}
+
+priv fn active(s: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Clock } {
+    let time = now()
+    std.sync.Shared.with_mutex(s, { mut x => x.activity = time })
+}
+
+// The monitor shares a scope with one SSE read loop. Cancelling wakes a
+// blocked HTTP read without cancelling the gateway or the next connection.
+priv fn monitor(token: std.tasks.CancelToken, url: str, s: std.sync.Shared<std.sync.Mutex<State>>, period: u64 = 30000, stale: u64 = 120000)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let next = now()+period
+    while !stopped(s) {
+        if (try std.tasks.sleep(std.time.millis(100))) is .Err(_) { return }
+        let time = now()
+        if time < next { continue }
+        next = time+period
+        let last = std.sync.Shared.with_mutex(s, { x => x.activity })
+        if time < last+stale { continue }
+        if !healthy(url) { break }
+        active(s)
+    }
+    token.cancel()
+}
+
+priv fn backoff(mut delay: u64, connected: bool) -> u64 needs { std.sys.Random } {
+    if connected { delay = 2000 }
+    let wait = delay + (std.rand.below(std.rand.Bound(delay/5)) ?? 0)
+    delay = std.num.min(60000, delay*2)
+    wait
+}
+
+priv fn listen_once(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>) -> bool
+    needs { hermes.platforms.kit.Access, hermes.platforms.kit.Inbox, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    let url = "${c.http_url}/api/v1/events?account="
+    std.url.encode_component(mut url, c.account)
+    let cursor = std.sync.Shared.with_mutex(s, { x => x.cursor.clone() })
+    let .Ok(request) = try http.ClientRequest.get(url).with_header("Accept", "text/event-stream") else { return false }
+    if !cursor.is_empty() {
+        let .Ok(resumed) = try request.with_header("Last-Event-ID", cursor) else { return false }
+        request = move resumed
+    }
+    let stream = match move (try hermes.llm.EventStream.open(request.with_timeout(http.ClientTimeout { total_ms: 0, idle_ms: 0 }).with_max_response_bytes(std.u64.MAX))) {
+        .Ok(v) => move v, .Err(_) => return false,
+    }
+    defer hermes.llm.EventStream.close(move stream)
+    active(s)
+    scope {
+        let token: std.tasks.CancelToken = std.tasks.scope_token()
+        let watchdog = fork { monitor(token,c.http_url,s) }
+        while !stopped(s) {
+            let .Ok(.Some(event)) = try stream.next() else { break }
+            active(s)
+            if (try std.json.Value.parse(event.data)) is .Ok(data) { inbound(c, s, data) }
+            if !event.id.is_empty() { std.sync.Shared.with_mutex(s, { mut x => x.cursor = event.id.clone() }) }
+        }
+        token.cancel()
+        let _ = std.tasks.Task.join_ok(move watchdog)
+    }
+    true
+}
+
+priv fn indicator(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, chat: str, stop: bool) needs { http.Client, std.sys.Clock } {
+    let (errors, until) = std.sync.Shared.with_mutex(s, { x => x.typing.get(chat) ?? (0,0) })
+    if !stop && now() < until { return }
+    let params = route(c, s, chat)
+    if stop { params.flag("stop", true) }
+    let ok = (try rpc(c, "sendTyping", move params, 1500)) is .Ok(_)
+    let failures = errors+1
+    let delay: u64 = match failures { 1 | 2 => 0, 3 => 16000, 4 => 32000, _ => 60000 }
+    let resume = now()+delay
+    std.sync.Shared.with_mutex(s, { mut x =>
+        if ok || stop { let _ = x.typing.remove(chat) } else { x.typing.insert(chat.clone(), (failures, resume)) }
+    })
+}
+
+priv fn send_rpc(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, move params: hermes.core.Obj, timeout: u64 = 30000) -> str needs { http.Client, std.sys.Clock } fails { hermes.platforms.kit.SendError } {
+    let result = rpc(c, "send", move params, timeout)?
+    let ms = hermes.core.uint_at(result, "timestamp") ?? std.sys.Clock.wall().ns.to_u64()/1_000_000
+    let time = now()
+    std.sync.Shared.with_mutex(s, { mut x => x.sent.add("$ms", time) })
+    "$ms"
+}
+
+priv fn apply_styles(mut params: hermes.core.Obj, styles: Vec<str>) {
+    if styles.len() == 1 { params.text("textStyle", styles[0]) }
+    if styles.len() > 1 { params.list("textStyles", styles.map({ a => std.json.Value.Str(a.clone()) })) }
+}
+
+priv fn send_text(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, chat: str, f: Formatted, parts: Vec<str>) -> hermes.platforms.kit.Sent needs { http.Client, std.sys.Clock } fails { hermes.platforms.kit.SendError } {
+    let offset: u64 = 0
+    let ids: Vec<str> = []
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let suffix = " (${i+1}/${parts.len()})"
+        let content = if parts.len() > 1 && part.ends_with(suffix) { part[0..part.len()-suffix.len()].clone() } else { part.clone() }
+        let pos = std.text.find_from(f.text, content, offset) ?? offset
+        let start = hermes.platforms.kit.Unit.Utf16.count(f.text[0..pos])
+        let styles = f.styles(start, start+hermes.platforms.kit.Unit.Utf16.count(content))
+        offset = std.num.min(f.text.len(), pos+content.len())
+        let params = route(c, s, chat)
+        params.text("message", part)
+        apply_styles(mut params, styles)
+        match (try send_rpc(c, s, move params)) {
+            .Ok(id) => ids.push(id.clone()),
+            .Err(e) => {
+                let from = if e.kind == .Uncertain { i+1 } else { i }
+                fail hermes.platforms.kit.SendError { kind: e.kind, message: e.message.clone(), sent: ids, rest: parts.slice(from, parts.len()), retry_after_ms: e.retry_after_ms }
+            },
+        }
+    }
+    hermes.platforms.kit.Sent { ids }
+}
+
+priv fn reserve(mut next: u64, interval: u64, time: u64, n: u64) -> u64 {
+    next = std.num.max(next, time) + n*interval
+    let full = time+50*interval
+    if next > full { next-full } else { 0 }
+}
+
+priv fn pacing_notice(wait: u64, batch: u64, total: u64) -> str {
+    if wait < 10000 { return "" }
+    let label = if wait < 90000 { "${(wait+500)/1000}s" } else { "${(wait+30000)/60000} min" }
+    "(More images coming — pausing ~$label for Signal rate limit, batch $batch/$total.)"
+}
+
+test "attachment limits allow the encoded file, batches reserve 50 tokens before pacing" {
+    assert response_limit("send") == 16*1024*1024
+    assert response_limit("getAttachment") == 139875672
+    let next: u64 = 0
+    assert reserve(mut next, 4000, 1000, 32) == 0
+    assert reserve(mut next, 4000, 1000, 18) == 0
+    assert reserve(mut next, 4000, 1000, 3) == 12000
+    assert reserve(mut next, 4000, 17000, 1) == 0
+    assert pacing_notice(9999,2,3).is_empty()
+    assert pacing_notice(10000,2,3) == "(More images coming — pausing ~10s for Signal rate limit, batch 2/3.)"
+    assert pacing_notice(90000,2,3).contains("~2 min")
+}
+
+priv fn files(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, chat: str, items: Vec<hermes.platforms.kit.OutFile>) -> hermes.platforms.kit.Sent needs { http.Client, std.sys.Clock, std.sys.Fs } fails { hermes.platforms.kit.SendError } {
+    let paths: Vec<std.json.Value> = []
+    for item in items {
+        let .Some(path) = hermes.platforms.kit.deliverable(item.at, c.media) else { fail hermes.platforms.kit.SendError { kind: .Forbidden, message: "Signal: image file not found" } }
+        if (try std.sys.Fs.stat(path)) is .Ok(stat) && stat.len > 104857600 {
+            fail hermes.platforms.kit.SendError { kind: .TooLong, message: "Signal: image too large" }
+        }
+        paths.push(.Str(path))
+    }
+    let ids: Vec<str> = []
+    let index: u64 = 0
+    while index < paths.len() {
+        let end = std.num.min(index+32, paths.len())
+        let n = end-index
+        for attempt in 0..2 {
+            let time = now()
+            let wait = std.sync.Shared.with_mutex(s, { mut x =>
+                reserve(mut x.next_token, x.interval, time, n)
+            })
+            let text = pacing_notice(wait,index/32+1,(paths.len()+31)/32)
+            if !text.is_empty() && attempt == 0 {
+                let notice = route(c, s, chat)
+                notice.text("message", text)
+                // Pacing is advisory. Failure of the notice must not cancel the batch.
+                let _ = send_rpc(c, s, move notice) ?? ""
+            }
+            if wait > 0 { std.sys.Clock.sleep(std.time.millis(wait.to_i64())) }
+            let params = route(c, s, chat)
+            params.list("attachments", paths.slice(index, end))
+            if index == 0 {
+                let caption = format(items[0].caption)
+                params.text("message", caption.text)
+                let styles = caption.styles(0, std.u64.MAX)
+                apply_styles(mut params, styles)
+            }
+            match (try send_rpc(c, s, move params, std.num.max(60000, n*5000))) {
+                .Ok(id) => { ids.push(id.clone()); break },
+                .Err(e) => {
+                    if e.kind != .RateLimited || attempt == 1 { fail hermes.platforms.kit.SendError { kind: e.kind, message: e.message.clone(), sent: ids, retry_after_ms: e.retry_after_ms } }
+                    let interval = std.num.clamp(e.retry_after_ms ?? 4000, 1, 60000)
+                    let reset = now()+50*interval
+                    std.sync.Shared.with_mutex(s, { mut x => x.interval = interval; x.next_token = reset })
+                },
+            }
+        }
+        index = end
+    }
+    hermes.platforms.kit.Sent { ids }
+}
+
+priv fn reaction(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, chat: str, author: str, ms: u64, emoji: str) -> bool needs { http.Client, std.sys.Clock } {
+    let params = route(c, s, chat, false)
+    params.text("targetAuthor", author)
+    params.uint("targetTimestamp", ms)
+    params.text("emoji", emoji)
+    if emoji.is_empty() { params.flag("remove", true) }
+    (try rpc(c, "sendReaction", move params)) is .Ok(_)
+}
+
+pub layer Signal(config: Config): hermes.platforms.kit.Adapter needs { hermes.platforms.kit.Access, hermes.platforms.kit.Inbox, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = open_state()
+    defer close_state(move state)
+
+    fn info() -> hermes.platforms.kit.Info {
+        hermes.platforms.kit.Info { name: "signal", max_length: 8000, unit: .Utf16, hint: "You are on Signal. Standard markdown (**bold**, *italic*, ~~strike~~, # headers, `code`) auto-converts to Signal formatting; bullets render as •. No tables — use bullets or labeled lines. You can send files natively: write MEDIA:/absolute/path/to/file in your response. Images (.png, .jpg, .webp) send as photos, other files as documents; ![alt](url) sends as photos." }
+    }
+    fn chat_info(chat: str) -> hermes.platforms.kit.ChatInfo {
+        if chat.starts_with("group:") { return hermes.platforms.kit.ChatInfo { id: chat.clone(), name: chat.clone(), chat_type: .Group } }
+        let p = hermes.core.Obj.new()
+        p.text("contactAddress", chat)
+        let name = first(rpc(config, "getContact", move p) ?? .Null, "name profileName")
+        hermes.platforms.kit.ChatInfo { id: chat.clone(), name: if name.is_empty() { chat.clone() } else { name }, chat_type: .Dm }
+    }
+    fn listen() fails { hermes.platforms.kit.Fatal } {
+        if config.account.is_empty() || config.http_url.is_empty() { fail hermes.platforms.kit.Fatal { code: "config_missing", message: "Signal: SIGNAL_HTTP_URL and SIGNAL_ACCOUNT are required", retryable: false } }
+        std.sync.Shared.with_mutex(state, { mut x => x.stopped = false })
+        if !healthy(config.http_url) { fail hermes.platforms.kit.Fatal { code: "connect_failed", message: "Signal: health check failed", retryable: true } }
+        hermes.platforms.kit.Inbox.receive(.Connected("Signal"))
+        let delay: u64 = 2000
+        while !stopped(state) {
+            let wait = backoff(mut delay, listen_once(config,state))
+            for _ in 0..wait/100 {
+                if stopped(state) || (try std.tasks.sleep(std.time.millis(100))) is .Err(_) { return }
+            }
+        }
+    }
+    fn stop() { std.sync.Shared.with_mutex(state, { mut x => x.stopped = true }) }
+    fn send(to: hermes.platforms.kit.Target, text: str) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        if text.trim().is_empty() { return hermes.platforms.kit.Sent {} }
+        indicator(config, state, to.chat_id, true)
+        let f = format(text)
+        send_text(config, state, to.chat_id, f, hermes.platforms.kit.chunk(f.text, 8000, .Utf16))?
+    }
+    fn send_parts(to: hermes.platforms.kit.Target, parts: Vec<str>) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        send_text(config, state, to.chat_id, Formatted {}, parts)?
+    }
+    fn send_files(to: hermes.platforms.kit.Target, items: Vec<hermes.platforms.kit.OutFile>) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } { files(config, state, to.chat_id, items)? }
+    fn typing(to: hermes.platforms.kit.Target) { indicator(config, state, to.chat_id, false) }
+    fn react(to: hermes.platforms.kit.Target, id: str, outcome: hermes.platforms.kit.Outcome) {
+        if !config.reactions || outcome == .Cancelled { return }
+        let key = "${to.chat_id}/$id"
+        let .Some(source) = std.sync.Shared.with_mutex(state, { x => x.authors.get_cloned(key) }) else { return }
+        let author = source.user_id ?? ""
+        let ms = id.parse_u64() ?? 0
+        let time = now()
+        if hermes.platforms.kit.Access.admits(source) == .Some(false) { return }
+        if outcome != .Working {
+            if !std.sync.Shared.with_mutex(state, { x => x.eyes.contains(key, time) }) { return }
+            let _ = reaction(config, state, to.chat_id, author, ms, "")
+        }
+        let emoji = match outcome { .Working => "👀", .Success => "✅", _ => "❌" }
+        if reaction(config, state, to.chat_id, author, ms, emoji) && outcome == .Working {
+            std.sync.Shared.with_mutex(state, { mut x => x.eyes.add(key, time) })
+        }
+    }
+}
+
+/// Cron has no listener. Use the same RPC validation, chunking and attachment scheduler.
+pub fn standalone(c: Config, chat_id: str, message: str, media: Vec<hermes.platforms.kit.OutFile>) -> hermes.platforms.kit.Sent
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { hermes.platforms.kit.SendError } {
+    if c.account.is_empty() { fail hermes.platforms.kit.SendError { kind: .Forbidden, message: "Signal account not configured" } }
+    let chat = chat_id.trim()
+    if chat.starts_with("group:") { chat = "group:${chat[6..chat.len()].trim()}" }
+    if chat.is_empty() || chat == "group:" { fail hermes.platforms.kit.SendError { kind: .NotFound, message: "Invalid Signal target" } }
+    let state = open_state()
+    defer close_state(move state)
+    let formatted = format(message)
+    if media.is_empty() {
+        if formatted.text.is_empty() { return hermes.platforms.kit.Sent {} }
+        return send_text(c, state, chat, formatted, hermes.platforms.kit.chunk(formatted.text, 8000, .Utf16))?
+    }
+    let batch = media.clone()
+    batch[0].caption = message.clone()
+    files(c, state, chat, batch)?
+}
+
+/// Preserve the original voice note if ffmpeg is unavailable or rejects the stream.
+priv fn remux(c: Config, saved: hermes.platforms.kit.Attachment, program: str = "ffmpeg") -> hermes.platforms.kit.Attachment needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let dst = "${saved.path}.m4a"
+    let cmd = std.sys.command(program)
+    cmd.args = ["-nostdin", "-n", "-loglevel", "error", "-f", "aac", "-i", saved.path.clone(), "-c:a", "copy", "-movflags", "+faststart", dst.clone()]
+    cmd.timeout_ns = 10_000_000_000
+    let output: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    defer std.sys.Fs.remove(dst) ?? ()
+    if output is .None { return saved.clone() }
+    let .Ok(data) = try std.sys.Fs.read(dst) else { return saved.clone() }
+    let .Ok(converted) = try hermes.platforms.kit.save_media(data.view_of(), .Audio, "voice.m4a", "audio/mp4", c.media) else { return saved.clone() }
+    std.sys.Fs.remove(saved.path) ?? ()
+    converted
+}
+
+test "raw AAC survives a missing converter and remuxes into an M4A container with ffmpeg" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("signal-aac")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = Config {
+            http_url: "", account: ""
+            media: hermes.platforms.kit.MediaPolicy { home: tmp.join("user")?, hermes_home: tmp.join("profile")? }
+        }
+        // Silent, mono 16 kHz audio in ADTS frames.
+        let audio = std.enc.base64_decode_vec("//FgQANf/NwATGF2YzYxLjMuMTAwAAIwQA7/8WBAAX/8ARggB//xYEABf/wBGCAH", .Standard)?
+        let raw = hermes.platforms.kit.save_media(audio.view_of(),.Voice,"a.aac","audio/aac",c.media)?
+        assert remux(c,raw,tmp.join("missing")?).path == raw.path
+        assert std.sys.Fs.read(raw.path)? == audio
+        if std.sys.Env.var("TEST_FFMPEG") is .Some(program) {
+            let mp4 = remux(c,raw,program)
+            assert mp4.mime == "audio/mp4" && mp4.path.ends_with(".m4a")
+            let bytes = std.sys.Fs.read(mp4.path)?
+            assert std.bytes.to_str(bytes.view_of()[4..8])? == "ftyp"
+            assert !std.sys.Fs.exists(raw.path)?
+        }
+    }
+}
+
+priv fn health_checks(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    for status in ["200 OK","503 Unavailable"] {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let request = std.bytes.Bytes.new()
+        while !(request.to_str() ?? "").contains("\r\n\r\n") {
+            if std.sys.Net.recv_upto(fd,mut request,4096)? == 0 { return false }
+        }
+        if !(request.to_str() ?? "").starts_with("GET /api/v1/check ") { return false }
+        std.sys.Net.send(fd, "HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+    }
+    true
+}
+
+test "Signal idle health success keeps the scope alive, failure cancels it, backoff resets on connect" {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, std.tasks.PoolTasks } {
+        let delay: u64 = 2000
+        for expected in [2000u64,4000,8000,16000,32000,60000,60000] {
+            let wait = backoff(mut delay,false)
+            assert wait >= expected && wait < expected+expected/5
+        }
+        assert backoff(mut delay,true) < 2400 && delay == 4000
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let state = open_state()
+        defer close_state(move state)
+        let reactor = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+        provide { http.Client.Reactor(reactor) } {
+            scope {
+                let server = fork { health_checks(listener) ?? false }
+                let interrupted = scope {
+                    let token: std.tasks.CancelToken = std.tasks.scope_token()
+                    let watchdog = fork { monitor(token,"http://127.0.0.1:$port",state,50,100) }
+                    let _ = std.tasks.Task.join_ok(move watchdog)
+                    token.is_cancelled()
+                }
+                assert std.tasks.Task.join_ok(move server)
+                assert interrupted && !std.tasks.scope_cancelled()
+            }
+        }
+    }
+}

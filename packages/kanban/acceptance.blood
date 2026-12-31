@@ -1,0 +1,153 @@
+namespace hermes.kanban
+
+priv const REPOSITORY: str = r#"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"#
+priv const PUBLISHED: str = r#"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*$"#
+priv const RECOVERY: str = "Fix required failures, rerun infrastructure checks or wait, then retry completion. Use kanban_block if human input is needed; receipts remain on the task event log."
+
+priv fn matches_contract(pattern: str,s: str) -> bool {
+    let .Ok(m) = (try regex.compile_pcre(pattern)) else { return false }
+    m.is_match(s) && !s.contains("\n")
+}
+
+pub fn validate_contract(s: str) -> str fails { Refused } {
+    if s == "local-only" || matches_contract(REPOSITORY,s) || matches_contract(PUBLISHED,s) { return s.clone() }
+    fail Refused { message:"completion_contract must be local-only, OWNER/REPO, or an exact GitHub PR URL" }
+}
+
+/// The assignee's GitHub adapter supplies repository rules, the latest check per
+/// workflow and a second head/base read after collecting all pages. No evidence
+/// from tool arguments is trusted, including user-supplied checks or SHA.
+pub struct Evidence {
+    pub sha: str = ""
+    pub current_sha: str = ""
+    pub base: str = ""
+    pub current_base: str = ""
+    pub state: str = ""
+    pub required: Vec<std.json.Value> = []
+    pub checks: Vec<std.json.Value> = []
+    pub complete: bool = false
+    pub denied: bool = false
+}
+
+pub shareable service Checks default Checks.Unavailable {
+    fn collect(url: str, assignee: str) -> Evidence;
+}
+
+pub layer Checks.Unavailable: Checks {
+    fn collect(_url: str, _assignee: str) -> Evidence { Evidence {} }
+}
+
+pub struct Acceptance {
+    pub snapshot: std.json.Value
+    pub receipt: std.json.Value
+}
+
+priv fn receipt(url: str, evidence: Evidence, mismatch: bool) -> std.json.Value {
+    let obj = hermes.core.Obj.new()
+    let results: Vec<std.json.Value> = []
+    let classification = "missing"
+    let detail = ""
+    if mismatch { detail = "Supply metadata.published_pr matching the persisted completion contract." }
+    else if evidence.denied { classification = "auth"
+        detail = "GitHub refused the acceptance read." }
+    else if !evidence.complete || !matches_contract("^[0-9a-f]{40}$",evidence.sha) ||
+        (evidence.state != "OPEN" && evidence.state != "MERGED") || evidence.base.is_empty() {
+        classification = "infra"
+        detail = "GitHub acceptance evidence unavailable or incomplete; check gh authentication/API access and retry."
+    } else if evidence.required.is_empty() {
+        detail = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."
+    } else {
+        classification = "success"
+        for rule in evidence.required {
+            let name = field(rule,"context")
+            let app = number(rule,"app_id")
+            let matched = false
+            for check in evidence.checks {
+                if name.is_empty() || field(check,"name") != name || app > 0 && app != number(check,"app_id") { continue }
+                matched = true
+                let outcome = field(check,"conclusion")
+                let kind = if field(check,"head_sha") != evidence.sha { "stale" }
+                    else if field(check,"status") != "completed" { "pending" }
+                    else if outcome == "success" || outcome == "failure" || outcome == "pending" { outcome.clone() }
+                    else { "infra" }
+                let row = select_fields(check,["name","id","url","head_sha","conclusion"])
+                row.text("classification",kind)
+                results.push(hermes.core.Obj.done(move row))
+                if classification == "success" || classification == "pending" && kind == "failure" { classification = kind.clone() }
+            }
+            if !matched {
+                let row = hermes.core.Obj.new()
+                row.text("name",name)
+                row.text("head_sha",evidence.sha)
+                row.text("classification","missing")
+                results.push(hermes.core.Obj.done(move row))
+                if classification == "success" { classification = "missing" }
+            }
+        }
+        if evidence.sha != evidence.current_sha || evidence.base != evidence.current_base {
+            classification = "stale"
+            detail = "PR head/base changed while collecting evidence; retry."
+        }
+    }
+    obj.flag("ok",classification == "success")
+    obj.text("classification",classification)
+    obj.text("recovery",RECOVERY)
+    if !detail.is_empty() { obj.text("detail",detail) }
+    if url.is_empty() { obj.null("pr_url") } else { obj.text("pr_url",url) }
+    if evidence.sha.is_empty() { obj.null("head_sha") } else { obj.text("head_sha",evidence.sha) }
+    obj.list("checks",move results)
+    obj.list("required",evidence.required.clone())
+    hermes.core.Obj.done(move obj)
+}
+
+priv fn same_attempt(t: std.json.Value, saved: std.json.Value) -> bool {
+    number(t,"current_run_id") == number(saved,"current_run_id") &&
+        field(t,"id") == field(saved,"id") && field(t,"claim_lock") == field(saved,"claim_lock") &&
+        field(t,"status") == field(saved,"status") && field(t,"assignee") == field(saved,"assignee") &&
+        field(t,"completion_contract") == field(saved,"completion_contract")
+}
+
+pub fn prepare_acceptance(mut db: bsqlite.Database, id: str, args: std.json.Value, worker: Option<Lease>)
+    -> Option<Acceptance> needs { std.sys.Fs,std.sys.Clock,Checks } fails { bsqlite.Error,Refused } {
+    let t = task(mut db,id)?
+    let contract = field(t,"completion_contract")
+    if contract.is_empty() || contract == "local-only" { return .None }
+    if worker is .Some(c) && !owns(c,t) { fail Refused { message:"stale worker claim" } }
+    let published = field(hermes.core.at(args,"metadata") ?? .Null,"published_pr")
+    let declared = matches_contract(PUBLISHED,contract)
+    let url = if declared { contract.clone() } else { published.clone() }
+    let mismatch = !matches_contract(PUBLISHED,url) || declared && !published.is_empty() && url != published ||
+        !declared && !url.starts_with("https://github.com/$contract/pull/")
+    if !mismatch && !declared {
+        write_txn(mut db,|mut tx: bsqlite.Database| {
+            if !same_attempt(task(mut tx,id)?,t) { fail Refused { message:"stale worker claim" } }
+            let _ = tx.exec_params("UPDATE tasks SET completion_contract=? WHERE id=?",[sql(url),sql(id)])?
+        })?
+        let updated = copy_fields(t)
+        updated.text("completion_contract",url)
+        t = hermes.core.Obj.done(move updated)
+    }
+    let evidence = if mismatch { Evidence {} } else { Checks.collect(url,field(t,"assignee")) }
+    let data = receipt(url,evidence,mismatch)
+    if !(hermes.core.flag_at(data,"ok") ?? false) {
+        let detail = "PR acceptance ${field(data,"classification")}: ${field(data,"detail")} $RECOVERY"
+        write_txn(mut db,|mut tx: bsqlite.Database| {
+            if !same_attempt(task(mut tx,id)?,t) { fail Refused { message:"stale worker claim" } }
+            event(mut tx,id,"pr_acceptance",data,number(t,"current_run_id"))?
+            let _ = tx.exec_params("UPDATE tasks SET last_failure_error=? WHERE id=?",[sql(detail),sql(id)])?
+        })?
+        fail Refused { message:detail.clone() }
+    }
+    .Some(Acceptance { snapshot:t.clone(),receipt:data.clone() })
+}
+
+pub fn record_acceptance(mut db: bsqlite.Database,t: std.json.Value,proof: Option<Acceptance>)
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
+    let contract = field(t,"completion_contract")
+    if contract.is_empty() || contract == "local-only" { return }
+    let .Some(p) = proof else { fail Refused { message:"PR acceptance evidence required" } }
+    if !same_attempt(t,p.snapshot) || !(hermes.core.flag_at(p.receipt,"ok") ?? false) {
+        fail Refused { message:"stale PR acceptance evidence" }
+    }
+    event(mut db,field(t,"id"),"pr_acceptance",p.receipt,number(t,"current_run_id"))?
+}

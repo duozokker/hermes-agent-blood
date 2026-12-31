@@ -1,0 +1,170 @@
+namespace hermes.learn
+
+/// One worker per open session. Only the worker touches the model or the filesystem.
+pub struct Session {
+    priv state: std.sync.Shared<std.sync.Mutex<State>>
+    priv wake: std.sync.Channel<bool>
+}
+
+priv struct State {
+    generation: u64 = 0
+    closed: bool = false
+    received: bool = false
+    active: Option<u64> = .None
+    owed: Scope = Scope {}
+    pending: Option<Job> = .None
+    queued: u64 = 0
+    quiet: u64 = 0
+    idle: bool = false
+    outcome: Option<Outcome> = .None
+}
+
+pub fn Session.new() -> Session {
+    Session { state: std.sync.Shared.new_mutex(State {}), wake: std.sync.Channel.new<bool>(1) }
+}
+
+pub fn Session.release(move session: Session) {
+    let Session { state, wake } = move session
+    std.sync.Channel.release(move wake)
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Immediately fence the previous request, including a provider that ignores cancellation.
+/// Before the first answer its scope is still owed. Never wait for I/O on the foreground.
+pub fn Session.begin(s: Session) {
+    std.sync.Shared.with_mutex(s.state) { mut state =>
+        state.generation += 1
+        state.pending = .None
+        if state.received { state.owed = Scope {} }
+        state.received = false
+    }
+}
+
+/// Optional bounded acknowledgement after begin. Run alongside foreground setup.
+pub fn Session.ack(s: Session) -> bool needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    loop {
+        let pending = std.sync.Shared.with_mutex(s.state) { mut state =>
+            state.active.is_some() && state.active != .Some(state.generation)
+        }
+        if !pending { return true }
+        if std.sys.Clock.now()-start >= 2000000000 || std.tasks.scope_cancelled() { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+pub fn Session.submit(s: Session, job: Job) needs { std.sys.Clock } {
+    if job.ctx.depth != 0 || job.ctx.platform == "cron" { return }
+    let now = std.sys.Clock.now()
+    let queued = std.sync.Shared.with_mutex(s.state) { mut state =>
+        if state.closed { return false }
+        let due = Scope { memory: job.due.memory || state.owed.memory, skills: job.due.skills || state.owed.skills }
+        if !due.memory && !due.skills { return false }
+        if !state.owed.memory && !state.owed.skills { state.queued = now }
+        state.owed = due
+        state.quiet = now
+        let latest = job.clone()
+        latest.due = due
+        state.pending = .Some(move latest)
+        true
+    }
+    if queued { let _ = s.wake.try_send(true) }
+}
+
+pub fn Session.stop(s: Session) {
+    std.sync.Shared.with_mutex(s.state) { mut state =>
+        state.closed = true
+        state.pending = .None
+        state.outcome = .None
+        state.owed = Scope {}
+    }
+    s.wake.close()
+}
+
+pub fn Session.take(s: Session) -> Option<Outcome> {
+    std.sync.Shared.with_mutex(s.state) { mut state => state.outcome.take() }
+}
+
+priv fn Session.current(s: Session, generation: u64) -> bool {
+    std.sync.Shared.with_mutex(s.state) { mut state => !state.closed && generation == state.generation }
+}
+
+priv fn Session.claim(s: Session, cfg: Config) -> Option<(u64, Job)> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.sync.Shared.with_mutex(s.state) { mut state =>
+        if state.closed || state.active.is_some() || state.pending.is_none() { return Option.None }
+        if cfg.managed_local && (now-state.queued)/1000000000 < cfg.max_age && (!state.idle || now-state.quiet < 15000000000) {
+            return Option.None
+        }
+        let .Some(job) = state.pending.take() else { return Option.None }
+        state.active = .Some(state.generation)
+        Option.Some((state.generation, job.clone()))
+    }
+}
+
+/// Supply the managed runtime's slot status. Remote providers do not need this.
+pub fn Session.set_idle(s: Session, idle: bool) {
+    std.sync.Shared.with_mutex(s.state) { mut state => state.idle = idle }
+    let _ = s.wake.try_send(true)
+}
+
+/// Fork in the session's task scope. Call stop before joining.
+pub fn Session.worker(s: Session, profile: hermes.skills.Profile, cfg: Config)
+    needs { hermes.core.Model, hermes.core.Tools, hermes.core.Hooks, hermes.core.Front, std.sys.Fs, std.sys.Clock, std.sys.Process, hermes.skills.Runtime } {
+    loop {
+        if s.wake.is_closed() { return }
+        let pending = std.sync.Shared.with_mutex(s.state) { mut state => state.pending.is_some() }
+        if !pending {
+            let _ = s.wake.recv() ?? return
+            continue
+        }
+        let .Some((generation, job)) = s.claim(cfg) else {
+            let _ = s.wake.recv_timeout(5000000000)
+            continue
+        }
+        let result = review(job, profile, cfg, { => s.current(generation) }, { =>
+            std.sync.Shared.with_mutex(s.state) { mut state =>
+                if state.generation == generation { state.received = true }
+            }
+        })
+        let notice = result.notice()
+        let live = std.sync.Shared.with_mutex(s.state) { mut state =>
+            state.active = .None
+            if state.closed { return false }
+            if state.generation == generation { state.owed = Scope {} }
+            if !result.changes.is_empty() || state.outcome.is_none() { state.outcome = .Some(result.clone()) }
+            state.generation == generation
+        }
+        if live && !notice.is_empty() { hermes.core.Front.emit(.Notice(move notice)) }
+    }
+}
+
+test "managed reviews wait for quiet and carry an interrupted scope to the latest turn" {
+    provide { std.sys.Clock.Test } {
+        let s = Session.new()
+        defer s.release()
+        let cfg = Config { managed_local: true }
+        let next = Job {
+            request: hermes.core.ModelRequest { model: "parent", messages: [] }
+            ctx: hermes.core.ToolContext { session_id: "s", call_id: "", workdir: "." }
+            due: Scope { memory: true, skills: true }
+        }
+        s.submit(next)
+        std.sys.Clock.Test.advance(std.time.millis(15000))
+        assert s.claim(cfg).is_none()
+        s.begin()
+        next.due = Scope {}
+        next.request.model = "latest"
+        s.submit(next)
+        s.set_idle(true)
+        assert s.claim(cfg).is_none()
+        std.sys.Clock.Test.advance(std.time.millis(15000))
+        let .Some((generation, job)) = s.claim(cfg) else { fail NotFound {} }
+        assert job.due.memory && job.due.skills && job.request.model == "latest"
+        s.begin()
+        assert !s.current(generation)
+        let start = std.sys.Clock.now()
+        assert !s.ack() && std.sys.Clock.now()-start == 2000000000
+        s.stop()
+    }
+}

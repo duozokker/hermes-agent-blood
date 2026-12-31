@@ -1,0 +1,301 @@
+namespace hermes.local
+
+pub struct Artifact {
+    pub url: str
+    pub sha256: str
+}
+
+pub struct Pin {
+    pub name: str
+    pub version: str
+    pub target: str
+    pub artifacts: Vec<Artifact>
+}
+
+pub fn install_root(checkout: str) -> str needs { std.sys.Env } {
+    let path = std.sys.Env.var("HERMES_INSTALL_ROOT") ?? ""
+    if path == "" { checkout.clone() } else { path }
+}
+
+pub fn pin(lock: std.json.Value, name: str, target: str) -> Pin fails { Error } {
+    if !component(name) || !component(target) || hermes.core.uint_at(lock, "schema") != .Some(1) { fail error("invalid tool lock") }
+    let packages = hermes.core.at(lock, "packages") ?? .Null
+    let row = hermes.core.at(packages, name) ?? fail error("unknown package: $name")
+    let version = hermes.core.text_or(row, "version", "")
+    if !component(version) { fail error("invalid version for $name") }
+    let targets = hermes.core.at(row, "artifacts") ?? .Null
+    let value = hermes.core.at(targets, target) ?? fail error("$name is not available on $target")
+    let items = hermes.core.items_at(targets, target)
+    if value.is_object() { items.push(value) }
+    if items.is_empty() { fail error("no artifacts for $name") }
+    let artifacts: Vec<Artifact> = []
+    for item in items {
+        let sha256 = hermes.core.text_or(item, "sha256", "")
+        let url = hermes.core.text_or(item, "url", "")
+        if !digest_valid(sha256) || url.is_empty() { fail error("invalid artifact for $name") }
+        artifacts.push(Artifact { url, sha256 })
+    }
+    Pin { name: name.clone(), version, target: target.clone(), artifacts }
+}
+
+priv fn write_entry(path: str, mode: u32, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, mode)?
+    file.write_all(bytes) catch { e => { file.abort(); fail e } }
+    file.commit()?
+}
+
+priv fn unzip(path: str, dir: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let opts = zip.Options { max_archive_bytes: 2147483648, max_entry_bytes: 1073741824, max_inflate_bytes: 1073741824, max_inflated_bytes: 2147483648 }
+    let bytes = std.sys.Fs.read(path)?
+    let archive = zip.Archive.from_bytes_with(bytes, opts) catch { _ => fail error("invalid zip archive") }
+    for i in 0..archive.entries().len() {
+        let item = archive.entries()[i]
+        let dest = dir.clone()
+        for part in item.path.split("/") {
+            if part == "" && item.path.ends_with("/") && dest != dir { continue }
+            if !component(part) { fail error("invalid zip entry path") }
+            dest.push("/$part")
+        }
+        if item.path.ends_with("/") { std.sys.Fs.make_dir_all(dest)?; continue }
+        std.sys.Fs.make_dir_all(std.path.parent(dest) ?? dir.clone())?
+        let data = archive.bytes_at(i, opts) catch { _ => fail error("invalid zip entry") }
+        let mode = item.external_attrs >> 16u32
+        if (mode & 0o170000u32) == 0o120000u32 {
+            let target = std.text.from_utf8_slice(data) ?? fail error("invalid zip link")
+            if !component(target) { fail error("unsupported archive link") }
+            std.sys.Fs.symlink(target, dest)?
+        } else {
+            write_entry(dest, if (mode & 0o111u32) != 0 { 0o755u32 } else { 0o644u32 }, data)?
+        }
+    }
+}
+
+priv fn unpack(archive: str, dir: str, use_xz: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let compressed = std.sys.Fs.read(archive)?
+    let data = if use_xz { xz.decompress(compressed, 2147483648) catch { _ => fail error("invalid xz archive") } }
+        else { std.compress.gzip.decompress(compressed, 2147483648) catch { _ => fail error("invalid gzip archive") } }
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    reader.push(data)
+    reader.finish()
+    let path = ""
+    let mode: u32 = 0
+    let bytes: Vec<u8> = []
+    loop {
+        let step = reader.next() catch { _ => fail error("invalid tar archive") }
+        match step {
+            .Entry(h) => {
+                let dest = "$dir/${h.path}"
+                match h.kind {
+                    .Directory => std.sys.Fs.make_dir_all(dest)?,
+                    .Regular => {
+                        path = dest
+                        mode = if h.mode & 0o111u32 != 0 { 0o755u32 } else { 0o644u32 }
+                        std.sys.Fs.make_dir_all(std.path.parent(path) ?? dir.clone())?
+                    },
+                    .Symlink => {
+                        if !component(h.link) { fail error("unsupported archive link") }
+                        std.sys.Fs.make_dir_all(std.path.parent(dest) ?? dir.clone())?
+                        std.sys.Fs.symlink(h.link, dest)?
+                    },
+                    .Hardlink => fail error("hardlink extraction not ported yet"),
+                }
+            },
+            .Data { at, len } => bytes.push_bytes(reader.buffer()[at..at + len]),
+            .EntryEnd => {
+                if !path.is_empty() {
+                    write_entry(path, mode, bytes)?
+                    bytes.clear()
+                    path = ""
+                }
+            },
+            .NeedMore => fail error("incomplete archive"),
+            .End => break,
+        }
+    }
+}
+
+priv fn entries(root: str, prefix: str, mut paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list("$root/$prefix")? {
+        let name = "$prefix${entry.name}"
+        if entry.kind == .Dir { entries(root, "$name/", mut paths)? }
+        else { paths.push(name) }
+    }
+}
+
+priv fn tree_digest(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    entries(root, "", mut paths)?
+    paths.sort()
+    let hash = std.crypto.Sha256.new()
+    for path in paths {
+        hash.update("$path\0")
+        let full = "$root/$path"
+        if std.sys.Fs.lstat(full)?.kind == .Symlink { hash.update(std.sys.Fs.read_link(full)?) }
+        else { hash.update(std.sys.Fs.read_regular_bounded(full, 2147483648)?.view_of()) }
+    }
+    std.enc.hex_str(hash.finish())
+}
+
+priv fn facts(root: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let path = "$root/facts.json"
+    if !std.sys.Fs.exists(path)? { return hermes.core.Obj.new().done() }
+    let raw = hermes.config.read_json(path)
+    let packages = hermes.core.at(raw, "packages") ?? .Null
+    if hermes.core.uint_at(raw, "schema") != .Some(1) || !packages.is_object() { fail error("cannot read recorded package state: $path") }
+    packages
+}
+
+priv fn record(root: str, packages: std.json.Value) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let out = hermes.core.Obj.new()
+    out.uint("schema", 1)
+    out.put("packages", packages.clone())
+    hermes.config.write_json("$root/facts.json", out.done()) catch { e => fail error(e.message) }
+}
+
+priv fn hashes(tool: Pin) -> std.json.Value {
+    let list: Vec<std.json.Value> = []
+    for item in tool.artifacts { list.push(.Str(item.sha256.clone())) }
+    hermes.core.list(move list)
+}
+
+priv fn owner() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let path = std.sys.Fs.resolve(install_root("."))?
+    std.enc.hex_str(std.crypto.sha256(path))[0..16].clone()
+}
+
+priv fn variant(selected: std.json.Value, entry: str) -> std.json.Value {
+    if hermes.core.text_or(selected, "entry", "") == entry { return selected.clone() }
+    for row in hermes.core.items_at(selected, "previous") {
+        if hermes.core.text_or(row, "entry", "") == entry { return row.clone() }
+    }
+    .Null
+}
+
+// Each install claims one pin. Preserve other checkouts' claims when changing the selection.
+priv fn select_pin(selected: std.json.Value, prior: std.json.Value, key: str) -> std.json.Value {
+    let entry = hermes.core.text_or(selected, "entry", "")
+    let owners: Vec<std.json.Value> = [.Str(key.clone())]
+    let previous: Vec<std.json.Value> = []
+    let rows: Vec<std.json.Value> = [prior.clone()]
+    for row in hermes.core.items_at(prior, "previous") { rows.push(row.clone()) }
+    for row in rows {
+        let same = hermes.core.text_or(row, "entry", "") == entry
+        let kept: Vec<std.json.Value> = []
+        for claim in hermes.core.items_at(row, "owners") {
+            if claim.as_str() == .Some(key.clone()) { continue }
+            if same { owners.push(claim.clone()) } else { kept.push(claim.clone()) }
+        }
+        if !kept.is_empty() {
+            previous.push(hermes.config.with_field(hermes.config.without_field(row, "previous"), "owners", hermes.core.list(move kept)))
+        }
+    }
+    let out = hermes.config.with_field(hermes.config.without_field(selected, "previous"), "owners", hermes.core.list(move owners))
+    if previous.is_empty() { return out }
+    hermes.config.with_field(out, "previous", hermes.core.list(move previous))
+}
+
+priv fn verified(dest: str, entry: str, tool: Pin, row: std.json.Value) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if hermes.core.text_or(row, "entry", "") != entry || !hermes.config.same_value(hermes.core.at(row, "artifacts") ?? .Null, hashes(tool)) ||
+        std.sys.Fs.lstat(dest)?.kind != .Dir || tree_digest(dest)? != hermes.core.text_or(row, "digest", "") {
+        fail error("installed tool does not match the lock: ${tool.name}")
+    }
+    dest.clone()
+}
+
+pub fn ensure(root: str, tool: Pin, lazy: bool, config: hermes.config.Config) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client } fails { Error, std.sys.IoError } {
+    let entry = "${tool.name}-${tool.version}-${tool.target}"
+    if !component(tool.name) || !component(tool.version) || !component(tool.target) || tool.artifacts.is_empty() { fail error("invalid store entry") }
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.Fs.with_lock("$root/install.lock", .Exclusive) {
+        let all = facts(root)?
+        let row = hermes.core.at(all, tool.name) ?? .Null
+        let key = owner()?
+        let dest = "$root/$entry"
+        if std.sys.Fs.exists(dest)? {
+            let existing = variant(row, entry)
+            let path = verified(dest, entry, tool, existing)?
+            let selection = select_pin(existing, row, key)
+            if !hermes.config.same_value(selection, row) { record(root, hermes.config.with_field(all, tool.name, selection))? }
+            path
+        } else {
+            if lazy && (config.broken.is_some() || !hermes.config.flag_of(config.value("security.allow_lazy_installs") ?? .Bool(true)) ||
+                hermes.config.parse_flag(std.sys.Env.var("HERMES_DISABLE_LAZY_INSTALLS") ?? "") == .Some(true)) {
+                fail error("lazy installs are disabled")
+            }
+            let stage = "$root/.stage-$entry-${std.sys.Process.pid()}"
+            std.sys.Fs.create_dir(stage)?
+            defer { std.sys.Fs.remove_tree(stage) ?? () }
+            let tree = "$stage/tree"
+            std.sys.Fs.create_dir(tree)?
+            for item in tool.artifacts {
+                let archive = "$stage/archive"
+                let _ = fetch_artifact(item, archive, config)?
+                if item.url.ends_with(".tar.gz") || item.url.ends_with(".tgz") || item.url.ends_with(".tar.xz") {
+                    unpack(archive, tree, item.url.ends_with(".tar.xz"))?
+                }
+                else if item.url.ends_with(".zip") || item.url.ends_with(".vsix") { unzip(archive, tree)? }
+                else if item.url.ends_with(".deb") && tool.name.starts_with("llamacpp-") {
+                    let cmd = std.sys.argv_command(["dpkg-deb", "--extract", archive, "$stage/deb"])
+                    cmd.timeout_ns = 60000000000
+                    let extracted = std.sys.Process.run(cmd) ?? fail error("cannot extract pinned libgomp with dpkg-deb")
+                    if !(extracted.status is .Code(0)) { fail error("cannot extract pinned libgomp") }
+                }
+                else { fail error("unsupported archive format") }
+            }
+            let children = std.sys.Fs.list(tree)?
+            let payload = if children.len() == 1 && children[0].kind == .Dir { "$tree/${children[0].name}" } else { tree.clone() }
+            if tool.name.starts_with("llamacpp-") {
+                let paths: Vec<str> = []
+                entries(tree, "", mut paths)?
+                paths.sort()
+                let server = ""
+                for path in paths { if path == "llama-server" || path.ends_with("/llama-server") { server = path.clone(); break } }
+                if server.is_empty() { fail error("archive contains no llama-server") }
+                payload = std.path.parent("$tree/$server") ?? tree.clone()
+                if std.sys.Fs.exists("$stage/deb")? {
+                    let triplet = if tool.target == "linux-arm64" { "aarch64-linux-gnu" } else { "x86_64-linux-gnu" }
+                    let _ = std.sys.Fs.copy_file("$stage/deb/usr/lib/$triplet/libgomp.so.1", "$payload/libgomp.so.1")?
+                }
+            }
+            let fact = hermes.core.Obj.new()
+            fact.text("entry", entry)
+            fact.text("target", tool.target)
+            fact.text("version", tool.version)
+            fact.put("env", hermes.core.Obj.new().done())
+            fact.put("artifacts", hashes(tool))
+            fact.text("digest", tree_digest(payload)?)
+            std.sys.Fs.rename(payload, dest)?
+            record(root, hermes.config.with_field(all, tool.name, select_pin(fact.done(), row, key))) catch {
+                e => { std.sys.Fs.rename(dest, payload) ?? (); fail e },
+            }
+            dest
+        }
+    }?
+}
+
+pub fn remove(root: str, name: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { Error, std.sys.IoError } {
+    std.sys.Fs.with_lock("$root/install.lock", .Exclusive) {
+        let all = facts(root)?
+        if hermes.core.at(all, name) is .Some(row) {
+            let owners = hermes.core.items_at(row, "owners")
+            let key = owner()?
+            if owners.any({ claim => claim.as_str() != .Some(key.clone()) }) { fail error("tool is still used by another install: $name") }
+            let entry = hermes.core.text_or(row, "entry", "")
+            let version = hermes.core.text_or(row, "version", "")
+            let target = hermes.core.text_or(row, "target", "")
+            if !component(entry) || entry != "$name-$version-$target" { fail error("invalid store entry") }
+            let dir = "$root/$entry"
+            if std.sys.Fs.lstat(dir)?.kind != .Dir || tree_digest(dir)? != hermes.core.text_or(row, "digest", "") { fail error("modified tool: $name") }
+            let previous = hermes.core.items_at(row, "previous")
+            let next = if previous.is_empty() { hermes.config.without_field(all, name) } else {
+                let old = previous[0].clone()
+                if previous.len() > 1 { old = hermes.config.with_field(old, "previous", hermes.core.list(previous.slice(1, previous.len()))) }
+                hermes.config.with_field(all, name, old)
+            }
+            record(root, next)?
+            std.sys.Fs.remove_tree(dir)?
+            true
+        } else { false }
+    }?
+}

@@ -1,0 +1,262 @@
+namespace hermes.ops
+
+priv fn quick_file(rel: str) -> bool {
+    match rel {
+        "state.db" | "state.blood.db" | "config.yaml" | ".env" | "auth.json" | "cron/jobs.json" |
+        "cron/executions.db" | "gateway_state.json" | "channel_directory.json" | "channel_aliases.json" |
+        "processes.json" | "gateway/discord_message_recovery.db" | "projects.db" | "response_store.db" |
+        "memory_store.db" | "verification_evidence.db" | "kanban.db" | "feishu_comment_pairing.json" => true,
+        _ => rel.starts_with("pairing/") || rel.starts_with("platforms/pairing/") ||
+            (rel.starts_with("kanban/boards/") && !rel.contains("/workspaces/") && !rel.contains("/attachments/")),
+    }
+}
+
+priv fn snapshot_id(label: str) -> str needs { std.sys.Clock } {
+    let id = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%d-%H%M%S")
+    if label.is_empty() { return id }
+    let slug = label.replace("%","%25").replace("/","%2F").replace("\\","%5C").replace(":","%3A")
+    "$id-$slug"
+}
+
+priv fn destination(a: Args) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let filename = "hermes-backup-${stamp()}.zip"
+    let output = hermes.config.expand_path(a.value("output", "${std.sys.Env.var("HOME") ?? "."}/$filename"))
+    if directory(output) { return "$output/$filename" }
+    if std.text.ascii_lower_str(output).ends_with(".zip") { output } else { "$output.zip" }
+}
+
+priv fn consistent(path: str) needs { std.sys.Fs } fails { hermes.config.ConfigError } {
+    if path.ends_with(".db") {
+        for suffix in ["-wal","-journal"] {
+            if exists("$path$suffix") { fail hermes.config.ConfigError.of("Cannot safely snapshot $path while $suffix exists. No files replaced.") }
+        }
+    }
+}
+
+pub fn integrity(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("PRAGMA integrity_check")?
+    if rows.rows.len() != 1 || rows.rows[0].vals[0].as_str() != .Some("ok") { fail bsqlite.Error.Corrupt }
+}
+
+priv fn check_image(image: [u8]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let copy = bsqlite.Database.open_memory(image,.Reader)?
+    defer copy.close()
+    integrity(mut copy)?
+}
+
+/// Read one committed snapshot including WAL frames. Never checkpoint the source.
+priv fn snapshot_db(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer db.close()
+    let image = db.export_bytes()?
+    check_image(image)?
+    image
+}
+
+priv fn backup_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { hermes.config.ConfigError, std.sys.IoError } {
+    let before = std.sys.Fs.lstat(path)?
+    if before.kind != .File { fail hermes.config.ConfigError.of("Not a regular file: $path") }
+    if path.ends_with(".db") {
+        return snapshot_db(path) catch { e => fail hermes.config.ConfigError.of("Could not snapshot $path: $e") }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,268435456)?
+    if std.sys.Fs.lstat(path)? != before { fail hermes.config.ConfigError.of("File changed during backup: $path") }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn save(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process }
+    fails { hermes.config.ConfigError, std.sys.IoError } {
+    let home = a.home.clone()
+    if !directory(home) { return error("Hermes home directory not found at $home") }
+    let .Some(guard) = std.sys.Fs.try_lock_path("$home/backup")? else { return error("Another backup is already running.") }
+    defer guard.release()
+    say("Scanning ${hermes.config.show_home(home)} ...")
+    let quick = a.has("quick")
+    let paths: Vec<str> = []
+    collect(home,"",.Backup,true,mut paths)?
+    if quick {
+        paths = paths.filter { rel => quick_file(rel) }
+        for file in ["gateway_state.json","processes.json"] { if exists("$home/$file") { paths.push(file.clone()) } }
+    }
+    if paths.is_empty() { say("No files to back up.")
+        return 0 }
+    let snapshots = "$home/state-snapshots"
+    let id = snapshot_id(a.value("label"))
+    let output = if quick { "$snapshots/$id" } else { destination(a) }
+    if exists(output) { return error("cannot write backup to $output: already exists") }
+    let stage = "$snapshots/.staging-${std.sys.Process.pid()}"
+    if quick {
+        if exists(snapshots) && !directory(snapshots) { return error("Invalid snapshot directory") }
+        hermes.config.make_dir(snapshots)?
+        std.sys.Fs.create_dir_mode(stage,0o700u32)?
+    }
+    defer { if quick { std.sys.Fs.remove_tree(stage) ?? () } }
+    let z = zip.Archive.new()
+    say("Backing up ${paths.len()} files ...")
+    let total: u64 = 0
+    for rel in paths {
+        let path = "$home/$rel"
+        let data = backup_bytes(path)?
+        total += data.len()
+        if quick {
+            std.sys.Fs.make_dir_all(std.path.parent("$stage/$rel") ?? return error("Invalid backup path: $rel"))?
+            publish("$stage/$rel",data)?
+        } else {
+            if total > 536870912 { return error("Backup exceeds the in-memory archive limit") }
+            z.put(rel,data,.Deflated) ?? return error("Cannot archive $rel")
+        }
+    }
+    if quick {
+        std.sys.Fs.rename(stage,output)?
+        say("Snapshot created: $id")
+    } else {
+        let bytes = z.to_bytes()
+        std.sys.Fs.make_dir_all(std.path.parent(output) ?? ".") catch { e => return error("cannot write backup to $output: ${e.kind}") }
+        publish(output,bytes) catch { e => return error("cannot write backup to $output: ${e.kind}") }
+        say("\nBackup complete: $output\n  ${paths.len()} files, $total bytes → ${bytes.len()} bytes")
+        say("\nRestore with: hermes import ${std.path.file_name(output) ?? output.clone()}")
+    }
+    0
+}
+
+pub fn backup(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    save(a) catch {
+        std.sys.IoError { path, kind, .. } => error("$path: $kind"),
+        hermes.config.ConfigError { message, .. } => error(message),
+    }
+}
+
+pub fn pause(bytes: [u8], mut count: u64) -> Vec<u8> needs { std.sys.Clock } fails { hermes.config.ConfigError } {
+    let invalid = hermes.config.ConfigError.of("Cannot pause restored routines: invalid cron/jobs.json")
+    let store = std.json.Value.parse(std.text.from_utf8_lossy(bytes)) ?? fail invalid
+    let rows = hermes.core.at(store,"jobs") ?? store.clone()
+    let .List(items) = rows else { fail invalid }
+    let updated: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let job = items[i].clone()
+        if !job.is_object() { fail invalid }
+        if hermes.core.flag_at(job,"enabled") != .Some(false) && hermes.core.text_or(job,"state","") != "completed" {
+            job = hermes.config.with_field(job,"enabled",.Bool(false))
+            job = hermes.config.with_field(job,"state",.Str("paused"))
+            job = hermes.config.with_field(job,"paused_at",.Str(std.time.format_rfc3339(std.sys.Clock.wall())))
+            job = hermes.config.with_field(job,"paused_reason",.Str("Paused by the transfer: resume it to run it here"))
+            job = hermes.config.with_field(job,"skip_missed_on_resume",.Bool(true))
+            count += 1
+        }
+        updated.push(move job)
+    }
+    let result = hermes.core.list(move updated)
+    std.bytes.of_str(if store.is_object() { hermes.config.with_field(store,"jobs",result).encode() } else { result.encode() })
+}
+
+priv fn check_destination(home: str, rel: str) needs { std.sys.Fs } fails { hermes.config.ConfigError } {
+    if !safe_member(rel) || rel.starts_with("_external/") || rel == ".hermes-update-in-progress" || rel.starts_with(".staging-") || rel.starts_with("backups/") {
+        fail hermes.config.ConfigError.of("Unsafe archive path: $rel")
+    }
+    let path = home.clone()
+    for part in rel.split("/") {
+        path.push("/$part")
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) {
+            if (path == "$home/$rel" && st.kind != .File) || (path != "$home/$rel" && st.kind != .Dir) { fail hermes.config.ConfigError.of("Unsafe restore target: $path") }
+        }
+    }
+    consistent(path)?
+}
+
+priv fn restore(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process }
+    fails { hermes.config.ConfigError, std.sys.IoError } {
+    let file = a.value("zipfile")
+    if !exists(file) { return error("File not found: $file") }
+    let home = a.home.clone()
+    let limits = zip.Options { max_archive_bytes: 537919488, max_entry_bytes: 268435456, max_inflated_bytes: 536870912, max_inflate_bytes: 268435456 }
+    let z = zip.Archive.from_bytes_with(std.sys.Fs.read_regular_bounded_nofollow(file,limits.max_archive_bytes)?,limits) ?? return error("Not a valid zip file: $file")
+    let entries = z.entries()
+    if entries.is_empty() { return error("zip archive is empty") }
+    let prefix = ""
+    if entries[0].path.starts_with(".hermes/") { prefix = ".hermes/" }
+    if entries[0].path.starts_with("hermes/") { prefix = "hermes/" }
+    let marker = false
+    for entry in entries {
+        if !entry.path.starts_with(prefix) { prefix = "" }
+        let name = std.path.file_name(entry.path) ?? continue
+        if name == "config.yaml" || name == ".env" || name == "state.db" { marker = true }
+    }
+    if !marker { return error("zip does not appear to be a Hermes backup (no config.yaml, .env, or state databases found)") }
+    stopped_fleet(a.root())?
+    say("Backup contains ${entries.len()} files\nTarget: ${hermes.config.show_home(home)}")
+    if exists(home) && !directory(home) { return error("Invalid restore target") }
+    if !a.has("force") && directory(home) && !(std.sys.Fs.list(home)?).is_empty() {
+        say("\nWarning: Target directory already has Hermes configuration.\nImporting will overwrite existing files with backup contents.\n")
+        if !confirm("Continue?") { say("Aborted.")
+            return 1 }
+    }
+    say("\nChecking archive integrity ...")
+    hermes.config.make_dir(home)?
+    let .Some(guard) = std.sys.Fs.try_lock_path("$home/backup")? else { return error("Another backup is already running.") }
+    defer guard.release()
+    let id = "${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    let stage = "$home/.staging-$id"
+    std.sys.Fs.create_dir_mode(stage,0o700u32)?
+    defer std.sys.Fs.remove_tree(stage) ?? ()
+    let paths: Vec<str> = []
+    let paused: u64 = 0
+    for i in 0..entries.len() {
+        let rel = entries[i].path[prefix.len()..].clone()
+        if rel.ends_with("/") || rel.is_empty() { continue }
+        check_destination(home,rel)?
+        let name = std.path.file_name(rel) ?? return error("Invalid archive member")
+        if runtime_file(name) || name.ends_with(".lock") || name.ends_with(".db-wal") || name.ends_with(".db-shm") || name.ends_with(".db-journal") { continue }
+        if a.has("keep_host") && (name == ".env" || name == "config.yaml" || name == "auth.json" || rel == "active_profile") { continue }
+        let data = z.bytes_at(i,limits) ?? return error("Archive integrity check failed: $rel")
+        if name.ends_with(".db") && (try check_image(data)).is_err() { return error("Database integrity check failed: $rel") }
+        if rel == "cron/jobs.json" || rel.ends_with("/cron/jobs.json") { data = pause(data,mut paused)? }
+        let dest = "$stage/$rel"
+        if exists(dest) { return error("Duplicate archive member: $rel") }
+        std.sys.Fs.make_dir_all(std.path.parent(dest) ?? return error("Invalid backup path: $rel"))?
+        publish(dest,data)?
+        paths.push(move rel)
+    }
+    say("\nImporting ${paths.len()} files ...")
+    if install_files(home,stage,id,paths)? != 0 { return 1 }
+    say("Import complete: ${paths.len()} files restored\n  Target: ${hermes.config.show_home(home)}")
+    if paused > 0 { say("Routines paused: $paused") }
+    say("Done. Your Hermes configuration has been restored.")
+    0
+}
+
+pub fn import_backup(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    restore(a) catch {
+        std.sys.IoError { path, kind, .. } => error("$path: $kind"),
+        hermes.config.ConfigError { message, .. } => error(message),
+    }
+}
+
+pub fn install_files(home: str, stage: str, id: str, paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process }
+    fails { hermes.config.ConfigError, std.sys.IoError } {
+    let undo = "$home/backups/import-$id"
+    if exists("$home/backups") && !directory("$home/backups") { return error("Invalid backup directory") }
+    hermes.config.make_dir(undo)?
+    for rel in paths {
+        check_destination(home,rel)?
+        if exists("$home/$rel") {
+            std.sys.Fs.make_dir_all(std.path.parent("$undo/$rel") ?? return error("Invalid backup path: $rel"))?
+            publish("$undo/$rel",std.sys.Fs.read_regular_bounded_nofollow("$home/$rel",268435456)?)?
+        }
+    }
+    stopped_fleet(hermes.config.layout_root(home))?
+    say("Undo copy: $undo")
+    let written: Vec<str> = []
+    errdefer {
+        for rel in written.clone() {
+            if exists("$undo/$rel") { std.sys.Fs.rename("$undo/$rel","$home/$rel") ?? () }
+            else { std.sys.Fs.rename("$home/$rel","$stage/$rel") ?? () }
+        }
+    }
+    for rel in paths {
+        check_destination(home,rel)?
+        std.sys.Fs.make_dir_all(std.path.parent("$home/$rel") ?? return error("Invalid backup path: $rel"))?
+        std.sys.Fs.rename("$stage/$rel","$home/$rel")?
+        written.push(rel.clone())
+    }
+    0
+}

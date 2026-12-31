@@ -1,0 +1,205 @@
+namespace hermes.store
+
+@derive(Copy)
+pub struct ExportOptions {
+    pub max_export_messages: u64 = 20000
+    pub redact: bool = true
+    pub logical: bool = false
+}
+
+priv const MAX_DEPTH: u64 = 64
+
+/// `v` with every secret in its texts hidden, its shape kept. A text that is JSON itself, like the
+/// arguments of a tool call, is read the same way.
+priv fn hidden(v: std.json.Value, depth: u64) -> std.json.Value needs { hermes.core.CommandGuard } {
+    if depth > MAX_DEPTH { return .Str("***") }
+    if v is .Str(text) {
+        if text.starts_with("{") || text.starts_with("[") {
+            let inner: Option<std.json.Value> = try std.json.Value.parse(text)
+            if inner is .Some(doc) {
+                let clean = hidden(doc,depth + 1)
+                return if clean.encode() == doc.encode() { v.clone() } else { .Str(clean.encode()) }
+            }
+        }
+        return .Str(hermes.core.CommandGuard.redact(text))
+    }
+    if v is .List(items) {
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() { out.push(hidden(items.get(i),depth + 1)) }
+        return hermes.core.list(move out)
+    }
+    if v is .Object {
+        let out = hermes.core.Obj.new()
+        hermes.core.each_field(v) { k, item => out.put(k,hidden_field(k,item,depth + 1)) }
+        return hermes.core.Obj.done(move out)
+    }
+    v.clone()
+}
+
+/// A plain word is a secret only through its name, so name and value are judged together.
+priv fn hidden_field(key: str, v: std.json.Value, depth: u64) -> std.json.Value needs { hermes.core.CommandGuard } {
+    let clean = hidden(v,depth)
+    if !(clean is .Str(_)) { return clean }
+    let pair = hermes.core.Obj.new()
+    pair.put(key,clean.clone())
+    let text = hermes.core.Obj.done(move pair).encode()
+    let judged = hermes.core.CommandGuard.redact(text)
+    if judged == text { return clean }
+    let read = std.json.Value.parse(judged) ?? .Null
+    hermes.core.at(read,key) ?? .Str("***")
+}
+
+priv fn wire_row(cols: [bsqlite.ColSpec], row: bsqlite.OutRow, redact: bool) -> hermes.core.Obj needs { hermes.core.CommandGuard } {
+    let o = hermes.core.Obj.new()
+    for i in 0..cols.len() {
+        let key = cols[i].name
+        let cell = row.vals[i]
+        if key == "display_identity" || key == "display_order" { continue }
+        if key == "_compressed_summary" {
+            if cell.as_i64() == .Some(1) { o.flag(key,true) }
+            continue
+        }
+        match cell {
+            .Int(n) => o.int(key,n),
+            .Real(n) => o.float(key,n),
+            .Text(_) => {
+                let s = cell.as_str() ?? ""
+                // Read before anything is hidden: a mask inside the raw JSON would make it unreadable.
+                let value: std.json.Value = match key {
+                    "content" => decode_content(s),
+                    "tool_calls" | "display_metadata" => std.json.Value.parse(s) ?? .Null,
+                    _ => .Str(s.clone()),
+                }
+                o.put(key,if redact { hidden(value,0) } else { value })
+            },
+            _ => o.null(key),
+        }
+    }
+    o
+}
+
+priv fn iso(t: f64) -> str {
+    let micros = (t * 1000000.0).round_ties_even().to_i64()
+    let sec = std.time.format_rfc3339(std.time.Timestamp { ns: (micros / 1000000) * 1000000000 })
+    let suffix = if micros % 1000000 == 0 { "" } else {
+        let padded = "${1000000 + micros % 1000000}"
+        ".${padded[1..7]}"
+    }
+    "${sec[0..19]}$suffix+00:00"
+}
+
+priv fn timings(messages: [std.json.Value]) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    let counts = Map.new<str,u64>()
+    let intervals: Vec<std.json.Value> = []
+    let available: u64 = 0
+    let calls: u64 = 0
+    let first = 0.0
+    let last = 0.0
+    let largest: i64 = 0
+    let previous: u64 = 0
+    let prev_role = ""
+    for msg in messages {
+        let role = hermes.core.text_or(msg,"role","unknown")
+        let n = counts.get(role) ?? 0
+        counts.insert(role.clone(),n+1)
+        calls += hermes.core.items_at(msg,"tool_calls").len()
+        let .Some(timestamp) = msg.get_view("timestamp") else { continue }
+        let .Some(t) = timestamp.as_f64() else { continue }
+        if t < 0.0 || t > 4200000000.0 { continue }
+        let id = hermes.core.uint_at(msg,"id") ?? 0
+        if available == 0 { first = t } else {
+            let item = hermes.core.Obj.new()
+            let gap = if t < last { 0i64 } else { ((t-last)*1000.0).round_ties_even().to_i64() }
+            if gap > largest { largest = gap }
+            item.uint("from_message_id",previous)
+            item.uint("to_message_id",id)
+            item.text("from_role",prev_role)
+            item.text("to_role",role)
+            item.int("gap_ms",gap)
+            intervals.push(hermes.core.Obj.done(move item))
+        }
+        available += 1
+        previous = id
+        prev_role = role.clone()
+        last = t
+    }
+    o.text("source","message_timestamps")
+    o.flag("available",available > 0)
+    o.flag("complete",false)
+    if available > 0 { o.null("unavailable_reason") } else { o.text("unavailable_reason","no_timestamped_messages") }
+    let times = hermes.core.Obj.new()
+    times.uint("available",available)
+    times.uint("missing",messages.len()-available)
+    o.put("message_timestamps",hermes.core.Obj.done(move times))
+    if available > 0 {
+        o.text("first_message_at",iso(first))
+        o.text("last_message_at",iso(last))
+        o.int("wall_clock_ms",if last < first { 0 } else { ((last-first)*1000.0).round_ties_even().to_i64() })
+    } else {
+        o.null("first_message_at")
+        o.null("last_message_at")
+        o.null("wall_clock_ms")
+    }
+    if available > 1 { o.int("largest_gap_ms",largest) } else { o.null("largest_gap_ms") }
+    let roles = hermes.core.Obj.new()
+    for role in counts.keys_view() { roles.uint(role,counts.get(role) ?? 0) }
+    o.put("role_counts",hermes.core.Obj.done(move roles))
+    o.uint("tool_result_count",counts.get("tool") ?? 0)
+    o.uint("tool_calls_emitted",calls)
+    o.list("intervals",move intervals)
+    hermes.core.Obj.done(move o)
+}
+
+priv fn segment(mut db: bsqlite.Database, id: str, opts: ExportOptions) -> hermes.core.Obj needs { std.sys.Fs, hermes.core.CommandGuard } fails { Error, bsqlite.Error } {
+    let sessions = db.query_params("SELECT s.*,coalesce(p.prompt,s.system_prompt) AS system_prompt FROM sessions s LEFT JOIN system_prompts p ON p.hash=s.system_prompt_hash WHERE s.id=?", [bsqlite.OwnedVal.text(id)])?
+    if sessions.is_empty() { fail Error.Invalid("Unknown session $id") }
+    let o = wire_row(sessions.columns,sessions.rows[0],opts.redact)
+    let limit = opts.max_export_messages
+    let max_rows = if limit == 0 || limit >= std.i64.MAX.to_u64() { -1i64 } else { limit.to_i64() + 1 }
+    let rows = db.query_params("SELECT * FROM messages WHERE session_id=? ORDER BY id LIMIT ?", [bsqlite.OwnedVal.text(id),.Int(max_rows)])?
+    if limit > 0 && rows.len() > limit {
+        fail Error.Invalid("Session '$id' has more than $limit exportable messages. Set sessions.max_export_messages to 0 to disable the guard.")
+    }
+    let messages: Vec<std.json.Value> = []
+    for row in rows.rows { messages.push(hermes.core.Obj.done(wire_row(rows.columns,row,opts.redact))) }
+    let timing = timings(messages)
+    o.list("messages",move messages)
+    o.put("timings",timing)
+    o
+}
+
+pub fn export_jsonl(mut db: bsqlite.Database, ids: [str], opts: ExportOptions) -> str needs { std.sys.Fs, hermes.core.CommandGuard } fails { Error, bsqlite.Error } {
+    db.transaction(|mut tx: bsqlite.Database| -> str {
+        let output = ""
+        for id in ids {
+            let chain: Vec<str> = if opts.logical { lineage(mut tx,id)? } else { [id.clone()] }
+            if chain.is_empty() { fail Error.Invalid("Unknown session $id") }
+            let segments: Vec<std.json.Value> = []
+            let messages: Vec<std.json.Value> = []
+            let names: Vec<std.json.Value> = []
+            for entry in chain {
+                let o = segment(mut tx,entry,opts)?
+                if opts.logical {
+                    let v = hermes.core.Obj.done(move o)
+                    for msg in hermes.core.items_at(v,"messages") { messages.push(msg.clone()) }
+                    segments.push(v)
+                    names.push(.Str(entry.clone()))
+                } else { output.push(hermes.core.Obj.encode(move o)) }
+            }
+            if opts.logical {
+                let tip = hermes.core.Obj.new()
+                hermes.core.each_field(segments[segments.len()-1]) { k,v => tip.put(k,v.clone()) }
+                tip.list("segments",move segments)
+                tip.list("lineage_session_ids",move names)
+                tip.uint("message_count",messages.len())
+                let timing = timings(messages)
+                tip.list("messages",move messages)
+                tip.put("timings",timing)
+                output.push(hermes.core.Obj.encode(move tip))
+            }
+            output.push("\n")
+        }
+        output
+    })?
+}

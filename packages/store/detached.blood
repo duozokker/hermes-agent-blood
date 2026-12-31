@@ -1,0 +1,98 @@
+namespace hermes.store
+
+pub struct Detached {
+    pub admission: str
+    pub pid: i64
+    pub birth: f64
+    pub socket: str
+    pub boot_id: Option<str> = .None
+}
+
+priv const DETACHED: str = "gateway.detached_worker.v1."
+priv const HELD: str = "gateway.detached_worker_hold.v1."
+
+priv fn valid_identity(record: std.json.Value) -> bool {
+    let birth=(hermes.core.at(record,"birth") ?? .Null).as_f64() ?? return false
+    std.f64.is_finite(birth) && (hermes.core.uint_at(record,"pid") ?? 0)>0 &&
+        !hermes.core.text_or(record,"session_id","").is_empty() && !hermes.core.text_or(record,"socket","").is_empty()
+}
+
+/// While the new owner has no process proof, keep the old execution fenced, including unattended turns.
+pub fn hold_detached(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows=db.query("""
+        SELECT m.key,m.value,a.target_session_id,a.admission_id,w.execution_id,w.generation
+        FROM worker_executions w JOIN session_admissions a ON w.execution_id='admission-worker:'||a.admission_id
+          AND w.owner_epoch=a.owner_epoch AND w.generation=a.generation
+        JOIN state_meta m ON m.key='gateway.detached_worker.v1.'||w.execution_id
+        WHERE w.kind='compute' AND w.status IN ('unknown','terminal') AND a.status='unknown'
+        """)?
+    for row in rows.rows {
+        let v=row.vals
+        let record=std.json.Value.parse(v[1].as_str() ?? "") ?? continue
+        if !valid_identity(record) { continue }
+        if hermes.core.text_at(record,"execution_id")!=v[4].as_str() || hermes.core.text_at(record,"admission_id")!=v[3].as_str() { continue }
+        if hermes.core.uint_at(record,"generation").map({ move n => n.to_i64() })!=v[5].as_i64() { continue }
+        let stamp=now()
+        let hold=replace_field(record,"target_session_id",.Some(.Str(v[2].as_str() ?? "")))
+        hold=replace_field(hold,"first_detected_at",.Some(std.json.Value.from_f64(stamp)))
+        hold=replace_field(hold,"check_deadline_at",.Some(std.json.Value.from_f64(stamp+30.0)))
+        save_meta(mut db,"$HELD${v[4].as_str() ?? ""}",hold)?
+        let _=db.exec_params("DELETE FROM state_meta WHERE key=?",[v[0].clone()])?
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Liveness { Dead, Alive, Unverified }
+
+/// Probe outside the database transaction. An inconclusive deadline leaves the hold intact.
+pub fn recheck_detached(mut db: bsqlite.Database, epoch: i64, execution: str, probe: |std.json.Value| -> Liveness from { probe })
+    -> Option<Liveness> needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error } {
+    let key="$HELD$execution"
+    let hold=meta_value(mut db,key)?
+    if !valid_identity(hold) || hermes.core.text_or(hold,"execution_id","")!=execution { return .None }
+    let started=(hermes.core.at(hold,"first_detected_at") ?? .Null).as_f64() ?? return .None
+    let root=hermes.core.text_or(hold,"target_session_id","")
+    let admission=hermes.core.text_or(hold,"admission_id","")
+    let gen=(hermes.core.uint_at(hold,"generation") ?? return .None).to_i64()
+    if execution!="admission-worker:$admission" || root.is_empty() || gen<1 { return .None }
+    let verdict=Liveness.Unverified
+    for offset in [0.0f64,1.0,3.0,7.0,15.0,30.0] {
+        let delay=started+offset-now()
+        if delay>0.0 { std.sys.Clock.sleep(std.time.millis((std.f64.min(delay,30.0)*1000.0).to_i64())) }
+        fence(mut db,epoch)?
+        if meta_value(mut db,key)?.encode()!=hold.encode() { return .None }
+        verdict=probe(hold)
+        if verdict!=.Unverified || now()>=started+30.0 { break }
+    }
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<Liveness> {
+        fence(mut tx,epoch)?
+        if meta_value(mut tx,key)?.encode()!=hold.encode() { return .None }
+        let link=tx.query_params("""
+            SELECT a.owner_epoch,a.started_at FROM session_admissions a JOIN worker_executions w
+            ON w.execution_id=? AND w.owner_epoch=a.owner_epoch AND w.generation=a.generation
+            JOIN sessions s ON s.id=a.target_session_id AND s.runtime_generation=a.generation
+            WHERE a.admission_id=? AND a.target_session_id=? AND a.generation=? AND a.status='unknown'
+              AND w.kind='compute' AND w.status IN ('unknown','terminal')
+            """,[bsqlite.OwnedVal.text(execution),bsqlite.OwnedVal.text(admission),bsqlite.OwnedVal.text(root),.Int(gen)])?
+        if link.is_empty() { return .None }
+        if verdict==.Unverified { return .Some(verdict) }
+        if verdict==.Alive {
+            let previous=link.rows[0].vals[0].as_i64() ?? 0
+            let _=tx.exec_params("""
+                UPDATE worker_executions SET owner_epoch=?,status=CASE WHEN status='unknown' THEN 'running' ELSE status END
+                WHERE owner_epoch=? AND (execution_id=? OR (kind='child' AND execution_id>=? AND execution_id<?))
+                """,[bsqlite.OwnedVal.Int(epoch),.Int(previous),bsqlite.OwnedVal.text(execution),
+                bsqlite.OwnedVal.text("$execution/child:"),bsqlite.OwnedVal.text("$execution/child;")])?
+            let _=tx.exec_params("""
+                UPDATE session_admissions SET owner_epoch=?,status='started' WHERE target_session_id=? AND generation=? AND owner_epoch=? AND status='unknown'
+                """,[bsqlite.OwnedVal.Int(epoch),bsqlite.OwnedVal.text(root),.Int(gen),.Int(previous)])?
+            turn_clock(mut tx,root,.Some(real(link.rows[0].vals[1])))?
+            let _=tx.exec_params("UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?",[bsqlite.OwnedVal.text(root)])?
+            let record=hold.clone()
+            for field in ["target_session_id","first_detected_at","check_deadline_at"] { record=replace_field(record,field,.None) }
+            save_meta(mut tx,"$DETACHED$execution",record)?
+        }
+        let _=tx.exec_params("DELETE FROM state_meta WHERE key=?",[bsqlite.OwnedVal.text(key)])?
+        .Some(verdict)
+    })?
+}

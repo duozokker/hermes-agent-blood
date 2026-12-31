@@ -1,0 +1,142 @@
+namespace hermes.kanban
+
+/// One value per running session, held by the tool callback in the agent host.
+pub struct Activity {
+    pub next_heartbeat: i64 = 0
+    pub next_poll: i64 = 0
+    pub seen: Option<i64> = .None
+}
+
+/// Call after any tool, including non-board tools. The first poll establishes
+/// the watermark because context already includes the existing conversation.
+pub fn activity(mut db: bsqlite.Database,c: Lease,mut state: Activity,ttl: i64 = 900) -> Option<str>
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
+    let time = now()
+    if time>=state.next_heartbeat {
+        state.next_heartbeat=time+60
+        if !heartbeat(mut db,c,"",ttl)? { fail Refused { message:"stale worker claim" } }
+    }
+    if time<state.next_poll { return .None }
+    state.next_poll=time+6
+    let first = state.seen.is_none()
+    let fresh: Vec<str> = []
+    let after = state.seen ?? 0
+    state.seen=.Some(after)
+    for row in rows(mut db,"SELECT id,author,body FROM task_comments WHERE task_id=? AND id>? ORDER BY id",[sql(c.id),.Int(after)])? {
+        state.seen=.Some(number(row,"id"))
+        let author = field(row,"author").trim()
+        let body = field(row,"body").trim()
+        if first || author==c.profile || body.is_empty() { continue }
+        if author.is_empty() { author="operator" }
+        fresh.push("- $author: $body".replace("\n","\n  "))
+    }
+    if fresh.is_empty() { return .None }
+    let label = if fresh.len()==1 { "note" } else { "notes" }
+    let lines = std.text.join(fresh,"\n")
+    .Some("New $label on your kanban task (delivered mid-run; each note starts with its author's name, which may be another agent rather than the user). Take it into account for the work you're doing right now:\n$lines")
+}
+
+pub fn after_tool(work: Work,mut state: Activity,ttl: i64 = 900) -> bool
+    needs { std.sys.Fs,std.sys.Clock,hermes.core.SessionHost } fails { bsqlite.Error,Refused } {
+    let note = {
+        let db = open(work.board.db)?
+        defer bsqlite.Database.close(move db)
+        activity(mut db,work.claim,mut state,ttl)?
+    }
+    let .Some(text) = note else { return false }
+    hermes.core.SessionHost.steer(work.turn.session_id,text) ?? false
+}
+
+pub struct Retry {
+    pub retryable: bool = false
+    pub reason: str = ""
+    pub turn_exit: str = ""
+    pub code: i64 = 1
+}
+
+/// The host owns the classifier's typed failure and the shared /goal judge.
+/// A plain TurnReport alone never authorizes an in-place retry.
+pub service WorkerPolicy {
+    fn failure(turn_id: str) -> Retry;
+    fn judge(goal: str,answer: str) -> (str,str) fails { Refused };
+}
+
+pub struct Attempts {
+    pub nudge: bool = true
+    pub retries: u64 = 3
+}
+
+pub fn attempts() -> Attempts needs { std.sys.Env } {
+    let stop = std.text.ascii_lower_str((std.sys.Env.var("HERMES_KANBAN_STOP_NUDGE") ?? "").trim())
+    let retry = std.text.ascii_lower_str((std.sys.Env.var("HERMES_KANBAN_TURN_RECOVERY") ?? "").trim())
+    let off = ["0","false","no","off"]
+    Attempts { nudge:!off.any({ k => k==stop }),
+        retries:if off.any({ k => k==retry }) { 0 } else { std.num.clamp(std.num.parse_i64(retry) ?? 3,0,10).to_u64() } }
+}
+
+priv fn short_reason(text: str,limit: u64) -> str {
+    let line = text.trim().replace("\n"," ")
+    if line.len()<=limit { return line.clone() }
+    "${hermes.core.clip(line,limit-1)}…"
+}
+
+/// For an in-process Workers.start. Provide Turns with the board tools, the
+/// worker prompt flag, and the same session journal for each continuation.
+pub fn run_worker(work: Work,settings: Attempts = Attempts {}) -> i64
+    needs { std.sys.Fs,std.sys.Clock,hermes.core.Turns,WorkerPolicy } fails { bsqlite.Error,Refused } {
+    let db = open(work.board.db)?
+    defer bsqlite.Database.close(move db)
+    let c = work.claim
+    let t = task(mut db,c.id)?
+    let goal_mode = hermes.core.flag_at(t,"goal_mode") ?? false
+    let goal = "${field(t,"title")}\n\n${field(t,"body")}"
+    let budget = hermes.core.uint_at(t,"goal_max_turns") ?? 250
+    if budget==0 { budget=250 }
+    let turn = work.turn.clone()
+    let recovered: u64 = 0
+    let nudges: u64 = 0
+    let used: u64 = 0
+    let finalize = false
+    while owns(c,task(mut db,c.id)?) {
+        let report = hermes.core.Turns.run(turn)
+        if !owns(c,task(mut db,c.id)?) { return 0 }
+        if report.ending is .Interrupted { return 1 }
+        if report.ending is .Failed {
+            let f = WorkerPolicy.failure(turn.turn_id)
+            if !f.retryable || recovered>=settings.retries || f.turn_exit.starts_with("max_iterations_reached") ||
+                f.reason=="billing" || f.reason=="rate_limit" || f.reason=="upstream_rate_limit" { return f.code }
+            let delay = [15i64,45,90][std.num.min(recovered,2)]
+            std.sys.Clock.sleep(std.time.seconds(delay))
+            recovered+=1
+            let detail = short_reason(report.error,300)
+            if detail.is_empty() { detail="provider stream failure" }
+            turn.text=retry_note(c.id,recovered,settings.retries,detail)
+            continue
+        }
+        used+=1
+        if !goal_mode {
+            if !settings.nudge || nudges>=2 { return 0 }
+            nudges+=1
+            turn.text=stop_note(c.id)
+            continue
+        }
+        let (verdict,reason) = WorkerPolicy.judge(goal,report.text)?
+        let block = ""
+        if verdict=="blocked" || verdict=="needs_user" || verdict=="needs_external" {
+            block="Goal-mode judge ruled the goal unachievable: $reason"
+        } else if verdict=="done" && finalize {
+            block="Goal-mode worker's output looked complete but it never called kanban_complete after a finalize nudge ($reason)."
+        } else if used>=budget {
+            block="Goal-mode worker exhausted its turn budget ($used/$budget) without completing the task. Last judge verdict: ${short_reason(reason,300)}"
+        }
+        if !block.is_empty() {
+            let _ = transition(mut db,c.id,"blocked",envelope("reason",.Str(block.clone())),.Some(c.clone()))?
+            return 0
+        }
+        if verdict=="done" {
+            finalize=true
+            turn.text=finalize_note(short_reason(reason,400))
+        } else { turn.text=continue_note(short_reason(reason,400)) }
+    }
+    0
+}

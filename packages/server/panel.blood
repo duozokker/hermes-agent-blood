@@ -1,0 +1,456 @@
+/// The dashboard server: who may use it, signing in and out, and its lifetime. Its routes are in
+/// `panel_routes.blood`.
+///
+/// On this machine only, every `/api/` request carries the server's own token. Anywhere else there must be
+/// a user name and password, and the whole server is behind that sign-in; without one it does not start.
+namespace hermes.server
+
+priv const TOKEN_HEADER: str = "X-Hermes-Session-Token"
+priv const ACCESS_COOKIE: str = "hermes_session_at"
+priv const REFRESH_COOKIE: str = "hermes_session_rt"
+priv const PROVIDER_COOKIE: str = "hermes_session_provider"
+priv const SOCKET_PROTOCOL: str = "hermes-gateway-v1"
+priv const TICKET_PROTOCOL: str = "hermes-gateway-ticket."
+priv const TICKET_SECONDS: u64 = 30
+/// Sign-in attempts that may be made in `ATTEMPT_WINDOW` seconds, by everyone together: the listener does
+/// not say which address a request came from.
+priv const MAX_ATTEMPTS: u64 = 10
+priv const ATTEMPT_WINDOW: u64 = 60
+priv const PORT_IN_USE: str = "dashboard_port_in_use"
+
+pub struct PanelSite {
+    pub host: str = "127.0.0.1"
+    /// 0 picks a free port.
+    pub port: u16 = 9119
+    /// What local clients send with every request.
+    pub token: str
+    pub login: Option<BasicLogin> = .None
+    /// Why there is no sign-in, for the refusal to start.
+    pub login_problem: str = ""
+    /// `dashboard.public_url`: the address people use when a proxy stands in front.
+    pub public_url: str = ""
+    /// A built dashboard to serve; empty serves a short page instead.
+    pub static_dir: str = ""
+    pub home: str
+    /// The folder that holds `profiles/`; the default profile's home.
+    pub root: str
+    pub profile: str = "default"
+    pub version: str = ""
+    /// The session database `hermes.store.choose_path` picked for `home`; empty picks it on every request.
+    pub state_path: str = ""
+    /// `hermes serve`: for programs only, without a page.
+    pub headless: bool = false
+    /// The secret in the address of this server's own pages where nobody signs in; empty has no pages there.
+    pub page_key: str = ""
+}
+
+priv fn fresh_secret() -> str needs { std.sys.Random } fails { SiteError } {
+    random_text(32) catch { _ => fail SiteError { code: "no_random", message: "This machine has no random numbers to make a secret with." } }
+}
+
+/// Reads the dashboard's settings. `HERMES_DASHBOARD_SESSION_TOKEN` fixes the token, else it is new each time.
+pub fn PanelSite.read(home: str, profile: str, version: str, host: str = "127.0.0.1", port: u16 = 9119) -> PanelSite
+    needs { hermes.core.Settings, std.sys.Env, std.sys.Fs, std.sys.Random } fails { SiteError }
+{
+    let given = env("HERMES_DASHBOARD_SESSION_TOKEN")
+    let token = if given.is_empty() { fresh_secret()? } else { given }
+    let problem = ""
+    let login: Option<BasicLogin> = match (try BasicLogin.read(home)) {
+        .Ok(l) => .Some(l),
+        .Err(e) => { problem = e.message; .None },
+    }
+    PanelSite {
+        host: host.clone(), port, token, login, login_problem: problem
+        public_url: first_text([env("HERMES_DASHBOARD_PUBLIC_URL"), hermes.core.setting_text("dashboard.public_url", "").trim()])
+        static_dir: env("HERMES_WEB_DIST"), home: home.clone(), root: hermes.config.home_root(), profile: profile.clone(), version: version.clone()
+        page_key: fresh_secret()?
+    }
+}
+
+/// The host people reach the server by when a proxy stands in front; empty without one.
+pub fn PanelSite.public_host(s: PanelSite) -> str { host_name(url_parts(s.public_url).1) }
+
+/// Whether everyone has to sign in: always, unless only this machine can reach the server.
+pub fn PanelSite.is_gated(s: PanelSite) -> bool {
+    let public = s.public_host()
+    !is_loopback(s.host) || (!public.is_empty() && !is_loopback(public))
+}
+
+/// Refuses a server that others can reach and nobody has to sign in to.
+pub fn PanelSite.check(s: PanelSite) fails { SiteError } {
+    if !s.is_gated() || s.login is .Some(_) { return }
+    let reported = if s.login_problem.is_empty() { "" } else { "Bundled providers reported these issues:\n  • basic: ${s.login_problem}\n\n" }
+    fail SiteError {
+        code: "dashboard_auth_required"
+        message: "Refusing to bind dashboard to ${s.host} — the auth gate engages on non-loopback binds (${s.host}), but no auth providers are registered.\n\n${reported}Configure an auth provider before exposing the Webapp or dashboard:\n  • Password: run `hermes webapp password`, or set dashboard.basic_auth.username and dashboard.basic_auth.password_hash in config.yaml.\nThere is no unauthenticated public-dashboard option. For local-only use, bind 127.0.0.1 and reach it through an SSH tunnel or a VPN."
+    }
+}
+
+/// What the dashboard's tasks share.
+priv struct DeskState {
+    /// Socket tickets nobody used, with the second they end.
+    tickets: Vec<(str, u64)> = []
+    /// The seconds of the latest sign-in attempts.
+    attempts: Vec<u64> = []
+    lobby: Lobby = Lobby {}
+}
+
+/// Holds reference counts: every handle ends in `Desk.release`.
+pub struct Desk {
+    priv state: std.sync.Shared<std.sync.Mutex<DeskState>>
+    priv bell: std.sync.Shared<std.sync.Semaphore>
+    priv listener: http.ServerHandle
+}
+
+pub fn Desk.new(move listener: http.ServerHandle) -> Desk {
+    Desk { state: std.sync.Shared.new_mutex(DeskState {}), bell: std.sync.Shared.new(std.sync.Semaphore.new(0)), listener }
+}
+
+pub fn Desk.release(move d: Desk) {
+    let Desk { state, bell, listener } = move d
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release(move bell)
+    listener.release()
+}
+
+pub fn Desk.port(d: Desk) -> u16 { d.listener.port() }
+
+/// Stops the server and its sockets.
+pub fn Desk.close(d: Desk) {
+    d.state.with_mutex { mut s => s.lobby.closing = true }
+    std.sync.Shared.with(d.bell) { b => b.release(1) }
+    d.listener.shutdown()
+}
+
+pub fn Desk.is_closing(d: Desk) -> bool { d.state.with_mutex { mut s => s.lobby.closing } }
+
+/// Waits for a connection to serve; `false` once the desk closes. Whoever serves it takes it with
+/// `take_socket`.
+pub fn Desk.wait_socket(d: Desk) -> bool {
+    loop {
+        std.sync.Shared.with(d.bell) { b => b.acquire(1) }
+        let (found, closing) = d.state.with_mutex { mut s =>
+            let found = s.lobby.waiting.len() > s.lobby.claimed
+            if found { s.lobby.claimed += 1 }
+            (found, s.lobby.closing)
+        }
+        if found { return true }
+        if closing { return false }
+    }
+}
+
+pub fn Desk.take_socket(d: Desk) -> Option<Upgraded> {
+    d.state.with_mutex { mut s =>
+        s.lobby.claimed -= 1
+        (try s.lobby.waiting.remove(0)).ok()
+    }
+}
+
+pub fn Desk.admit(d: Desk, u: Upgraded) {
+    d.state.with_mutex { mut s => s.lobby.waiting.push(u.clone()) }
+    std.sync.Shared.with(d.bell) { b => b.release(1) }
+}
+
+/// A ticket that opens one socket within the next half minute. Browsers cannot send headers with a
+/// socket, and a lasting secret in its address would end up in logs.
+pub fn Desk.mint_ticket(d: Desk) -> str needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let ticket = random_text(32)?
+    let now = unix_seconds()
+    d.state.with_mutex { mut s =>
+        s.tickets.retain({ t => t.1 > now })
+        s.tickets.push((ticket.clone(), now + TICKET_SECONDS))
+    }
+    ticket
+}
+
+priv fn Desk.redeem(d: Desk, ticket: str) -> bool needs { std.sys.Clock } {
+    let now = unix_seconds()
+    d.state.with_mutex { mut s =>
+        s.tickets.retain({ t => t.1 > now })
+        let before = s.tickets.len()
+        s.tickets.retain({ t => !is_same_secret(ticket, t.0) })
+        s.tickets.len() < before
+    }
+}
+
+/// Counts a sign-in attempt; `false` when there were too many.
+priv fn Desk.may_try(d: Desk) -> bool needs { std.sys.Clock } {
+    let now = unix_seconds()
+    d.state.with_mutex { mut s =>
+        s.attempts.retain({ at => at + ATTEMPT_WINDOW > now })
+        if s.attempts.len() >= MAX_ATTEMPTS { return false }
+        s.attempts.push(now)
+        true
+    }
+}
+
+/// Who sent a request.
+priv enum Caller {
+    /// The local token.
+    Local,
+    User { name: str },
+    /// Signed in, but the access token ran out: the answer has to carry new cookies.
+    Lapsed { refresh: str },
+    /// `had_cookie` tells an ended session from none.
+    Nobody { had_cookie: bool },
+}
+
+priv fn cookie_of(req: http.Request, name: str) -> str {
+    let all = req.header("Cookie") ?? return ""
+    http.Cookie.get(all, "__Host-$name") ?? http.Cookie.get(all, name) ?? ""
+}
+
+priv fn caller_of(site: PanelSite, req: http.Request) -> Caller needs { std.sys.Fs, std.sys.Clock } {
+    if !site.is_gated() {
+        let known = is_same_secret(req.header(TOKEN_HEADER) ?? "", site.token) || is_same_secret(req.bearer() ?? "", site.token)
+        return if known { .Local } else { .Nobody { had_cookie: false } }
+    }
+    let .Some(login) = site.login else { return .Nobody { had_cookie: false } }
+    if req.bearer() is .Some(token) { if login.user_of(token) is .Some(name) { return .User { name } } }
+    let access = cookie_of(req, ACCESS_COOKIE)
+    let refresh = cookie_of(req, REFRESH_COOKIE)
+    if login.user_of(access) is .Some(name) { return .User { name } }
+    if login.can_renew(refresh) { return .Lapsed { refresh } }
+    .Nobody { had_cookie: !access.is_empty() || !refresh.is_empty() }
+}
+
+/// Routes under `/api/` that need no credential: a client must be able to ask whether anyone is there.
+priv const OPEN_API: [str; 6] = [
+    "/api/health", "/api/status", "/api/config/defaults", "/api/config/schema", "/api/model/info", "/api/auth/providers",
+]
+/// What a browser needs before it can sign in.
+priv const OPEN_PAGES: [str; 3] = ["/login", "/auth/password-login", "/auth/logout"]
+priv const OPEN_FILES: [str; 7] = ["/assets/", "/dashboard-plugins/", "/ds-assets/", "/fonts/", "/fonts-terminal/", "/favicon.ico", "/apple-touch-icon.png"]
+
+/// Whether a route answers anyone. Decided by the route a request was matched to and not by its text, so
+/// that no way of spelling a path gets around it.
+priv fn is_open(site: PanelSite, req: http.Request) -> bool {
+    let route = req.route_pattern() ?? ""
+    if is_one_of(route, OPEN_API) || is_one_of(route, OPEN_PAGES) { return true }
+    if route.starts_with("/api/") || route.is_empty() { return false }
+    let path = path_of(req)
+    !site.is_gated() || OPEN_FILES.any({ p => path.starts_with(p) })
+}
+
+priv fn path_of(req: http.Request) -> str { std.text.from_utf8_lossy(req.path()) }
+
+/// The answer that ends a request before any handler sees it, or `.None` to let it in.
+priv fn check_panel(site: PanelSite, req: http.Request) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock } {
+    if !accepts_host(req.header("Host") ?? "", site.host, site.public_host()) {
+        return .Some(detail_reply(400, "Invalid Host header. Dashboard requests must use the bound hostname or the configured public hostname."))
+    }
+    // The socket route judges its own credentials: a browser cannot send headers with it.
+    if is_open(site, req) || req.route_pattern() == .Some("/api/ws") { return .None }
+    let caller = caller_of(site, req)
+    if caller is .Nobody { had_cookie } { return .Some(turn_away(site, req, had_cookie)) }
+    if site.is_gated() && req.bearer() is .None { refuse_other_page(site, req) } else { .None }
+}
+
+priv fn marks_of(req: http.Request) -> PageMarks {
+    PageMarks {
+        origin: req.header("Origin") ?? "", fetch_site: req.header("Sec-Fetch-Site") ?? "", host: req.header("Host") ?? ""
+        forwarded_host: req.header("X-Forwarded-Host") ?? "", forwarded_proto: req.header("X-Forwarded-Proto") ?? ""
+    }
+}
+
+/// Reads that run git with names from the query, or ask a memory provider: another page may not start them either.
+priv const GUARDED_READS: [str; 3] = ["/api/git/review/list", "/api/git/review/diff", "/api/git/review/rev-parse"]
+
+/// The refusal of a request that works by its cookie and comes from another page.
+priv fn refuse_other_page(site: PanelSite, req: http.Request) -> Option<http.Response> {
+    let m = marks_of(req)
+    if req.method() == .Get || req.method() == .Head || req.method() == .Options {
+        let path = path_of(req)
+        if !is_one_of(path, GUARDED_READS) && !path.starts_with("/api/memory/providers/") { return .None }
+        if !is_one_of(std.text.ascii_lower_str(m.fetch_site.trim()), ["same-site", "cross-site"]) { return .None }
+        return .Some(detail_reply(403, "Cookie-authenticated writes must come from this dashboard's own page."))
+    }
+    if is_own_page(m, site.public_url) { return .None }
+    .Some(detail_reply(403, "Cookie-authenticated writes must come from the dashboard's own origin. Set dashboard.public_url or forward the external X-Forwarded-Host and X-Forwarded-Proto."))
+}
+
+priv fn turn_away(site: PanelSite, req: http.Request, had_cookie: bool) -> http.Response {
+    if !site.is_gated() { return detail_reply(401, "Unauthorized") }
+    let next = safe_next(path_of(req))
+    let login_url = if next.is_empty() || next == "/" { "/login" } else { "/login?next=${url_component(next)}" }
+    if !(req.route_pattern() ?? "").starts_with("/api/") && (req.header("Accept") ?? "").contains("text/html") { return see_other(login_url) }
+    let o = hermes.core.Obj.new()
+    o.text("error", if had_cookie { "session_expired" } else { "unauthenticated" })
+    o.text("detail", "Unauthorized")
+    o.text("reason", if had_cookie { "invalid_or_expired_session" } else { "no_cookie" })
+    o.text("login_url", login_url)
+    json_reply(401, hermes.core.Obj.done(move o))
+}
+
+priv fn url_component(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+priv fn see_other(url: str) -> http.Response { http.Response.empty(302).with_header("Location", url) }
+
+/// Whether the browser reached the server over https, as the proxy in front reports it.
+priv fn is_https(site: PanelSite, req: http.Request) -> bool {
+    let (scheme, _) = url_parts(site.public_url)
+    std.text.ascii_lower_str(req.header("X-Forwarded-Proto") ?? "").trim() == "https"
+        || (scheme == "https" && host_name(req.header("Host") ?? "") == site.public_host())
+}
+
+/// Adds the cookies of a signed-in browser. Over https their names bind them to this very host.
+priv fn with_session(move r: http.Response, s: Signed, https: bool) -> http.Response {
+    let values: [(str, str, u64); 3] = [(ACCESS_COOKIE, s.access.clone(), s.ttl), (REFRESH_COOKIE, s.refresh.clone(), REFRESH_SECONDS), (PROVIDER_COOKIE, "basic", REFRESH_SECONDS)]
+    for (name, value, seconds) in values {
+        let full = if https { "__Host-$name" } else { name.clone() }
+        if http.Cookie.format(full, value, http.CookieOptions { secure: https, max_age: .Some(seconds) }) is .Some(line) { r = r.with_added_header("Set-Cookie", line) }
+    }
+    r
+}
+
+priv fn without_session(move r: http.Response) -> http.Response {
+    for name in [ACCESS_COOKIE, REFRESH_COOKIE, PROVIDER_COOKIE] {
+        for prefix in ["__Host-", ""] {
+            let options = http.CookieOptions { secure: !prefix.is_empty(), max_age: .Some(0) }
+            if http.Cookie.format("$prefix$name", "", options) is .Some(line) { r = r.with_added_header("Set-Cookie", line) }
+        }
+    }
+    r
+}
+
+/// `POST /auth/password-login`: JSON from a script, form fields from the sign-in page.
+priv fn sign_in(site: PanelSite, desk: Desk, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Random } {
+    let is_form = (req.header("Content-Type") ?? "").starts_with("application/x-www-form-urlencoded")
+    let raw = std.text.from_utf8_lossy(req.body_bytes())
+    let fields = if is_form { form_object(raw) } else { std.json.Value.parse(raw) ?? .Null }
+    let next = safe_next(hermes.core.text_or(fields, "next", ""))
+    let (status, why) = if !desk.may_try() {
+        (429u16, "Too many login attempts. Try again shortly.")
+    } else if site.login is .Some(login) && hermes.core.text_or(fields, "provider", "") == "basic" {
+        if login.sign_in(hermes.core.text_or(fields, "username", ""), hermes.core.text_or(fields, "password", "")) is .Some(signed) {
+            let to = if next.is_empty() { "/" } else { next }
+            let o = hermes.core.Obj.new()
+            o.flag("ok", true)
+            o.text("next", to)
+            let answer = if is_form { see_other(to) } else { json_reply(200, hermes.core.Obj.done(move o)) }
+            return with_session(move answer, signed, is_https(site, req))
+        }
+        (401u16, "Invalid credentials")
+    } else { (404u16, "Unknown provider") }
+    if is_form { login_page(site, next, why, status) } else { detail_reply(status, why) }
+}
+
+priv fn form_object(raw: str) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    for (k, v) in http.Form.parse(raw) { o.text(k, v) }
+    hermes.core.Obj.done(move o)
+}
+
+/// Signs out. Someone who is not signed in may still ask: the cookies go either way.
+priv fn sign_out(site: PanelSite, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let has_cookie = !cookie_of(req, ACCESS_COOKIE).is_empty() || !cookie_of(req, REFRESH_COOKIE).is_empty()
+    if site.is_gated() && has_cookie && refuse_other_page(site, req) is .Some(answer) { return answer }
+    if site.login is .Some(login) { login.revoke(cookie_of(req, ACCESS_COOKIE), cookie_of(req, REFRESH_COOKIE)) }
+    without_session(see_other("/login"))
+}
+
+priv fn login_page(site: PanelSite, next: str, why: str, status: u16) -> http.Response {
+    let notice = if why.is_empty() { "" } else { "<p role=\"alert\">${escape_html(why)}</p>" }
+    let form = if site.login is .Some(_) {
+        "<form method=\"post\" action=\"/auth/password-login\"><input type=\"hidden\" name=\"provider\" value=\"basic\"><input type=\"hidden\" name=\"next\" value=\"${escape_html(next)}\"><p><label>User name <input name=\"username\" autocomplete=\"username\" required autofocus></label></p><p><label>Password <input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label></p><p><button>Sign in</button></p></form>"
+    } else { "<p>Signing in is not set up on this server.</p>" }
+    page(status, "Sign in — Hermes Agent", "<h1>Hermes Agent</h1>$notice$form")
+}
+
+priv fn escape_html(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+priv fn page(status: u16, title: str, body: str) -> http.Response {
+    let text = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>$title</title><body>$body</body></html>"
+    http.Response.text(status, text).with_content_type("text/html; charset=utf-8").with_header("Cache-Control", "no-store")
+}
+
+/// Answers the request that opens a socket. A refusal is a plain 403, as a client of upstream sees it.
+priv fn open_socket(site: PanelSite, desk: Desk, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let key = http.websocket_accept_key(req.header("Sec-WebSocket-Key") ?? "")
+    if !(req.header("Upgrade") ?? "").eq_ignore_ascii_case("websocket") || key.is_empty() {
+        return .Reply(http.Response.empty(426).with_header("Sec-WebSocket-Version", "13"))
+    }
+    let offered = (req.header("Sec-WebSocket-Protocol") ?? "").split(",").map({ p => p.trim() })
+    let ours = offered.contains(SOCKET_PROTOCOL)
+    let m = marks_of(req)
+    // Only the own page gets a ticket, so no other page has a use for the socket.
+    let is_foreign = site.is_gated() && !web_origin(m.origin).is_empty() && !is_own_page(m, site.public_url)
+    if is_foreign || !accepts_origin(m.origin, m.host, site) || !knows_socket(site, desk, req, offered, ours) {
+        return .Reply(http.Response.empty(403))
+    }
+    let head = http.ResponseHead.new(101)
+    let answer: [(str, str); 4] = [("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Sec-WebSocket-Accept", key), ("Sec-WebSocket-Protocol", if ours { SOCKET_PROTOCOL } else { "" })]
+    for (name, value) in answer { if !value.is_empty() { let _ = try head.headers.set(name, value) } }
+    .Upgrade { head }
+}
+
+priv fn knows_socket(site: PanelSite, desk: Desk, req: http.Request, offered: Vec<str>, ours: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let query = query_of(req)
+    let tickets = offered.filter({ p => p.starts_with(TICKET_PROTOCOL) })
+    if !tickets.is_empty() { return ours && tickets.len() == 1 && desk.redeem(tickets[0].replace(TICKET_PROTOCOL, "")) }
+    let ticket = hermes.core.text_or(query, "ticket", "")
+    if !ticket.is_empty() { return desk.redeem(ticket) }
+    let token = hermes.core.text_or(query, "token", "")
+    if !site.is_gated() { return is_same_secret(token, site.token) }
+    match site.login { .Some(login) => login.user_of(token) is .Some(_), .None => false }
+}
+
+/// Binds the listener. The desk goes to `serve_panel`.
+pub fn open_panel(site: PanelSite) -> (http.BoundServer, Desk) needs { std.sys.Net, std.sys.Clock } fails { SiteError } {
+    site.check()?
+    let addr = bind_address(site.host)?
+    let config = http.Config { max_body: 1 << 40, max_chunked_wire: MAX_BODY + MAX_BODY / 4, max_head: 65_536, max_headers: 100, idle_ms: 75_000 }
+    let (server, handle) = bind_patiently(http.ServerConfig { addr, port: site.port, max_conns: MAX_CONNECTIONS, config, tick_ms: .Some(1000) }, 1) catch {
+        e => {
+            let taken = e.kind is .Other { code } && code == std.os.EADDRINUSE
+            fail SiteError { code: if taken { PORT_IN_USE } else { "dashboard_cannot_listen" }, message: "Cannot listen on ${site.host}:${site.port}: $e" }
+        },
+    }
+    (move server, Desk.new(move handle))
+}
+
+/// Serves until `Desk.close` or the end of `h`. `h` runs the turns of its sockets; whoever made it also runs `h.serve()`.
+pub fn serve_panel(site: PanelSite, move server: http.BoundServer, desk: Desk, h: hermes.rpc.Host, limits: hermes.rpc.Limits = hermes.rpc.Limits {})
+    needs {
+        hermes.core.HostMethods, hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks
+    }
+    fails { SiteError }
+{
+    let wanted = std.num.min(http.WorkerPool.max_workers(), PANEL_WORKERS)
+    let config = http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: MAX_CONNECTIONS }, workers: wanted }
+    let pool = http.WorkerPool.new(config) catch { _ => { server.close(); fail SiteError { code: "dashboard_stopped", message: "This machine cannot run $wanted request workers." } } }
+    defer pool.release()
+    let .Some(client) = h.connect("dashboard") else {
+        server.close()
+        fail SiteError { code: "dashboard_stopped", message: "The session host is full or closing" }
+    }
+    let fault: str = provide { http.SseHub.None, PanelHandler(site, desk, h, client, std.sys.Env.snapshot()) } {
+        scope {
+            // What the pages' client hears they ask for again when they are drawn. Its end is the host's.
+            let listener = fork {
+                while h.next(client, .None) is .Some(_) {}
+                desk.close()
+            }
+            let sockets = fork { desk.serve_sockets(h, limits) }
+            let workers = fork { pool.run() }
+            let ended: str = provide { http.WorkerLane.FromPool(pool) } {
+                provide { PanelExchange(site, desk), http.Ticker.None, http.PipeLane.None } {
+                    try { server.run()?; "" } catch { std.sys.IoError { kind, .. } => "$kind", _ => "two routes conflict" }
+                }
+            }
+            pool.close()
+            desk.close()
+            h.disconnect(client)
+            listener.join_ok()
+            workers.join_ok()
+            sockets.join_ok()
+            ended
+        }
+    }
+    if !fault.is_empty() { fail SiteError { code: "dashboard_stopped", message: "The dashboard server stopped: $fault" } }
+}

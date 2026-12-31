@@ -1,0 +1,760 @@
+/// Turns running for HTTP callers. A turn writes into its own buffer here, from whatever task runs
+/// it; the listener sends what is there and is woken when there is more.
+namespace hermes.server
+
+/// A comment goes out after this long without data, so proxies keep the stream open.
+priv const KEEPALIVE_NS: u64 = 10_000_000_000
+/// How often a waiting question looks for its answer.
+priv const ASK_POLL_MS: i64 = 50
+/// How often a turn that has to wait looks whether it is its turn.
+priv const TURN_POLL_MS: i64 = 20
+/// Seconds a question waits when `approvals.timeout` does not say.
+priv const ASK_SECONDS: u64 = 300
+
+/// One tool call of a turn.
+@derive(std.Json)
+pub struct Step {
+    pub call_id: str
+    pub name: str
+    pub arguments: str
+    pub output: Option<str> = .None
+    pub is_error: bool = false
+}
+
+/// What a turn did, whoever watches it.
+pub struct Tale {
+    pub text: str = ""
+    pub reasoning: str = ""
+    pub steps: Vec<Step> = []
+}
+
+pub fn Tale.add(mut t: Tale, event: hermes.core.Event) {
+    match event {
+        .Text { value } => t.text.push(value),
+        .Reasoning { value } => t.reasoning.push(value),
+        .ToolStarted { call_id, name, arguments } => t.steps.push(Step { call_id: call_id.clone(), name: name.clone(), arguments: arguments.clone() }),
+        .ToolFinished { call_id, name: _, output, is_error, ms: _ } => {
+            for i in 0..t.steps.len() {
+                if t.steps[i].call_id == call_id && t.steps[i].output is .None {
+                    t.steps[i].output = .Some(output.clone())
+                    t.steps[i].is_error = is_error
+                    return
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// How a turn is told to its caller.
+pub enum Flow {
+    /// Nothing until the end: the handler answers with the whole result.
+    Quiet,
+    Chat(ChatFlow),
+    Responses(ResponsesFlow),
+    Session(SessionFlow),
+}
+
+priv struct Question {
+    id: str
+    answer: Option<hermes.core.Approval> = .None
+}
+
+priv struct Live {
+    number: u64
+    request_id: u64
+    turn: hermes.core.TurnRequest
+    flow: Flow
+    tale: Tale = Tale {}
+    /// Bytes the client has not been sent.
+    out: str = ""
+    sent_at: u64 = 0
+    /// Whether it runs; until then it waits for its place in the conversation.
+    started: bool = false
+    /// The turn is over and `out` holds the rest.
+    finished: bool = false
+    /// No client is there, or not any more.
+    left: bool = false
+    stopping: bool = false
+    steers: Vec<str> = []
+    questions: Vec<Question> = []
+    /// Set for a request with an `Idempotency-Key`: what `said` is kept under.
+    ticket: Ticket = Ticket {}
+    /// Everything `out` ever held, for whoever sends the request again.
+    said: str = ""
+}
+
+/// The stream of a turn, read once more by a request that repeats the first one.
+priv struct Echo {
+    number: u64
+    request_id: u64
+    of: u64
+    out: str
+    sent_at: u64 = 0
+    finished: bool = false
+}
+
+priv struct HubState {
+    live: Vec<Live> = []
+    /// Numbers of streamed turns nobody runs yet.
+    queue: Vec<u64> = []
+    numbers: u64 = 0
+    /// Turns clients can ask about by id, and who follows them.
+    runs: Vec<Run> = []
+    watches: Vec<Watch> = []
+    /// Keyed requests that are not settled yet.
+    claims: Vec<Ticket> = []
+    echoes: Vec<Echo> = []
+    draining: bool = false
+    closing: bool = false
+}
+
+/// Holds reference counts: every handle ends in `Hub.release`.
+pub struct Hub {
+    priv state: std.sync.Shared<std.sync.Mutex<HubState>>
+    priv work: std.sync.Shared<std.sync.Semaphore>
+    priv listener: http.ServerHandle
+}
+
+pub fn Hub.new(move listener: http.ServerHandle) -> Hub {
+    Hub {
+        state: std.sync.Shared.new_mutex(HubState {})
+        work: std.sync.Shared.new(std.sync.Semaphore.new(0))
+        listener
+    }
+}
+
+pub fn Hub.share(h: Hub) -> Hub {
+    Hub { state: h.state.share(), work: h.work.share(), listener: h.listener.share() }
+}
+
+pub fn Hub.release(move h: Hub) {
+    let Hub { state, work, listener } = move h
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release(move work)
+    listener.release()
+}
+
+pub fn Hub.port(h: Hub) -> u16 { h.listener.port() }
+
+/// Lets running turns finish and refuses new ones.
+pub fn Hub.drain(h: Hub) { h.state.with_mutex { mut s => s.draining = true } }
+
+pub fn Hub.is_draining(h: Hub) -> bool { h.state.with_mutex { mut s => s.draining } }
+
+/// Stops every turn, then the listener.
+pub fn Hub.close(h: Hub) {
+    h.state.with_mutex { mut s =>
+        s.closing = true
+        for i in 0..s.live.len() { s.live[i].stopping = true }
+    }
+    h.ring()
+    h.listener.shutdown()
+}
+
+priv fn Hub.ring(h: Hub) { std.sync.Shared.with(h.work) { w => w.release(1) } }
+
+/// Turns that are not over.
+pub fn Hub.running(h: Hub) -> u64 {
+    h.state.with_mutex { mut s => s.running() }
+}
+
+priv fn HubState.running(s: HubState) -> u64 {
+    let n: u64 = 0
+    for l in s.live { if !l.finished { n += 1 } }
+    n
+}
+
+priv fn HubState.of_turn(s: HubState, turn_id: str) -> Option<u64> {
+    for i in 0..s.live.len() { if s.live[i].turn.turn_id == turn_id && !s.live[i].finished { return .Some(i) } }
+    .None
+}
+
+priv fn HubState.of_number(s: HubState, number: u64) -> Option<u64> {
+    for i in 0..s.live.len() { if s.live[i].number == number { return .Some(i) } }
+    .None
+}
+
+/// Whether a turn of this session is running.
+pub fn Hub.is_busy(h: Hub, session_id: str) -> bool {
+    h.state.with_mutex { mut s =>
+        for l in s.live { if !l.finished && l.turn.session_id == session_id { return true } }
+        false
+    }
+}
+
+pub enum Admission { Admitted(u64), Full, Draining }
+
+/// Takes a turn in. `limit` counts all turns of this server; 0 lets any number run.
+priv fn HubState.admit(mut s: HubState, turn: hermes.core.TurnRequest, request_id: u64, flow: Flow, limit: u64, now: f64, ticket: Ticket = Ticket {}) -> Admission {
+    if s.closing || s.draining { return .Draining }
+    if limit > 0 && s.running() >= limit { return .Full }
+    s.numbers += 1
+    s.live.push(Live { number: s.numbers, request_id, turn: turn.clone(), flow: flow.clone(), ticket: ticket.clone() })
+    s.tell(s.live.len() - 1, { mut f, mut out => f.begin(now, mut out) })
+    .Admitted(s.numbers)
+}
+
+/// Lets the flow of a turn write, for its own client and for those who sent the request again.
+priv fn HubState.tell<R>(mut s: HubState, i: u64, write: |mut Flow, mut str| -> R from { write }) -> R {
+    let before = s.live[i].out.len()
+    let answer = s.live[i].tell(write)
+    if !s.live[i].ticket.key.is_empty() {
+        let fresh = s.live[i].out[before..s.live[i].out.len()].clone()
+        s.live[i].said.push(fresh)
+        for e in 0..s.echoes.len() { if s.echoes[e].of == s.live[i].number { s.echoes[e].out.push(fresh) } }
+    }
+    answer
+}
+
+pub enum Claim { Mine, Held, Other }
+
+/// Reserves a key while its request is under way.
+pub fn Hub.claim(h: Hub, t: Ticket) -> Claim {
+    h.state.with_mutex { mut s =>
+        for c in s.claims { if c.key == t.key { return if c.digest == t.digest { .Held } else { .Other } } }
+        s.claims.push(t.clone())
+        .Mine
+    }
+}
+
+pub fn Hub.unclaim(h: Hub, key: str) { h.state.with_mutex { mut s => s.claims.retain({ c => c.key != key }) } }
+
+/// Sends the stream of the running turn with this key once more: its number and session. `.None` when it
+/// does not run.
+pub fn Hub.listen(h: Hub, key: str, request_id: u64) -> Option<(u64, str)> {
+    h.state.with_mutex { mut s =>
+        let .Some(i) = s.live.find_index({ l => l.ticket.key == key && !l.finished }) else { return .None }
+        s.numbers += 1
+        s.echoes.push(Echo { number: s.numbers, request_id, of: s.live[i].number, out: s.live[i].said.clone() })
+        .Some((s.numbers, s.live[i].turn.session_id.clone()))
+    }
+}
+
+/// Whether a turn may run: turns that go on with the same stored conversation do so one after another, in
+/// the order they came. A closing hub lets everything through, to be told that it is stopped.
+priv fn HubState.may_run(s: HubState, i: u64) -> bool {
+    if s.closing || s.live[i].turn.history is .Some(_) { return true }
+    for l in s.live {
+        if l.number < s.live[i].number && !l.finished && l.turn.history is .None && l.turn.session_id == s.live[i].turn.session_id { return false }
+    }
+    true
+}
+
+/// Marks a turn as running, for whoever asks about it.
+priv fn HubState.begin(mut s: HubState, i: u64, now: f64) {
+    s.live[i].started = true
+    if s.run_at(s.live[i].turn.turn_id) is .Some(r) {
+        s.runs[r].status = "running"
+        s.runs[r].updated_at = now
+    }
+}
+
+priv fn HubState.run_at(s: HubState, id: str) -> Option<u64> {
+    for i in 0..s.runs.len() { if s.runs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Starts a streamed turn; the flight number is what `pull` is asked for. Its id works as a run's, too:
+/// that is how what it asks is answered.
+pub fn Hub.start(h: Hub, turn: hermes.core.TurnRequest, request_id: u64, flow: Flow, limit: u64, ticket: Ticket = Ticket {}) -> Admission needs { std.sys.Clock } {
+    let now = unix_now()
+    let admission = h.state.with_mutex { mut s =>
+        let admission = s.admit(turn, request_id, flow, limit, now, ticket)
+        let .Admitted(number) = admission else { return admission }
+        s.forget_old(now)
+        s.runs.push(Run { id: turn.turn_id.clone(), session_id: turn.session_id.clone(), model: turn.model.clone(), created_at: now, updated_at: now })
+        s.queue.push(number)
+        admission
+    }
+    if admission is .Admitted(_) { h.ring() }
+    admission
+}
+
+pub enum Submission {
+    Taken,
+    /// The run an earlier request with the same key started.
+    Known { id: str, status: str },
+    OtherPayload,
+    Refused(Admission),
+}
+
+/// Takes a run in that goes on without a connection.
+pub fn Hub.submit(h: Hub, turn: hermes.core.TurnRequest, run: Run, limit: u64) -> Submission {
+    let done = h.state.with_mutex { mut s =>
+        s.forget_old(run.created_at)
+        for r in s.runs {
+            if run.key.is_empty() || r.key != run.key { continue }
+            return if r.digest == run.digest { Submission.Known { id: r.id.clone(), status: r.status.clone() } } else { .OtherPayload }
+        }
+        let admission = s.admit(turn, 0, .Quiet, limit, run.created_at)
+        let .Admitted(number) = admission else { return .Refused(admission) }
+        if s.of_number(number) is .Some(i) { s.live[i].left = true }
+        s.queue.push(number)
+        s.runs.push(run.clone())
+        .Taken
+    }
+    if done is .Taken { h.ring() }
+    done
+}
+
+/// Drops the events of runs that are long over, and later the runs.
+priv fn HubState.forget_old(mut s: HubState, now: f64) {
+    s.runs.retain({ r => !r.is_over() || now - r.updated_at < STATE_SECONDS })
+    for i in 0..s.runs.len() {
+        if !s.runs[i].is_over() || now - s.runs[i].created_at < EVENT_SECONDS { continue }
+        let id = s.runs[i].id.clone()
+        if s.watches.any({ w => w.run_id == id && !w.ended }) { continue }
+        s.runs[i].has_events = false
+        s.runs[i].frames = []
+    }
+}
+
+/// Runs a turn to its end on the calling task. `flow` is only told when the request has a key: another
+/// one may want the stream.
+pub fn Hub.run(h: Hub, turn: hermes.core.TurnRequest, request_id: u64, limit: u64, flow: Flow = .Quiet, ticket: Ticket = Ticket {}) -> Result<(hermes.core.TurnReport, Tale), Admission>
+    needs { hermes.core.Turns, hermes.core.CommandGuard, Shelf, std.sys.Clock }
+{
+    let now = unix_now()
+    let admission = h.state.with_mutex { mut s => s.admit(turn, request_id, if ticket.key.is_empty() { .Quiet } else { flow.clone() }, limit, now, ticket) }
+    let .Admitted(number) = admission else { return .Err(admission) }
+    while !h.may_begin(number) { std.sys.Clock.sleep(std.time.millis(TURN_POLL_MS)) }
+    let report = hermes.core.Turns.run(turn)
+    report.error = hermes.core.CommandGuard.redact(report.error)
+    let _ = h.wind_up(number, report)
+    let tale = h.close_turn(number, report)
+    h.state.with_mutex { mut s => s.live.retain({ l => l.number != number }) }
+    // A queued turn may have waited for this one.
+    h.ring()
+    .Ok((report, tale))
+}
+
+/// Tells the end of a turn and answers what is to be kept before the last bytes go out.
+priv fn Hub.wind_up(h: Hub, number: u64, report: hermes.core.TurnReport) -> Option<Keepsake> needs { std.sys.Clock } {
+    let now = unix_now()
+    h.state.with_mutex { mut s =>
+        let .Some(i) = s.of_number(number) else { return .None }
+        let tale = s.live[i].tale.clone()
+        // A turn that can be asked for again runs to its end without its client.
+        let left = s.live[i].left && s.live[i].ticket.key.is_empty()
+        s.tell(i, { mut f, mut out => f.end(report, tale, left, now, mut out) })
+    }
+}
+
+/// Sends the last bytes, and keeps the answer when the request has a key.
+priv fn Hub.close_turn(h: Hub, number: u64, report: hermes.core.TurnReport) -> Tale needs { Shelf, std.sys.Clock } {
+    let now = unix_now()
+    let (tale, key, settled): (Tale, str, Option<Settled>) = h.state.with_mutex { mut s =>
+        let .Some(i) = s.of_number(number) else { return (Tale {}, "", .None) }
+        s.tell(i, { mut f, mut out => f.close(mut out) })
+        s.live[i].finished = true
+        for e in 0..s.echoes.len() { if s.echoes[e].of == number { s.echoes[e].finished = true } }
+        let closing = s.closing
+        if s.run_at(s.live[i].turn.turn_id) is .Some(r) { s.runs[r].finish(report, closing, now) }
+        let tale = s.live[i].tale.clone()
+        let key = s.live[i].ticket.key.clone()
+        let kept: Option<Settled> = if key.is_empty() { .None } else { s.live[i].flow.settled(s.live[i].turn.session_id, report, tale, s.live[i].said) }
+        (tale, key, kept)
+    }
+    h.listener.wake()
+    if settled is .Some(k) { h.settle(key, k) }
+    tale
+}
+
+priv fn Hub.may_begin(h: Hub, number: u64) -> bool needs { std.sys.Clock } {
+    let now = unix_now()
+    h.state.with_mutex { mut s =>
+        let .Some(i) = s.of_number(number) else { return true }
+        let may = s.may_run(i)
+        if may { s.begin(i, now) }
+        may
+    }
+}
+
+/// The queued turns whose place it is.
+priv fn HubState.take_jobs(mut s: HubState, now: f64) -> Vec<u64> {
+    let jobs: Vec<u64> = []
+    let waiting: Vec<u64> = []
+    for number in s.queue.clone() {
+        let .Some(i) = s.of_number(number) else { continue }
+        if s.may_run(i) { s.begin(i, now); jobs.push(number) } else { waiting.push(number) }
+    }
+    s.queue = waiting
+    jobs
+}
+
+/// Runs streamed turns until the hub closes and the last one is over.
+pub fn Hub.serve(h: Hub) needs { hermes.core.Turns, hermes.core.CommandGuard, Shelf, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            std.sync.Shared.with(h.work) { w => w.acquire(1) }
+            let now = unix_now()
+            let (jobs, closing) = h.state.with_mutex { mut s => (s.take_jobs(now), s.closing) }
+            for number in jobs { running.push_linear(fork { h.run_streamed(number) }) }
+            if closing { break }
+            running = still_running(move running)
+        }
+        Vec.drain_with(move running) { move t => t.join_ok() }
+    }
+}
+
+/// The tasks that go on; the finished ones are done with.
+priv fn still_running(move all: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>>
+    needs { std.tasks.Tasks }
+{
+    let still = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    loop {
+        let .Ok(t) = try all.pop_linear() else { break () }
+        if t.is_finished() { t.join_ok() } else { still.push_linear(move t) }
+    }
+    Vec.drain_with(move all) { move t => t.join_ok() }
+    still
+}
+
+priv fn Hub.run_streamed(h: Hub, number: u64) needs { hermes.core.Turns, hermes.core.CommandGuard, Shelf, std.sys.Clock } {
+    let turn: Option<hermes.core.TurnRequest> = h.state.with_mutex { mut s =>
+        match s.of_number(number) { .Some(i) => .Some(s.live[i].turn.clone()), .None => .None }
+    }
+    let .Some(t) = turn else { return }
+    let report = hermes.core.Turns.run(t)
+    report.error = hermes.core.CommandGuard.redact(report.error)
+    if h.wind_up(number, report) is .Some(k) { Shelf.put(k.id, k.data, k.conversation) }
+    let _ = h.close_turn(number, report)
+    h.state.with_mutex { mut s => s.live.retain({ l => l.number != number || !l.left }) }
+    // The next turn of the conversation may have waited for this one.
+    h.ring()
+}
+
+/// Lets the flow write into the turn's buffer.
+priv fn Live.tell<R>(mut l: Live, write: |mut Flow, mut str| -> R from { write }) -> R {
+    let flow = std.mem.replace(mut l.flow, .Quiet)
+    let out = write(mut flow, mut l.out)
+    l.flow = move flow
+    out
+}
+
+priv fn Flow.begin(mut f: Flow, now: f64, mut out: str) {
+    match move f {
+        .Quiet => { f = .Quiet },
+        .Chat(c) => { c.begin(mut out); f = .Chat(move c) },
+        .Responses(r) => { r.begin(mut out); f = .Responses(move r) },
+        .Session(x) => { x.begin(now, mut out); f = .Session(move x) },
+    }
+}
+
+priv fn Flow.show(mut f: Flow, event: hermes.core.Event, now: f64, mut out: str) {
+    match move f {
+        .Quiet => { f = .Quiet },
+        .Chat(c) => { c.show(event, mut out); f = .Chat(move c) },
+        .Responses(r) => { r.show(event, mut out); f = .Responses(move r) },
+        .Session(x) => { x.show(event, now, mut out); f = .Session(move x) },
+    }
+}
+
+/// Puts a question to the client. `false` when this kind of caller has no way to answer one.
+priv fn Flow.ask(mut f: Flow, question: std.json.Value, now: f64, mut out: str) -> bool {
+    match move f {
+        .Chat(c) => { push_event(mut out, "approval.request", question); f = .Chat(move c); true },
+        .Session(x) => { x.ask(question, now, mut out); f = .Session(move x); true },
+        other => { f = move other; false },
+    }
+}
+
+/// Something to keep before the last bytes go out.
+priv struct Keepsake { id: str, conversation: str, data: std.json.Value }
+
+priv fn Flow.end(mut f: Flow, report: hermes.core.TurnReport, tale: Tale, left: bool, now: f64, mut out: str) -> Option<Keepsake> {
+    match move f {
+        .Quiet => { f = .Quiet; .None },
+        .Chat(c) => { c.end(report, mut out); f = .Chat(move c); .None },
+        .Responses(r) => {
+            let data = r.end(report, tale, left, mut out)
+            let kept: Option<Keepsake> = if r.x.store { .Some(Keepsake { id: r.x.id.clone(), conversation: r.x.conversation.clone(), data }) } else { .None }
+            f = .Responses(move r)
+            kept
+        },
+        .Session(x) => { x.end(report, tale, now, mut out); f = .Session(move x); .None },
+    }
+}
+
+priv fn Flow.close(mut f: Flow, mut out: str) {
+    match move f {
+        .Responses(r) => { r.close(mut out); f = .Responses(move r) },
+        other => { f = move other },
+    }
+}
+
+priv fn Flow.settled(f: Flow, session_id: str, r: hermes.core.TurnReport, tale: Tale, frames: str) -> Option<Settled> {
+    let (id, created, model, selection) = match f {
+        .Chat(c) => (c.id.clone(), c.created, c.model.clone(), c.selection.clone()),
+        .Responses(p) => (p.x.id.clone(), p.x.created, p.x.model.clone(), p.x.selection.clone()),
+        _ => return .None,
+    }
+    .Some(Settled {
+        id, created, session_id: session_id.clone(), model, selection
+        ending: match r.ending { .Answered => "answered", .Interrupted => "interrupted", .Failed => "failed" }
+        text: r.text.clone(), error: r.error.clone(), reason: r.reason.clone(), input: r.usage.input, output: r.usage.output
+        reasoning: tale.reasoning.clone(), steps: tale.steps.clone(), frames: frames.clone()
+    })
+}
+
+/// Moves what is ready into `out`.
+pub fn Hub.pull(h: Hub, number: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    h.state.with_mutex { mut s =>
+        let .Some(i) = s.of_number(number) else { return s.pull_watch(number, now, mut out) }
+        hand_over(mut s.live[i].out, mut s.live[i].sent_at, s.live[i].finished, now, mut out)
+    }
+}
+
+/// Moves waiting text into `out`, or a comment when there was none for long.
+priv fn hand_over(mut text: str, mut sent_at: u64, finished: bool, now: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    if text.is_empty() {
+        if finished { return .Done }
+        if sent_at == 0 { sent_at = now }
+        if now - sent_at < KEEPALIVE_NS { return .Wait }
+        out.push_str(": keepalive\n\n")
+    } else {
+        out.push_str(text)
+        text = ""
+    }
+    sent_at = now
+    .More
+}
+
+priv fn HubState.pull_watch(mut s: HubState, number: u64, now: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    if s.echoes.find_index({ e => e.number == number }) is .Some(i) {
+        return hand_over(mut s.echoes[i].out, mut s.echoes[i].sent_at, s.echoes[i].finished, now, mut out)
+    }
+    for i in 0..s.watches.len() {
+        if s.watches[i].number != number { continue }
+        match s.run_at(s.watches[i].run_id) {
+            .Some(r) => s.watches[i].catch_up(s.runs[r]),
+            .None => s.watches[i].ended = true,
+        }
+        return hand_over(mut s.watches[i].out, mut s.watches[i].sent_at, s.watches[i].ended, now, mut out)
+    }
+    .Abort
+}
+
+/// What is known about a run.
+pub fn Hub.run_state(h: Hub, id: str) -> Option<Run> {
+    h.state.with_mutex { mut s =>
+        match s.run_at(id) { .Some(i) => .Some(s.runs[i].clone()), .None => .None }
+    }
+}
+
+/// Follows a run's events after `last`; the number is what `pull` is asked for.
+pub fn Hub.follow(h: Hub, id: str, request_id: u64, last: Option<str>) -> Option<u64> needs { std.sys.Clock } {
+    let now = unix_now()
+    h.state.with_mutex { mut s =>
+        let .Some(i) = s.run_at(id) else { return .None }
+        if !s.runs[i].has_events { return .None }
+        s.numbers += 1
+        s.watches.push(s.runs[i].watch(s.numbers, request_id, last, now))
+        .Some(s.numbers)
+    }
+}
+
+/// Stops a run and answers how it stands then; `.None` when this server does not have its turn.
+pub fn Hub.stop_run(h: Hub, id: str) -> Option<std.json.Value> needs { std.sys.Clock } {
+    if h.withdraw(id) is .Some(body) { return .Some(body) }
+    let now = unix_now()
+    h.state.with_mutex { mut s =>
+        let .Some(r) = s.run_at(id) else { return .None }
+        if s.runs[r].is_over() { return .Some(s.runs[r].body()) }
+        let .Some(i) = s.of_turn(id) else { return .None }
+        s.live[i].stopping = true
+        s.runs[r].status = "stopping"
+        s.runs[r].last_event = "run.stopping"
+        s.runs[r].approval = .None
+        s.runs[r].updated_at = now
+        let o = hermes.core.Obj.new()
+        o.text("run_id", id)
+        o.text("status", "stopping")
+        .Some(hermes.core.Obj.done(move o))
+    }
+}
+
+/// Takes back a run that did not start yet.
+pub fn Hub.withdraw(h: Hub, id: str) -> Option<std.json.Value> needs { std.sys.Clock } {
+    let now = unix_now()
+    let gone: Option<std.json.Value> = h.state.with_mutex { mut s =>
+        let .Some(i) = s.of_turn(id) else { return .None }
+        let .Some(r) = s.run_at(id) else { return .None }
+        if s.live[i].started || !s.live[i].left { return .None }
+        s.live.retain({ l => l.turn.turn_id != id })
+        s.runs[r].finish(hermes.core.TurnReport { ending: .Interrupted }, false, now)
+        .Some(s.runs[r].body())
+    }
+    // The followers of the run hear of its end, and a turn behind it may go on.
+    if gone is .Some(_) { h.listener.wake(); h.ring() }
+    gone
+}
+
+/// Gives a running turn something to read before its next step.
+pub fn Hub.steer(h: Hub, id: str, text: str) -> bool needs { std.sys.Clock } {
+    let now = unix_now()
+    let taken = h.state.with_mutex { mut s =>
+        let .Some(i) = s.of_turn(id) else { return false }
+        let .Some(r) = s.run_at(id) else { return false }
+        if !s.live[i].started || s.live[i].stopping { return false }
+        s.live[i].steers.push(text.clone())
+        s.runs[r].say("run.steered", wrap("accepted", .Bool(true)), now)
+        true
+    }
+    if taken { h.listener.wake() }
+    taken
+}
+
+/// Answers what a run asked: the oldest question, the one with `request_id`, or all of them. Tells how many
+/// that were; `.None` when the run does not go on.
+pub fn Hub.answer(h: Hub, id: str, approval: hermes.core.Approval, choice: str, request_id: str, all: bool) -> Option<u64> needs { std.sys.Clock } {
+    let now = unix_now()
+    let count: Option<u64> = h.state.with_mutex { mut s =>
+        let .Some(i) = s.of_turn(id) else { return .None }
+        let .Some(r) = s.run_at(id) else { return .None }
+        let count: u64 = 0
+        for q in 0..s.live[i].questions.len() {
+            if s.live[i].questions[q].answer is .Some(_) || (!request_id.is_empty() && s.live[i].questions[q].id != request_id) { continue }
+            if count > 0 && !all { break }
+            s.live[i].questions[q].answer = .Some(approval)
+            count += 1
+        }
+        if count > 0 {
+            let o = hermes.core.Obj.new()
+            o.text("choice", choice)
+            if !request_id.is_empty() { o.text("request_id", request_id) }
+            o.uint("resolved", count)
+            s.runs[r].status = "running"
+            s.runs[r].approval = .None
+            s.runs[r].say("approval.responded", hermes.core.Obj.done(move o), now)
+        }
+        .Some(count)
+    }
+    h.listener.wake()
+    count
+}
+
+/// Puts a question of a turn to its client. `false` when nobody could answer it.
+priv fn Hub.ask(h: Hub, id: str, request_id: str, fields: std.json.Value, now: f64) -> bool {
+    let asked = h.state.with_mutex { mut s =>
+        let .Some(i) = s.of_turn(id) else { return false }
+        let .Some(r) = s.run_at(id) else { return false }
+        let question = hermes.core.Obj.done(run_event(id, "approval.request", fields, now))
+        let shown = s.tell(i, { mut f, mut out => f.ask(question, now, mut out) })
+        if !shown && !s.runs[r].has_events { return false }
+        s.live[i].questions.push(Question { id: request_id.clone() })
+        s.runs[r].status = "waiting_for_approval"
+        s.runs[r].approval = .Some(question.clone())
+        s.runs[r].say("approval.request", fields, now)
+        true
+    }
+    if asked { h.listener.wake() }
+    asked
+}
+
+/// The answer to a question, once there is one. A turn that stops or has waited too long is denied.
+priv fn Hub.answer_to(h: Hub, id: str, request_id: str, is_late: bool) -> Option<hermes.core.Approval> {
+    h.state.with_mutex { mut s =>
+        let .Some(i) = s.of_turn(id) else { return .Some(.Deny) }
+        let given: Option<hermes.core.Approval> = if is_late || s.live[i].stopping { .Some(.Deny) } else { .None }
+        for q in s.live[i].questions { if q.id == request_id && q.answer is .Some(a) { given = .Some(a) } }
+        if given is .Some(_) { s.live[i].questions.retain({ q => q.id != request_id }) }
+        given
+    }
+}
+
+/// The request's connection is done with it. A turn still running for it is stopped.
+pub fn Hub.leave(h: Hub, request_id: u64) {
+    h.state.with_mutex { mut s =>
+        s.watches.retain({ w => w.request_id != request_id })
+        s.echoes.retain({ e => e.request_id != request_id })
+        s.live.retain({ l => l.request_id != request_id || !l.finished })
+        for i in 0..s.live.len() {
+            if s.live[i].left || s.live[i].request_id != request_id { continue }
+            s.live[i].left = true
+            // Who sends a key may come back for the answer.
+            s.live[i].stopping = s.live[i].stopping || s.live[i].ticket.key.is_empty()
+        }
+    }
+}
+
+/// Answers the turns of the API server and leaves every other turn to the stage below. Provide it around
+/// `hermes.core.Turns`.
+pub layer HubStage(api: GatewayApi): hermes.core.Stage needs { hermes.core.Stage, hermes.core.Settings, hermes.core.CommandGuard, std.sys.Clock, std.sys.Random } {
+    fn emit(turn_id: str, event: hermes.core.Event) {
+        let .Some(hub) = api.hub else { return hermes.core.Stage.emit(turn_id, event) }
+        let now = unix_now()
+        // What a run's followers see of a tool's output is a glimpse, and one without secrets.
+        let glimpse = match event {
+            .ToolFinished { output, .. } => if hub.owns(turn_id) { hermes.core.CommandGuard.redact(output) } else { "" },
+            _ => "",
+        }
+        let mine = hub.state.with_mutex { mut s =>
+            let .Some(i) = s.of_turn(turn_id) else { return false }
+            s.live[i].tale.add(event)
+            s.tell(i, { mut f, mut out => f.show(event, now, mut out) })
+            if s.run_at(turn_id) is .Some(r) { s.runs[r].note(event, glimpse, now) }
+            true
+        }
+        if mine { hub.listener.wake() } else { hermes.core.Stage.emit(turn_id, event) }
+    }
+
+    fn approve(turn_id: str, command: str, rule: str, why: str) -> hermes.core.Approval {
+        let .Some(hub) = api.hub else { return hermes.core.Stage.approve(turn_id, command, rule, why) }
+        if !hub.owns(turn_id) { return hermes.core.Stage.approve(turn_id, command, rule, why) }
+        let request_id = new_id("apr_", 32)
+        let o = hermes.core.Obj.new()
+        o.text("command", hermes.core.CommandGuard.redact(command))
+        o.text("description", hermes.core.CommandGuard.redact(why))
+        o.text("pattern_key", rule)
+        o.text("request_id", request_id)
+        o.list("choices", [.Str("once"), .Str("session"), .Str("always"), .Str("deny")])
+        if !hub.ask(turn_id, request_id, hermes.core.Obj.done(move o), unix_now()) { return .Deny }
+        let until = std.sys.Clock.now() + hermes.core.setting_uint("approvals.timeout", ASK_SECONDS) * 1_000_000_000
+        loop {
+            std.sys.Clock.sleep(std.time.millis(ASK_POLL_MS))
+            if hub.answer_to(turn_id, request_id, std.sys.Clock.now() > until) is .Some(a) { return a }
+        }
+    }
+
+    fn stopped(turn_id: str) -> bool {
+        let .Some(hub) = api.hub else { return hermes.core.Stage.stopped(turn_id) }
+        let mine: Option<bool> = hub.state.with_mutex { mut s =>
+            match s.of_turn(turn_id) { .Some(i) => .Some(s.live[i].stopping), .None => .None }
+        }
+        mine ?? hermes.core.Stage.stopped(turn_id)
+    }
+
+    fn take_steer(turn_id: str) -> Option<str> {
+        let .Some(hub) = api.hub else { return hermes.core.Stage.take_steer(turn_id) }
+        if !hub.owns(turn_id) { return hermes.core.Stage.take_steer(turn_id) }
+        hub.state.with_mutex { mut s =>
+            let .Some(i) = s.of_turn(turn_id) else { return .None }
+            if s.live[i].steers.is_empty() { return .None }
+            let text = std.text.join(s.live[i].steers, "\n\n")
+            s.live[i].steers = []
+            .Some(text)
+        }
+    }
+
+    fn clarify(turn_id: str, question: str, choices: [str]) -> Option<str> {
+        if api.owns(turn_id) { .None } else { hermes.core.Stage.clarify(turn_id, question, choices) }
+    }
+
+    fn ask_form(turn_id: str, questions: [hermes.core.Question]) -> Option<hermes.core.FormReply> {
+        if api.owns(turn_id) { .None } else { hermes.core.Stage.ask_form(turn_id, questions) }
+    }
+
+    fn ask_secret(turn_id: str, prompt: str) -> Option<str> {
+        if api.owns(turn_id) { .None } else { hermes.core.Stage.ask_secret(turn_id, prompt) }
+    }
+}
+
+priv fn GatewayApi.owns(g: GatewayApi, turn_id: str) -> bool { match g.hub { .Some(h) => h.owns(turn_id), .None => false } }
+
+priv fn Hub.owns(h: Hub, turn_id: str) -> bool {
+    h.state.with_mutex { mut s => s.of_turn(turn_id) is .Some }
+}

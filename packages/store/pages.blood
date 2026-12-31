@@ -1,0 +1,161 @@
+namespace hermes.store
+
+pub struct TranscriptPage {
+    pub messages: Vec<StoredMessage> = []
+    pub more: bool = false
+    pub cursor: Option<str> = .None
+}
+
+pub struct StoredMessage {
+    pub row: i64
+    pub durable_id: i64
+    pub position: i64
+    pub timestamp: f64
+    pub message: hermes.core.Message
+}
+
+pub struct TranscriptRead {
+    pub mode: Transcript = .Display
+    pub limit: i64 = 120
+    pub after_id: i64 = 0
+    pub offset: i64 = 0
+    pub latest: bool = false
+    pub before: Option<str> = .None
+    pub include_lineage: bool = true
+    pub prompt_row: Option<i64> = .None
+}
+
+priv fn lineage_tag(id: str) -> str {
+    let digest=hermes.agent.sha256_hex(id)
+    digest[0..32].clone()
+}
+
+priv fn view_name(mode: Transcript) -> str {
+    match mode { .Display => "display", .All => "all", .Active => "active" }
+}
+
+priv fn backward_cursor(msg: StoredMessage, mode: Transcript, root: str) -> str {
+    std.enc.base64_str("[\"m1\",${msg.position},${msg.durable_id},\"${view_name(mode)}\",\"${lineage_tag(root)}\"]",.UrlNoPad)
+}
+
+priv fn decode_cursor(token: str, mode: Transcript, ids: [str]) -> Option<(i64,i64)> {
+    if token.is_empty() || token.len()>512 { return .None }
+    let bytes=std.enc.base64_decode_vec(token,.UrlNoPad) ?? return .None
+    let body=std.text.from_utf8_slice(bytes.view_of()) ?? return .None
+    let value=std.json.Value.parse(body) ?? return .None
+    let .List(fields)=value else { return .None }
+    if fields.len()!=5 || fields[0].as_str()!=.Some("m1") || fields[3].as_str()!=.Some(view_name(mode)) { return .None }
+    let pos=fields[1].as_i64() ?? return .None
+    let row=fields[2].as_i64() ?? return .None
+    let tag=fields[4].as_str() ?? return .None
+    if pos<1 || row<1 { return .None }
+    for id in ids { if lineage_tag(id)==tag { return .Some((pos,row)) } }
+    .None
+}
+
+pub fn read_transcript(mut db: bsqlite.Database, session: str, request: TranscriptRead) -> TranscriptPage
+    needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    if request.limit<1 || request.limit>=std.i64.MAX || request.offset<0 || request.after_id<0 { fail Error.Invalid("invalid_params") }
+    db.transaction(|mut tx: bsqlite.Database| -> TranscriptPage {
+        let ids=if request.include_lineage { lineage(mut tx,session)? } else { [session.clone()].to_vec() }
+        if ids.is_empty() { return TranscriptPage {} }
+        let params: Vec<bsqlite.OwnedVal> = []
+        for id in ids { params.push(bsqlite.OwnedVal.text(id)) }
+        let filter="session_id IN (${std.text.repeat("?,",ids.len()-1)}?)"
+        let source=match request.mode {
+            .Display => DISPLAY_ROWS.replace("session_id=?1",filter),
+            .Active => "FROM messages WHERE $filter AND active=1",
+            .All => "FROM messages WHERE $filter",
+        }
+        let pos=if request.mode==.Display { "slots.position" } else { "messages.id" }
+        let durable=if request.mode==.Display { "slots.durable" } else { "messages.id" }
+        let sql="SELECT messages.id,$pos AS position,timestamp,$durable AS durable_id,$MESSAGE_FIELDS $source"
+        if request.prompt_row is .Some(anchor) {
+            if request.mode!=.Display || request.before.is_some() || request.latest || request.offset!=0 || request.after_id!=0 { fail Error.Invalid("invalid_params") }
+            let lookup=params.clone()
+            lookup.push(.Int(anchor))
+            let rows=tx.query_params("""
+                SELECT slots.position,content $source AND messages.id=? AND role='user'
+                AND coalesce(display_kind,'') IN ('','steer') AND coalesce(_compressed_summary,0)=0
+                """,lookup)?
+            if rows.is_empty() || !human_prompt(plain_content(rows.rows[0].vals[1].as_str() ?? "")) { return TranscriptPage {} }
+            sql.push(" AND slots.position>=?")
+            params.push(rows.rows[0].vals[0].clone())
+        }
+        if request.before is .Some(token) {
+            let (at,row)=decode_cursor(token,request.mode,ids) ?? fail Error.Invalid("invalid transcript cursor")
+            if request.mode==.Display {
+                let lookup=params.clone()
+                lookup.push(.Int(row))
+                let anchor=tx.query_params("SELECT slots.position $source AND slots.durable=?",lookup)?
+                if !anchor.is_empty() { at=anchor.rows[0].vals[0].as_i64() ?? at }
+            }
+            sql.push(" AND $pos<?")
+            params.push(.Int(if request.mode==.Display { at } else { row }))
+        }
+        if request.after_id>0 {
+            sql.push(" AND messages.id>?")
+            params.push(.Int(request.after_id))
+        }
+        let reverse=request.latest || request.before.is_some()
+        let order=if reverse { "DESC" } else { "ASC" }
+        sql.push(" ORDER BY $pos $order,messages.id $order LIMIT ? OFFSET ?")
+        params.push(.Int(request.limit+1))
+        params.push(.Int(request.offset))
+        let rows=tx.query_params(sql,params)?
+        let page=TranscriptPage { more:rows.len()>request.limit.to_u64() }
+        let n=std.num.min(rows.len(),request.limit.to_u64())
+        for i in 0..n {
+            let item=rows.rows[if reverse { n-1-i } else { i }]
+            page.messages.push(StoredMessage { row:item.vals[0].as_i64() ?? 0,position:item.vals[1].as_i64() ?? 0,
+                timestamp:real(item.vals[2]),durable_id:item.vals[3].as_i64() ?? 0,message:decode_message(rows.columns,item,request.mode==.Display)? })
+        }
+        if page.more && reverse { page.cursor=.Some(backward_cursor(page.messages[0],request.mode,ids[0])) }
+        page
+    })?
+}
+
+pub struct Prompt {
+    pub row: i64
+    pub position: i64
+    pub timestamp: f64
+    pub preview: str
+}
+
+priv fn human_prompt(text: str) -> bool {
+    let s=std.text.ascii_lower_str(text.trim())
+    if s.is_empty() { return false }
+    for prefix in ["[important: background process ","[important: shell hook wake.","[async complete","[async batch complete",
+        "[async delegation complete","[async delegation batch complete","a background subagent you dispatched earlier has finished."] {
+        if s.starts_with(prefix) { return false }
+    }
+    !(s.starts_with("a background fan-out of ") && s.contains(" subagent(s) you dispatched earlier has finished."))
+}
+
+pub fn timeline(mut db: bsqlite.Database, session: str, after: i64 = 0, limit: u64 = 500) -> Vec<Prompt>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction(|mut tx: bsqlite.Database| -> Vec<Prompt> {
+        let prompts: Vec<Prompt> = []
+        let ids=lineage(mut tx,session)?
+        if ids.is_empty() || limit==0 { return prompts }
+        let params: Vec<bsqlite.OwnedVal> = []
+        for id in ids { params.push(bsqlite.OwnedVal.text(id)) }
+        let filter="session_id IN (${std.text.repeat("?,",ids.len()-1)}?)"
+        let source=DISPLAY_ROWS.replace("session_id=?1",filter)
+        params.push(.Int(after))
+        let rows=tx.query_params("""
+            SELECT messages.id,slots.position,timestamp,content $source
+            AND slots.position>? AND role='user' AND coalesce(display_kind,'') IN ('','steer')
+            AND coalesce(_compressed_summary,0)=0 ORDER BY slots.position
+            """,params)?
+        for row in rows.rows {
+            let v=row.vals
+            let text=std.text.join(plain_content(v[3].as_str() ?? "").split_whitespace()," ")
+            if !human_prompt(text) { continue }
+            if std.text.char_count(text)>120 { text="${take_chars(text,119).trim()}…" }
+            prompts.push(Prompt { row:v[0].as_i64() ?? 0,position:v[1].as_i64() ?? 0,timestamp:real(v[2]),preview:text })
+            if prompts.len()==limit { break }
+        }
+        prompts
+    })?
+}

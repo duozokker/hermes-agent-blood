@@ -1,0 +1,138 @@
+namespace hermes
+
+priv layer OAuthLoopback(port: u16): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let local = req.clone()
+        local.url = if req.url == "https://oauth2.googleapis.com/token" { "http://127.0.0.1:$port/token" }
+            else { "http://127.0.0.1:$port/unexpected" }
+        http.Client.open(local)?
+    }
+    ..
+}
+
+priv fn oauth_request(listener: std.os.Fd) -> str needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return ""
+    defer std.sys.Net.close_quiet(move fd)
+    let data = std.bytes.Bytes.new()
+    loop {
+        if (std.sys.Net.recv_upto(fd, mut data, 65536) ?? 0) == 0 { return "" }
+        let text = data.to_str() ?? continue
+        let .Ok(pair) = try text.split_once("\r\n\r\n") else { continue }
+        let .Ok(size) = try std.text.ascii_lower_str(pair.before).split_once("content-length:") else { return "" }
+        if pair.after.len() < (std.num.parse_u64(size.after.split("\r\n")[0].trim()) ?? 0) { continue }
+        let body = r#"{"access_token":"loopback","expires_in":3600}"#
+        std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body") ?? ()
+        return text
+    }
+}
+
+test "gateway Google Chat signs service account assertions and reuses a live token" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.LiteralLookup,
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let t = std.r#test.TempDir.new_in("/tmp", "chat-credentials")?
+        defer t.close_quiet()
+        let key = t.join("key.pem")?
+        let cmd = std.sys.command("/usr/bin/openssl")
+        cmd.args = ["genrsa", "-out", key.clone(), "2048"]
+        assert std.sys.Process.run_status(cmd)?.status is .Code(0)
+        let account = hermes.core.Obj.new()
+        account.text("client_email", "bot@example.invalid")
+        account.text("private_key", std.sys.Fs.read_text(key)?)
+        let source = t.join("account.json")?
+        std.sys.write_text(source, account.encode())?
+        let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move server)
+        let port = std.sys.Net.local_port(server)?
+        provide { OAuthLoopback(port), GatewayCredentials(t.path(), source) } {
+            scope {
+                let pending = fork { oauth_request(server) }
+                let token = hermes.platforms.google_chat.Credentials.access_token() ?? ""
+                if token.is_empty() {
+                    if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+                }
+                let request = pending.join_ok()
+                assert token == "loopback"
+                std.sys.Fs.remove(source)?
+                assert hermes.platforms.google_chat.Credentials.access_token()? == token
+                assert request.starts_with("POST /token ") && !request.contains("PRIVATE KEY")
+                let jwt = request.split_once("&assertion=")?.after.split(".")
+                assert jwt.len() == 3
+                let payload = std.bytes.to_str(std.enc.base64_decode_vec(jwt[1], .UrlNoPad)?)?
+                let claims = std.json.Value.parse(payload)?
+                assert hermes.core.text_or(claims, "iss", "") == "bot@example.invalid"
+                assert hermes.core.text_or(claims, "aud", "") == "https://oauth2.googleapis.com/token"
+                let signature = t.join("sig")?
+                let message = t.join("message")?
+                std.sys.Fs.write_atomic(signature, std.enc.base64_decode_vec(jwt[2], .UrlNoPad)?)?
+                std.sys.write_text(message, "${jwt[0]}.${jwt[1]}")?
+                cmd.args = ["dgst", "-sha256", "-prverify", key, "-signature", signature, message]
+                assert std.sys.Process.run_status(cmd)?.status is .Code(0)
+            }
+        }
+    }
+}
+
+test "gateway stream bounds a read and retains the rest until close" {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, GatewayStreams } {
+        let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move server)
+        let id = hermes.platforms.stream.Streams.open(hermes.platforms.stream.Endpoint { host: "127.0.0.1", port: std.sys.Net.local_port(server)?, tls: false })?
+        let peer = std.sys.Net.accept(server)?
+        defer std.sys.Net.close_quiet(move peer)
+        std.sys.Net.send(peer, "abcde")?
+        assert std.bytes.to_str(hermes.platforms.stream.Streams.read(id, 2, 1000)?)? == "ab"
+        assert std.bytes.to_str(hermes.platforms.stream.Streams.read(id, 20, 1000)?)? == "cde"
+        assert (try hermes.platforms.stream.Streams.read(id, 20, 10)) is .Err(.Timeout)
+        hermes.platforms.stream.Streams.close(id)
+        hermes.platforms.stream.Streams.close(id)
+        assert (try hermes.platforms.stream.Streams.read(id, 20, 10)) is .Err(.Closed)
+    }
+}
+
+test "gateway consumes only a live stop or restart marker for this process" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new_in("/tmp", "gateway-marker")?
+        defer t.close_quiet()
+        let path = t.join(".gateway-planned-stop.json")?
+        let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+        let raw = "{\"target_pid\":42,\"target_start_time\":99,\"stopper_pid\":3,\"written_at\":\"$stamp\"}"
+        std.sys.write_text(path, raw)?
+        assert planned_stop(t.path(), 0, .None).is_none() && std.sys.Fs.exists(path)?
+        assert planned_stop(t.path(), 41, .Some(99)).is_none() && std.sys.Fs.exists(path)?
+        assert planned_stop(t.path(), 42, .Some(98)).is_none() && std.sys.Fs.exists(path)?
+        assert planned_stop(t.path(), 42, .Some(99)) == .Some(false) && !std.sys.Fs.exists(path)?
+        std.sys.write_text(path, raw.replace("}", ",\"restart\":true}"))?
+        assert planned_stop(t.path(), 42, .None) == .Some(true) && !std.sys.Fs.exists(path)?
+        std.sys.write_text(path, raw.replace(":99", ":null"))?
+        assert planned_stop(t.path(), 42, .Some(99)) == .Some(false)
+        for bad in ["{bad", "{}", raw.replace(":42", ":0"), raw.replace(stamp, "2000-01-01T00:00:00Z"), raw.replace(":99", ":\"unknown\"")] {
+            std.sys.write_text(path, bad)?
+            assert planned_stop(t.path(), 42, .Some(99)).is_none() && !std.sys.Fs.exists(path)?
+        }
+    }
+}
+
+test "gateway takeover pins pid and profile, accepts legacy replacer homes and consumes only a live match" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("takeover")?
+        defer t.close_quiet()
+        let home = t.path()
+        let path = "$home/.gateway-takeover.json"
+        let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+        let raw = "{\"target_pid\":42,\"target_start_time\":99,\"written_at\":\"$stamp\",\"replacer_hermes_home\":\"$home\"}"
+        std.sys.write_text(path, raw)?
+        assert planned_stop(home, 0, .None, true).is_none()
+        assert planned_stop(home, 42, .Some(100), true).is_none()
+        assert planned_stop(home, 42, .Some(99)).is_none() && std.sys.Fs.exists(path)?
+        assert planned_stop(home, 42, .Some(99), true) == .Some(false) && !std.sys.Fs.exists(path)?
+        std.sys.write_text(path, raw.replace(home, "/"))?
+        assert planned_stop(home, 42, .Some(99), true).is_none() && std.sys.Fs.exists(path)?
+        let target = raw.replace(home, "/").replace("{", "{\"target_hermes_home\":\"$home\",")
+        std.sys.write_text(path, target)?
+        assert planned_stop(home, 42, .Some(99), true).is_some()
+        std.sys.write_text(path, raw.replace(stamp, "2000-01-01T00:00:00Z"))?
+        assert planned_stop(home, 42, .Some(99), true).is_none() && !std.sys.Fs.exists(path)?
+    }
+}

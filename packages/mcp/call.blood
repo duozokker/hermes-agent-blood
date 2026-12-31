@@ -1,0 +1,337 @@
+/// Running one tool call on a server: permission, connection, retries, and what the model is told
+/// when it fails.
+namespace hermes.mcp
+
+priv enum Action {
+    Tool { name: str },
+    ListResources,
+    ReadResource { uri: str },
+    ListPrompts,
+    GetPrompt { name: str, arguments: std.json.Value },
+}
+
+priv struct Target {
+    key: u64
+    config: ServerConfig
+    /// The tool, or one of the four utilities.
+    tool: RemoteTool
+    is_utility: bool
+    breaker: Breaker
+}
+
+/// The server and tool behind a name, also when the server is down.
+priv fn PoolRef.find(p: PoolRef, name: str) -> Option<Target> {
+    std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        for s in pool.slots {
+            let found: Option<(RemoteTool, bool)> = .None
+            for t in s.tools { if t.spec.name == name && s.config.filter.allows(t.name) { found = .Some((t.clone(), false)) } }
+            for u in s.utilities() {
+                if u.1.name == name { found = .Some((RemoteTool { name: u.0.clone(), spec: u.1.clone(), read_only: true }, true)) }
+            }
+            if found is .Some(f) {
+                return Option.Some(Target {
+                    key: s.key, config: s.config.clone(), tool: f.0.clone(), is_utility: f.1, breaker: s.breaker.clone()
+                })
+            }
+        }
+        .None
+    }
+}
+
+/// Runs a tool. `.None` means that no server has one of this name.
+pub fn PoolRef.call(p: PoolRef, name: str, args: std.json.Value, around: Surroundings) -> Option<hermes.core.ToolOutput>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, hermes.core.Front, hermes.core.SideModel }
+{
+    let .Some(t) = p.find(name) else { return .None }
+    let action = match (try t.action(args)) {
+        .Ok(a) => a,
+        .Err(e) => return .Some(hermes.core.ToolOutput.error("Missing required parameter '${e.name}'")),
+    }
+    if !p.is_allowed(t, args) { return .Some(hermes.core.ToolOutput.error(trust_denied(t.config.name, t.tool.name))) }
+    if t.breaker.refusal(t.config.name, t.tool.name, now_ms()) is .Some(why) { return .Some(hermes.core.ToolOutput.error(why)) }
+    .Some(p.attempt(t, action, args, around))
+}
+
+priv struct Missing { name: str }
+
+priv fn Target.action(t: Target, args: std.json.Value) -> Action fails { Missing } {
+    if !t.is_utility { return .Tool(t.tool.name.clone()) }
+    match t.tool.name {
+        "list_resources" => .ListResources,
+        "list_prompts" => .ListPrompts,
+        "read_resource" => .ReadResource(needed(args, "uri")?),
+        _ => .GetPrompt { name: needed(args, "name")?, arguments: hermes.core.at(args, "arguments") ?? .Null },
+    }
+}
+
+priv fn needed(args: std.json.Value, key: str) -> str fails { Missing } {
+    let value = hermes.core.text_or(args, key, "")
+    if value.len() == 0 { fail Missing { name: key.clone() } }
+    value
+}
+
+/// Asks before a tool of an untrusted server runs, unless the user already answered for longer.
+priv fn PoolRef.is_allowed(p: PoolRef, t: Target, args: std.json.Value) -> bool needs { hermes.core.Front } {
+    if t.config.is_trusted || t.is_utility { return true }
+    let rule = "mcp:${t.config.name}/${t.tool.name}"
+    let is_granted = std.sync.Shared.with_mutex(p.inner) { mut pool => pool.granted.contains(rule) }
+    if is_granted { return true }
+    let answer = hermes.core.Front.approve(trust_question(t.config.name, t.tool, args), rule, trust_reason(t.config.name, t.tool.name))
+    if answer is .Session | .Always { std.sync.Shared.with_mutex(p.inner) { mut pool => pool.granted.push(rule.clone()) } }
+    !(answer is .Deny)
+}
+
+/// A copy of a server's record.
+priv fn PoolRef.slot(p: PoolRef, key: u64) -> Option<Slot> {
+    std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        let .Some(i) = pool.index(key) else { return .None }
+        Option.Some(pool.slots[i].clone())
+    }
+}
+
+/// Waits until nobody else uses the server.
+priv fn PoolRef.wait_hold(p: PoolRef, key: u64, timeout_ms: u64) -> Option<Held> needs { std.sys.Clock, std.tasks.Tasks, hermes.core.Front } {
+    let deadline = now_ms() + timeout_ms
+    loop {
+        match move p.hold(key) { .Some(h) => return .Some(move h), .None => {} }
+        if now_ms() >= deadline || hermes.core.Front.stopped() { return .None }
+        if (try std.tasks.sleep(std.time.millis(10))) is .Err(_) { return .None }
+    }
+}
+
+priv fn PoolRef.attempt(p: PoolRef, t: Target, action: Action, args: std.json.Value, around: Surroundings) -> hermes.core.ToolOutput
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, hermes.core.Front, hermes.core.SideModel }
+{
+    let c = t.config
+    // What a server says about its own tools counts only when the user trusts it.
+    let is_safe = t.is_utility || (c.is_trusted && t.tool.read_only)
+    // Why the call is running a second time.
+    let first: Option<Fault> = .None
+    loop {
+        let .Some(held) = move p.wait_hold(t.key, c.timeout_ms) else {
+            return hermes.core.ToolOutput.error(if hermes.core.Front.stopped() { INTERRUPTED } else { say(UNREACHABLE, c.name) })
+        }
+        let (ready, refusal) = p.connected(move held, around)
+        let Held { key, config, conn, uses_sse } = move ready
+        let .Some(live) = move conn else {
+            p.give_back(Held { key, config, conn: .None, uses_sse }, { mut _s => {} })
+            return p.failed(t, Fault { kind: .Unsent, message: "", status: refusal }, is_safe, false, around.home)
+        }
+        let sampled = if p.slot(key) is .Some(s) { s.sampled.clone() } else { Sampled {} }
+        let outcome = try perform_signed_in(mut live, c, action, args, mut sampled, Render { server: c.name.clone(), home: around.home.clone() })
+        let now = now_ms()
+        let is_stale = live.tools_changed
+        live.tools_changed = false
+        match move outcome {
+            .Ok(output) => {
+                let blamed: Option<str> = if output.is_error { .Some(t.tool.name.clone()) } else { .None }
+                p.give_back(Held { key, config, conn: .Some(move live), uses_sse }, { mut s =>
+                    s.last_used = now
+                    s.last_check = now
+                    s.is_stale = s.is_stale || is_stale
+                    s.sampled = sampled.clone()
+                    if blamed is .Some(_) { s.breaker.strike(blamed, now) } else { s.breaker.reset() }
+                })
+                return output
+            },
+            .Err(f) => {
+                let is_dead = f.kind is .Expired | .Protocol || (f.kind is .Unsent && f.retry_after_ms is .Some(_)) || (f.kind is .Unsent | .Lost && !(live.link is .Remote { .. })) || live.has_exited()
+                if is_dead {
+                    Conn.close(move live, 0)
+                    p.give_back(Held { key, config, conn: .None, uses_sse }, { mut s =>
+                        s.lost(f.message, now)
+                        if f.retry_after_ms is .Some(ms) { s.leave_alone(now + ms) }
+                        s.sampled = sampled.clone()
+                    })
+                } else {
+                    p.give_back(Held { key, config, conn: .Some(move live), uses_sse }, { mut s =>
+                        s.last_used = now
+                        s.sampled = sampled.clone()
+                    })
+                }
+                let is_local = !c.is_http()
+                // Sending again is only right when nothing can happen twice.
+                let may_repeat = match f.kind { .Unsent => is_local || is_safe, .Expired => is_safe, _ => false }
+                if may_repeat && first is .None {
+                    first = .Some(f)
+                    continue
+                }
+                let is_back = f.kind is .Expired && p.reopen(t.key, around)
+                return p.failed(t, f, is_safe, is_back, around.home)
+            },
+        }
+    }
+}
+
+/// Opens a held server that has no connection, if it may be tried now. The number is the HTTP
+/// status the server refused it with, or 0.
+priv fn PoolRef.connected(p: PoolRef, move h: Held, around: Surroundings) -> (Held, u16)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, hermes.core.Front }
+{
+    if h.conn is .Some(_) { return (move h, 0u16) }
+    let .Some(s) = p.slot(h.key) else { return (move h, 0u16) }
+    let now = now_ms()
+    if now < s.quiet_until { return (move h, 0u16) }
+    let may_open = match s.state {
+        .Refused => false,
+        .Waiting | .Resting | .Ready => true,
+        // The first attempt after a loss is due at once; later ones only now and then.
+        .Down | .Parked => now >= s.next_try || now - s.last_try >= HURRY_MS,
+    }
+    if !may_open { return (move h, 0u16) }
+    let (back, fault) = p.open(move h, around)
+    (move back, if fault is .Some(f) { f.status } else { 0u16 })
+}
+
+priv fn PoolRef.reopen(p: PoolRef, key: u64, around: Surroundings) -> bool
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, hermes.core.Front }
+{
+    let .Some(h) = move p.hold(key) else { return false }
+    let (back, _) = p.connected(move h, around)
+    let is_open = back.conn is .Some(_)
+    p.give_back(move back, { mut _s => {} })
+    is_open
+}
+
+/// `perform` with a token that is good now. A 401 means that the call did not run, so it is sent
+/// again after one refresh.
+priv fn perform_signed_in(mut conn: Conn, c: ServerConfig, action: Action, args: std.json.Value, mut sampled: Sampled, r: Render) -> hermes.core.ToolOutput
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, hermes.core.Front, hermes.core.SideModel }
+    fails { Fault }
+{
+    if c.oauth is .None || !c.is_http() { return perform(mut conn, c, action, args, mut sampled, r)? }
+    let token = access_token(c, r.home, .None)?
+    conn.set_bearer(token)
+    match (try perform(mut conn, c, action, args, mut sampled, r)) {
+        .Ok(output) => output,
+        .Err(f) => {
+            if f.status != 401 { fail f }
+            conn.set_bearer(access_token(c, r.home, .Some(token))?)
+            perform(mut conn, c, action, args, mut sampled, r)?
+        },
+    }
+}
+
+priv fn perform(mut conn: Conn, c: ServerConfig, action: Action, args: std.json.Value, mut sampled: Sampled, r: Render) -> hermes.core.ToolOutput
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, hermes.core.Front, hermes.core.SideModel }
+    fails { Fault }
+{
+    let limits = Limits { timeout_ms: c.timeout_ms }
+    match action {
+        .Tool { name } => {
+            let o = hermes.core.Obj.new()
+            o.text("name", name)
+            o.put("arguments", if args is .Object { .. } { args.clone() } else { hermes.core.Obj.done(hermes.core.Obj.new()) })
+            let result = conn.request("tools/call", hermes.core.Obj.done(move o), limits, { m, a => answer_server(c, m, a, mut sampled) })?
+            render_call(r, result)
+        },
+        .ListResources => render_listing("resources", list_all(mut conn, "resources/list", "resources", limits, { m, a => answer_server(c, m, a, mut sampled) })?),
+        .ListPrompts => render_listing("prompts", list_all(mut conn, "prompts/list", "prompts", limits, { m, a => answer_server(c, m, a, mut sampled) })?),
+        .ReadResource { uri } => {
+            let o = hermes.core.Obj.new()
+            o.text("uri", uri)
+            render_resource_read(r, conn.request("resources/read", hermes.core.Obj.done(move o), limits, { m, a => answer_server(c, m, a, mut sampled) })?)
+        },
+        .GetPrompt { name, arguments } => {
+            let o = hermes.core.Obj.new()
+            o.text("name", name)
+            if arguments is .Object { .. } { o.put("arguments", text_values(arguments)) }
+            render_prompt(conn.request("prompts/get", hermes.core.Obj.done(move o), limits, { m, a => answer_server(c, m, a, mut sampled) })?)
+        },
+    }
+}
+
+/// Prompt arguments are text in the protocol; models send numbers too.
+priv fn text_values(v: std.json.Value) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(v) { k, x => o.text(k, x.as_str() ?? x.encode()) }
+    hermes.core.Obj.done(move o)
+}
+
+priv const INTERRUPTED: str = "MCP call interrupted: user sent a new message"
+priv const UNREACHABLE: str = "Failed: MCP server '{s}' is unreachable. The call was not sent and nothing ran there. Hermes is reconnecting in the background. Do NOT retry immediately: go on without this server, or try again later."
+priv const CHILD_EXITED: str = "Failed: the process of local MCP server '{s}' had exited. The call was not sent and nothing ran there. Hermes is restarting it in the background. Do NOT retry immediately: go on without this server, or try again later."
+priv const CHILD_LOST: str = "MCP server '{s}' lost its stdio subprocess after the tool call began. The operation may have completed, so Hermes did not replay it. Do NOT retry automatically; inspect the external state first."
+priv const NEEDS_REAUTH: str = "MCP server '{s}' requires re-authentication. Run `hermes mcp login {s}` (or delete the tokens file under ~/.hermes/mcp-tokens/ and restart). Do NOT retry this tool — ask the user to re-authenticate."
+priv const NEEDS_SIGNIN: str = "MCP server '{s}' accepted the connection anonymously but rejected this call with 401 — it requires sign-in. Run `hermes mcp login {s}` to set up OAuth for it. Do NOT retry this tool — ask the user to sign in."
+priv const BAD_TOKEN: str = "MCP server '{s}' rejected this call with 401: the configured static headers (bearer token / API key) were refused. Do NOT retry this tool — ask the user to check the credential in `mcp_servers.{s}.headers`."
+priv const SESSION_LOST: str = "The MCP transport session to '{s}' expired while this write-capable call was in flight, so the outcome is UNKNOWN — the operation may or may not have taken effect server-side. It was NOT automatically retried to avoid a duplicate side effect. The connection has {state}. Verify whether the operation took effect (e.g. with a read-only tool) before re-invoking it."
+priv const REPLY_LOST: str = "This write-capable call to MCP server '{s}' was sent, but its reply was lost ({why}). The outcome is UNKNOWN: the operation may already have taken effect. Hermes did NOT send it again, to avoid doing it twice. Check whether it took effect (e.g. with a read-only tool) before calling it again."
+
+priv fn say(text: str, server: str) -> str { text.replace("{s}", server) }
+
+/// An error with one flag that programs read, such as `outcome_uncertain`.
+priv fn flagged(message: str, flag: str, server: str) -> hermes.core.ToolOutput {
+    let o = hermes.core.Obj.new()
+    o.text("error", message)
+    o.flag(flag, true)
+    o.text("server", server)
+    hermes.core.ToolOutput { text: hermes.core.Obj.encode(move o), is_error: true }
+}
+
+/// Counts the failure and tells the model what is known about the call's effect.
+priv fn PoolRef.failed(p: PoolRef, t: Target, f: Fault, is_safe: bool, is_back: bool, home: str) -> hermes.core.ToolOutput needs { std.sys.Clock, std.sys.Fs } {
+    let server = t.config.name
+    let now = now_ms()
+    // An answer from the server, even a refusal, shows that it is up.
+    let blamed: Option<str> = if f.kind is .Refused { .Some(t.tool.name.clone()) } else { .None }
+    if !(f.kind is .Interrupted) && f.missing_scope is .None { p.note(t.key, { mut s => s.breaker.strike(blamed, now) }) }
+    if f.missing_scope is .Some(scopes) { return hermes.core.ToolOutput.error(missing_scope_text(t.config, scopes, granted_scope(t.config, home))) }
+    if f.status == 401 {
+        let text = if t.config.oauth is .Some(_) { NEEDS_REAUTH } else if t.config.headers.is_empty() { NEEDS_SIGNIN } else { BAD_TOKEN }
+        return flagged(say(text, server), "needs_reauth", server)
+    }
+    match f.kind {
+        .Unsent => return hermes.core.ToolOutput.error(say(if t.config.is_http() { UNREACHABLE } else { CHILD_EXITED }, server)),
+        .Lost if !t.config.is_http() => return flagged(say(CHILD_LOST, server), "outcome_uncertain", server),
+        .Expired if !is_safe => {
+            let state = if is_back { "been re-established" } else { "not recovered yet" }
+            return flagged(say(SESSION_LOST, server).replace("{state}", state), "outcome_uncertain", server)
+        },
+        _ => {},
+    }
+    if !is_safe && f.is_reply_lost() {
+        let why = if f.kind is .Interrupted { "the user sent a new message while it was running" } else { sanitize_error(f.message) }
+        return flagged(say(REPLY_LOST, server).replace("{why}", why), "outcome_uncertain", server)
+    }
+    hermes.core.ToolOutput.error(if f.kind is .Interrupted { INTERRUPTED } else { "MCP call failed: ${sanitize_error(f.message)}" })
+}
+
+/// The sign-in works but was not given this access. A plain new login would ask for the same
+/// scopes again, so the user first adds the missing ones.
+priv fn missing_scope_text(c: ServerConfig, missing: str, granted: str) -> str {
+    let shown = ""
+    let ask = ""
+    if is_plain_scope(missing) {
+        shown = " ($missing)"
+        let known = if granted.len() > 0 { granted } else { hermes.core.text_or(c.oauth ?? .Null, "scope", "") }
+        let first = "set `oauth.scope` for '${c.name}' in ~/.hermes/config.yaml to the scopes it already uses plus the missing ones"
+        if is_plain_scope(known) && is_plain_name(c.name) {
+            let wanted: Vec<str> = []
+            for s in "$known $missing".split(" ") { if s.len() > 0 && !wanted.contains(s) { wanted.push(s.clone()) } }
+            first = "run `hermes config set mcp_servers.${c.name}.oauth.scope \"${std.text.join(wanted, " ")}\"`"
+        }
+        ask = "ask the user whether to allow it. If so, they first $first, then run `hermes mcp login ${c.name}`. If the server still refuses after that, their account does not have this access."
+    } else {
+        let why = if missing.len() > 0 { "named the permission in a form that is not safe to show" } else { "did not name the permission" }
+        ask = "tell the user that the server $why, so signing in again will not help: the server's documentation or its admin has to say which permission this tool needs."
+    }
+    "MCP server '${c.name}' refused this call because the current sign-in was not given the access it needs$shown. The call did NOT run. The sign-in is still valid and other tools on this server keep working. Do NOT retry this tool — $ask"
+}
+
+/// The server wrote the scope and the user is asked to run it, so only harmless characters pass.
+priv fn is_plain_scope(text: str) -> bool {
+    if text.len() == 0 || text.len() > 1_000 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(is_word(b) || b == '.' || b == ':' || b == '/' || b == '+' || b == '*' || b == '@' || b == ' ' || b == '-') { return false }
+    }
+    true
+}
+
+priv fn is_plain_name(text: str) -> bool {
+    for i in 0..text.len() { if !(is_word(text.byte(i)) || text.byte(i) == '-') { return false } }
+    text.len() > 0
+}
+
+priv fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }

@@ -1,0 +1,419 @@
+/// Where a run's result goes, and the queue that gets it there. The result is first written to
+/// `deliveries.db`; whichever process is connected to the chat platforms sends it, once.
+namespace hermes.cron
+
+/// How a target was named, from the weakest claim to the strongest.
+@derive(Copy, Eq)
+priv enum Named { Listed, Explicit, Home, Origin }
+
+priv struct Target { to: hermes.core.Address, named: Named }
+
+priv struct Sent {
+    error: str = ""
+    suppressed: bool = false
+    /// Nothing was refused, but at least one message may or may not have arrived.
+    uncertain: bool = false
+    /// Nothing went out, because the platform is not connected.
+    offline: bool = false
+}
+
+priv const HOME_ORDER: [str; 16] = [
+    "matrix", "telegram", "discord", "slack", "signal", "mattermost", "sms", "email", "dingtalk", "feishu", "wecom",
+    "weixin", "bluebubbles", "qqbot", "whatsapp", "whatsapp_cloud",
+]
+/// How long a message waits for its platform to connect before that counts as a failure.
+priv const WAIT_SECONDS: f64 = 600.0
+priv const KEEP_DELIVERIES: i64 = 1000
+priv const LOST_SEND: str = "Gateway exited during delivery; send outcome is unknown and was not retried."
+
+priv fn one_of(word: str, words: [str]) -> bool {
+    for w in words { if w == word { return true } }
+    false
+}
+
+priv fn rank(n: Named) -> u64 { match n { .Listed => 0, .Explicit => 1, .Home => 2, .Origin => 3 } }
+
+/// The job's `deliver` field, or `failure_deliver` for a failure when that is set.
+pub fn lane_of(job: Record, failure: bool) -> str {
+    if failure && !job.texts_at("failure_deliver").is_empty() { return std.text.join(job.texts_at("failure_deliver"), ",") }
+    let to = std.text.join(job.texts_at("deliver"), ",")
+    if to.is_empty() { "local" } else { to }
+}
+
+/// The chat the job was created in, when messages can be pushed there.
+priv fn origin_of(job: Record) -> Option<hermes.core.Address> {
+    let .Some(o) = job.record_at("origin") else { return .None }
+    let chat = o.text_at("chat_id") ?? match o.uint_at("chat_id") { .Some(n) => "$n", .None => "" }
+    let platform = o.text_or("platform", "")
+    if platform.is_empty() || chat.is_empty() || std.text.ascii_lower_str(platform) == "api_server" { return .None }
+    let thread = o.filled("thread_id") ?? match o.uint_at("thread_id") { .Some(n) => "$n", .None => "" }
+    .Some(hermes.core.Address { platform, chat_id: chat, thread_id: if thread.is_empty() { .None } else { .Some(thread) } })
+}
+
+/// The platforms with a home channel, in the order they are preferred.
+priv fn homes() -> Vec<hermes.core.Address> needs { hermes.core.Courier } {
+    let known = hermes.core.Courier.outlets()
+    let out: Vec<hermes.core.Address> = []
+    for name in HOME_ORDER { for o in known { if o.platform == name && o.home is .Some(h) { out.push(h.clone()) } } }
+    for o in known { if !one_of(o.platform, HOME_ORDER) && o.home is .Some(h) { out.push(h.clone()) } }
+    out
+}
+
+priv fn home_of(platform: str) -> Option<hermes.core.Address> needs { hermes.core.Courier } {
+    for h in homes() { if h.platform == std.text.ascii_lower_str(platform) { return .Some(h.clone()) } }
+    .None
+}
+
+/// Slack jobs made in a thread of the home channel follow the channel, not that old thread.
+priv fn is_stale(origin: hermes.core.Address) -> bool needs { hermes.core.Courier } {
+    if std.text.ascii_lower_str(origin.platform) != "slack" || origin.thread_id.is_none() { return false }
+    match home_of("slack") { .Some(h) => h.chat_id == origin.chat_id, .None => false }
+}
+
+priv fn one_target(job: Record, part: str, listed: bool, mut skipped: Vec<str>) -> Option<Target> needs { hermes.core.Courier } {
+    let origin = origin_of(job)
+    let lower = std.text.ascii_lower_str(part)
+    if lower == "local" { return .None }
+    if lower == "inbox" || lower == "bot-chat" { return .Some(Target { to: hermes.core.Address { platform: lower, chat_id: "" }, named: .Listed }) }
+    if lower == "origin" {
+        if origin is .Some(o) {
+            let to = o.clone()
+            if is_stale(o) { to.thread_id = match home_of("slack") { .Some(h) => h.thread_id.clone(), .None => .None } }
+            return .Some(Target { to, named: .Origin })
+        }
+        let known = homes()
+        return if known.is_empty() { .None } else { .Some(Target { to: known[0].clone(), named: .Home }) }
+    }
+    if (try part.find(":")) is .Ok(i) {
+        let platform = part[..i].clone()
+        match hermes.core.Courier.find(std.text.ascii_lower_str(platform), part[i + 1..].clone()) {
+            .Err(why) => {
+                skipped.push("delivery target '$part' skipped: $why")
+                return .None
+            },
+            .Ok(found) => {
+                let to = found
+                let name = std.text.ascii_lower_str(to.platform)
+                if to.thread_id.is_none() && (name == "telegram" || name == "slack") && origin is .Some(o)
+                    && std.text.ascii_lower_str(o.platform) == name && o.chat_id == to.chat_id && !is_stale(o) {
+                    to.thread_id = o.thread_id.clone()
+                }
+                return .Some(Target { to, named: .Explicit })
+            },
+        }
+    }
+    if home_of(part) is .Some(to) { return .Some(Target { to, named: if listed { .Listed } else { .Home } }) }
+    match origin { .Some(o) if o.platform == part => .Some(Target { to: o.clone(), named: .Listed }), _ => .None }
+}
+
+priv fn same_chat(a: hermes.core.Address, b: hermes.core.Address) -> bool {
+    std.text.ascii_lower_str(a.platform) == std.text.ascii_lower_str(b.platform) && a.chat_id == b.chat_id && a.thread_id == b.thread_id
+}
+
+/// Every chat a result goes to, each once, and what had to be left out.
+priv fn targets(job: Record, failure: bool) -> (Vec<Target>, Vec<str>) needs { hermes.core.Courier } {
+    let skipped: Vec<str> = []
+    let out: Vec<Target> = []
+    let lane = lane_of(job, failure)
+    for raw in lane.split(",") {
+        let part = raw.trim()
+        if part.is_empty() { continue }
+        let all = std.text.ascii_lower_str(part) == "all"
+        let names: Vec<str> = []
+        if all { for h in homes() { names.push(h.platform.clone()) } } else { names.push(part) }
+        for name in names {
+            let .Some(t) = one_target(job, name, all, mut skipped) else { continue }
+            let seen = false
+            for i in 0..out.len() {
+                if !same_chat(out[i].to, t.to) { continue }
+                seen = true
+                if rank(t.named) > rank(out[i].named) { out[i].named = t.named }
+            }
+            if !seen { out.push(t) }
+        }
+    }
+    (out, skipped)
+}
+
+/// Whether the job has nowhere to deliver to: made outside a chat, with no home channel set.
+priv fn is_homeless(job: Record, failure: bool) -> bool needs { hermes.core.Courier } {
+    if lane_of(job, failure) != "origin" { return false }
+    let (to, skipped) = targets(job, failure)
+    to.is_empty() && skipped.is_empty()
+}
+
+/// The result with the job's name above it and how to stop the job below.
+priv fn wrapped(job: Record, text: str) -> str needs { hermes.core.Settings } {
+    if !job.flag_or("wrap_response", hermes.core.setting_flag("cron.wrap_response", true)) { return text.clone() }
+    let name = job_name(job)
+    "Cronjob Response: $name\n(job_id: ${job.text_or("id", "")})\n-------------\n\n$text\n\nTo stop or manage this job, send me a new message (e.g. \"stop reminder $name\")."
+}
+
+/// Whether the chat's own conversation should know about this message.
+priv fn mirrors(job: Record, t: Target) -> bool needs { hermes.core.Settings } {
+    let own = job.get("attach_to_session").as_bool()
+    if !(own ?? hermes.core.setting_flag("cron.mirror_delivery", false)) { return false }
+    if origin_of(job) is .Some(o) && std.text.ascii_lower_str(o.platform) == std.text.ascii_lower_str(t.to.platform) && o.chat_id == t.to.chat_id
+        && (o.thread_id.is_none() || o.thread_id == t.to.thread_id) { return true }
+    match t.named { .Home => true, .Explicit => own == .Some(true), _ => false }
+}
+
+priv fn send_all(job: Record, run_id: str, text: str, failure: bool) -> Sent needs { hermes.core.Courier, hermes.core.Settings } {
+    let (to, skipped) = targets(job, failure)
+    if to.is_empty() {
+        let lane = lane_of(job, failure)
+        if lane == "local" || (lane == "origin" && skipped.is_empty()) { return Sent {} }
+        let parts = ["no delivery target resolved for deliver=$lane"].to_vec()
+        for s in skipped { parts.push(s.clone()) }
+        return Sent { error: std.text.join(parts, "; ") }
+    }
+    let errors = skipped.clone()
+    let (hidden, unknown, refused): (u64, u64, u64) = (0, 0, skipped.len())
+    for t in to {
+        let own = one_of(t.to.platform, ["bot-chat", "room", "inbox"])
+        let parcel = hermes.core.Parcel {
+            to: t.to.clone(),
+            text: if own { text.clone() } else { wrapped(job, text) },
+            job_id: job.text_or("id", ""), run_id: run_id.clone(), failure,
+            notify: hermes.core.setting_flag("cron.delivery.notify", true),
+            mirror: if mirrors(job, t) && !text.trim().is_empty() { "[Cron delivery: ${job_name(job)}]\n${text.trim()}" } else { "" },
+        }
+        match hermes.core.Courier.send(parcel) {
+            .Delivered | .Unconfirmed => {},
+            .Suppressed => hidden += 1,
+            .Refused { why } => { refused += 1; errors.push(why) },
+            .Offline => {
+                if to.len() == 1 { return Sent { offline: true } }
+                refused += 1
+                errors.push("${t.to.platform} is not connected")
+            },
+            .Unknown { why } => { unknown += 1; errors.push(why) },
+        }
+    }
+    Sent { error: std.text.join(errors, "; "), suppressed: hidden == to.len(), uncertain: unknown > 0 && refused == 0 }
+}
+
+/// Puts a message into the queue. A run that is queued already keeps its first message.
+pub fn enqueue(place: Place, run_id: str, job: Record, text: str, failure: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } fails { Refused } {
+    let now = moment(place).now.iso()
+    with_db(place, "deliveries.db", |mut db: bsqlite.Database| {
+        let _ = run_sql(mut db, """
+            INSERT OR IGNORE INTO deliveries(execution_id,job_json,content,for_failure,status,created_at)
+            SELECT ?1,?2,?3,?4,'pending',?5 WHERE NOT EXISTS (SELECT 1 FROM delivery_tombstones WHERE execution_id=?1)
+            """, [t(run_id), t(job.value().encode()), t(text), .Int(if failure { 1 } else { 0 }), t(now)])?
+    })?
+}
+
+/// Where a queued message stands: its status, and the error when it did not arrive.
+priv fn queue_state(place: Place, run_id: str) -> Option<Record> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    if !(std.sys.Fs.exists(place.cron("deliveries.db")) ?? false) { return .None }
+    let rows = with_db(place, "deliveries.db", |mut db: bsqlite.Database| -> Vec<Record> {
+        select(mut db, """
+            SELECT status,error FROM deliveries WHERE execution_id=?1
+            UNION ALL SELECT terminal_status AS status,NULL AS error FROM delivery_tombstones WHERE execution_id=?1
+            """, [t(run_id)])?
+    })?
+    if rows.is_empty() { .None } else { .Some(rows[0].clone()) }
+}
+
+/// The waiting messages, oldest first; only the one named, when `only` is not empty.
+priv fn waiting(place: Place, limit: u64, only: str) -> Vec<Record> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    with_db(place, "deliveries.db", |mut db: bsqlite.Database| -> Vec<Record> {
+        select(mut db, "SELECT * FROM deliveries WHERE status='pending' AND (?1='' OR execution_id=?1) ORDER BY julianday(created_at),created_at,execution_id LIMIT ?2", [t(only), .Int(limit.to_i64())])?
+    })?
+}
+
+priv fn is_old(place: Place, row: Record) -> bool needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } {
+    let at = moment(place)
+    match read_at(row.text_or("created_at", ""), at.zone) { .Some(since) => at.now.since(since) > WAIT_SECONDS, .None => false }
+}
+
+/// Whether the message should wait: a platform it goes to is not connected, and it is still young.
+priv fn must_wait(place: Place, row: Record) -> bool needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings, hermes.core.Courier } {
+    if is_old(place, row) { return false }
+    let (to, _) = targets(queued_job(row), row.uint_at("for_failure") == .Some(1))
+    for o in hermes.core.Courier.outlets() {
+        if o.connected { continue }
+        for x in to { if x.to.platform == o.platform { return true } }
+    }
+    false
+}
+
+/// Takes a waiting message so that nobody else sends it; false when somebody already has.
+priv fn claim_message(place: Place, id: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let started: bsqlite.OwnedVal = match started_ticks(place.pid) { .Some(n) => .Int(n), .None => .Null }
+    with_db(place, "deliveries.db", |mut db: bsqlite.Database| -> bool {
+        run_sql(mut db, "UPDATE deliveries SET status='delivering',owner_process_id=?,owner_pid=?,owner_started_at=? WHERE execution_id=? AND status='pending'",
+            [t(place.me()), .Int(place.pid.to_i64()), started.clone(), t(id)])? == 1
+    })?
+}
+
+/// Puts a message back that was taken but not sent.
+priv fn put_back(place: Place, id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    with_db(place, "deliveries.db", |mut db: bsqlite.Database| {
+        let _ = run_sql(mut db, "UPDATE deliveries SET status='pending',owner_process_id=NULL,owner_pid=NULL,owner_started_at=NULL WHERE execution_id=? AND status='delivering'", [t(id)])?
+    })?
+}
+
+/// Closes a message this process was sending. Its text is dropped, and very old ones leave a mark only.
+priv fn close_message(place: Place, run_id: str, status: str, error: str, keep: i64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } fails { Refused } {
+    let now = moment(place).now.iso()
+    let why: Option<str> = if error.is_empty() { .None } else { .Some(kept_error(error)) }
+    with_db(place, "deliveries.db", |mut db: bsqlite.Database| {
+        let _ = run_sql(mut db, "UPDATE deliveries SET status=?,finished_at=?,error=?,job_json='{}',content='' WHERE execution_id=? AND status='delivering'",
+            [t(status), t(now), t_or_null(why), t(run_id)])?
+        let old = "SELECT execution_id FROM deliveries WHERE status NOT IN ('pending','delivering') ORDER BY julianday(finished_at) DESC,finished_at DESC,julianday(created_at) DESC,created_at DESC,execution_id DESC LIMIT -1 OFFSET ?"
+        let _ = run_sql(mut db, "INSERT OR IGNORE INTO delivery_tombstones SELECT execution_id,status,finished_at FROM deliveries WHERE execution_id IN ($old)", [.Int(keep)])?
+        let _ = run_sql(mut db, "DELETE FROM deliveries WHERE execution_id IN ($old)", [.Int(keep)])?
+    })?
+}
+
+/// Messages whose sender died half way: nobody knows whether they arrived, so they are not sent again.
+priv fn recover_messages(place: Place)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings, hermes.core.Courier } fails { Refused } {
+    let rows = with_db(place, "deliveries.db", |mut db: bsqlite.Database| -> Vec<Record> {
+        select(mut db, "SELECT *,owner_pid AS pid,owner_started_at AS process_started_at FROM deliveries WHERE status='delivering'", [])?
+    })?
+    for row in rows {
+        if row_alive(place, row) { continue }
+        let id = row.text_or("execution_id", "")
+        close_message(place, id, "unknown", LOST_SEND, KEEP_DELIVERIES)?
+        let job = queued_job(row)
+        note_delivery(place, job, id, LOST_SEND, row.uint_at("for_failure") == .Some(1), true)?
+        settle(place, job.text_or("id", ""), id)?
+    }
+}
+
+priv fn queued_job(row: Record) -> Record {
+    match (try std.json.Value.parse(row.text_or("job_json", "{}"))) { .Ok(v) => Record.from(v) ?? Record.new(), .Err(_) => Record.new() }
+}
+
+/// Sends what waits in the queue and says how many messages it handled. A message stays
+/// where it is until its platform is connected.
+pub fn drain(place: Place, limit: u64 = 20, only: str = "") -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings, hermes.core.Courier } fails { Refused } {
+    if !hermes.core.Courier.ready() || !(std.sys.Fs.exists(place.cron("deliveries.db")) ?? false) { return 0 }
+    recover_messages(place)?
+    let done: u64 = 0
+    for row in waiting(place, limit, only)? {
+        let (id, job, failure) = (row.text_or("execution_id", ""), queued_job(row), row.uint_at("for_failure") == .Some(1))
+        if must_wait(place, row) || !claim_message(place, id)? { continue }
+        let sent = send_all(job, id, row.text_or("content", ""), failure)
+        if sent.offline {
+            if !is_old(place, row) { put_back(place, id)?; continue }
+            sent.error = "the platform is not connected"
+        }
+        let status = if sent.uncertain { "unknown" } else if !sent.error.is_empty() { "failed" } else if sent.suppressed { "suppressed" } else { "delivered" }
+        close_message(place, id, status, sent.error, KEEP_DELIVERIES)?
+        if !sent.suppressed || !sent.error.is_empty() { note_delivery(place, job, id, sent.error, failure, sent.uncertain)? }
+        settle(place, job.text_or("id", ""), id)?
+        done += 1
+        if !only.is_empty() { let _ = drain(place, 1, "$only:delivery-failure")? }
+    }
+    done
+}
+
+/// Writes a finished delivery back to the run and, when that was the job's newest run, to the job.
+pub fn settle(place: Place, job_id: str, run_id: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } fails { Refused } {
+    let .Some(state) = queue_state(place, run_id)? else { return }
+    let status = state.text_or("status", "")
+    if status == "pending" || status == "delivering" { return }
+    let lost = status == "failed" || status == "unknown"
+    let error: Option<str> = if lost { .Some(state.filled("error") ?? "delivery $status") } else { .None }
+    let outcome = if status == "unknown" { "failed" } else { status }
+    let newest = with_db(place, "executions.db", |mut db: bsqlite.Database| -> bool {
+        let _ = run_sql(mut db, "UPDATE executions SET delivery_outcome=? WHERE id=? AND delivery_outcome='queued' AND status IN ('completed','failed','unknown')", [t(outcome), t(run_id)])?
+        let rows = select(mut db, "SELECT id FROM executions WHERE job_id=? $NEWEST LIMIT 1", [t(job_id)])?
+        !rows.is_empty() && rows[0].text_or("id", "") == run_id
+    })?
+    if !newest { return }
+    edit(place, |mut b: Book| {
+        let .Some(i) = b.find(job_id) else { return }
+        if b.jobs[i].text_or("last_status", "") == "delivery_queued" { b.jobs[i].text("last_status", if lost { "delivery_failed" } else { "ok" }) }
+        b.jobs[i].text_or_null("last_delivery_error", error.clone())
+        b.touch()
+    })?
+}
+
+/// Where to tell that a result was refused: never the chat that refused it. Also says whether the
+/// lane is only a guess of ours.
+priv fn notice_lane(job: Record) -> (str, bool) needs { hermes.core.Courier } {
+    let plain = job.clone()
+    plain.null("failure_deliver")
+    let (refused, _) = targets(plain, false)
+    let parts: Vec<str> = []
+    let guessed = true
+    let own = job.texts_at("failure_deliver")
+    if own.is_empty() {
+        for r in refused { if !parts.contains(r.to.platform) { parts.push(std.text.ascii_lower_str(r.to.platform)) } }
+    } else {
+        guessed = false
+        for part in lane_of(job, true).split(",") {
+            if std.text.ascii_lower_str(part.trim()) != "all" { parts.push(part.trim()); continue }
+            guessed = true
+            for h in homes() { parts.push(h.platform.clone()) }
+        }
+    }
+    let kept: Vec<str> = []
+    for part in parts {
+        plain.text("deliver", part)
+        let (reached, _) = targets(plain, false)
+        let clear = !reached.is_empty()
+        for a in reached { for b in refused { if same_chat(a.to, b.to) { clear = false } } }
+        if clear { kept.push(part.clone()) }
+    }
+    (std.text.join(kept, ","), guessed)
+}
+
+/// Books what became of a message: a refused result is told about through another chat, once per
+/// spell; one that arrived ends that spell.
+priv fn note_delivery(place: Place, job: Record, run_id: str, error: str, failure: bool, uncertain: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings, hermes.core.Courier } fails { Refused } {
+    let id = job.text_or("id", "")
+    if id.is_empty() { return }
+    if failure {
+        if error.is_empty() && job.filled("_failure_incident_id") is .Some(incident) { let _ = set_incident(place, incident, "alerted")? }
+        return
+    }
+    if error.is_empty() { return resolve_incidents(place, id, true)? }
+    let (lane, guessed) = notice_lane(job)
+    let incident = note_failure(place, id, "output delivery to ${lane_of(job, false)} failed", .Some("delivery_failed"), .None)?
+    if lane.is_empty() || is_told(incident, moment(place)) { return }
+    let incident_id = incident.text_or("id", "")
+    let _ = set_incident(place, incident_id, "alerted")?
+    let notice = job.clone()
+    notice.text("failure_deliver", lane)
+    notice.text("_failure_incident_id", incident_id)
+    if guessed { notice.flag("attach_to_session", false) }
+    enqueue(place, "$run_id:delivery-failure", notice, undelivered_notice(place, job, error, uncertain), true)?
+}
+
+/// For the job's next run: that the user has not seen its last output, when that is so.
+priv fn undelivered_note(place: Place, job: Record) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let last = ""
+    for row in list_runs(place, .Some(job.text_or("id", "")), 500) ?? [] {
+        let outcome = row.text_or("delivery_outcome", "")
+        if one_of(outcome, ["", "suppressed", "suppressed_acked"]) { continue }
+        last = outcome
+        if outcome != "failed" && outcome != "queued" { break }
+        match (try queue_state(place, row.text_or("id", ""))) {
+            .Ok(state) => if (state ?? Record.new()).text_or("status", "") == "unknown" { last = "unknown" },
+            .Err(_) => if outcome == "failed" { last = "unverified" },
+        }
+        break
+    }
+    let error = first_chars(std.text.join(words(job.text_or("last_delivery_error", "")), " "), 160)
+    let reason = if error.is_empty() { "" } else { " ($error)" }
+    match last {
+        "failed" => "That output was NOT delivered: the platform refused it$reason. The user has not seen it, so do not treat it as already reported.",
+        "not_configured" => "That output was not delivered anywhere (the job had no delivery target). The user has not seen it.",
+        "queued" => "Delivery of that output was never confirmed; the user may not have seen it.",
+        "unknown" => "Delivery of that output is unknown. It may already have reached the user. Do not resend it solely because confirmation is missing.",
+        "unverified" => "Sending that output failed or was cut off$reason, and the delivery queue could not be read to tell which. The user may not have seen it.",
+        _ => "",
+    }
+}

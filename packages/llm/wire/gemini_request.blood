@@ -1,0 +1,282 @@
+/// Bodies for Gemini's own API, `generateContent`.
+namespace hermes.llm.wire
+
+/// Google's documented stand-in for the signature of a call that another model made.
+priv const NO_SIGNATURE: str = "skip_thought_signature_validator"
+
+priv fn is_version(segment: str) -> bool {
+    let s = std.text.ascii_lower_str(segment)
+    if s.len() < 2 || !s.starts_with("v") || !std.text.is_ascii_digit(s.byte(1)) { return false }
+    let rest = s[1..].clone().replace("alpha", "").replace("beta", "")
+    for b in std.bytes.of_str(rest) { if !std.text.is_ascii_digit(b) { return false } }
+    true
+}
+
+/// Vertex AI's express mode: the same API with an API key.
+pub fn is_vertex_express(base_url: str) -> bool {
+    let host = host_of(base_url)
+    (host == "aiplatform.googleapis.com" || host.ends_with("-aiplatform.googleapis.com")) && !std.text.ascii_lower_str(base_url).contains("/endpoints/")
+}
+
+/// Whether the endpoint speaks this API and not the OpenAI-compatible one.
+pub fn is_native_gemini(base_url: str) -> bool {
+    let u = std.text.trim_matches(std.text.ascii_lower_str(base_url).trim(), "/")
+    !u.ends_with("/openai") && (host_of(base_url) == "generativelanguage.googleapis.com" || is_vertex_express(base_url))
+}
+
+/// The base URL with its API version. Users also configure a bare host or the `/openai` address.
+pub fn gemini_base(base_url: str) -> str {
+    let u = trim_slashes(base_url.trim())
+    if std.text.ascii_lower_str(u).ends_with("/openai") { u = trim_slashes(u[0..u.len() - 7].clone()) }
+    if u.is_empty() { return "https://generativelanguage.googleapis.com/v1beta" }
+    let parts = u.split("/")
+    let has_version = is_version(parts[parts.len() - 1])
+    if is_vertex_express(u) {
+        let lower = std.text.ascii_lower_str(u)
+        if lower.ends_with("/publishers/google") { return u }
+        if !lower.contains("/projects/") && !has_version { u = "$u/v1beta1" }
+        return "$u/publishers/google"
+    }
+    if has_version { u } else { "$u/v1beta" }
+}
+
+priv fn trim_slashes(url: str) -> str {
+    let u = url.clone()
+    loop {
+        if !u.ends_with("/") { return u }
+        u = u[0..u.len() - 1].clone()
+    }
+}
+
+priv const SCHEMA_KEYS: [str; 21] = ["type", "format", "title", "description", "nullable", "enum", "maxItems", "minItems", "properties",
+    "required", "minProperties", "maxProperties", "minLength", "maxLength", "pattern", "anyOf", "default", "items", "minimum", "maximum", "example"]
+
+/// A tool schema in the subset that API versions other than `v1beta` read: one type per node, with
+/// `nullable` beside it, choices as strings, and no references.
+pub fn gemini_schema(schema: std.json.Value) -> std.json.Value {
+    let none: Vec<str> = []
+    schema_node(schema, schema, none)
+}
+
+priv fn schema_node(v: std.json.Value, root: std.json.Value, open: Vec<str>) -> std.json.Value {
+    if hermes.core.text_at(v, "$$ref") is .Some(target) {
+        let found: Option<std.json.Value> = if open.contains(target) { .None } else { resolve(root, target) }
+        let .Some(node) = found else { return hermes.core.Obj.done(typed("object")) }
+        let deeper = open.clone()
+        deeper.push(target)
+        return schema_node(node, root, deeper)
+    }
+    let kinds: Vec<str> = []
+    let is_null = hermes.core.flag_at(v, "nullable") == .Some(true)
+    for t in hermes.core.items_at(v, "type") {
+        if t is .Str(s) { if s == "null" { is_null = true } else { kinds.push(s.clone()) } }
+    }
+    let branches: Vec<std.json.Value> = []
+    for k in ["anyOf", "oneOf"] {
+        for b in hermes.core.items_at(v, k) {
+            if is_null_branch(b) { is_null = true } else { branches.push(schema_node(b, root, open)) }
+        }
+    }
+    let is_split = kinds.len() > 1
+    if is_split {
+        for k in kinds {
+            let one = with(v, "type", .Str(k.clone()))
+            if k != "array" { one = without(one, ["items"]) }
+            if k != "object" { one = without(one, ["properties", "required"]) }
+            branches.push(schema_node(without(one, ["description", "title"]), root, open))
+        }
+    }
+
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(v) { k, x =>
+        if !one_of(k, SCHEMA_KEYS) || one_of(k, ["type", "nullable", "anyOf"]) || (is_split && !one_of(k, ["title", "description"])) { return () }
+        match k {
+            "properties" => {
+                let inner = hermes.core.Obj.new()
+                hermes.core.each_field(x) { name, p => inner.put(name, schema_node(p, root, open)) }
+                o.put(k, hermes.core.Obj.done(move inner))
+            },
+            "items" => o.put(k, schema_node(x, root, open)),
+            "enum" => {
+                let names: Vec<std.json.Value> = []
+                for i in 0..x.len() { if x.at_view(i) is .Some(c) && !c.is_null() { names.push(.Str(c.as_str() ?? c.encode())) } }
+                if !names.is_empty() { o.list(k, names) }
+            },
+            "required" => {
+                let known: Vec<std.json.Value> = []
+                let properties = hermes.core.at(v, "properties") ?? .Null
+                for r in hermes.core.items_at(v, "required") { if r is .Str(s) && hermes.core.at(properties, s) is .Some(_) { known.push(r.clone()) } }
+                if !known.is_empty() { o.list(k, known) }
+            },
+            _ => o.put(k, x.clone()),
+        }
+    }
+    let kind = if kinds.len() == 1 { kinds[0].clone() } else { hermes.core.text_or(v, "type", "") }
+    if !branches.is_empty() {
+        // A single branch beside `null` is that branch.
+        if branches.len() == 1 { hermes.core.each_field(branches[0]) { k, x => o.put(k, x.clone()) } } else { o.list("anyOf", branches) }
+    } else if hermes.core.at(v, "enum") is .Some(_) && !is_split { o.text("type", "string") }
+    else if !kind.is_empty() { o.text("type", kind) }
+    if kind == "array" && hermes.core.at(v, "items") is .None { o.put("items", hermes.core.Obj.done(typed("string"))) }
+    if is_null { o.flag("nullable", true) }
+    hermes.core.Obj.done(move o)
+}
+
+priv struct Content { role: str, parts: Vec<std.json.Value> }
+
+priv fn add_parts(mut all: Vec<Content>, role: str, parts: Vec<std.json.Value>) {
+    if parts.is_empty() { return () }
+    let n = all.len()
+    if n == 0 || all[n - 1].role != role {
+        all.push(Content { role: role.clone(), parts: parts.clone() })
+        return ()
+    }
+    for p in parts { all[n - 1].parts.push(p.clone()) }
+}
+
+priv fn gemini_parts(content: hermes.core.Content) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match content {
+        .Text(s) => if !s.trim().is_empty() { out.push(text_of(s)) },
+        .Parts(items) => for p in items {
+            if kind_of(p) == "text" {
+                if !is_blank_text(p) { out.push(text_of(hermes.core.text_or(p, "text", ""))) }
+                continue
+            }
+            let .Some(url) = image_url_of(p) else { continue }
+            match parse_data_url(relabel(url)) {
+                .Some(i) => {
+                    let o = hermes.core.Obj.new()
+                    o.text("mimeType", i.mime)
+                    o.text("data", i.data)
+                    out.push(single("inlineData", hermes.core.Obj.done(move o)))
+                },
+                .None => out.push(text_of("[Image: $url]")),
+            }
+        },
+        .Empty => {},
+    }
+    out
+}
+
+/// The signature the text of a stored answer came with.
+priv fn text_signature(m: hermes.core.Message) -> Option<str> {
+    let details = carried(m.carry, "reasoning_details") ?? .Null
+    for i in 0..details.len() {
+        let d = details.at_view(i) ?? .Null
+        if kind_of(d) == hermes.llm.TURN_SIGNATURE && hermes.core.at(d, "extra_content") is .Some(x) { return signature_in(x) }
+    }
+    .None
+}
+
+/// The parts of an answer. Calls without a result are left out: the API wants one for each.
+priv fn answer_parts(m: hermes.core.Message, answered: Vec<str>, has_ids: bool) -> Vec<std.json.Value> {
+    let out = gemini_parts(m.content)
+    if !out.is_empty() && text_signature(m) is .Some(s) {
+        let last = out.len() - 1
+        out[last] = with(out[last], "thoughtSignature", .Str(s))
+    }
+    let is_first = true
+    for c in m.tool_calls {
+        if !answered.contains(c.id) { continue }
+        let f = hermes.core.Obj.new()
+        if has_ids { f.text("id", c.id) }
+        f.text("name", c.name)
+        let input = tool_input(c.arguments)
+        f.put("args", if input.is_object() { input } else { hermes.core.Obj.done(hermes.core.Obj.new()) })
+        let part = single("functionCall", hermes.core.Obj.done(move f))
+        let signature: Option<str> = match carried(c.carry, "extra_content") { .Some(x) => signature_in(x), .None => .None }
+        // Newer models check the first call of every step.
+        if signature is .None && is_first && has_ids { signature = .Some(NO_SIGNATURE) }
+        if signature is .Some(s) { part = with(part, "thoughtSignature", .Str(s.clone())) }
+        is_first = false
+        out.push(part)
+    }
+    out
+}
+
+/// The system text and the turns. Roles alternate, and results follow their calls in the same order.
+priv fn gemini_contents(messages: Vec<hermes.core.Message>, has_ids: bool) -> (Vec<std.json.Value>, Vec<Content>) {
+    let system: Vec<std.json.Value> = []
+    let turns: Vec<Content> = []
+    for i in 0..messages.len() {
+        let m = messages[i].clone()
+        match m.role {
+            .System | .Developer => for p in gemini_parts(m.content) { system.push(p.clone()) },
+            .User => add_parts(mut turns, "user", gemini_parts(m.content)),
+            .Assistant => {
+                let results: Vec<hermes.core.Message> = []
+                for j in i + 1..messages.len() {
+                    if messages[j].role != .Tool { break () }
+                    results.push(messages[j].clone())
+                }
+                let answered: Vec<str> = []
+                for r in results { answered.push(r.tool_call_id.clone() ?? "") }
+                add_parts(mut turns, "model", answer_parts(m, answered, has_ids))
+                for c in m.tool_calls {
+                    for r in results {
+                        if r.tool_call_id != .Some(c.id.clone()) { continue }
+                        add_parts(mut turns, "user", result_parts(c, r, has_ids))
+                        break ()
+                    }
+                }
+            },
+            // Taken with its call above. A result without a call has nothing to answer.
+            .Tool => {},
+        }
+    }
+    (system, turns)
+}
+
+/// A result, and the images in it as parts of their own.
+priv fn result_parts(c: hermes.core.ToolCall, r: hermes.core.Message, has_ids: bool) -> Vec<std.json.Value> {
+    let f = hermes.core.Obj.new()
+    if has_ids { f.text("id", c.id) }
+    f.text("name", c.name)
+    f.put("response", single("output", .Str(r.plain())))
+    let out: Vec<std.json.Value> = [single("functionResponse", hermes.core.Obj.done(move f))]
+    for p in gemini_parts(r.content) { if hermes.core.at(p, "inlineData") is .Some(_) { out.push(p.clone()) } }
+    out
+}
+
+/// The request body.
+pub fn gemini_body(base_url: str, req: hermes.core.ModelRequest) -> std.json.Value {
+    let version = gemini_version(req.model)
+    let (system, turns) = gemini_contents(req.messages, version.0 >= 3)
+    let o = hermes.core.Obj.new()
+    let contents: Vec<std.json.Value> = []
+    for t in turns {
+        let x = hermes.core.Obj.new()
+        x.text("role", t.role)
+        x.list("parts", t.parts.clone())
+        contents.push(hermes.core.Obj.done(move x))
+    }
+    o.list("contents", contents)
+    if !system.is_empty() { o.put("systemInstruction", single("parts", hermes.core.list(move system))) }
+
+    if !req.tools.is_empty() {
+        let takes_json_schema = gemini_base(base_url).ends_with("/v1beta")
+        let tools: Vec<std.json.Value> = []
+        for t in req.tools {
+            let x = hermes.core.Obj.new()
+            x.text("name", t.name)
+            x.text("description", t.description)
+            if takes_json_schema { x.put("parametersJsonSchema", cut_required_loops(t.parameters)) } else { x.put("parameters", gemini_schema(t.parameters)) }
+            tools.push(hermes.core.Obj.done(move x))
+        }
+        o.list("tools", [single("functionDeclarations", hermes.core.list(move tools))])
+    }
+
+    let g = hermes.core.Obj.new()
+    let thinking: Option<GeminiThinking> = match req.effort { .Some(e) => gemini_thinking(req.model, e), .None => .None }
+    if thinking is .Some(t) { g.put("thinkingConfig", t.to_json(false)) }
+    g.uint("maxOutputTokens", gemini_max_tokens(req.max_tokens, thinking))
+    // From 3.6 on the models ignore sampling, and Google means to refuse it.
+    if version.0 < 3 || (version.0 == 3 && version.1 < 6) {
+        if req.temperature is .Some(t) { g.float("temperature", t) }
+        if carried(req.extra, "top_p") is .Some(p) && p.as_f64() is .Some(n) { g.float("topP", n) }
+        if carried(req.extra, "top_k") is .Some(k) && k.as_u64() is .Some(n) { g.uint("topK", n) }
+    }
+    o.put("generationConfig", hermes.core.Obj.done(move g))
+    hermes.core.Obj.done(move o)
+}

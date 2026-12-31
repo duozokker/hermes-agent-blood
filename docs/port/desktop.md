@@ -1,0 +1,483 @@
+# desktop: parity map (`DSK-NNN`)
+
+Upstream commit 932ca7f. Paths are relative to `apps/desktop/` unless they start with `shared/`, `bootstrap-installer/`, `docs/` (all under upstream `apps/`) or another repo-root folder.
+
+## 1. Purpose
+
+The graphical client of Hermes Agent: an Electron main process plus a React renderer that talks to the agent backend over JSON-RPC (WebSocket) and REST.
+The same renderer also runs in a browser tab ("Webapp"), where `src/lib/browser-desktop-bridge.ts` stands in for Electron (`AGENTS.md:11-15`).
+Agent behaviour lives in the backend, never in the client (`AGENTS.md:17-25`); this map covers only what the client does.
+
+## 2. Files
+
+### 2.1 What the line counts are
+
+`apps/desktop` holds 972,932 non-test lines in `.ts .tsx .js .mjs .cjs .css` (848,481 non-blank): `src/` 828,764 (726,200 non-blank), `electron/` 122,558, the rest is build scripts and lint plugins. Tests and `e2e/` add about 816,000 more.
+
+Make-up of the 726,200 non-blank renderer lines (the "730k"), counted by line shape, so approximate:
+
+| Kind | Lines | Share |
+|---|---:|---:|
+| TS/TSX statements (not comment, import or lone closer) | 371,000 | 51% |
+| Translations and UI copy (`src/i18n/`, plugin `i18n.ts`, `*-locales.ts`, `*copy.ts`) | 109,500 | 15% |
+| Comments | 99,900 | 14% |
+| Lines holding only closers (`})`, `</div>`, `/>`) | 92,900 | 13% |
+| CSS rules (Tailwind 4 plus hand-written) | 29,600 | 4% |
+| Import lines | 23,300 | 3% |
+
+Generated, vendored and binary content:
+- Generated: `shared/src/gateway-contract.generated.ts` (8,722 lines) and `gateway-contract.openrpc.json` (60,970 lines), from Python `tui_gateway/contracts` (`shared/src/gateway-events.ts:1-12`). `src/lib/desktop-slash-registry.json` comes from the backend command registry (`scripts/dump_desktop_slash_registry.py:2` at repo root). None of these is inside the 726k.
+- No third-party source is copied into `src/` as far as headers and licences show. `src/plugins/hermes-bots/` carries its own MIT licence file (copyright Nous Research), so it is first-party. Third-party code arrives as npm packages (`package.json:84-169`) and is patched at build time by `scripts/assistant-ui-patches.mjs`. UNKNOWN: whether any single file was pasted from elsewhere without a header.
+- Binary assets: `src/assets/` 3.3 MB (avif artwork, svg), `public/` 6.9 MB (pet sprite frames), `src/fonts/` 1 MB, `assets/` 1.6 MB (app icons). Font licences are in `public/licenses/fonts`.
+
+### 2.2 Feature groups
+
+Every non-test source file of `apps/desktop` is counted in exactly one row (assigned by path pattern, so boundaries between neighbouring rows are approximate to a few percent; row totals are all lines including blank). "Port" = user-visible behaviour to reproduce. "UNDECIDED" = needs an owner's design call; this map does not make it.
+
+| Upstream path (main members) | Lines | What it does | Tier | Disposition |
+|---|---:|---|:-:|---|
+| `src/i18n/**`, `src/plugins/*/i18n.ts`, `*-locales.ts`, `*copy.ts` | 111,224 | 9 UI languages: en, zh, zh-hant, ja, ru, de, es, fr, ar (RTL) | 2 | port English strings with each feature; other locales as data |
+| `src/store/session*.ts`, `src/app/session/**`, `src/app/chat/{index,session-tile*}`, `src/app/chat/sidebar/**`, `src/api/sessions.ts`, `src/lib/{inflight-turn-journal,chat-runtime}.ts` | 73,027 | Session list, search, pin, archive, resume, branch, rewind, tiles, per-session state | 1 | port |
+| `src/components/assistant-ui/**`, `src/components/chat/**`, `src/lib/chat-messages/**`, `src/lib/markdown-*`, `src/app/chat/transcript-*` | 67,819 | Transcript: streaming markdown, tool rows, reasoning, diffs, embeds, timeline | 1 | port |
+| `src/components/{pane-shell,ui}/**`, `src/app/{contrib,shell,redesign,overlays}/**`, `src/store/{layout,notifications,…}` | 63,396 | Window chrome, split-pane tree, sidebar/statusbar/titlebar, toasts, design-system widgets | 1 (chrome) / 2 | port; widget set maps to `ui.kit` |
+| `src/app/chat/composer/**`, `src/store/composer*.ts`, slash/attachment/draft/queue helpers | 47,915 | Prompt input, `/` and `@` completion, attachments, queue, steer, drafts | 1 | port |
+| `src/app/capabilities/**`, `src/contrib/**`, `src/sdk/**`, `src/app/{starmap,learning}/**` | 45,377 | Skills, toolsets, MCP, connectors, plugin manager and plugin SDK | 2 (SDK 3) | port screens; JS plugin runtime UNDECIDED |
+| `src/plugins/hermes-bots/**` | 44,092 | Bot Mode: bot roster, group chats, bot screens | 3 | port |
+| `src/themes/**`, appearance stores, `styles.css`, `src/app/redesign/*.css` | 37,234 | Themes, skins, translucency, fonts, zoom, layout scale | 2 | port tokens; CSS itself drops (no CSS in `ui`) |
+| `src/app/right-sidebar/**`, project/worktree/review/terminal stores | 33,256 | File tree, terminal, git review, projects, worktrees, goals | 2 | port |
+| `src/app/settings/**` except run-critical and billing/voice files | 29,724 | Appearance, notifications, keybinds, plugins, backup, about, advanced config | 2 | port |
+| `electron/{main,preload,window*,minimize-to-tray,*-menu,notification*,…}` (files claimed by rows below excluded) | 30,110 | App lifecycle, windows, menus, tray, shortcuts, native dialogs | 1 (window) / 2 | port behaviour; Electron glue drops |
+| `src/app/{agent-settings,profiles,agents}/**`, profile and fleet stores | 29,355 | Multiple agents (profiles): create, rename, delete, per-agent settings, fleet | 2 | port |
+| `src/app/chat/right-rail/**`, preview/browser/vault stores and libs | 29,699 | In-app browser and file preview pane the agent can drive; password vault fill | 3 | UNDECIDED: needs an embedded web engine |
+| `electron/{backend*,primary*,connection*,gateway*,local-*,profile*,bootstrap*,session-*}` | 27,771 | Find, install, spawn, health-check and reconnect the backend; request routing | 1 | port (spawn + connect); Python/venv probing drops if the backend is Blood |
+| `src/**/voice*`, wake word, TTS/STT | 25,764 | Dictation, voice conversation, live voice engines, wake word | 3 | port |
+| `scripts/**`, `oxlint-plugins/`, `public/`, `src/debug/**`, root config | 22,085 | Build, signing, packaging, lint, perf probes | - | drop: repo tooling and packaging |
+| `electron/{updater/**,update*,app-installer*,appimage*,bundle-*,managed-ssh-update,state-compat-guard,…}` | 23,055 | Self-update for Mac, Windows, MSIX, AppImage, git checkout; old-install migration guards | 3 | drop: update plumbing for upstream's own release channels and past layouts; "update available" UI UNDECIDED |
+| `src/app/shell/model*`, `src/components/model-picker.tsx`, model/provider stores | 21,290 | Model and reasoning pickers, visibility, favourites, quota readouts | 1 | port |
+| `src/components/remote-setup/**`, connection/cloud/presence stores | 18,486 | Remote gateway, SSH and Hermes Cloud setup and status | 3 | port remote-URL gateway; cloud sign-in UNDECIDED (licence rule on OAuth client ids) |
+| `src/api/**` (rest), `src/store/gateway*.ts`, `src/app/gateway/**`, `src/types/`, `src/global.d.ts` | 17,787 | JSON-RPC client, reconnect and replay, REST helpers, event fan-out | 1 | port |
+| `electron/{ssh*,remote*,cloud*,oauth*,native-oauth*,portal*,user-device/**}` | 18,092 | SSH tunnel and remote backend, OAuth logins, run tools on the user's device | 3 | port SSH/remote; `user-device` 3 |
+| `src/app/{command-palette,command-center,discovery}/**`, keybinds, find, tips, tours | 16,576 | Ctrl+K palette, command center, find bar, keyboard shortcuts, first-run hints | 2 (discovery 3) | port |
+| `src/app/settings/*{model,provider,key,credential,custom-endpoint,local-model,gateway,connection,env,fallback}*` | 14,766 | Settings needed to run: provider accounts, API keys, models, gateway | 1 | port |
+| `src/components/onboarding/**`, boot/failure/connecting overlays, free tier | 14,570 | First run, provider setup, boot progress and recovery | 1 (provider setup) / 3 (free tier) | port; Nous free tier UNDECIDED |
+| `src/app/settings/billing/**`, metrics stores | 12,023 | Nous subscription billing; product telemetry | 3 | drop telemetry to Nous; billing UNDECIDED |
+| `src/lib/browser-*`, webapp access, live-voice sockets | 11,762 | Browser implementation of the Electron bridge (Webapp) | 3 | UNDECIDED: depends on whether `ui.web` is a target |
+| `src/app/{library,artifacts}/**`, item index/history stores | 11,250 | Files and artifacts the agent produced: browse, preview, versions, zip | 2 | port |
+| `src/app/{cron,routines,webhooks}/**` | 10,681 | Scheduled jobs, routines, webhook subscriptions | 2 | port |
+| `electron/{git-*,fs-*,terminal*,plugin*,desktop-plugin*,media*,gateway-file*,clipboard*}` | 11,163 | Local file, git, PTY, clipboard, media and download IPC | 2 | merge into the client (no process boundary in Blood) |
+| `src/**/update*`, version, uninstall, retirement | 8,781 | Update and version screens | 3 | follows the updater decision |
+| `src/components/assistant-ui/{tool/approval*,clarify/**}`, `prompt-overlays.tsx`, `store/prompts.ts` | 8,557 | Approvals, clarify questions, sudo/secret/vault prompts, device consent | 1 | port |
+| `src/app/{hud,quick-entry,wake-indicator}/**`, screen-capture helpers | 8,182 | Floating HUD, global quick-entry window, wake indicator | 3 | port; limited by window-system support |
+| `src/app/messaging/**` | 7,292 | Telegram/Discord/… platform setup, pairing, relay | 2 | port |
+| `electron/{preview*,link-title*,embed*,find-in-page,favicon}` | 7,388 | Guest web page sandbox behind the browser pane | 3 | UNDECIDED with the preview row |
+| `src/components/pet/**`, `src/app/pet-*`, pet stores | 6,961 | Animated pet, generator, desktop overlay | 3 | port |
+| `src/plugins/kanban/**` | 5,603 | Kanban board (bundled plugin) | 3 | port |
+| `src/plugins/{radio,hello-runtime}` | 819 | Sample plugins | 3 | drop: samples for the JS plugin ABI |
+
+Other code under `apps/`:
+
+| Path | Lines | What it does | Disposition |
+|---|---:|---|---|
+| `shared/src/**` | 19,594 (8,722 generated) | JSON-RPC channel, gateway types, slash parsing, reconnect backoff, formatting, shared with the TUI and web dashboard | port the parts this area calls into the Blood client; contract types follow the gateway area |
+| `bootstrap-installer/**` (React + Tauri/Rust) | 9,796 | "Hermes setup" installer and updater: welcome, progress, success, failure (`bootstrap-installer/src/routes/`) | drop: installer for the Python distribution |
+| `docs/**` (Next.js) | 6,821 plus content | Documentation website | drop: not product code |
+
+No mobile app exists under `apps/`. Mobile appears only as a notice (`src/store/mobile-app-notice.ts`) and as touch layouts of the Webapp. The browser dashboard at repo-root `web/` is outside this area.
+
+
+## 2.3 Surfaces: screens, panes, dialogs, menus, OS integration
+
+RPC names are JSON-RPC methods; `/api/...` are REST routes. Routes were collected by scanning each folder for literal method names, `/api/` strings and `src/api/*` helper calls, so calls made indirectly through a shared store may be listed under the store's feature instead. Persisted keys are renderer `localStorage` unless a file name is given (Electron `userData`).
+
+### Screens (hash routes, `src/app/routes.ts:81-97`)
+
+`OV` = full-screen modal card over the shell (`routes.ts:183-192`).
+
+| Route | Screen | Backend | Persisted | Tier |
+|---|---|---|---|:-:|
+| `/`, `/:sessionId` (+`?profile=` / `?connection=&profile=`, `routes.ts:241-256`) | New chat / chat | `session.create/resume/activate/history/interrupt/steer/redirect`, `prompt.submit`, `/api/sessions/{id}`, `/api/sessions/{id}/messages` | `hermes.desktop.lastSessionId`, `hermes:composer-drafts:v3`/`:v4`, `hermes.desktop.composerQueue.v1` | 1 |
+| `/settings` (OV) | Settings, see below | see below | `hermes.desktop.*` | 1 |
+| `/capabilities` | Skills, toolsets, MCP, connectors, plugins | `/api/skills*`, `/api/tools/toolsets*`, `/api/mcp/servers*`, `/api/messaging/platforms`, `connectors.*`, `mcp.servers.{list,status,set_api_key}`, `connection.respond` | `hermes.connectors.v4.*`, `hermes.desktop.capabilities.catalogCardView` | 2 |
+| `/messaging` | Messaging platforms, pairing, relay | `/api/messaging/platforms*`, `/api/messaging/relay*`, `/api/messaging/telegram/onboarding*`, `/api/messaging/catalog/{id}/install`, `/api/pairing*` | none found | 2 |
+| `/webhooks` (OV) | Webhook subscriptions | `/api/webhooks*`, `/api/gateway/restart` | none | 2 |
+| `/artifacts` | Library of files and artifacts | `/api/profiles/sessions`, `/api/sessions/{id}/messages` | `hermes.desktop.library.previewBeside` | 2 |
+| `/cron` (OV) and Routines pages | Scheduled jobs, blueprints, runs | `/api/cron/jobs*`, `/api/cron/blueprints*`, `/api/cron/delivery-targets` | `hermes.desktop.routines.heldDeletes.v1` | 2 |
+| `/inbox` | Inbox | UNKNOWN: `src/app/inbox/` has no literal route or method; data comes through `src/store/inbox.ts` | UNKNOWN | 3 |
+| `/profiles` (OV), `/agents` (OV), agent settings | Agent list, create/rename/delete, per-agent overview, instructions, tools | `/api/profiles`, `/api/profiles/{name}`, `/api/profiles/{name}/soul`, `/api/skills`, `/api/tools/toolsets`, `/api/cron/jobs`, `pet.gallery`, `pet.thumb` | `hermes-desktop-active-profile-v1` | 2 |
+| `/command-center` (OV) | Sessions, system status, maintenance | `/api/status`, `/api/logs`, `/api/ops/{doctor,security-audit,backup,debug-share}`, `/api/memory`, `/api/memory/reset`, `/api/curator*`, `/api/hermes/update`, `/api/actions/{name}/status`, `/api/analytics/usage`, `/api/gateway/restart` | none | 2 |
+| `/starmap` (OV) | Graph of learned memory/skills | `/api/learning/node` | none found | 3 |
+| `/session-import` (OV) | Import chats from other agents | via `src/app/session-import/api.ts`; UNKNOWN exact method (contract has `session.foreign.*`) | none | 3 |
+| `/connections` | Alias of the gateway settings page (`settings/index.tsx:101,127`) | as Gateway settings | | 1 |
+| `/design-system` | Developer component gallery | none | none | drop (developer only) |
+| plugin routes | Full pages contributed by plugins (kanban, bots) | plugin REST/socket | per plugin | 3 |
+
+### Settings pages (`src/app/settings/types.ts:7-23`; rail order `redesign-navigation.ts:11-23`)
+
+| Page (sub-pages) | Backend | Tier |
+|---|---|:-:|
+| Models `config:model` (main, auxiliary, delegation, moa; `config-subpages.ts:15-22`) | `/api/model/{info,options,set,auxiliary,moa,recommended-default}`, `/api/delegation/*`, `/api/config` | 1 (main) / 2 |
+| Providers (accounts, keys, custom-endpoints, local; `settings/index.tsx:567-601`) | `/api/providers/oauth*`, `/api/env`, `/api/env/reveal`, `/api/providers/validate`, `/api/providers/custom-endpoints*`, `/api/local-models/*` | 1 (accounts, keys, custom) / 3 (local) |
+| Keys (tools, settings, custom; `settings/index.tsx:642-658`) | `/api/env` | 1 |
+| Gateway (connection, devices, managed-updates; `other-subpages.ts:14-16`) + web-access | Electron connection IPC, `/api/webapp-access/{status,start,stop,restart}` | 1 (connection) / 3 |
+| Appearance `config:appearance` (general, theme, typography, window-layout, chat-display, pet; `appearance-subpages.ts:2-7`) | `/api/config`; theme marketplace IPC | 2 |
+| Chat (behavior, attachments), Workspace (projects, shell, files), Safety (approvals, privacy, checkpoints), Browser (profile, network), Memory (persistent, context), Voice (conversation, transcription, speech), Advanced (desktop, runtime, tools, terminal, output): `config-subpages.ts:26-97` | schema-driven from `GET /api/config/schema`, `GET /api/config`, `PUT /api/config`; memory: `/api/memory/providers/{id}/config|oauth/*`; browser: `/api/tools/browser/real-profile` | 1 (approvals) / 2 / 3 (voice) |
+| Notifications (alerts, sounds) | renderer + OS | 2 |
+| Keyboard (shortcuts, hud-gesture, screen-capture) | renderer + Electron | 2 |
+| Sessions (archived, default-directory) | `/api/profiles/sessions`, `/api/sessions/{id}` | 2 |
+| Vault (credentials, sources) | `vault.*` | 3 |
+| Plugins | `plugins.manage` | 2 |
+| Backup / config transfer | `/api/config`, IPC profile archive download | 3 |
+| Billing (overview, plans), Usage, System | `billing.*`, `subscription.*`, `/api/analytics/usage`, `/api/logs` | 3 / 2 / 2 |
+| About (updates, uninstall) | updater IPC | 3 |
+
+Config fields shown with fixed choices are listed in `src/app/settings/constants.ts:268-420` (`ENUM_OPTIONS`), for example `approvals.mode` = `manual|smart|off`.
+
+### Panes and shell chrome
+
+| Surface | Members | Backend | Persisted | Tier |
+|---|---|---|---|:-:|
+| Split-pane tree: drag tabs, zones, presets | `src/components/pane-shell/` | none | `hermes.desktop.layoutTree.v1`, `layoutPresets.v2`, `paneDockHeals.v1`, `workspaceOwnerChats.v1` | 2 |
+| Sessions sidebar (classic and simplified), profile rail, connection switcher, cron and messaging sections | `src/app/chat/sidebar/` | `/api/profiles/sessions/sidebar`, `/api/sessions/search`, `/api/sessions/{id}`, `/api/cron/jobs*`, `session.title`, `display.thumbnail` | pins, colors, order, grouping keys (`src/lib/ui-preferences/keys.ts:47-109`) | 1 |
+| Titlebar, window controls, status bar (model, context usage, approval mode, system resources), butterbar | `src/app/shell/` | `session.context_breakdown`, `/api/status`, `/api/logs`, `/api/local-models/hardware` | statusbar prefs | 1 (model, approval mode) / 2 |
+| Right sidebar: file tree, terminal tabs, git review | `src/app/right-sidebar/` | Electron fs/git/PTY IPC; remote: `/api/host-terminal`, `/api/webapp/socket-ticket` | `hermes.desktop.terminals.v1`, `files.showIgnored`, `terminalTakeover` | 2 |
+| Right rail: browser tabs, file preview/editor, console, annotate | `src/app/chat/right-rail/` | `vault.*`, `preview.*` server requests, guest-page IPC | `hermes.desktop.sessionPreviews.v1` | 3 (file preview 2) |
+| Overview pane, developer tool panel | `src/app/redesign/` | `/api/cron/jobs/*`, `/api/gateway/restart` | `developerToolPanelWidth`, `chatToolPanels.v1` | 3 |
+
+### Dialogs and overlays
+
+73 exported `*Dialog|*Overlay|*Modal|*Sheet` components. Grouped:
+
+| Group | Components | Tier |
+|---|---|:-:|
+| Run prompts | sudo, secret, vault unlock, vault save-login, vault code (`components/prompt-overlays.tsx:75-631`); approval cards (inline, `components/assistant-ui/tool/approval.tsx`); clarify cards (`components/assistant-ui/clarify/`); device consent (`tool/device-consent.tsx`) | 1 (vault 3) |
+| Boot and recovery | `GatewayConnectingOverlay`, `BootFailureOverlay`, `BootFailureModal`, `DesktopOnboardingOverlay`, `DesktopInstallOverlay`, `StartupOverlay`, `ResumeExhaustedOverlay` | 1 (install 3) |
+| Pickers | `ModelPickerDialog`, `ModelPickerOverlay`, `ModelVisibilityDialog`, `SessionPickerDialog`, `UrlDialog`, find bar, drop overlay | 1 (model, session) / 2 |
+| Entity management | profile create/rename/delete/edit, project, worktree, connection, routine, group chat, plugin install/consent, MCP and skill install from deep link | 2 / 3 |
+| Updates and offers | `UpdatesOverlay`, `UpdateHoldOverlay`, usage stats, shared metrics consent, free-tier sign-in, splashes (`app/discovery/`) | 3 |
+
+### Menus
+
+| Menu | Entries | Evidence |
+|---|---|---|
+| Application menu (macOS app menu, File, Edit, View, Window, Help) | About, Check for Updates…, New Window, Open Folder…, Close, edit roles, Reload, Toggle Developer Tools (Ctrl+Shift+I / Alt+Cmd+I), Actual Size / Zoom In / Zoom Out (Ctrl/Cmd+0, +, -) | `electron/main.ts:5821-5960`, `electron/window-menu.ts:9-25` |
+| Startup rule | no application menu until the first window exists, then the real one is installed | `electron/main.ts:1786-1792,16475` |
+| Tray | Show Hermes; separator; Quit Hermes. Click (not macOS) and double-click restore. Tooltip `Hermes` | `electron/minimize-to-tray.ts:178-215` |
+| Session row menu | pin/unpin, rename, mark read/unread, branch from, export, archive/unarchive, delete (confirm), copy ID, open in split | `src/app/chat/sidebar/session-actions-menu.tsx:544-895`, `split-submenu.tsx` |
+| Context menu (edit, link, image, spelling) | cut/copy/paste, spell suggestions, copy/save image | `src/app/context-menu/` |
+| Model, reasoning, approval-mode, gateway, settings menus | status bar and titlebar dropdowns | `src/app/shell/{model-menu-panel,reasoning-menu-panel,approval-mode-menu,gateway-menu-panel}.tsx` |
+
+### Keyboard shortcuts (`src/lib/keybinds/actions.ts:200-360`; `mod` = Cmd on macOS, else Ctrl)
+
+`composer.focus` `/`,`enter` · `composer.modelPicker` `mod+shift+m` · `composer.voice` `ctrl+b` (mac) / `mod+alt+v` · `composer.dictate` `ctrl+shift+d` · `profile.default` `mod+d` · `profile.next`/`prev` `mod+shift+]`/`[` · `profile.toggleAll` `mod+shift+0` · `session.focusSearch` `mod+shift+f` · `conversation.scrollPageUp/Down` `pageup`/`pagedown` · `session.undoArchive` `mod+z` · `workspace.newWorktree` `mod+shift+b` · `workspace.openFolder` `mod+o` · `nav.commandPalette` `mod+k`,`mod+p` · `nav.commandCenter` `mod+.` · `nav.settings` `mod+,` · `view.toggleSidebar` `mod+b` · `view.toggleRightSidebar` `mod+j` · `view.toggleStatusbar` `mod+shift+s` · `view.toggleTabStrip` `mod+alt+t` · `view.toggleReview` `mod+g` · `view.showBrowser` `mod+shift+l` · `view.toggleHud` `mod+shift+h` · `view.showTerminal` ``ctrl+` `` · `view.newTerminal` ``ctrl+shift+` `` · `view.next/prevTerminal` `ctrl+shift+down/up` · `view.flipPanes` `mod+\` · `view.findInPage` `mod+f` · `view.editPreview` `mod+e` · `appearance.toggleMode` `shift+x` · `keybinds.openPanel` `mod+/`.
+Unbound by default: reasoning up/down, profile create, pin, archive, nav to profiles/capabilities/messaging/artifacts/cron/agents, profile rail, simple mode, sidebar grouping, show files, find next/previous. All are rebindable and stored in `hermes.desktop.keybinds`. Profile slots `profile.switch.N` are generated (`actions.ts:168`).
+
+### OS integration
+
+| Feature | Detail | Evidence | Tier |
+|---|---|---|:-:|
+| Single instance, deep link `hermes://` | install MCP server / skill / plugin / blueprint; `hermes://launch` only focuses | `electron/deep-link-protocol.ts:26-87`, `src/lib/deeplink-routes.ts:34-70` | 2 |
+| Custom media scheme `hermes-media://` | serves local and remote media to the renderer | `electron/main.ts:1821-1870` | 2 |
+| Tray / minimize to tray | Linux needs `org.kde.StatusNotifierWatcher` on D-Bus; `minimize-to-tray.json` | `electron/tray-host.ts:12-40` | 3 |
+| Global shortcuts | quick entry `CommandOrControl+Shift+Space` (`quick-entry.json`); HUD snap and modifier (`hud-modifier.json`) | `electron/quick-entry.ts:19`, `electron/hud-snap-shortcut.ts:47` | 3 |
+| Native notifications with actions | turn done, approval needed, plugin, …; Linux path separate | `electron/notification-*.ts`, `src/store/native-notifications.ts:300-600` | 2 |
+| Keep awake (power-save blocker) | `keep-awake.json` | `electron/keep-awake-controller.ts:29-55` | 3 |
+| Secret storage (`safeStorage`) | encrypts remote tokens | `electron/main.ts:7112-7340` | 1 for remote |
+| File open/save dialogs, reveal in file manager, open external URL | | `electron/main.ts:5186,14911`, `electron/external-open.ts` | 1-2 |
+| Window state, zoom, translucency, native theme | `window-state.json` (min 400x620), `zoom-state.json`, `translucency.json`, `native-theme.json` | `electron/window-state.ts:11-60` | 2 |
+| Extra windows | chat instance, pet overlay, HUD, quick entry, wake indicator, browser pop-out | `electron/{session-windows,pet-overlay,quick-entry,wake-indicator}*.ts` | 2-3 |
+| Screen and window capture | command screenshot, active window (`get-windows`) | `electron/command-screenshot*.ts` | 3 |
+| Run tools on this device for a remote agent | consent cards, `device.*` server requests | `electron/user-device/` | 3 |
+| Self-update, uninstall | per platform | `electron/updater/`, `electron/desktop-uninstall.ts` | 3 |
+
+Other persisted files in `userData`: `active-profile.json`, `connection.json`, `connections.json`, `native-oauth-tokens.json`, `backend-ownership.json`, `desktop-installation.json`, `updates.json`, `disable-f12.json`, `favicon-cache.json`, `desktop.log`. The renderer uses about 270 distinct `hermes…` storage keys; the families that matter for tier 1 are named above.
+
+## 2.4 What Blood `ui` lacks for tier 1
+
+Checked in the Blood 0.0.28 `pkg/ui`, `pkg/md` sources. Checklist items cite these as `G1`…`G11`.
+
+| Gap | Missing | Evidence |
+|---|---|---|
+| G1 | Mixed styles inside one wrapped paragraph (bold, italic, code, links). Text nodes take one style; `ui.PaintText` is positioned by hand, without layout or accessibility | `ui/view.blood:1482-1503`, `ui/paint_text.blood` |
+| G2 | Selecting and copying static text, including across blocks. Selection exists only in editable or read-only fields and editors | no selection API on text nodes (`ui/view.blood`) |
+| G3 | A markdown widget. `pkg/md` gives streaming block events (`md.EventStream`, `md/stream.blood:850-887`) but renders only to HTML and ANSI | `md/README.md` |
+| G4 | Horizontal scrolling on Linux (wide code, tables, tab strips) | `ui/README.md:276` |
+| G5 | Inline non-text chips inside a multi-line editor (file refs, slash directives) | `ui/editor.blood:80` takes a plain document |
+| G6 | OS file drop: capability is reserved, not wired | `ui/window/caps.blood:23-29` |
+| G7 | On Linux: file dialogs, notifications, image/file clipboard, stored credentials (`ui.desktop` returns `Unsupported`); no tray, application menu or deep-link API on any host | `ui/README.md:246`, `ui/desktop/package.blood`; searched `pkg/ui` |
+| G8 | Math and diagram widgets. `pkg/math/tex` and `pkg/mermaid` compute layouts but have no `ui` adapter | `mermaid/README.md` |
+| G9 | Tree view, split panes, data table in `ui.kit` | `ui/kit/` file list |
+| G10 | UNKNOWN: Linux input method and screen reader. The README says neither works under Wayland/Linux, but `linux/wayland_linux.c:3` has `zwp_text_input_v3`, `linux/a11y_linux.c:1` is an optional AT-SPI adapter and `linux/shell_linux.c:2212-2215` advertises accessibility and IME. Needs a run to settle | `ui/README.md:276` |
+| G11 | Masked (password) text field | no secure/password option in `ui/view.blood`, `ui/field/field.blood`, `ui/kit/controls.blood` |
+
+Available and directly useful: variable-height virtual list `v.list`/`VList` (`ui/view.blood:875`), `v.editor`, `v.text_field`, `v.platform_field` (multi-line), `v.canvas`, `v.image`, `ui.kit` (button, switch, checkbox, radio, segments, select, menu, popover, dialog, drawer, tabs, toast, tooltip, progress, spinner, skeleton, accordion, badge, card, avatar, slider), `ui.app.Runner` for several windows, `ui.terminal`, `ui.Window.register_hotkey` (global hotkeys are not advertised on Linux, `ui/linux/shell_linux.c:2203-2215`), `clipboard_read`/`write` for text, `pkg/syntax` (13 languages; upstream highlights many more), `pkg/diff`, `pkg/jsonrpc`, `pkg/http` (HTTP and WebSocket client).
+
+## 3. Behaviour checklist
+
+The Blood client is `packages/desktop`: one binary with a native window (D10), no Electron. A ticked row has a test in that package. **Open** rows apply to it and say what is missing; **Not ported** rows need Electron, an installed bundle, a web engine or a service of Nous Research, and are out of its scope. Tier 1 = needed to chat: connect, chat, sessions, approvals, model, required settings. `ui:` says which controls cover a tier-1 item; `ui: none` means no visual control is involved. Paths without a prefix are under `apps/desktop/`.
+
+### Tier 1: connect and boot
+
+- [ ] DSK-001 Start or attach the local backend with `hermes gateway ensure --json` (with `--profile P` for a named profile); parse its ready / draining / starting verdict. Client kill deadline 60 s protocol + 15 s grace, counted only while the machine is awake (`electron/local-gateway.ts:15-37,277`). ui: none **Open:** no command of the Blood program answers `gateway ensure --json` yet; the window connects to an address given by `HERMES_DESKTOP_REMOTE_URL` and `HERMES_DESKTOP_REMOTE_TOKEN`.
+- [ ] DSK-002 Accept a local endpoint only if loopback bare origin with port, `runtime_protocol == 1`, `instance_id`, `profile_id` and capability `session-authority-v1`; else `Invalid local gateway endpoint` (`electron/local-gateway.ts:227-236`). ui: none **Open:** follows DSK-001.
+- [ ] DSK-003 Replace a running gateway whose code is stale once (`gateway restart`), then attach to whatever answers (`electron/local-gateway.ts:105-190,292-300`). ui: none **Open:** follows DSK-001.
+- [ ] DSK-004 Local auth: request a single-use `session-ticket` with `profile_id`, `instance_id`, `purpose` (`interactive` for WebSocket, `native-http` for HTTP); send as `X-Hermes-Gateway-Ticket`, fresh per HTTP retry, never stored or put in URLs (`docs/canonical-gateway-protocol.md:11-18`). ui: none **Open:** follows DSK-001; the host already takes such tickets.
+- [ ] DSK-005 Remote token mode: REST header `X-Hermes-Session-Token`, WebSocket `/api/ws?token=`. OAuth mode: `POST /api/auth/ws-ticket` then `/api/ws?ticket=`, fresh ticket per dial; `GET /api/status` `auth_required` selects the mode (`electron/connection-config.ts:10-20,107-115`). ui: none **Open:** token over the WebSocket works; sign-in and REST do not exist here.
+- [ ] DSK-006 Also accept a `hermes serve` backend that prints `HERMES_BACKEND_READY` (or legacy `HERMES_DASHBOARD_READY`) with its port, even when spliced onto other output (`electron/backend-ready.ts:3-10`). ui: none **Not ported:** it covers older Python backends started by Electron; here the host is the same program.
+- [ ] DSK-007 Cold boot wait 180 s; source-switch dial 135 s; cloud wake 120 s (`shared/src/desktop-wait-budgets.ts:15-29`). ui: `ui.kit.spinner`, `progress` **Open:** the client waits 15 s per attempt and tries again without a limit.
+- [ ] DSK-008 Boot shows progress, then a failure screen with cause, retry and log reveal (`src/app/gateway/hooks/use-gateway-boot.ts`, `src/components/boot-failure-overlay.tsx`). ui: overlay boxes, `ui.kit.button`; missing G2 (copying error text) **Open:** connecting, lost and refused are shown with a retry; there is no log to reveal.
+- [ ] DSK-009 RPC timeouts: connect 15 s; default 30 s in the desktop client (120 s shared default); startup reads 60 s; `prompt.submit` 1,800 s; `approval.respond` 300 s; replay 10 s (`src/api/client.ts:65-75`, `shared/src/json-rpc-gateway.ts:73-95`). ui: none (audit: 15s connect timeout untested)
+- [x] DSK-010 Reconnect with full-jitter exponential backoff, base 300 ms, cap 15 s; a socket that dies within 5 s counts as a failed attempt (`shared/src/reconnect-backoff.ts:28-66`). ui: connection notice box
+- [x] DSK-011 Liveness probe `gateway.ping` with 5 s timeout, re-probe after 3 s (`shared/src/gateway-liveness-policy.ts:45-66`, `shared/src/json-rpc-channel.ts:1107`). ui: none
+- [x] DSK-012 After reconnect replay missed events with `session.events.since` by `seq` and `replay_epoch`; on `session.replay_gap` re-resume the session for a snapshot (`shared/src/json-rpc-gateway.ts:729-810,1140-1200`, `shared/src/gateway-events.ts`). ui: none A replay is followed by a `session.resume` without messages, which is what makes a new connection hear the session.
+- [ ] DSK-013 A request before the socket is ready waits or fails with the not-connected message (`src/api/dial-readiness.ts`, `src/api/client.ts:30-34`). ui: toast (`ui.kit.toast_stack`) (audit: wait or not-connected message untested)
+- [x] DSK-014 Send `source: 'desktop'` on `session.create`/`resume` so the backend enables desktop-only agent tools; the canonical adapter owns the rewrite (`src/api/canonical-protocol.ts:509-530`). UNKNOWN: `docs/canonical-gateway-protocol.md:34` says canonical creation uses source `gui`; the code sends `desktop`. ui: none `gui` on create, `desktop` on resume, as the canonical adapter sends it.
+- [ ] DSK-015 Soft re-home on connection change (wipe gateway-bound state, reconnect); hard reload when `HERMES_HOME` changes (`AGENTS.md:70-74`). ui: none **Not ported:** there is no renderer to reload, and the window keeps one connection for its lifetime.
+- [ ] DSK-016 Quit while a turn runs or files are unsaved asks first. Only an app-owned (SSH-managed) server is stopped; a gateway attached through `ensure` keeps cron, messaging and the running turn alive, and the prompt says so (`electron/quit-guard.ts:1-13`). ui: `ui.kit.dialog` **Open:** the window closes without asking.
+
+### Tier 1: transcript
+
+- [ ] DSK-020 Stream one assistant reply from `message.start`, `message.delta`, `message.interim`, `message.complete`; unscoped events stay pinned to the session that started the turn (`src/app/session/hooks/use-message-stream/gateway-event/message-stream.ts:488-660`, `src/lib/gateway-events.ts:18-70`). ui: `v.list`, `v.text` (audit: message.interim event untested)
+- [ ] DSK-021 Reasoning from `reasoning.started/delta/available` and `thinking.delta`, shown as a collapsible block (same file `:517-585`). ui: `ui.kit.accordion_section`; missing G1 (audit: reasoning.started/available, thinking.delta, collapse untested)
+- [ ] DSK-022 Tool rows from `tool.generating`, `tool.start`, `tool.progress`, `tool.complete`: name, arguments, status, duration, expandable output (`.../gateway-event/tools.ts:81-240`, `src/components/assistant-ui/tool/fallback.tsx`). ui: rows, `accordion_section`, `spinner`; missing G2 (audit: tool.progress and expandable output untested)
+- [ ] DSK-023 File edit results as a coloured diff with added/removed counts, hideable (`src/components/chat/diff-lines.tsx`, `tool/fallback.tsx:30-90`). ui: `v.text` rows or `paint_text`; `pkg/diff`; missing G2, G4 (audit: hiding/toggling file diff untested)
+- [ ] DSK-024 Markdown: headings, lists, tables, quotes, links, inline code, fenced code with highlighting and copy button; incomplete fences render while streaming (`src/components/assistant-ui/markdown-text.tsx:5-100`, `components/chat/shiki-highlighter.tsx`). ui: `md.EventStream` + `v.col`/`v.grid`; missing G1, G2, G3, G4 **Open:** works except italics, which are drawn upright, and scrolling wide code sideways (G4).
+- [ ] DSK-025 Math (KaTeX) and Mermaid diagrams inside replies (`markdown-text.tsx:44,84-96`, `components/assistant-ui/embeds/mermaid-embed.tsx`). ui: `v.canvas`; missing G8 **Open:** needs drawing adapters (G8).
+- [ ] DSK-026 Images and media in messages, with lightbox and save (`src/hooks/use-media-image.ts`, `src/lib/media.ts`, `electron/media-protocol.ts`). ui: `v.image`; `ui.kit.dialog`; audio/video playback missing **Open:** images in replies are shown as links.
+- [ ] DSK-027 Long transcripts stay windowed: latest 120 messages, older pages on demand with a `beforeCursor` (`src/app/chat/history-window.ts:16`, `src/api/sessions.ts:737-837`). ui: `v.list` with `push`/`prepend` **Open:** only what is near the view is laid out; the whole transcript is still loaded at once.
+- [x] DSK-028 Follow the bottom while streaming; stop when the user scrolls up; show a jump-to-bottom button (`components/assistant-ui/thread/use-thread-bottom-follow.ts`, `app/chat/scroll-to-bottom-button.tsx`). ui: `v.list`, `ui.kit.icon_button`
+- [ ] DSK-029 Todos (`todo.updated`), subagent activity (`subagent.*`), background and `/btw` completions (`background.complete`, `btw.complete`), review summaries (`tools.ts:168-192`, `status.ts:335-400`). Events without a session id are dropped for `subagent.*` only (`src/lib/gateway-events.ts:52-66`). ui: lists, `badge` (audit: background.complete and review summaries untested)
+- [x] DSK-030 Errors and notices: `error` frames, `status.update`, `notification.show/clear`, classified error card with retry (`status.ts:260-445`, `src/lib/error-surface.ts`). ui: `ui.kit.callout`, `toast_stack`
+- [ ] DSK-031 `session.info` updates model, cwd, approval mode and title; `session.usage` updates context and token counts; `session.title` renames live (`.../gateway-event/session-info.ts:578-945`). ui: status bar row, `meter` (audit: session.title live rename event untested)
+- [ ] DSK-032 `session.reclaimed`, `approval.cancelled`, `sessions.changed`, `projects.changed` refresh or clear affected state (`.../gateway-event/lifecycle.ts:226-310`). ui: none **Open:** all but `projects.changed`, which needs DSK-210.
+
+### Tier 1: composer
+
+- [x] DSK-040 Multi-line prompt box. Enter sends, Shift+Enter inserts a newline, IME composition Enter never sends (`src/app/chat/composer/index.tsx:1106,1387-1430`). ui: `v.platform_field` multi-line or `v.editor` with `v.on_key`; G5, G10
+- [x] DSK-041 `busy_input_mode` = `interrupt` (default) | `steer` | `queue` decides what Enter does during a turn (`src/store/busy-input-mode.ts:3-8`, `composer/busy-submit-state.ts:45-65`). ui: same field, send button states
+- [ ] DSK-042 Cmd/Ctrl+Enter during a turn queues the draft; empty Enter with a queue sends the head now; idle empty Enter drains the queue (`composer/index.tsx:1368-1420`). ui: `v.on_key` (audit: empty Enter sending queue head during turn untested)
+- [ ] DSK-043 Queue panel: view, edit, reorder, remove, send now; persisted in `hermes.desktop.composerQueue.v1`; canonical gateways own the queue server-side (`src/store/composer-queue.ts:322`, `composer/queue-panel.tsx`). ui: list rows, `icon_button` **Open:** view, edit, remove and send now; the host has no call to reorder.
+- [x] DSK-044 Stop (button or Esc) sends `session.interrupt` and parks the queue first; canonical gateways require the captured `execution_generation` (`use-prompt-actions/stop-turn.ts:179-230`, `src/api/canonical-protocol.ts:533-537`). ui: `ui.kit.button`, `v.on_key(.Escape)`
+- [x] DSK-045 Steer and redirect a live turn with `session.steer` / `session.redirect`; undelivered steers are recovered (`use-prompt-actions/index.ts:1086-1200`). ui: none beyond the field
+- [ ] DSK-046 Submit is durable: `prompt.submit` with admission receipt; an unknown receipt keeps a journal entry for explicit retry, never silent resend (`use-prompt-actions/submit.ts`, `prepared-submissions.ts`, `docs/canonical-gateway-protocol.md:32-48`). ui: `callout` **Open:** every message carries a `submission_id` and an unknown receipt is shown, never sent again; there is no journal on disk.
+- [ ] DSK-047 `/` completions from `complete.slash` and `commands.catalog`, arrow keys, Tab/Enter accept (`composer/hooks/use-slash-completions.ts:157,250`, `composer/index.tsx:1198-1297`). ui: `ui.kit.popover` + list; G5 **Open:** `complete.slash` only; `commands.catalog` is not read.
+- [ ] DSK-048 Desktop slash-command table: local aliases, which commands run in the client, which go to `slash.exec` / `command.dispatch`, which are refused (`src/lib/desktop-slash-commands.ts`, `src/lib/desktop-slash-registry.json`, `use-prompt-actions/slash.ts`). ui: none **Open:** `/new`, `/clear`, `/reset`, `/model`, `/help`, `/commands`, `/stop`, `/settings` and `/config` run here, the rest goes to `slash.exec`; the full table is missing.
+- [ ] DSK-049 `@` references `file|folder|url|image|tool|git`, plus `@diff`, `@staged`, completed by `complete.path` (`composer/hooks/use-at-completions.ts:23-26`). ui: `popover`; G5 **Open:** not started.
+- [ ] DSK-050 Attach images, files, media and PDFs by picker, paste or drop: `image.attach`/`image.attach_bytes`, `file.attach`, `media.attach`/`media.attach_bytes`; bytes are sent when the gateway cannot read the path (`use-prompt-actions/attach-media.ts:17-55`, `utils.ts:520-575`). ui: chips row; missing G6, G7 **Open:** by typed path only; no picker, paste or drop (G6, G7), and no bytes are sent.
+- [x] DSK-051 At most 10 images per prompt (`src/lib/prompt-image-limit.ts:6-24`). ui: toast
+- [ ] DSK-052 A paste over 10,000 UTF-16 units (configurable) becomes an attachment; over 64 MiB is refused (`composer/large-paste.ts:14-75`). ui: field `on_input`; `clipboard_read` **Open:** not started.
+- [ ] DSK-053 Drafts persist per session and survive restart (`hermes:composer-drafts:v3`, `:v4`); Up/Down walks prompt history (`src/store/composer.ts:279`, `composer-draft-stash.ts:36`, `composer-input-history.ts`). ui: none **Open:** drafts stay with their chat and Up walks the history; neither survives a restart.
+- [ ] DSK-054 Model and reasoning pills on the composer (`composer/model-pill.tsx`, `reasoning-pill.tsx`). ui: `ui.kit.select`/`menu` **Open:** the model has its button; effort is set in the picker.
+
+### Tier 1: sessions
+
+- [ ] DSK-060 Sidebar lists sessions across profiles from `GET /api/profiles/sessions/sidebar`, page size 50 (300 when filtered), load more (`src/api/sessions.ts:402`, `src/store/layout.ts:48-54`). ui: `v.list` **Open:** `session.list` of one profile, 50 rows and more on demand; no list across profiles.
+- [x] DSK-061 Search with `GET /api/sessions/search?q=` (`src/api/sessions.ts:693-700`). ui: `v.text_field` + list Through `session.list {query}`; the host pages at 200 rows.
+- [ ] DSK-062 New chat: `session.create`, keeping one request id across an uncertain reply so a retry does not create a second session (`use-session-actions/index.ts:590-800`, `docs/canonical-gateway-protocol.md:30-34`). ui: `button` **Open:** a retry makes a new request id.
+- [ ] DSK-063 Open: `session.resume`/`session.activate` with history; a session verifiably gone falls back to a fresh draft that keeps unsent text, silently (`use-session-actions/index.ts:1840-1900`, `AGENTS.md:59-61`). ui: skeleton, `ResumeExhaustedOverlay` as overlay box **Open:** falls back to a draft with the text kept, but says so.
+- [ ] DSK-064 Rename, archive/unarchive, delete (with confirm), pin, mark read/unread, copy ID, export (`app/chat/sidebar/session-actions-menu.tsx:544-895`, `src/api/sessions.ts:563,1200-1210`). ui: `ui.kit.menu_with`, `dialog` **Open:** rename, archive and delete; no pin, unread mark, copy of the id or export.
+- [ ] DSK-065 Metadata writes on canonical gateways go through `session.mutate` with a retained request id and expected revision; a conflict needs a fresh snapshot (`docs/canonical-gateway-protocol.md:66-72`). ui: none **Open:** changes name the revision they were read at; a conflict is shown and not retried.
+- [ ] DSK-066 Branch from a session or message: `session.branch`, `session.branch_whole`, `session.branch_stored` with a per-attempt key (`use-session-actions/index.ts:2350-2410`). ui: menu **Open:** not started.
+- [ ] DSK-067 Edit and resend an earlier message (rewind), `/undo` with a note of changed files from `rollback.list` (`use-prompt-actions/rewind.ts`, `slash-session-commands.ts:303-315`). ui: `platform_field`, `dialog` **Open:** not started.
+- [ ] DSK-068 `/compress` (`session.compress`), `/save`, `/usage`, `/btw` (`prompt.btw`), `/background` (`prompt.background`) (`use-prompt-actions/slash.ts:880-1210`). ui: none **Open:** passed to `slash.exec`, which the host does not answer yet.
+- [ ] DSK-069 Unread and attention dots per session; last session restored at start (`src/store/session-unread.ts:94`, `src/store/session.ts:69`). ui: `badge` **Open:** dots are shown; the last session is not restored.
+- [ ] DSK-070 Route selects the session, `?profile=` / `?connection=&profile=` select its owner (`src/app/routes.ts:212-256`). ui: none **Not ported:** there are no routes; a window shows one profile of one connection.
+- [ ] DSK-071 Several sessions stay live at once; only the foreground one paints; stale async results never overwrite newer state (`AGENTS.md:63-68`). ui: none (audit: stale async discard and concurrent live sessions untested)
+
+### Tier 1: approvals and prompts
+
+- [x] DSK-080 Approval card for a pending command: choices `once`, `session`, `always`, `deny`; `request.choices` or `allowPermanent` can remove `session`/`always`; smart-denied offers only `once`, `deny` (`components/assistant-ui/tool/approval.tsx:81,464,775-779`). ui: card, `ui.kit.button`, `menu_with`
+- [x] DSK-081 "Always allow" needs a second confirmation (`approval.tsx:955-968`). ui: `ui.kit.dialog`
+- [ ] DSK-082 Deny may carry a reason, at most 500 characters (`approval.tsx:83,495-505`). ui: `v.text_field` **Open:** sent when the host asks with a request; the canonical `approval.respond` has no field for a reason.
+- [ ] DSK-083 Answer with `approval.respond {choice, request_id, session_id, all, include?}`; on timeout resend once (idempotent); canonical gateways bind the exact prompt and generation (`src/store/prompts.ts:740-775`, `src/api/canonical-protocol.ts:543,689-695`). ui: none **Open:** bound to prompt and generation; no second attempt after a timeout.
+- [x] DSK-084 Enter approves and Escape denies the front card only when no text is being typed; a held key never approves a scheduled-job card (`src/lib/keybinds/approval-keys.ts:29-105`). ui: `v.on_key`, focus rules
+- [ ] DSK-085 Several pending approvals queue per session; pending ones are recovered with `approval.pending`, acknowledged with `approval.received`, removed on `approval.cancelled` (`src/store/prompts.ts:590-640`, `lifecycle.ts:274`). ui: stacked cards **Open:** cards queue and come back after a reconnect; `approval.received` is not sent.
+- [x] DSK-086 Approval mode `manual|smart|off` per profile per gateway via `config.get`/`config.set`, default shown `smart`; an administrator-managed mode is read-only (`src/store/approval-mode.ts:3-70`, `app/shell/approval-mode-menu.tsx`). ui: `ui.kit.menu_with` or `segments`
+- [ ] DSK-087 Clarify questions: single, multiple choice, multi-question sets, free text; `clarify.lock`, settle and expiry (`components/assistant-ui/clarify/`, `src/store/clarify.ts:326`, `src/api/prompt-answers.ts:12-20`). ui: `radio_group`, `checkbox`, `text_field` **Open:** no `clarify.lock`.
+- [x] DSK-088 Sudo password dialog and secret-value dialog from `sudo.request` / `secret.request`; values are masked and never persisted (`components/prompt-overlays.tsx:75-300`). ui: `ui.kit.dialog`; missing G11
+- [ ] DSK-089 Server-to-client requests are answered by request id from the right window: `approval`, `clarify`, `sudo`, `secret`, `terminal.read`, `preview.*`, `window.read`, `theme.*`, `tour`, `device.*`, `plugin.request`, `setup_beat`, `vault.*`, `display.install.sudo` (contract `x-server-requests`; `.../gateway-event/server-requests.ts:117-130,312,931`). A client without a feature must not answer for it. ui: per feature (audit: sudo and multi-window server-request routing untested)
+- [ ] DSK-090 A prompt in a background session is announced (dot, notification) without stealing focus (`AGENTS.md` "Respect the person using it"; `src/store/native-notifications.ts:300-600`). ui: `badge`; OS notification missing G7 **Open:** dot only; `ui` has no notifications on Linux (G7).
+
+### Tier 1: model picker
+
+- [ ] DSK-100 Catalog from `model.options` / `GET /api/model/options` with `refresh`, `explicit_only`, session and profile (`src/lib/model-options.ts:236-345`, `src/api/models.ts:50-80`). ui: none **Open:** without `refresh` and `explicit_only`; the host does not answer `model.options` yet.
+- [x] DSK-101 Picker grouped by provider with search and filters; opened by `mod+shift+m` (`app/shell/model-menu-panel.tsx`, `app/shell/model-picker/`, `components/model-picker.tsx`). ui: `popover`/`dialog`, `text_field`, `v.list`
+- [ ] DSK-102 In-chat switch uses `config.set {key:'model'}` with ` --session` when it must not change the profile default (`app/session/hooks/use-model-controls.ts:800-830`). ui: none The canonical host wants `session.mutate {operation: model}` for an open session; a new chat's default goes through `config.set`. (audit: config.set default switch vs session.mutate untested)
+- [x] DSK-103 When the reply has `confirm_required`, show `confirm_message` and resend with `confirm_expensive_model: true` (`src/lib/guarded-model-switch.ts:4-60`). ui: `ui.kit.dialog`
+- [ ] DSK-104 Reasoning effort and fast mode per model, stored as presets and applied with `config.set` `reasoning`/`fast`, never without a session (`src/store/model-presets.ts:30,100-195`). ui: `segments`, `switch` **Open:** no presets, no fast mode.
+- [ ] DSK-105 Favourites and visible models persist in `hermes.desktop.favorite-models`, `visible-models`, `known-models` (`src/store/favorite-models.ts:8`, `model-visibility.ts:7-13`). ui: `checkbox`, `dialog` **Open:** not started.
+- [ ] DSK-106 Composer model choice persists (`hermes.desktop.composer.{model,provider,model-source,local-pick-settled}`) and does not leak across profiles (`src/store/composer-scope.ts:13-16`). ui: none **Open:** not kept across a restart.
+
+### Tier 1: settings needed to run, and first run
+
+- [ ] DSK-110 Settings shell: search, page list, sub-pages, route `?tab=&page=` (`app/settings/index.tsx:291-700`, `redesign-navigation.ts`). ui: two-column layout, `tabs`, `text_field` **Open:** six pages, no search.
+- [x] DSK-111 First run: detect no usable provider with `setup.status`/`setup.runtime_check`, then provider choice (`src/store/onboarding.ts:279,642`, `components/onboarding/providers.tsx`). ui: cards, `button`
+- [ ] DSK-112 Provider OAuth flows: PKCE (paste code), device code (poll), external CLI, with copy-code and cancel; `/api/providers/oauth*` (`src/store/onboarding.ts:88-120`, `src/api/config.ts:339-460`). ui: `dialog`, `text_field`, `spinner`; open-URL missing on Linux G7 **Open:** not started.
+- [ ] DSK-113 API keys: list, set, delete, reveal via `GET/PUT/DELETE /api/env`, `POST /api/env/reveal`; validate with `/api/providers/validate` (`src/api/config.ts:228-285`). ui: list, `button`; missing G11 **Open:** a key can be set through `model.save_key`; no list, delete or reveal.
+- [ ] DSK-114 Custom OpenAI-compatible endpoints: add, validate, activate, delete (`src/api/config.ts:289-335`, `app/settings/custom-endpoints-settings.tsx`). ui: `text_field`, `select` **Open:** not started.
+- [ ] DSK-115 After connecting a provider, pick the default model and persist with `POST /api/model/set`; recommended default from `/api/model/recommended-default` (`src/store/onboarding.ts:463-475,696`, `src/api/models.ts:96-150`). Then `reload.env` (`onboarding.ts:617`). ui: `select` **Open:** the picker opens after the first key; nothing recommends a default.
+- [ ] DSK-116 Schema-driven config editor: `GET /api/config/schema`, `/api/config`, `/api/config/defaults`, `PUT /api/config`, config issues from `/api/config/issues`; writes only keys the page owns (`src/api/config.ts:139-220`, `app/settings/config-settings.tsx`, `config-owned-writes.ts`). ui: `switch`, `select`, `slider`, `text_field` **Open:** not started.
+- [ ] DSK-117 Gateway connection settings: local or remote URL with token or sign-in, test before apply, apply re-homes (`app/settings/gateway-settings.tsx`, `electron/connection-config*.ts`). Stored in `connection.json` / `connections.json`, secrets encrypted. ui: `segments`, `text_field`; missing G7 (credential store on Linux), G11 **Open:** shows the connection and reconnects; the address comes from the environment.
+- [ ] DSK-118 Language choice; English plus 8 locales, right-to-left for Arabic (`src/i18n/languages.ts`, `src/i18n/runtime.ts`). ui: `select`; UNKNOWN whether `ui` mirrors layout for RTL (`v.rtl` exists, `ui/view.blood`) **Open:** English only.
+
+### Tier 2
+
+- [ ] DSK-200 Split-pane tree: drag tabs, split zones, presets, persisted layout (`src/components/pane-shell/tree/store.ts`, `layoutTree.v1`) **Open:** not started.
+- [ ] DSK-201 Session tiles: several chats side by side (`app/chat/session-tile.tsx`) **Open:** not started.
+- [ ] DSK-202 Command palette `mod+k`/`mod+p` with navigation, settings, themes, sessions (`app/command-palette/`) **Open:** not started.
+- [ ] DSK-203 All shortcuts in 2.3, rebinding UI and `hermes.desktop.keybinds` (`src/lib/keybinds/`) **Open:** the shortcuts of what exists; no rebinding.
+- [ ] DSK-204 Find in page `mod+f`, next/previous (`src/store/find-in-page.ts`, `electron/find-in-page.ts`) **Open:** not started.
+- [ ] DSK-205 Status bar: context usage breakdown (`session.context_breakdown`), system resources, logs (`app/shell/`) **Open:** context percentage only.
+- [ ] DSK-206 Themes: presets, user themes, backend skins (`skin.changed`), light/dark/system, accent, fonts, zoom, translucency (`src/themes/`) **Open:** dark and light, not kept across a restart.
+- [ ] DSK-207 Right sidebar file tree with preview and open in editor (`app/right-sidebar/files/`) **Open:** not started.
+- [ ] DSK-208 Terminal tabs, persistent, local PTY and remote `/api/host-terminal`; agent can read them (`app/right-sidebar/terminal/`; `ui.terminal` covers the pane) **Open:** not started.
+- [ ] DSK-209 Git review pane: changed files, diff, stage, commit, PR links (`app/right-sidebar/review/`, `electron/git-review-ops.ts`) **Open:** not started.
+- [ ] DSK-210 Projects and worktrees: `projects.*`, create worktree, default directory (`src/store/projects.ts`, `electron/git-worktree-ops.ts`) **Open:** not started.
+- [ ] DSK-211 Skills tab: list, toggle, view, edit, lock, hub browse/install/update (`/api/skills*`) **Open:** not started.
+- [ ] DSK-212 Toolsets tab: enable, provider and model per toolset, post-setup (`/api/tools/toolsets*`) **Open:** not started.
+- [ ] DSK-213 MCP servers: add, import, test, auth, enable, logs, cost (`/api/mcp/servers*`, `mcp.servers.*`) **Open:** not started.
+- [ ] DSK-214 Connectors directory and accounts (`connectors.*`) **Open:** not started.
+- [ ] DSK-215 Plugins: install with review, update, uninstall, settings pages (`plugins.manage`, `app/capabilities/plugins/`) **Open:** not started.
+- [ ] DSK-216 Profiles/agents: create, rename, delete, instructions (SOUL), per-agent tools and skills (`/api/profiles*`, `app/agent-settings/`) **Open:** not started.
+- [ ] DSK-217 Cron and routines: create from blueprint, pause, resume, trigger, stop, runs, delivery targets, held deletes (`app/cron/`, `app/routines/`) **Open:** not started.
+- [ ] DSK-218 Webhooks: list, enable, add, delete (`app/webhooks/`) **Open:** not started.
+- [ ] DSK-219 Messaging platforms: configure, allowlists, Telegram QR, pairing approve/revoke, relay (`app/messaging/`) **Open:** not started.
+- [ ] DSK-220 Library of produced files: browse, search text, preview, versions, image compare, zip, delimited files (`app/library/`, `app/artifacts/`) **Open:** not started.
+- [ ] DSK-221 Command center: doctor, security audit, backup, debug share, logs, memory reset, curator, usage (`app/command-center/`) **Open:** not started.
+- [ ] DSK-222 Memory providers and pending-memory approvals (`/api/memory*`, `components/memory/`) **Open:** not started.
+- [ ] DSK-223 Delegation and model routes, MoA, auxiliary models, fallbacks (`app/settings/delegation/`, `model-settings*.tsx`) **Open:** not started.
+- [ ] DSK-224 Native notifications with actions and sounds, notification settings (`electron/notification-*.ts`, `src/store/native-notifications.ts`) **Not ported:** `ui` has no notifications on Linux and no sounds (G7).
+- [ ] DSK-225 Window state, multiple windows, application menu, context menu, spellcheck (`electron/window-*.ts`) **Not ported:** one window; `ui` has no application menu, spell checker or saved window state.
+- [ ] DSK-226 Deep links and drag-and-drop of files onto chats **Not ported:** registering `hermes://` needs an installed bundle, and `ui` has no file drop (G6).
+- [ ] DSK-227 Translations for all UI text (`src/i18n/`) **Open:** not started.
+- [ ] DSK-228 Remaining settings pages in 2.3 (appearance, chat, workspace, safety, sessions, notifications, keyboard) **Open:** not started.
+
+### Tier 3
+
+- [ ] DSK-300 Bot Mode roster, bot chats, group rooms, peers, bot screens over `/api/display/ws` (`src/plugins/hermes-bots/`, `groups.*`, `bot_relay.*`, `display.*`) **Open:** not started.
+- [ ] DSK-301 Kanban board (`src/plugins/kanban/`) **Open:** not started.
+- [ ] DSK-302 Dictation and speech (`/api/audio/transcribe`, `tts`), voice conversation, live voice engines, wake word (`src/lib/voice-*`, `wake.*`) **Not ported:** no microphone, speech or wake-word support in `ui`.
+- [ ] DSK-303 In-app browser tabs, agent driving (`preview.act/read/tab`), annotate, console, sign-in handling, guest isolation (`app/chat/right-rail/`, `electron/preview-*`) **Not ported:** no web engine (D10); links open in the system browser.
+- [ ] DSK-304 Password vault (`vault.*`) **Open:** not started.
+- [ ] DSK-305 SSH remote backend with tunnel and remote lifecycle (`electron/ssh*`, `remote-*`) **Not ported:** Electron's tunnel and remote installer; forward the port with `ssh` and give the address.
+- [ ] DSK-306 Hermes Cloud sign-in, machines, presence (`src/lib/cloud-*`, `electron/cloud-*`) **Not ported:** needs Nous Research's own cloud and registered sign-in.
+- [ ] DSK-307 Device tools for remote agents with consent (`electron/user-device/`) **Not ported:** device tools run in Electron's main process.
+- [ ] DSK-308 HUD overlay, quick-entry window, wake indicator, global hotkeys, screenshot capture (`app/hud/`, `app/quick-entry/`) **Not ported:** needs overlay windows and global shortcuts, which `ui` does not have.
+- [ ] DSK-309 Tray, minimize to tray, keep awake **Not ported:** `ui` has no tray (G7).
+- [ ] DSK-310 Pets: gallery, generate, hatch, overlay (`pet.*`) **Open:** not started.
+- [ ] DSK-311 Starmap (`app/starmap/`), inbox, session import **Open:** not started.
+- [ ] DSK-312 Billing, subscription, usage charges (`billing.*`, `subscription.*`) **Not ported:** Nous Research's own billing.
+- [ ] DSK-313 Free tier, discovery splashes, tips, tours **Not ported:** Nous Research's own offers.
+- [ ] DSK-314 Updates, version history, uninstall (`electron/updater/`) **Not ported:** follows from the installer bundle, which one binary does not have.
+- [ ] DSK-315 Webapp (browser host of the same UI), `webapp-access` server control **Open:** applies as a page served by `hermes.server`, which has only the API today; it belongs to that package, not to this window.
+- [ ] DSK-316 Plugin SDK for third-party desktop plugins (`src/sdk/`, `src/contrib/`) **Not ported:** desktop plugins are JavaScript, and Blood has no engine for it.
+
+## 4. Wire and file formats
+
+**JSON-RPC over WebSocket** (`/api/ws`).
+- Request `{"jsonrpc":"2.0","id":…,"method":…,"params":…}` (`shared/src/json-rpc-channel.ts:610`).
+- Notification `method: "event"`, `params` = `{type, session_id?, seq?, payload, replay_epoch?, authority_epoch?, execution_generation?, admission_id?}` (`shared/src/gateway-events.ts`, `json-rpc-channel.ts:842`).
+- Server-to-client request: a frame with a string `id` and a `method` other than `event`; the client answers `{jsonrpc,id,result|error}`, and `-32601` if it cannot (`json-rpc-channel.ts:74-75,626-724`).
+- Once per connection the client calls `client.capabilities {server_requests: true}`; without it the backend fails every clarify and approval at once (`json-rpc-channel.ts:900-912`).
+- Method, event and server-request shapes: `shared/src/gateway-contract.openrpc.json` (278 methods, 86 notifications, 22 server requests; 70 methods marked canonical). Desktop source names 207 of the methods literally; 228 distinct `/api/` path templates appear.
+
+**Canonical local gateway**: subprotocols `hermes-gateway-v1` and `hermes-gateway-ticket.<ticket>` (`src/api/canonical-protocol.ts:9-24`). Control socket `gateway.sock` (or `gateway.sock.path`) under the profile home, one JSON line in, one out, protocol 1 (`electron/local-gateway-attach.ts:128`, `shared/src/node/control-socket.vectors.json`).
+
+**REST from the renderer** goes through one bridge call `api({path, method, body, upload, timeoutMs, profile})` → Electron `hermes:api` (`src/global.d.ts:1973`, `electron/preload.ts:448`, `electron/main.ts:14692`). In Blood there is no process boundary; only the request and auth rules remain.
+
+**Connection files** (`userData`): `connection.json` = `{mode: local|remote|cloud|ssh, remote: {…}, profiles: {…}}`, written atomically with owner-only permissions (`electron/connection-config-file.ts:13-74`); `connections.json` = registry version 2 `{version, primary, launchMode, lastUsed, connections[], quarantined?, disconnectedCloudMachines?}`, entry fields at `electron/connection-registry.ts:62-205`. Tokens are encrypted envelopes.
+
+**Deep links**: `hermes://<kind>/<name>?…` with kinds `launch`, `blueprint`, `plugin`, `skill`, MCP install (`src/lib/deeplink-routes.ts`, `src/lib/mcp-deeplink.ts`).
+
+**Renderer storage**: `localStorage` JSON under the keys named in 2.3; some are mirrored through `/api/ui-preferences` (`src/lib/ui-preferences/`). A profile-keyed family must be handled on profile rename and delete (`AGENTS.md:54-60`).
+
+## 5. Interfaces
+
+This area calls:
+- **Agent gateway** (JSON-RPC): sessions, prompts, approvals, config, model, completion, projects, groups, pets, vault, billing, voice. Names per feature in 2.3.
+- **Web/REST server**: route families `/api/{sessions,profiles,config,env,providers,model,skills,tools,mcp,cron,messaging,pairing,webhooks,memory,local-models,ops,logs,status,audio,fs,git,files,media}` among others.
+- **CLI**: `hermes gateway ensure --json`, `hermes --profile P gateway restart`, `hermes serve` (`electron/local-gateway.ts:129,277`, `electron/remote-lifecycle.ts:1165-1184`).
+- **Remote hosts**: `ssh` subprocess (`electron/ssh-connection.ts`).
+
+Other areas call into this one only through events, server requests (answered by the client: `approval`, `clarify`, `sudo`, `secret`, `terminal.read`, `preview.*`, `window.read`, `theme.*`, `tour`, `device.*`, `plugin.request`, `setup_beat`, `vault.*`, `display.install.sudo`) and `hermes://` links. UNKNOWN: whether a CLI `hermes desktop` command launches this app and with what arguments (not searched outside `apps/`).
+
+## 6. Outside dependencies
+
+| Upstream | Used for | Blood replacement |
+|---|---|---|
+| electron | windows, menus, tray, dialogs, notifications, shortcuts | `ui`, `ui.app`, `ui.desktop`; GAP G7 (tray, app menu, deep links; Linux dialogs and notifications): needs a new host layer |
+| react, radix-ui, tailwindcss, cmdk, class-variance-authority, lucide/tabler/codicons | UI and icons | `ui`, `ui.kit`; icons: `v.icon` plus `pkg/svg` |
+| react-router, nanostores, @tanstack/react-query | routing, state, caching | plain Blood state and messages |
+| @assistant-ui/*, streamdown, remend, use-stick-to-bottom | chat thread, streaming markdown | `md.EventStream` plus own widgets; GAP G1, G2, G3 |
+| katex, remark-math | math | `pkg/math/tex`; GAP G8 (ui adapter) |
+| mermaid (embed) | diagrams | `pkg/mermaid`; GAP G8 |
+| @pierre/highlights, @lezer, shiki highlighter | code colouring | `pkg/syntax` (13 languages) |
+| @codemirror/* | file editor | `v.editor` + `pkg/syntax`; GAP: highlighting inside the editor, UNKNOWN |
+| @xterm/*, node-pty | terminal | `ui.terminal`, `pkg/vt`, `pkg/pty` |
+| simple-git, @simple-git/argv-parser | git review, worktrees | `std` process + `git`; `pkg/git` exists (coverage UNKNOWN) |
+| @dnd-kit, react-arborist | drag sort, file tree | `v.on_drag`; GAP G9 |
+| @tanstack/react-virtual | long lists | `v.list` / `VList` |
+| dompurify, hast-util-* | sanitising HTML | not needed without a web engine |
+| Chromium guest views | in-app browser, HTML/SVG/artifact previews, YouTube/Spotify embeds | GAP: no web engine in `ui`. Smallest closure: open in the system browser; owner decides |
+| @novnc/novnc | bot screen (VNC) | GAP: RFB client, tier 3 |
+| qrcode | pairing QR | GAP: small QR encoder |
+| frimousse, emojibase-data | emoji picker and `:` completion | GAP: emoji data table |
+| js-yaml, yaml, semver, fflate, ignore | parsing, zip | `pkg/yaml`, `pkg/semver`, `pkg/zip`, `pkg/walk` |
+| https-proxy-agent, proxy-from-env | proxies | `pkg/http`; proxy support UNKNOWN |
+| dbus-native | Linux tray host check | GAP (goes with tray) |
+| electron-updater | self-update | dropped |
+| get-windows, native capture monitors | active window, screenshots | GAP, tier 3 |
+| Web Audio, MediaRecorder, WebRTC | voice | `pkg/audio` is DSP and WAV only; GAP: microphone capture and playback |
+
+## 7. Oracles
+
+Best first:
+1. `apps/desktop/e2e/core/*.spec.ts` (with `oracle.ts`, `provider.ts`): end-to-end behaviour against a fake provider. Start with `onboarding-first-chat`, `interactive-prompts`, `interrupted-reply`, `reattach-running-turn`, `reconnect-turn-state`, `local-gateway-attach`, `transcript-integrity`, `switch-back-race`, `reply-painted-once`.
+2. `apps/shared/src/json-rpc-gateway-*.test.ts`, `json-rpc-channel*.test.ts`, `reconnect-backoff.test.ts`, `slash*.test.ts`.
+3. `apps/shared/src/node/control-socket.vectors.json` (language-neutral vectors), `gateway-contract.openrpc.json`, `slash-exec-verdicts.json`.
+4. `src/app/session/hooks/use-message-stream/*.test.tsx` and `use-prompt-actions/*.test.ts`: event sequences with expected transcripts.
+5. `src/api/canonical-*.test.ts`: canonical adapter frames.
+6. Fixtures: `src/lib/execution-authority.frames.json`, `src/lib/mcp-enabled-cases.json`, `src/lib/desktop-slash-registry.json`.
+
+## 8. Slices
+
+Scopes are upstream scopes. Owned Blood paths are UNDECIDED (no contract yet). Line estimates are judgement, not measurement; treat them as ±50%. They cover the checklist behaviours in compact Blood, with tests extra.
+
+| Slice | Scope | Ids | Needs | Est. Blood lines |
+|---|---|---|---|---:|
+| S0 | `ui` gaps: rich inline text, selectable text, masked field, chips in editor, horizontal scroll | G1, G2, G4, G5, G11 | owner of `pkg/ui` | 6,000-10,000 |
+| S1 | Protocol client: contract types, JSON-RPC, auth, reconnect, replay, canonical adapter | 002-006, 009-014 | gateway contract | 6,000 |
+| S2 | Local gateway attach, boot, connection model, window shell and routing | 001, 007-008, 015-016 | S1 | 4,000 |
+| S3 | Transcript and markdown widgets | 020-032 | S0, S1 | 10,000 |
+| S4 | Composer | 040-054 | S0, S1 | 7,000 |
+| S5 | Sessions and sidebar | 060-071 | S1, S2 | 6,000 |
+| S6 | Approvals, clarify, secret prompts | 080-090 | S1, S3 | 3,000 |
+| S7 | Model picker | 100-106 | S1 | 2,500 |
+| S8 | Settings shell, providers, keys, gateway, first run | 110-118 | S1, S2 | 6,500 |
+| S9 | Panes, tiles, palette, shortcuts, status bar, themes | 200-206, 225 | S2 | 9,000 |
+| S10 | Files, terminal, git review, projects | 207-210 | S9 | 8,000 |
+| S11 | Capabilities: skills, toolsets, MCP, connectors, plugins | 211-215 | S8 | 9,000 |
+| S12 | Profiles, cron, routines, webhooks, messaging | 216-219 | S8 | 9,000 |
+| S13 | Library, command center, memory, delegation, notifications, remaining settings, translations | 220-224, 226-228 | S8 | 9,000 plus locale data |
+| S14 | Bot Mode and kanban | 300-301 | S3-S5 | 20,000 |
+| S15 | Voice | 302 | audio capture | 8,000 |
+| S16 | Preview browser, vault | 303-304 | web-engine decision | UNKNOWN |
+| S17 | SSH, cloud, device tools | 305-307 | S2 | 9,000 |
+| S18 | HUD, quick entry, tray, pets, starmap, billing, discovery, updates, webapp, plugin SDK | 308-316 | host layer | 15,000+ |
+
+Totals: tier 1 (S0-S8) about 51,000-55,000; tier 2 (S9-S13) about 44,000; tier 3 (S14-S18) 52,000 or more, excluding S16.
+
+## 9. Traps
+
+1. **Two local protocols.** The legacy `tui_gateway` shape and the canonical `hermes-gateway-v1` differ; `src/api/canonical-protocol.ts` rewrites methods, params and results. Porting only one breaks against the other. Canonical exposes a narrower method set (`docs/canonical-gateway-protocol.md:74-80`).
+2. **Three session identities**: durable (stored), runtime, and lineage root. Compression and rewind rotate them; translate at the boundary (`AGENTS.md:54-61`).
+3. **Unscoped events belong to the turn that started**, not to the focused chat; only `subagent.*` without a session id is dropped. Dropping more swallows live answers (`src/lib/gateway-events.ts:18-70`).
+4. **Never resend an unknown `prompt.submit` automatically** (`docs/canonical-gateway-protocol.md:40-48`).
+5. **A held Enter must not approve** a job card or a card that appeared under the key (`src/lib/keybinds/approval-keys.ts:29-105`).
+6. **Unanswerable server requests must be declined** (`-32601`), and a window without the feature must not answer for another: the first answer wins and latches (`.../gateway-event/server-requests.ts:117-245`).
+7. **Guest content opens nothing by itself** (security advisory GHSA-9f4c-93c8-jc8g, `AGENTS.md`).
+8. **Closing the app must not kill the gateway** it attached to; cron and messaging live there.
+9. **Surface capability is a property of the session** (`source`), never an environment variable on the backend, which may be remote (`AGENTS.md`).
+10. **Never steal focus or navigate** because something happened in the background.
+11. **Persisted state declares its scope** (global, connection, profile, session, window); a wrong scope leaks one profile's setting into another.
+12. `electron/main.ts` is 16,799 lines and holds routing rules that have no module of their own; the files in `electron/` with tests do not cover all of them.
+13. Upstream checks `event.keyCode === 229` so that IME composition Enter does not send (`composer/index.tsx:1106`).

@@ -1,0 +1,169 @@
+/// A local server: a child process that speaks one JSON message per line.
+namespace hermes.mcp
+
+/// How often a waiting call looks at the clock and the stop flag.
+priv const SLICE_NS: u64 = 50_000_000
+priv const STDERR_TAIL: u64 = 16_384
+/// The longest line a server may send.
+priv const LINE_MAX: u64 = 67_108_864
+
+pub struct ChildLink {
+    priv server: str
+    priv io: std.sys.IoChild
+    priv unread: std.bytes.Bytes
+    /// How far `unread` is known to hold no line end.
+    priv scanned: u64
+    priv stderr: std.bytes.Bytes
+    priv log_path: str
+}
+
+/// Starts the server's process in its own group, with only `env`.
+pub fn ChildLink.start(c: ServerConfig, env: Vec<(str, str)>, workdir: str, log_path: str) -> ChildLink
+    needs { std.sys.Process } fails { Fault }
+{
+    let cmd = std.sys.command(c.command)
+    for a in c.args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = if c.cwd is .Some(own) { own.clone() } else { workdir.clone() }
+    let vars: Vec<str> = []
+    for e in env { vars.push("${e.0}=${e.1}") }
+    cmd.env = .Some(vars)
+    match move (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
+        .Ok(io) => ChildLink {
+            server: c.name.clone(), io: move io, unread: std.bytes.Bytes.new(), scanned: 0
+            stderr: std.bytes.Bytes.new(), log_path: log_path.clone()
+        },
+        .Err(e) => fail Fault { kind: .Unsent, is_final: e.kind is .NotFound | .Denied, message: "Could not start '${c.command}': ${e.kind.message()}" },
+    }
+}
+
+pub fn ChildLink.pid(l: ChildLink) -> u32 { l.io.pid() }
+
+/// Whether the process is gone.
+pub fn ChildLink.has_exited(mut l: ChildLink) -> bool {
+    match (try l.io.try_wait()) { .Ok(.None) => false, _ => true }
+}
+
+/// Writes one message. A server that stops reading fails the call instead of blocking it.
+pub fn ChildLink.send(mut l: ChildLink, frame: str, timeout_ms: u64) needs { std.sys.Clock } fails { Fault } {
+    let line = std.bytes.Bytes.new()
+    line.push_str(frame)
+    line.push_str("\n")
+    let deadline = now_ms() + timeout_ms
+    let sent: u64 = 0
+    while sent < line.len() {
+        match (try l.io.write_some(line.view_of()[sent..line.len()])) {
+            .Ok(n) => { sent += n },
+            .Err(e) if e.kind is .WouldBlock => {
+                if now_ms() >= deadline { fail Fault { kind: .TimedOut, message: "The server stopped reading its input" } }
+                // Its output may be what blocks it.
+                let _ = l.fill(20_000_000)?
+            },
+            .Err(e) => fail Fault { kind: if sent == 0 { .Unsent } else { .Lost }, message: "Connection closed (${e.kind.message()})" },
+        }
+    }
+}
+
+/// Reads what is there within the time. Answers `false` once the server closed its output.
+priv fn ChildLink.fill(mut l: ChildLink, ns: u64) -> bool fails { Fault } {
+    let is_open = match (try l.io.read_stdout_within(mut l.unread, ns)) {
+        .Ok(n) => n > 0,
+        .Err(e) => if e.kind is .TimedOut { true } else { false },
+    }
+    if l.unread.len() > LINE_MAX { fail Fault { kind: .Protocol, message: "The server sent a line over $LINE_MAX bytes" } }
+    is_open
+}
+
+/// The next complete line, or none when more has to be read first.
+priv fn ChildLink.line(mut l: ChildLink) -> Option<str> {
+    let end = std.bytes.find_byte(l.unread.view_of(), l.scanned, l.unread.len(), '\n')
+    if end >= l.unread.len() {
+        l.scanned = l.unread.len()
+        return .None
+    }
+    l.scanned = 0
+    let text = std.text.from_utf8_slice(l.unread.view_of()[0..end]) ?? ""
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(l.unread.view_of()[end + 1..l.unread.len()])
+    l.unread = move rest
+    .Some(text)
+}
+
+pub fn ChildLink.exchange(
+    mut l: ChildLink, id: u64, frame: str, limits: Limits, mut tools_changed: bool, answer: (str, std.json.Value) -> Answer,
+) -> std.json.Value needs { std.sys.Clock, std.sys.Fs, hermes.core.Front } fails { Fault } {
+    if l.has_exited() { fail Fault { kind: .Unsent, message: "The server process had already exited" } }
+    let deadline = now_ms() + limits.timeout_ms
+    l.send(frame, limits.timeout_ms)?
+    loop {
+        while l.line() is .Some(line) {
+            // Servers print stray text on stdout; only JSON objects are messages.
+            let .Ok(message) = try std.json.Value.parse(line) else { continue }
+            match take(message, id, mut tools_changed, answer) {
+                .Done { result } => { l.save_stderr(); return result },
+                .Failed { fault } => { l.save_stderr(); fail fault },
+                .Answer { frame: reply } => l.send(reply, limits.timeout_ms)?,
+                .Nothing => {},
+            }
+        }
+        if limits.stoppable && hermes.core.Front.stopped() {
+            l.send(cancel_frame(id, "The user stopped the turn"), 1_000) ?? ()
+            fail interrupted()
+        }
+        if now_ms() >= deadline {
+            l.send(cancel_frame(id, "Timed out"), 1_000) ?? ()
+            fail timed_out(limits)
+        }
+        if !l.fill(SLICE_NS)? {
+            l.save_stderr()
+            fail Fault { kind: .Lost, message: "Connection closed" }
+        }
+    }
+}
+
+/// Moves what the server wrote to stderr into `logs/mcp-stderr.log`, credentials masked.
+priv fn ChildLink.save_stderr(mut l: ChildLink) needs { std.sys.Fs } {
+    let fresh = std.bytes.Bytes.new()
+    loop {
+        match (try l.io.read_stderr_within(mut fresh, 0)) {
+            .Ok(n) => { if n == 0 || fresh.len() > 1_048_576 { break () } },
+            .Err(_) => break (),
+        }
+    }
+    if fresh.is_empty() { return }
+    let text = fresh.clone().into_str_lossy()
+    let out = ""
+    for line in text.trim().split("\n") { out.push("[${l.server}] ${sanitize_error(line)}\n") }
+    append_text(l.log_path, out) ?? ()
+    l.stderr.push_bytes(fresh.view_of())
+    if l.stderr.len() > STDERR_TAIL {
+        let kept = std.bytes.Bytes.new()
+        kept.push_bytes(l.stderr.view_of()[l.stderr.len() - STDERR_TAIL..l.stderr.len()])
+        l.stderr = move kept
+    }
+}
+
+priv fn append_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let fd = std.sys.Fs.open(path, .Append)?
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) { fail e }
+}
+
+/// The last lines the server wrote to stderr, for a failed start.
+pub fn ChildLink.last_words(mut l: ChildLink) -> str needs { std.sys.Fs } {
+    l.save_stderr()
+    sanitize_error(l.stderr.clone().into_str_lossy().trim())
+}
+
+pub fn ChildLink.hang_up(mut l: ChildLink) needs { std.sys.Process } { l.io.close_stdin() }
+
+/// Closes the server's input and gives it `grace_ns` to end by itself. Whatever is left of its
+/// process group is killed.
+pub fn ChildLink.stop(move l: ChildLink, grace_ns: u64) needs { std.sys.Process, std.sys.Fs } {
+    l.io.close_stdin()
+    let _ = try l.io.wait_within(grace_ns)
+    l.save_stderr()
+    let ChildLink { io, .. } = move l
+    std.sys.IoChild.abort(move io)
+}

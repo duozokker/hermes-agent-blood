@@ -1,0 +1,438 @@
+/// `<home>/cron/executions.db`: every attempt to run a job, and the failures they add up to.
+/// `<home>/cron/notepad.db`: what a job remembers between runs.
+/// `<home>/cron/deliveries.db`: results on their way to a chat.
+namespace hermes.cron
+
+priv const KEEP_ROWS: i64 = 1000
+priv const NEWEST: str = "ORDER BY julianday(claimed_at) DESC, claimed_at DESC, id DESC"
+
+priv const LEDGER: str = """
+CREATE TABLE IF NOT EXISTS executions (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    process_id TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    process_started_at INTEGER,
+    status TEXT NOT NULL CHECK(status IN
+        ('claimed','running','completed','failed','unknown','cancelled','missed')),
+    handoff_pending INTEGER NOT NULL DEFAULT 0,
+    handoff_started_at REAL,
+    claimed_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    error TEXT,
+    delivery_outcome TEXT,
+    scheduled_instant TEXT,
+    progress_at TEXT,
+    owed_obligation TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_executions_job_claimed ON executions(job_id, claimed_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_executions_status_claimed ON executions(status, claimed_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_executions_occurrence ON executions(job_id, scheduled_instant) WHERE status='completed';
+CREATE TABLE IF NOT EXISTS cron_incidents (
+    id            TEXT PRIMARY KEY,
+    job_id        TEXT NOT NULL,
+    error_sig     TEXT NOT NULL,
+    state         TEXT NOT NULL,
+    failure_type  TEXT NOT NULL DEFAULT 'unknown',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at  TEXT NOT NULL,
+    acked_at      TEXT,
+    alerted_at    TEXT,
+    closed_at     TEXT,
+    error         TEXT NOT NULL,
+    output_file   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cron_incidents_job ON cron_incidents(job_id);
+CREATE INDEX IF NOT EXISTS idx_cron_incidents_state ON cron_incidents(state)
+"""
+
+priv const NOTES: str = """
+CREATE TABLE IF NOT EXISTS cron_notepad (
+    job_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (job_id, key)
+)
+"""
+
+priv const QUEUE: str = """
+CREATE TABLE IF NOT EXISTS deliveries (
+    execution_id TEXT PRIMARY KEY,
+    job_json TEXT NOT NULL,
+    content TEXT NOT NULL,
+    for_failure INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL CHECK(status IN
+        ('pending','delivering','delivered','failed','unknown','suppressed')),
+    owner_process_id TEXT,
+    owner_pid INTEGER,
+    owner_started_at INTEGER,
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    error TEXT
+);
+CREATE TABLE IF NOT EXISTS delivery_tombstones (
+    execution_id TEXT PRIMARY KEY,
+    terminal_status TEXT NOT NULL CHECK(terminal_status IN
+        ('delivered','failed','unknown','suppressed')),
+    finished_at TEXT
+)
+"""
+
+priv fn db_text(what: str, e: bsqlite.Error) -> Refused { Refused { why: "cron/$what: ${bsqlite.error_text(e)}" } }
+
+/// Opens the file and starts a write transaction. While another process opens or closes the file, that
+/// fails at once whatever the busy timeout, so it is tried again for half a minute.
+priv fn begin(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let tries: u64 = 0
+    loop {
+        match (try begin_once(path)) {
+            .Ok(db) => return move db,
+            .Err(e) => { if !(e is .Busy) || tries >= 1500 { fail e } },
+        }
+        tries += 1
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn begin_once(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    db.set_busy_timeout(std.time.seconds(30))
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let ready = try { let _ = db.exec("PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL")?; let _ = db.exec("BEGIN IMMEDIATE")?; true }
+    if ready is .Err(e) { bsqlite.Database.close(move db); fail e }
+    db
+}
+
+/// Runs `f` in one write transaction of `<home>/cron/<what>`; a failure leaves the file as it was.
+priv fn with_db<T>(place: Place, what: str, f: |mut bsqlite.Database| -> T from { f } fails E) -> T
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, E } {
+    ensure_dir(place, place.cron(""))?
+    // The file holds prompts and errors, so it is created for its owner only.
+    match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(place.cron(what)), .CreateNew, 384)) {
+        .Ok(file) => { let _ = try std.sys.Fs.close(move file) },
+        .Err(_) => {},
+    }
+    let db = begin(place.cron(what)) catch { e => fail db_text(what, e) }
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(match what { "notepad.db" => NOTES, "deliveries.db" => QUEUE, _ => LEDGER }) catch { e => fail db_text(what, e) }
+    let answer = f(mut db)?
+    let _ = db.exec("COMMIT") catch { e => fail db_text(what, e) }
+    answer
+}
+
+/// Runs one statement and says how many rows it changed.
+priv fn run_sql(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> u64 needs { std.sys.Fs } fails { Refused } {
+    (db.exec_params(sql, params) catch { e => fail db_text("sqlite", e) }).to_u64()
+}
+
+priv fn select(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> Vec<Record> needs { std.sys.Fs } fails { Refused } {
+    rows_of(db.query_params(sql, params) catch { e => fail db_text("sqlite", e) })
+}
+
+priv fn rows_of(rows: bsqlite.RowSet) -> Vec<Record> {
+    let out: Vec<Record> = []
+    for row in rows.rows {
+        let r = Record.new()
+        for i in 0..rows.columns.len() {
+            r.put(rows.columns[i].name, match row.vals[i] {
+                .Int(n) => std.json.Value.from_i64(n),
+                .Real(x) => std.json.Value.from_f64(x),
+                .Null => .Null,
+                _ => .Str(row.vals[i].as_str() ?? ""),
+            })
+        }
+        out.push(r)
+    }
+    out
+}
+
+priv fn t(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+priv fn t_or_null(s: Option<str>) -> bsqlite.OwnedVal { match s { .Some(v) => t(v), .None => .Null } }
+
+/// When the process started, in the kernel's ticks, so that a reused pid is not taken for it.
+priv fn started_ticks(pid: u64) -> Option<i64> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("/proc/$pid/stat") ?? []
+    let text = std.text.from_utf8(raw) ?? ""
+    // The name in parentheses may hold spaces; the fields after it do not.
+    let parts = text.split(") ")
+    if parts.len() < 2 { return .None }
+    let fields = words(parts[parts.len() - 1])
+    if fields.len() < 20 { .None } else { (try std.num.parse_i64(fields[19])).ok() }
+}
+
+/// Whether the process that wrote this row still runs.
+pub fn row_alive(place: Place, row: Record) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let pid = row.uint_at("pid") ?? 0
+    if !alive(pid) { return false }
+    match row.uint_at("process_started_at") {
+        .None => pid == place.pid,
+        .Some(then) => match started_ticks(pid) { .Some(now) => now == then.to_i64(), .None => true },
+    }
+}
+
+/// Opens a row for one attempt and returns its id.
+pub fn open_run(place: Place, job_id: str, source: str, instant: Option<str>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } fails { Refused } {
+    let id = hex_id(32)?
+    let now = moment(place).now.iso()
+    let started: bsqlite.OwnedVal = match started_ticks(place.pid) { .Some(n) => .Int(n), .None => .Null }
+    with_db(place, "executions.db", |mut db: bsqlite.Database| {
+        let _ = run_sql(mut db, """
+            INSERT INTO executions(id,job_id,source,process_id,pid,process_started_at,status,claimed_at,scheduled_instant)
+            VALUES (?,?,?,?,?,?,'claimed',?,?)
+            """, [t(id), t(job_id), t(source), t(place.me()), .Int(place.pid.to_i64()), started.clone(), t(now), t_or_null(instant)])?
+    })?
+    id
+}
+
+/// Moves a claimed row to `running`; false when another process took it over or closed it.
+pub fn start_run(place: Place, id: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } fails { Refused } {
+    let now = moment(place).now.iso()
+    with_db(place, "executions.db", |mut db: bsqlite.Database| -> bool {
+        run_sql(mut db, "UPDATE executions SET status='running',started_at=? WHERE id=? AND status='claimed' AND pid=?",
+            [t(now), t(id), .Int(place.pid.to_i64())])? == 1
+    })?
+}
+
+priv fn prune(mut db: bsqlite.Database, keep: i64) needs { std.sys.Fs } fails { Refused } {
+    let _ = run_sql(mut db, """
+        DELETE FROM executions WHERE id IN (SELECT id FROM executions
+          WHERE status IN ('completed','failed','unknown','cancelled','missed')
+          ORDER BY julianday(finished_at) DESC, finished_at DESC, julianday(claimed_at) DESC, claimed_at DESC, id DESC LIMIT -1 OFFSET ?)
+        """, [.Int(keep)])?
+}
+
+/// Closes a row as `completed`, `failed`, `cancelled` or `unknown`.
+pub fn close_run(place: Place, id: str, status: str, error: Option<str>, delivery: Option<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } fails { Refused } {
+    let now = moment(place).now.iso()
+    let why: Option<str> = match error { .Some(e) => .Some(kept_error(e)), .None => .None }
+    with_db(place, "executions.db", |mut db: bsqlite.Database| {
+        let _ = run_sql(mut db, """
+            UPDATE executions SET status=?,finished_at=?,error=?,handoff_pending=0,handoff_started_at=NULL,delivery_outcome=?
+            WHERE id=? AND status IN ('claimed','running')
+            """, [t(status), t(now), t_or_null(why), t_or_null(delivery), t(id)])?
+        prune(mut db, KEEP_ROWS)?
+    })?
+}
+
+/// Books occurrences that will not run as one row.
+pub fn book_missed(place: Place, job_id: str, count: u64, first: str, detail: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } fails { Refused } {
+    let id = hex_id(32)?
+    let now = moment(place).now.iso()
+    with_db(place, "executions.db", |mut db: bsqlite.Database| {
+        let _ = run_sql(mut db, """
+            INSERT INTO executions(id,job_id,source,process_id,pid,status,claimed_at,finished_at,error,scheduled_instant)
+            VALUES (?,?,'scheduler',?,?,'missed',?,?,?,?)
+            """, [t(id), t(job_id), t(place.me()), .Int(place.pid.to_i64()), t(now), t(now), t("missed ×$count ($detail)"), t_or_null(instant_text(first))])?
+        prune(mut db, KEEP_ROWS)?
+    })?
+}
+
+/// Whether this occurrence already ran to completion.
+pub fn already_ran(place: Place, job_id: str, instant: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    if !(std.sys.Fs.exists(place.cron("executions.db")) ?? false) { return false }
+    let rows = with_db(place, "executions.db", |mut db: bsqlite.Database| -> Vec<Record> {
+        select(mut db, "SELECT finished_at,claimed_at FROM executions WHERE job_id=? AND scheduled_instant=? AND status='completed'", [t(job_id), t(instant)])?
+    })?
+    let utc = Zone { name: "UTC", tz: time.TimeZone.utc() }
+    let .Some(due) = read_at(instant, utc) else { return false }
+    for row in rows {
+        // A row that ended well before the occurrence was due belongs to another one.
+        let .Some(done) = read_at(row.filled("finished_at") ?? row.text_or("claimed_at", ""), utc) else { return true }
+        if done.since(due) >= -FIRE_SKEW_SECONDS.to_f64() { return true }
+    }
+    false
+}
+
+/// Attempts, newest first; of one job or of all.
+pub fn list_runs(place: Place, job_id: Option<str>, limit: u64) -> Vec<Record>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let capped = bsqlite.OwnedVal.Int(std.num.max(1u64, std.num.min(limit, 500u64)).to_i64())
+    with_db(place, "executions.db", |mut db: bsqlite.Database| -> Vec<Record> {
+        match job_id {
+            .Some(id) => select(mut db, "SELECT * FROM executions WHERE job_id=? $NEWEST LIMIT ?", [t(id), capped.clone()])?,
+            .None => select(mut db, "SELECT * FROM executions $NEWEST LIMIT ?", [capped.clone()])?,
+        }
+    })?
+}
+
+/// The attempt of this job that is running now.
+pub fn live_run(place: Place, job_id: str) -> Option<Record>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused } {
+    let rows = with_db(place, "executions.db", |mut db: bsqlite.Database| -> Vec<Record> {
+        select(mut db, "SELECT * FROM executions WHERE job_id=? AND status IN ('claimed','running') $NEWEST", [t(job_id)])?
+    })?
+    for row in rows { if row_alive(place, row) { return .Some(row.clone()) } }
+    .None
+}
+
+/// Marks attempts whose process is gone as `unknown` and says how many.
+pub fn recover_runs(place: Place) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings } fails { Refused } {
+    if !(std.sys.Fs.exists(place.cron("executions.db")) ?? false) { return 0 }
+    let rows = with_db(place, "executions.db", |mut db: bsqlite.Database| -> Vec<Record> {
+        select(mut db, "SELECT id,pid,process_started_at FROM executions WHERE status IN ('claimed','running')", [])?
+    })?
+    let gone: u64 = 0
+    for row in rows {
+        if row_alive(place, row) { continue }
+        close_run(place, row.text_or("id", ""), "unknown", .Some("Scheduler restarted after this execution's owner exited before a durable terminal state; whether side effects ran is unknown."), .None)?
+        gone += 1
+    }
+    gone
+}
+
+/// Error text as it is stored: bounded, so that one bad run does not swell the job file.
+pub fn kept_error(text: str) -> str { first_chars(text, 2000) }
+
+/// Notes to a running attempt, one file each: `cancel` when someone asked it to stop, `idle` when it
+/// was stopped for doing nothing.
+priv fn mark_file(place: Place, run_id: str, kind: str) -> str { std.path.join(place.cron("cancels"), "$run_id.$kind") }
+
+priv fn leave_mark(place: Place, run_id: str, kind: str, text: str) needs { std.sys.Fs } fails { Refused } {
+    let path = mark_file(place, run_id, kind)
+    ensure_dir(place, place.cron("cancels"))?
+    if !(std.sys.Fs.exists(path) ?? false) { write_private(path, text)? }
+}
+
+priv fn mark_text(place: Place, run_id: str, kind: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(mark_file(place, run_id, kind)) catch { _ => return .None }
+    .Some(std.text.from_utf8(raw) ?? "")
+}
+
+/// Asks the running attempt of this job to stop; its schedule stays as it is.
+pub fn cancel_run(place: Place, job_id: str, reason: Option<str>) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused } {
+    let .Some(row) = live_run(place, job_id)? else { return false }
+    leave_mark(place, row.text_or("id", ""), "cancel", reason ?? "cancelled on request (hermes cron cancel)")?
+    true
+}
+
+/// Why this attempt was asked to stop, if it was.
+pub fn cancel_reason(place: Place, run_id: str) -> Option<str> needs { std.sys.Fs } { mark_text(place, run_id, "cancel") }
+
+pub fn clear_cancel(place: Place, run_id: str) needs { std.sys.Fs } { std.sys.Fs.remove(mark_file(place, run_id, "cancel")) ?? () }
+
+priv fn failure_type(error: str) -> str {
+    let kinds: Vec<(str, str)> = [
+        ("rate_limit", "\\b429\\b|rate limit|usage limit|quota"), ("timeout", "timeout|timed out"),
+        ("auth", "\\b401\\b|unauthorized|auth"), ("delivery", "deliver"), ("config", "config|validation"),
+        ("script", "script|no_agent"), ("agent", "agent|model|provider|inference"),
+    ]
+    for (kind, pattern) in kinds { if occurs(pattern, error) { return kind.clone() } }
+    "unknown"
+}
+
+/// Errors that differ only in case, spacing or a duration count as the same failure.
+priv fn signature(job_id: str, error: str) -> str {
+    let flat = std.text.ascii_lower_str(std.text.join(words(error), " "))
+    let duration = regex.Matcher.compile("\\b\\d+(?:\\.\\d+)?\\s*(?:ms|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)\\b", regex.CompileOptions {}) catch { _ => return "" }
+    let out = ""
+    let at: u64 = 0
+    let spans = regex.find_all(duration, flat)
+    for i in 0..spans.len() {
+        let span = spans[i]
+        out.push(flat[at..span.lo])
+        out.push("#s")
+        at = span.hi
+    }
+    out.push(flat[at..])
+    let digest = std.crypto.sha256(std.bytes.of_str("$job_id${first_chars(out, 200)}").view_of())
+    std.enc.hex_32(digest)[0..12].clone()
+}
+
+/// Records a failure under its incident and returns the incident as it is now.
+pub fn note_failure(place: Place, job_id: str, error: str, kind: Option<str>, output: Option<str>) -> Record
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } fails { Refused } {
+    let sig = signature(job_id, error)
+    let id = "${first_chars(job_id, 6)}_$sig"
+    let now = moment(place).now.iso()
+    let what = kind ?? failure_type(error)
+    let rows = with_db(place, "executions.db", |mut db: bsqlite.Database| -> Vec<Record> {
+        let _ = run_sql(mut db, """
+            INSERT INTO cron_incidents(id,job_id,error_sig,state,failure_type,first_seen_at,last_seen_at,error,output_file)
+            VALUES (?1,?2,?3,'detected',?4,?5,?5,?6,?7)
+            ON CONFLICT(id) DO UPDATE SET last_seen_at=excluded.last_seen_at,error=excluded.error,
+              failure_type=excluded.failure_type,output_file=excluded.output_file,
+              alerted_at=CASE WHEN state='resolved' THEN NULL ELSE alerted_at END,
+              closed_at=CASE WHEN state='resolved' THEN NULL ELSE closed_at END,
+              state=CASE WHEN state='resolved' THEN 'detected' ELSE state END
+            """, [t(id), t(job_id), t(sig), t(what), t(now), t(first_chars(error, 500)), t_or_null(output)])?
+        select(mut db, "SELECT * FROM cron_incidents WHERE id=?", [t(id)])?
+    })?
+    rows[0].clone()
+}
+
+/// `alerted` and `closed` stamp their time; a closed incident stays closed.
+pub fn set_incident(place: Place, id: str, state: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } fails { Refused } {
+    let now = moment(place).now.iso()
+    let stamp = match state { "alerted" => ",alerted_at=?2", "closed" => ",closed_at=?2,acked_at=?2", _ => ",last_seen_at=coalesce(last_seen_at,?2)" }
+    with_db(place, "executions.db", |mut db: bsqlite.Database| -> bool {
+        run_sql(mut db, "UPDATE cron_incidents SET state=?1$stamp WHERE id=?3 AND state<>'closed'", [t(state), t(now), t(id)])? == 1
+    })?
+}
+
+/// A run went well: its open incidents are over.
+pub fn resolve_incidents(place: Place, job_id: str, delivery: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } fails { Refused } {
+    let now = moment(place).now.iso()
+    let which = if delivery { "=" } else { "<>" }
+    with_db(place, "executions.db", |mut db: bsqlite.Database| {
+        let _ = run_sql(mut db, "UPDATE cron_incidents SET state='resolved',closed_at=? WHERE job_id=? AND state IN ('detected','alerted') AND failure_type$which'delivery_failed'", [t(now), t(job_id)])?
+    })?
+}
+
+pub fn list_incidents(place: Place, state: Option<str>) -> Vec<Record>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let wanted = state ?? ""
+    with_db(place, "executions.db", |mut db: bsqlite.Database| -> Vec<Record> {
+        select(mut db, "SELECT * FROM cron_incidents WHERE ?1='' OR state=?1 ORDER BY julianday(last_seen_at) DESC,last_seen_at DESC,id DESC", [t(wanted)])?
+    })?
+}
+
+pub fn set_note(place: Place, job_id: str, key: str, value: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Settings } fails { Refused } {
+    if key.len() == 0 { fail Refused { why: "key must be non-empty" } }
+    if first_chars(key, 128) != key { fail Refused { why: "key too long (max 128 characters)" } }
+    if value.len() > 16384 { fail Refused { why: "value too large (max 16384 bytes per key)" } }
+    let used = key.len() + value.len()
+    for note in list_notes(place, job_id)? {
+        if note.text_or("key", "") != key { used += note.text_or("key", "").len() + note.text_or("value", "").len() }
+    }
+    if used > 65536 { fail Refused { why: "notepad full: job '$job_id' would exceed 65536 bytes total; delete unused keys first" } }
+    let now = moment(place).now.iso()
+    with_db(place, "notepad.db", |mut db: bsqlite.Database| {
+        let _ = run_sql(mut db, """
+            INSERT INTO cron_notepad(job_id,key,value,updated_at) VALUES (?,?,?,?)
+            ON CONFLICT(job_id,key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
+            """, [t(job_id), t(key), t(value), t(now)])?
+    })?
+}
+
+pub fn list_notes(place: Place, job_id: str) -> Vec<Record> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    if !(std.sys.Fs.exists(place.cron("notepad.db")) ?? false) { return [] }
+    with_db(place, "notepad.db", |mut db: bsqlite.Database| -> Vec<Record> {
+        select(mut db, "SELECT job_id,key,value,updated_at FROM cron_notepad WHERE job_id=? ORDER BY key", [t(job_id)])?
+    })?
+}
+
+pub fn drop_note(place: Place, job_id: str, key: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    with_db(place, "notepad.db", |mut db: bsqlite.Database| -> bool {
+        run_sql(mut db, "DELETE FROM cron_notepad WHERE job_id=? AND key=?", [t(job_id), t(key)])? > 0
+    })?
+}
+
+pub fn clear_notes(place: Place, job_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    if !(std.sys.Fs.exists(place.cron("notepad.db")) ?? false) { return }
+    with_db(place, "notepad.db", |mut db: bsqlite.Database| {
+        let _ = run_sql(mut db, "DELETE FROM cron_notepad WHERE job_id=?", [t(job_id)])?
+    })?
+}

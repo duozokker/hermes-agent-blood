@@ -1,0 +1,106 @@
+namespace hermes.llm
+
+priv struct Fanout {
+    turn: str = ""
+    state: str = ""
+    iteration: u64 = 0
+    reports: Vec<Advice> = []
+}
+
+priv fn reuse(mut cache: Fanout, turn: str, state: str, every: u64) -> Option<Vec<Advice>> {
+    if cache.turn != turn { cache = Fanout { turn:turn.clone() } }
+    if cache.state == state && !cache.reports.is_empty() { return .Some(cache.reports.clone()) }
+    cache.state = state.clone()
+    cache.iteration += 1
+    if cache.reports.is_empty() || (every > 0 && (cache.iteration-1)%every == 0) { return .None }
+    .Some(cache.reports.clone())
+}
+
+priv fn failed(slot: MoaSlot, note: str) -> Advice {
+    Advice { label:slot.label.clone(),text:note.clone(),failed:true }
+}
+
+priv fn consult(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, slot: MoaSlot, messages: [hermes.core.Message], temperature: Option<f64>) -> Advice
+    needs { std.sys.Fs, std.sys.Process, Wire, hermes.core.Settings, std.sys.Clock, hermes.core.Front }
+{
+    let .Some(target) = slot.target else { return failed(slot,"[failed: provider not configured]") }
+    if hermes.core.Front.stopped() { return failed(slot,"[skipped: interrupted by user]") }
+    let data: std.json.Value = if target.home == "" { .Null } else { load_context_cache(target.home) }
+    let window = context_length(target.provider,target.model,target.route.base_url,data)
+    let request = hermes.core.ModelRequest { model:target.model.clone(),messages:advisor_messages(messages,window),
+        temperature,effort:slot.effort.clone() }
+    let result = try send_chain(cache,[target.clone()],request,side_retries(),"moa_reference",{ _ => true })
+    let .Ok(reply) = result else {
+        if result is .Err(e) && e.kind == .Cancelled { return failed(slot,"[skipped: interrupted by user]") }
+        return failed(slot,"[failed: reference model unavailable]")
+    }
+    let text = reply.message.plain().trim()
+    let usage = reply.usage
+    let cost = price_tokens(target.provider,target.model,usage,[])
+    Advice { label:slot.label.clone(),messages:request.messages.clone(),text:if text == "" { "(empty response)" } else { text },usage,cost }
+}
+
+priv fn timed_advice(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, plan: MoaPlan, slot: MoaSlot, messages: [hermes.core.Message]) -> Advice
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, Wire, hermes.core.Settings, std.sys.Clock, hermes.core.Front }
+{
+    let .Some(seconds) = plan.reference_timeout else { return consult(cache,slot,messages,plan.reference_temperature) }
+    let start = std.sys.Clock.now()
+    scope {
+        let work = fork { consult(cache,slot,messages,plan.reference_temperature) }
+        while !work.is_finished() && !hermes.core.Front.stopped() && (std.sys.Clock.now()-start).to_f64() < seconds*1000000000.0 {
+            std.tasks.sleep(std.time.millis(20)) ?? ()
+        }
+        if work.is_finished() { work.join_ok() }
+        else {
+            work.cancel()
+            failed(slot,if hermes.core.Front.stopped() { "[skipped: interrupted by user]" } else { "[failed: timeout]" })
+        }
+    }
+}
+
+/// Without a plan every request goes to the model below. One layer that decides while running keeps the
+/// program from compiling the whole agent loop once per kind of model.
+pub layer MoaModel(moa: Option<MoaPlan>): hermes.core.Model
+    needs { hermes.core.Model, std.tasks.Tasks, std.sys.Fs, std.sys.Process, Wire, hermes.core.Settings, std.sys.Clock, hermes.core.Front }
+{
+    let cache: std.sync.Shared<std.sync.Mutex<RouteState>> = std.sync.Shared.new_mutex<RouteState>(RouteState.new())
+    let previous: std.sync.Shared<std.sync.Mutex<Fanout>> = std.sync.Shared.new_mutex<Fanout>(Fanout {})
+    fn send(req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        let .Some(plan) = moa else { return hermes.core.Model.send(req, on)? }
+        let .Some(target) = plan.aggregator.target else { fail auth_error("MoA aggregator could not be resolved.") }
+        let prefix = ""
+        let user_end: u64 = 0
+        let tools = false
+        for msg in req.messages {
+            prefix.push(msg.to_json().encode())
+            if msg.role == .User { user_end = prefix.len(); tools = false }
+            if msg.role == .Tool || !msg.tool_calls.is_empty() { tools = true }
+        }
+        let state = std.enc.hex_str(std.crypto.sha256(prefix))
+        let turn = if user_end == prefix.len() { state.clone() } else { std.enc.hex_str(std.crypto.sha256(prefix[0..user_end])) }
+        let reused = std.sync.Shared.with_mutex(previous) { mut p => reuse(mut p,turn,state,plan.every) }
+        let reports: Vec<Advice> = []
+        if reused is .Some(saved) { reports = saved.clone() }
+        else {
+            reports = std.tasks.for_n_bounded(plan.references.len(),8,{ i => timed_advice(cache,plan,plan.references[i],req.messages) })
+            let guidance_only: Vec<Advice> = []
+            for report in reports { guidance_only.push(Advice { label:report.label.clone(),text:report.text.clone(),failed:report.failed }) }
+            std.sync.Shared.with_mutex(previous) { mut p =>
+                if p.state == state { p.reports = guidance_only.clone() }
+            }
+        }
+        let actor = req.clone()
+        actor.model = target.model.clone()
+        if plan.aggregator_temperature.is_some() { actor.temperature = plan.aggregator_temperature }
+        if plan.aggregator.effort.is_some() { actor.effort = plan.aggregator.effort.clone() }
+        let guidance = moa_guidance(plan,reports,reused.is_some() && tools)
+        if guidance != "" { actor.messages.push(hermes.core.Message.text(.User,guidance)) }
+        let streamed = false
+        let reply = provide { OutageStore.None } { recover_turn(cache,[target.clone()],actor,{ d => streamed = true; on(d) })? }
+        if reused.is_none() {
+            save_moa_trace(plan,reports,actor,reply,streamed) ?? ()
+            for report in reports { add_usage(mut reply.usage,report.usage) }
+        }
+        reply
+    }
+}

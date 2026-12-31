@@ -1,0 +1,243 @@
+namespace hermes.store
+
+pub fn meta_value(mut db: bsqlite.Database, key: str) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT value FROM state_meta WHERE key=?",[bsqlite.OwnedVal.text(key)])?
+    if rows.is_empty() { return .Null }
+    std.json.Value.parse(rows.rows[0].vals[0].as_str() ?? "") ?? .Null
+}
+
+pub fn save_meta(mut db: bsqlite.Database, key: str, value: std.json.Value) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT OR REPLACE INTO state_meta(key,value) VALUES(?,?)",
+        [bsqlite.OwnedVal.text(key),bsqlite.OwnedVal.text(value.encode())])?
+}
+
+pub fn identity_key(principal: str, session: str, request: str, prefix: str = "gateway.terminal_identity.v1.") -> str {
+    let payload = "{\"principal\":${std.json.encode(principal)},\"request\":${std.json.encode(request)}}"
+    let hash = hermes.agent.sha256_hex("{\"payload\":$payload,\"target\":${std.json.encode(session)}}")
+    "$prefix$hash"
+}
+
+pub fn retired_retry(mut db: bsqlite.Database, a: Admission) -> Option<str> needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    if !retired(mut db,a.session_id)? { return .None }
+    let id = meta_value(mut db,identity_key(a.principal,a.session_id,a.request_id))?.as_str() ?? fail Error.Invalid("not_found")
+    let prior = meta_value(mut db,"gateway.terminal_admission.v1.$id")?
+    if hermes.core.text_or(prior,"payload_digest","")!=fingerprint(a) { fail Error.Invalid("admission_conflict") }
+    .Some(id)
+}
+
+pub struct Receipt {
+    pub id: str
+    pub session: str
+    pub status: str
+    pub outcome: Option<str>
+    pub generation: Option<i64>
+    pub result: std.json.Value = .Null
+}
+
+/// A viewer supplies its authenticated principal. The payload is private to the owner.
+pub fn receipt(mut db: bsqlite.Database, principal: str, id: str) -> Option<Receipt> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction(|mut tx: bsqlite.Database| -> Option<Receipt> {
+        let rows = tx.query_params("""
+            SELECT target_session_id,status,outcome,generation FROM session_admissions WHERE admission_id=? AND principal_id=?
+            """,[bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(principal)])?
+        let r = if rows.is_empty() {
+            let prior = meta_value(mut tx,"gateway.terminal_admission.v1.$id")?
+            if hermes.core.text_at(prior,"principal_id")!=.Some(principal.clone()) { return .None }
+            Receipt { id: id.clone(),session: hermes.core.text_or(prior,"target_session_id",""),status: "terminal",
+                outcome: hermes.core.text_at(prior,"outcome"),generation: hermes.core.uint_at(prior,"generation").map({ move n => n.to_i64() }) }
+        } else {
+            let v = rows.rows[0].vals
+            Receipt { id: id.clone(),session: v[0].as_str() ?? "",status: v[1].as_str() ?? "",outcome: v[2].as_str(),generation: v[3].as_i64() }
+        }
+        if r.status=="terminal" { r.result=decode_result(meta_value(mut tx,"gateway.admission.result.v1.$id")?) }
+        .Some(r)
+    })?
+}
+
+priv fn finish_group(mut db: bsqlite.Database, root: str, epoch: i64, generation: i64, status: str, outcome: str, result: std.json.Value) needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query_params("""
+        SELECT admission_id FROM session_admissions WHERE target_session_id=? AND owner_epoch=? AND generation=? AND status=?
+        """,[bsqlite.OwnedVal.text(root),.Int(epoch),.Int(generation),bsqlite.OwnedVal.text(status)])?
+    if rows.is_empty() { fail Error.Invalid("stale_generation") }
+    for row in rows.rows {
+        let key = row.vals[0].as_str() ?? ""
+        let _ = db.exec_params("UPDATE worker_executions SET status='terminal' WHERE execution_id=? AND owner_epoch=? AND generation=?",
+            [bsqlite.OwnedVal.text("admission-worker:$key"),.Int(epoch),.Int(generation)])?
+        if !result.is_null() { save_meta(mut db,"gateway.admission.result.v1.$key",encode_result(result))? }
+        let _ = db.exec_params("DELETE FROM state_meta WHERE key=?",[bsqlite.OwnedVal.text("gateway.admission.wait.v1.$key")])?
+        let _ = db.exec_params("DELETE FROM state_meta WHERE key=?",[bsqlite.OwnedVal.text("gateway.detached_worker.v1.admission-worker:$key")])?
+        let _ = db.exec_params("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?",
+            [bsqlite.OwnedVal.text(outcome),bsqlite.OwnedVal.text(key)])?
+    }
+    let _ = db.exec_params("UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?",[bsqlite.OwnedVal.text(root)])?
+    turn_clock(mut db,root,.None)?
+}
+
+/// The caller publishes only after this transaction commits. Supply only rows not already journaled.
+pub fn settle(mut db: bsqlite.Database, turn: Claim, outcome: str, result: std.json.Value = .Null,
+    delivered: [str] = [], final_rows: [hermes.core.Message] = [], holder: str = "",
+    delivery: Option<(Reply,Owner)> = .None) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Error } {
+    match outcome {
+        "completed" | "interrupted" | "rejected" | "failed" => {},
+        _ => fail Error.Invalid("invalid_params"),
+    }
+    write_tx(mut db,.Transcript,|mut tx: bsqlite.Database| {
+        check_claim(mut tx,turn)?
+        if !final_rows.is_empty() {
+            let chain = lineage(mut tx,turn.session_id)?
+            let tip = chain[chain.len()-1]
+            let _ = append_rows(mut tx,tip,final_rows,holder)?
+        }
+        let transfers = tx.query_params("""
+            SELECT admission_id FROM session_admissions WHERE target_session_id=? AND generation=? AND owner_epoch=? AND outcome='steering'
+            """,[bsqlite.OwnedVal.text(turn.session_id),.Int(turn.generation),.Int(turn.epoch)])?
+        for row in transfers.rows {
+            let id = row.vals[0].as_str() ?? ""
+            let sent = false
+            for key in delivered { if key==id { sent=true; break } }
+            let action = if !sent { "status='queued',outcome=NULL,generation=NULL" }
+                else if outcome=="completed" { "outcome='steered'" } else {
+                    save_meta(mut tx,"gateway.steer_evidence.v1.$id",.Str("unknown"))?
+                    "outcome='interrupted'"
+                }
+            let _ = tx.exec_params("UPDATE session_admissions SET $action WHERE admission_id=?",[bsqlite.OwnedVal.text(id)])?
+        }
+        finish_group(mut tx,turn.session_id,turn.epoch,turn.generation,"started",outcome,result)?
+        if delivery is .Some(pair) {
+            let (reply,owner)=pair
+            record_reply_tx(mut tx,reply,owner)?
+        }
+    })?
+}
+
+pub fn cancel_input(mut db: bsqlite.Database, epoch: i64, principal: str, id: str) -> bool needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        fence(mut tx,epoch)?
+        let rows = tx.query_params("SELECT status,outcome FROM session_admissions WHERE admission_id=? AND principal_id=?",
+            [bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(principal)])?
+        if rows.is_empty() { return false }
+        let v = rows.rows[0].vals
+        if v[0].as_str()==.Some("unknown") { fail Error.Invalid("unknown_execution") }
+        if v[0].as_str()==.Some("started") || v[1].as_str()==.Some("steering") { fail Error.Invalid("stale_generation") }
+        tx.exec_params("UPDATE session_admissions SET status='terminal',outcome='cancelled' WHERE admission_id=? AND status='queued'",
+            [bsqlite.OwnedVal.text(id)])?==1 || v[1].as_str()==.Some("cancelled")
+    })?
+}
+
+pub fn steer_input(mut db: bsqlite.Database, epoch: i64, id: str, generation: i64) -> bool needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        fence(mut tx,epoch)?
+        let rows = tx.query_params("SELECT target_session_id,status,outcome FROM session_admissions WHERE admission_id=?",[bsqlite.OwnedVal.text(id)])?
+        if rows.is_empty() { fail Error.Invalid("not_found") }
+        let v = rows.rows[0].vals
+        if v[2].as_str()==.Some("steering") || v[2].as_str()==.Some("steered") { return false }
+        if v[1].as_str()!=.Some("queued") { fail Error.Invalid("admission_started") }
+        if tx.query_params("SELECT 1 FROM session_admissions WHERE target_session_id=? AND status='started' AND owner_epoch=? AND generation=?",
+            [v[0].clone(),.Int(epoch),.Int(generation)])?.is_empty() { fail Error.Invalid("session_idle") }
+        tx.exec_params("UPDATE session_admissions SET status='terminal',outcome='steering',owner_epoch=?,generation=? WHERE admission_id=?",
+            [bsqlite.OwnedVal.Int(epoch),.Int(generation),bsqlite.OwnedVal.text(id)])?==1
+    })?
+}
+
+priv const AUTOMATION_NOTICE: str = "An automated delivery was interrupted and was not run again. Some actions may already have run; verify their effects."
+priv const CHAT_NOTICE: str = "An earlier request in this chat was interrupted before Hermes finished it. It will not be run again. It may have partly run: check what it did before you send it again. The conversation is not paused, so your next message runs normally."
+priv const PARTIAL_NOTICE: str = "This turn did not complete. Some actions may already have run; verify their effects before resending."
+
+priv fn discard_group(mut db: bsqlite.Database, root: str, epoch: i64, generation: i64, mark: i64, notice: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error, Error } {
+    let ids = lineage(mut db,root)?
+    if ids.is_empty() { fail Error.Invalid("not_found") }
+    let tip = ids[ids.len()-1]
+    let tail = db.query_params("""
+        SELECT role,tool_calls FROM messages WHERE session_id=? AND active=1 AND id>? AND role NOT IN ('session_meta','system')
+        ORDER BY id DESC LIMIT 1
+        """,[bsqlite.OwnedVal.text(tip),.Int(mark)])?
+    let open_tail = !tail.is_empty() && (tail.rows[0].vals[0].as_str()!=.Some("assistant") ||
+        (tail.rows[0].vals[1].as_str() ?? "[]")!="[]")
+    if !notice.is_empty() || open_tail {
+        let boundary = hermes.core.Message.text(.Assistant,if notice.is_empty() { PARTIAL_NOTICE } else { notice.clone() })
+        boundary.carry.push(("display_kind",.Str("failed_turn")))
+        let _ = write_message(mut db,tip,boundary)?
+    }
+    finish_group(mut db,root,epoch,generation,"unknown","interrupted",.Null)?
+}
+
+/// Fence a failed settlement. Only this owner may submit a captured reply during resolution.
+pub fn mark_unknown(mut db: bsqlite.Database, turn: Claim) needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        check_claim(mut tx,turn)?
+        let args = [bsqlite.OwnedVal.text(turn.session_id),.Int(turn.epoch),.Int(turn.generation)]
+        let _ = tx.exec_params("""
+            UPDATE session_admissions SET status='unknown' WHERE target_session_id=? AND owner_epoch=? AND generation=? AND status='started'
+            """,args)?
+        let _ = tx.exec_params("""
+            UPDATE session_admissions SET outcome='interrupted' WHERE target_session_id=? AND owner_epoch=? AND generation=? AND outcome='steering'
+            """,args)?
+        turn_clock(mut tx,turn.session_id,.None)?
+    })?
+}
+
+priv fn detached_hold(mut db: bsqlite.Database, root: str, owner: i64, generation: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !db.query_params("""
+        SELECT 1 FROM session_admissions a JOIN state_meta m ON m.key='gateway.detached_worker_hold.v1.admission-worker:'||a.admission_id
+        WHERE a.target_session_id=? AND a.owner_epoch=? AND a.generation=? AND a.status='unknown'
+        """,[bsqlite.OwnedVal.text(root),.Int(owner),.Int(generation)])?.is_empty()
+}
+
+/// The caller checks operator privileges before requesting an override. Resolution never reruns input.
+pub fn resolve_unknown(mut db: bsqlite.Database, epoch: i64, principal: str, admission_id: str, operator: bool,
+    expected: Option<i64> = .None, captured: std.json.Value = .Null, outcome: str = "completed") -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error, Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        fence(mut tx,epoch)?
+        let rows = tx.query_params("""
+            SELECT target_session_id,owner_epoch,generation,transcript_mark,status,outcome FROM session_admissions
+            WHERE admission_id=? AND (principal_id=? OR ?)
+            """,[bsqlite.OwnedVal.text(admission_id),bsqlite.OwnedVal.text(principal),bsqlite.OwnedVal.bool(operator)])?
+        if rows.is_empty() { return false }
+        let v = rows.rows[0].vals
+        if expected.is_some() && expected!=v[2].as_i64() { fail Error.Invalid("stale_generation") }
+        if v[4].as_str()!=.Some("unknown") {
+            return v[5].as_str()==.Some("interrupted") || !meta_value(mut tx,"gateway.admission.result.v1.$admission_id")?.is_null()
+        }
+        let root=v[0].as_str() ?? ""
+        let owner=v[1].as_i64() ?? 0
+        let generation=v[2].as_i64() ?? 0
+        if detached_hold(mut tx,root,owner,generation)? { fail Error.Invalid("unknown_execution") }
+        if !captured.is_null() && owner==epoch {
+            if outcome!="completed" && outcome!="interrupted" && outcome!="failed" { fail Error.Invalid("invalid_params") }
+            finish_group(mut tx,root,owner,generation,"unknown",outcome,captured)?
+        } else { discard_group(mut tx,root,owner,generation,v[3].as_i64() ?? 0,"")? }
+        true
+    })?
+}
+
+pub fn recover_queue(mut db: bsqlite.Database, epoch: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Error } {
+    let args = [bsqlite.OwnedVal.Int(epoch)]
+    let _ = db.exec_params("UPDATE worker_executions SET status='unknown' WHERE status IN ('registered','running') AND owner_epoch<>?",args)?
+    let _ = db.exec_params("UPDATE session_admissions SET outcome='interrupted' WHERE outcome='steering' AND owner_epoch<>?",args)?
+    let _ = db.exec_params("UPDATE session_admissions SET status='unknown' WHERE status='started' AND owner_epoch<>?",args)?
+    hold_detached(mut db)?
+    let groups = db.query("SELECT DISTINCT target_session_id,owner_epoch,generation,transcript_mark FROM session_admissions WHERE status='unknown'")?
+    for row in groups.rows {
+        let v = row.vals
+        let root = v[0].as_str() ?? ""
+        turn_clock(mut db,root,.None)?
+        let members = db.query_params("""
+            SELECT principal_id,request_id,payload_json FROM session_admissions
+            WHERE target_session_id=? AND owner_epoch=? AND generation=? AND status='unknown'
+            """,[v[0].clone(),v[1].clone(),v[2].clone()])?
+        let notice = AUTOMATION_NOTICE
+        for member in members.rows {
+            let principal = member.vals[0].as_str() ?? ""
+            let request = member.vals[1].as_str() ?? ""
+            let payload = std.json.Value.parse(member.vals[2].as_str() ?? "") ?? .Null
+            if principal=="cron-owner" || principal.starts_with("automation:") || request.starts_with("hosted:") ||
+                payload.get_view("local_automation_v1").is_some() || payload.get_view("kanban_card_v1").is_some() { continue }
+            if payload.get_view("native_text_v1") is .Some(native) && native.is_object() {
+                if native.get_view("automation").is_none() && native.get_view("webhook_delivery").is_none() { notice=CHAT_NOTICE }
+            } else { notice=""; break }
+        }
+        if !notice.is_empty() && !detached_hold(mut db,root,v[1].as_i64() ?? 0,v[2].as_i64() ?? 0)? {
+            discard_group(mut db,root,v[1].as_i64() ?? 0,v[2].as_i64() ?? 0,v[3].as_i64() ?? 0,notice)?
+        }
+    }
+}

@@ -1,0 +1,115 @@
+namespace hermes.store
+
+pub struct Recent {
+    pub profile: str = "default"
+    pub sender: Option<SenderScope> = .None
+    pub exclude_sources: Vec<str> = []
+    pub limit: u64 = 20
+    pub timeout_ms: u64 = 3000
+    pub candidates: Option<u64> = .None
+    pub segments: Option<u64> = .None
+}
+
+pub fn Recent.bounds(q: Recent) -> (u64,u64,u64) {
+    let count=std.num.max(1u64,std.num.min(q.limit,2048u64))
+    let candidates=std.num.max(count,std.num.min(q.candidates ?? std.num.max(128u64,count*8),2048u64))
+    (count,candidates,std.num.max(candidates,std.num.min(q.segments ?? candidates*8,8192u64)))
+}
+
+priv fn browse_deadline(timer: std.time.Timer, ms: u64) needs { std.sys.Clock } fails { Error } {
+    if timer.elapsed_ms()>=ms { fail Error.Invalid("recent-session browse exceeded ${ms.to_f64()/1000.0}s deadline") }
+}
+
+/// Resolve candidates back to their roots, then consider all continuation tips under one read snapshot.
+pub fn recent_sessions(mut db: bsqlite.Database, q: Recent) -> Vec<Session> needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Error } {
+    let timer=std.time.Timer.start()
+    let (count,candidates,segments)=q.bounds()
+    browse_deadline(timer,q.timeout_ms)?
+    db.transaction(|mut tx: bsqlite.Database| -> Vec<Session> {
+        let args: Vec<bsqlite.OwnedVal> = []
+        let filter=scope_sql(mut args,.Some(q.profile.clone()),q.sender)
+        for source in q.exclude_sources {
+            filter.push(" AND s.source<>?")
+            args.push(bsqlite.OwnedVal.text(source))
+        }
+        let seeds=tx.query_params("""
+            SELECT s.id FROM sessions s WHERE s.hidden=0 AND s.archived=0
+            AND json_extract(CASE WHEN json_valid(s.model_config) THEN s.model_config END,'$._delegate_from') IS NULL $filter
+            ORDER BY coalesce(s.last_activity_at,s.started_at) DESC,s.started_at DESC,s.id DESC LIMIT $candidates
+            """,args)?
+        let roots: Vec<str> = []
+        let seen=Set.new<str>()
+        let left=segments
+        for row in seeds.rows {
+            let id=row.vals[0].as_str() ?? continue
+            while left>0 && seen.insert(id.clone()) {
+                browse_deadline(timer,q.timeout_ms)?
+                left-=1
+                let parent=tx.query_params("""
+                    SELECT p.id,s.model_config FROM sessions s JOIN sessions p ON p.id=s.parent_session_id
+                    WHERE s.id=? AND p.end_reason='compression' AND s.source!='tool'
+                    """,[bsqlite.OwnedVal.text(id)])?
+                if parent.is_empty() || forked(parent.rows[0].vals[1]) { roots.push(id.clone()); break }
+                id=parent.rows[0].vals[0].as_str() ?? break
+            }
+        }
+        let out: Vec<Session> = []
+        let remaining=segments
+        for root in roots {
+            browse_deadline(timer,q.timeout_ms)?
+            let origin=tx.query_params("""
+                SELECT s.title,s.started_at,s.parent_session_id,s.model_config FROM sessions s WHERE s.id=? AND s.hidden=0 AND s.archived=0
+                """,[bsqlite.OwnedVal.text(root)])?
+            if origin.is_empty() { continue }
+            let config=std.json.Value.parse(origin.rows[0].vals[3].as_str() ?? "") ?? .Null
+            if hermes.core.at(config,"_delegate_from").is_some() { continue }
+            if !origin.rows[0].vals[2].is_null() && hermes.core.at(config,"_branched_from").is_none() &&
+                hermes.core.at(config,"_reset_from").is_none() { continue }
+            // A root outside the sender's scope lends the tip neither its title nor its start.
+            let root_args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(root)]
+            let root_scope=scope_sql(mut root_args,.Some(q.profile.clone()),q.sender)
+            let lends=!tx.query_params("SELECT 1 FROM sessions s WHERE s.id=? $root_scope",root_args)?.is_empty()
+            let stack: Vec<str> = [root.clone()]
+            let best: Option<Session> = .None
+            while remaining>0 && !stack.is_empty() {
+                browse_deadline(timer,q.timeout_ms)?
+                remaining-=1
+                let id=stack.pop() ?? break
+                let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+                let children=tx.query_params("""
+                    SELECT c.id,c.model_config FROM sessions c JOIN sessions p ON p.id=c.parent_session_id
+                    WHERE p.id=? AND p.end_reason='compression' AND c.source!='tool' LIMIT $segments
+                    """,key)?
+                let tip=true
+                for child in children.rows {
+                    if forked(child.vals[1]) { continue }
+                    stack.push(child.vals[0].as_str() ?? continue)
+                    tip=false
+                }
+                if !tip { continue }
+                let tip_scope=scope_sql(mut key,.Some(q.profile.clone()),q.sender)
+                let details=tx.query_params("""
+                    SELECT title,source,model,message_count,ended_at,last_read_at,pinned,started_at FROM sessions s
+                    WHERE id=? AND hidden=0 AND archived=0 $tip_scope
+                    """,key)?
+                if details.is_empty() { continue }
+                let row=details.rows[0].vals
+                let (activity,message)=latest_activity(mut tx,[id.clone()])?
+                if best is .Some(prior) && (prior.last_active_at>activity || (prior.last_active_at==activity && prior.id>=id)) { continue }
+                best=.Some(Session { id:id.clone(),title:if row[0].is_null() && lends { origin.rows[0].vals[0].as_str() } else { row[0].as_str() },source:row[1].as_str() ?? "",
+                    model:row[2].as_str(),started_at:real(if lends { origin.rows[0].vals[1] } else { row[7] }),last_active_at:activity,message_count:row[3].as_i64() ?? 0,
+                    ended:!row[4].is_null(),unread:!row[5].is_null() && (real(row[5])==0.0 || message>real(row[5])),
+                    pinned:row[6].as_i64()==.Some(1),preview:first_prompt(mut tx,id)? })
+            }
+            if best is .Some(session) { out.push(session.clone()) }
+        }
+        out.sort_by { a,b =>
+            if a.last_active_at!=b.last_active_at { b.last_active_at.cmp(a.last_active_at) }
+            else if a.started_at!=b.started_at { b.started_at.cmp(a.started_at) }
+            else { b.id.cmp(a.id) }
+        }
+        if out.len()>count { out.truncate(count) }
+        browse_deadline(timer,q.timeout_ms)?
+        out
+    })?
+}

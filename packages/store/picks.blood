@@ -1,0 +1,108 @@
+namespace hermes.store
+
+pub struct Pick {
+    pub principal: str
+    pub session: str
+    pub request: str
+    pub operation: str
+    pub payload: std.json.Value
+    pub revision: Option<i64> = .None
+    pub generation: Option<i64> = .None
+}
+
+priv fn pick_digest(p: Pick) -> str {
+    let o=hermes.core.Obj.new()
+    o.text("operation",p.operation)
+    o.put("payload",p.payload.clone())
+    if p.revision is .Some(n) { o.int("expected_revision",n) } else { o.null("expected_revision") }
+    if p.generation is .Some(n) { o.int("expected_generation",n) }
+    let body=hermes.agent.canonical(hermes.core.Obj.done(move o))
+    hermes.agent.sha256_hex("{\"payload\":$body,\"target\":${std.json.encode(p.session)}}")
+}
+
+pub fn pending_pick(mut db: bsqlite.Database, session: str) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    meta_value(mut db,"gateway.deferred_pick.v1.$session")?
+}
+
+/// One pending model, one effort. An effort chosen with a model supersedes a previous separate effort.
+pub fn defer_pick(mut db: bsqlite.Database, epoch: i64, p: Pick) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let field=match p.operation { "model" => "model", "reasoning" => "effort", _ => fail Error.Invalid("invalid_params") }
+    if p.principal.is_empty() || p.request.is_empty() || hermes.core.text_or(p.payload,field,"").is_empty() { fail Error.Invalid("invalid_params") }
+    let digest=pick_digest(p)
+    let key=identity_key(p.principal,p.session,p.request,"gateway.mutation.v1.")
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> std.json.Value {
+        fence(mut tx,epoch)?
+        let prior=meta_value(mut tx,key)?
+        if !prior.is_null() {
+            if hermes.core.text_or(prior,"digest","")!=digest { fail Error.Invalid("admission_conflict") }
+            return hermes.core.at(prior,"result") ?? fail Error.Invalid("storage_unavailable")
+        }
+        let row=tx.query_params("SELECT runtime_revision,runtime_generation FROM sessions WHERE id=?",[bsqlite.OwnedVal.text(p.session)])?
+        if row.is_empty() { fail Error.Invalid("not_found") }
+        let v=row.rows[0].vals
+        if p.revision.is_some() && p.revision!=v[0].as_i64() { fail Error.Invalid("revision_conflict") }
+        if p.generation.is_some() && p.generation!=v[1].as_i64() { fail Error.Invalid("stale_generation") }
+        let current=pending_pick(mut tx,p.session)?
+        let o=hermes.core.Obj.new()
+        o.text("principal_id",p.principal)
+        o.text("request_id",p.request)
+        o.put("payload",p.payload.clone())
+        o.text("application_id","deferred-pick:${p.request}")
+        let pick=hermes.core.Obj.done(move o)
+        let updated=if p.operation=="reasoning" {
+            if current.get_view("payload") is .Some(payload) {
+                current=replace_field(current,"payload",.Some(replace_field(payload,"reasoning",.None)))
+            }
+            replace_field(current,"reasoning",.Some(pick))
+        } else if p.payload.get_view("reasoning").is_none() {
+            replace_field(pick,"reasoning",hermes.core.at(current,"reasoning"))
+        } else { pick }
+        save_meta(mut tx,"gateway.deferred_pick.v1.${p.session}",updated)?
+        let result=hermes.core.Obj.new()
+        result.text("session_id",p.session)
+        result.text("operation",p.operation)
+        result.text("status","deferred")
+        result.text(field,hermes.core.text_or(p.payload,field,""))
+        result.int("revision",v[0].as_i64() ?? 0)
+        result.int("execution_generation",v[1].as_i64() ?? 0)
+        let reply=hermes.core.Obj.done(move result)
+        let receipt=hermes.core.Obj.new()
+        receipt.text("digest",digest)
+        receipt.put("result",reply.clone())
+        save_meta(mut tx,key,hermes.core.Obj.done(move receipt))?
+        reply
+    })?
+}
+
+/// The host resolves provider settings outside the transaction. Reject a newer pick, policy or running turn.
+pub fn apply_pick(mut db: bsqlite.Database, epoch: i64, session: str, expected: std.json.Value, previous: std.json.Value, policy: std.json.Value)
+    needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        fence(mut tx,epoch)?
+        let key="gateway.local_policy.v1:$session"
+        let saved=meta_value(mut tx,key)?
+        let current=pending_pick(mut tx,session)?
+        if current.is_null() || current.encode()!=expected.encode() || saved.encode()!=previous.encode() { fail Error.Invalid("revision_conflict") }
+        let prior=hermes.core.at(saved,"policy") ?? fail Error.Invalid("runtime_coordination_required")
+        if !policy.is_object() || hermes.core.text_at(prior,"request_json")!=hermes.core.text_at(policy,"request_json") { fail Error.Invalid("invalid_params") }
+        let chain=lineage(mut tx,session)?
+        if chain.is_empty() { fail Error.Invalid("not_found") }
+        for id in chain {
+            if !tx.query_params("""
+                SELECT 1 FROM session_admissions WHERE target_session_id=?1 AND status IN ('started','unknown')
+                UNION ALL SELECT 1 FROM worker_executions WHERE session_id=?1 AND status!='terminal'
+                """,[bsqlite.OwnedVal.text(id)])?.is_empty() { fail Error.Invalid("session_busy") }
+        }
+        if current.get_view("payload").is_some() {
+            let model=hermes.core.text_at(policy,"model") ?? fail Error.Invalid("invalid_params")
+            let config=std.json.Value.parse(hermes.core.text_or(policy,"config_json","")) ?? fail Error.Invalid("invalid_params")
+            let provider=hermes.core.text_at(hermes.core.at(config,"model") ?? .Null,"provider") ?? fail Error.Invalid("invalid_params")
+            let _=tx.exec_params("""
+                UPDATE sessions SET model=?,model_config=json_set(coalesce(model_config,'{}'),'$.provider',?) WHERE id=?
+                """,[bsqlite.OwnedVal.text(model),bsqlite.OwnedVal.text(provider),bsqlite.OwnedVal.text(chain[chain.len()-1])])?
+        }
+        save_meta(mut tx,key,replace_field(saved,"policy",.Some(policy.clone())))?
+        let _=tx.exec_params("UPDATE sessions SET runtime_generation=runtime_generation+1,runtime_revision=runtime_revision+1 WHERE id=?",[bsqlite.OwnedVal.text(session)])?
+        let _=tx.exec_params("DELETE FROM state_meta WHERE key=?",[bsqlite.OwnedVal.text("gateway.deferred_pick.v1.$session")])?
+    })?
+}

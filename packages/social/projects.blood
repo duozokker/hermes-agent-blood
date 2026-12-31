@@ -1,0 +1,349 @@
+/// The host's shared `projects.db`: named folders a chat can work in, each attached to the agents that see it.
+namespace hermes.social
+
+pub struct Project {
+    pub id: str
+    pub slug: str
+    pub name: str
+    /// The main folder, empty when the project has none.
+    pub primary: str = ""
+    pub archived: bool = false
+}
+
+priv const SCHEMA: str = r#"
+CREATE TABLE IF NOT EXISTS projects (
+    id            TEXT PRIMARY KEY,
+    slug          TEXT NOT NULL UNIQUE,
+    name          TEXT NOT NULL,
+    description   TEXT,
+    icon          TEXT,
+    color         TEXT,
+    board_slug    TEXT,
+    primary_path  TEXT,
+    created_at    INTEGER NOT NULL,
+    archived      INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS project_folders (
+    project_id  TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    path        TEXT NOT NULL,
+    label       TEXT,
+    is_primary  INTEGER NOT NULL DEFAULT 0,
+    added_at    INTEGER NOT NULL,
+    PRIMARY KEY (project_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_project_folders_path ON project_folders(path);
+CREATE TABLE IF NOT EXISTS project_agents (
+    project_id  TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    profile     TEXT NOT NULL,
+    added_at    INTEGER NOT NULL,
+    PRIMARY KEY (project_id, profile)
+);
+CREATE INDEX IF NOT EXISTS idx_project_agents_profile ON project_agents(profile, project_id);
+CREATE TABLE IF NOT EXISTS project_active_by_profile (
+    profile     TEXT PRIMARY KEY,
+    project_id  TEXT REFERENCES projects(id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS project_meta (
+    key    TEXT PRIMARY KEY,
+    value  TEXT
+);
+CREATE TABLE IF NOT EXISTS profile_repos (
+    profile       TEXT NOT NULL,
+    root          TEXT NOT NULL,
+    label         TEXT,
+    last_seen     INTEGER NOT NULL,
+    PRIMARY KEY (profile, root)
+);
+"#
+
+priv const PUT_META: str = "INSERT INTO project_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+
+/// The agent a home belongs to in the shared store.
+pub fn agent_of(home: str) -> str needs { std.sys.Fs } {
+    if hermes.config.layout_root(home) == home { "default" } else { std.path.file_name(home) ?? "default" }
+}
+
+/// Opens the store of the host that `home` is on, and first brings in what an older version kept per profile.
+pub fn open_projects(home: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let root = hermes.config.layout_root(home)
+    let timer = std.time.Timer.start()
+    let db = loop {
+        let opened = bsqlite.Database.open_rw(std.path.join(root, "projects.db")) catch {
+            e => {
+                if !(e is .Busy) || timer.elapsed_ms() >= 5000 { fail e }
+                std.sys.Clock.sleep(std.time.millis(50))
+                continue
+            }
+        }
+        break move opened
+    }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(5))
+    let _ = db.exec("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL")?
+    if !has_table(mut db, "profile_repos")? { let _ = db.exec(SCHEMA)? }
+    let have = db.query("PRAGMA table_info(projects)")?
+    for column in ["board_slug", "primary_path", "icon", "color"] {
+        if !have.rows.any({ r => (r.vals[1].as_str() ?? "") == column }) { let _ = db.exec("ALTER TABLE projects ADD COLUMN $column TEXT")? }
+    }
+    attach_unowned(mut db)?
+    let agent = agent_of(home)
+    if agent != "default" { import_profile(mut db, std.path.join(home, "projects.db"), agent)? }
+    move db
+}
+
+priv fn has_table(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    found(mut db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", [bsqlite.OwnedVal.text(name)])?
+}
+
+priv fn found(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !db.query_params(sql, params)?.is_empty()
+}
+
+/// The first cell of the first row as text.
+priv fn one_text(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(sql, params)?
+    if rows.is_empty() { .None } else { rows.rows[0].vals[0].as_str() }
+}
+
+priv fn meta(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    one_text(mut db, "SELECT value FROM project_meta WHERE key = ?", [bsqlite.OwnedVal.text(key)])?
+}
+
+/// Projects from before agents shared the store belong to `default`, and so does the pointer of that time.
+priv fn attach_unowned(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let unowned = found(mut db, "SELECT 1 FROM projects WHERE id NOT IN (SELECT project_id FROM project_agents) LIMIT 1", [])?
+    let active = meta(mut db, "active_id")? ?? ""
+    let points = !active.is_empty() && found(mut db, "SELECT 1 FROM projects WHERE id = ?", [bsqlite.OwnedVal.text(active)])?
+        && !found(mut db, "SELECT 1 FROM project_active_by_profile WHERE profile = 'default'", [])?
+    if !unowned && !points { return }
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let _ = tx.exec("INSERT OR IGNORE INTO project_agents (project_id, profile, added_at) SELECT id, 'default', created_at FROM projects WHERE id NOT IN (SELECT project_id FROM project_agents)")?
+        if points {
+            let _ = tx.exec_params("INSERT OR IGNORE INTO project_active_by_profile (profile, project_id) VALUES ('default', ?)", [bsqlite.OwnedVal.text(active)])?
+        }
+    })?
+}
+
+/// Copies a profile's own old `projects.db` in, again only when that file has changed. Ids stay, because
+/// saved sessions name them; a slug that is taken gets the profile's name.
+priv fn import_profile(mut db: bsqlite.Database, path: str, agent: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let st = std.sys.Fs.stat(path) ?? return
+    let mark = "${st.modified.ns}:${st.len}"
+    let key = "migrated_profile:$agent"
+    if meta(mut db, key)? == .Some(mark.clone()) { return }
+    let old = bsqlite.Database.open(path) ?? return
+    defer bsqlite.Database.close(move old)
+    if !(has_table(mut old, "projects") ?? false) { return }
+    let projects = old.query("SELECT * FROM projects") ?? return
+    let folders = old.query("SELECT project_id, path, label, is_primary, added_at FROM project_folders") ?? return
+    let active = meta(mut old, "active_id") ?? .None
+    if active.is_none() { active = active_project(mut old, agent) ?? .None }
+    let now = bsqlite.OwnedVal.Int(std.sys.Clock.wall().ns / 1000000000)
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let ids: Vec<str> = []
+        for row in 0..projects.len() {
+            let id = cell(projects, row, "id").as_str() ?? continue
+            let made = cell(projects, row, "created_at")
+            if made.is_null() { made = now.clone() }
+            if !found(mut tx, "SELECT 1 FROM projects WHERE id = ?", [bsqlite.OwnedVal.text(id)])? {
+                let wanted = std.text.ascii_lower_str((cell(projects, row, "slug").as_str() ?? "").trim())
+                let name = cell(projects, row, "name")
+                if name.is_null() { name = bsqlite.OwnedVal.text(id) }
+                let slug = free_slug(mut tx, if wanted.is_empty() { "project" } else { wanted }, agent)?
+                let _ = tx.exec_params("INSERT INTO projects (id, slug, name, description, icon, color, board_slug, primary_path, created_at, archived) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+                    bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(slug), name,
+                    cell(projects, row, "description"), cell(projects, row, "icon"), cell(projects, row, "color"), cell(projects, row, "board_slug"), cell(projects, row, "primary_path"), made.clone(),
+                    bsqlite.OwnedVal.Int(cell(projects, row, "archived").as_i64() ?? 0),
+                ])?
+            }
+            let _ = tx.exec_params("INSERT OR IGNORE INTO project_agents (project_id, profile, added_at) VALUES (?, ?, ?)", [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(agent), made])?
+            ids.push(id)
+        }
+        for f in folders.rows {
+            if !ids.contains(f.vals[0].as_str() ?? "") { continue }
+            let _ = tx.exec_params("INSERT OR IGNORE INTO project_folders (project_id, path, label, is_primary, added_at) VALUES (?, ?, ?, ?, ?)", f.vals)?
+        }
+        if active is .Some(id) {
+            if ids.contains(id) {
+                let _ = tx.exec_params("INSERT OR IGNORE INTO project_active_by_profile (profile, project_id) VALUES (?, ?)", [bsqlite.OwnedVal.text(agent), bsqlite.OwnedVal.text(id)])?
+            }
+        }
+        let _ = tx.exec_params(PUT_META, [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(mark)])?
+    })?
+}
+
+/// A column that older versions may not have had: `Null` then.
+priv fn cell(set: bsqlite.RowSet, row: u64, name: str) -> bsqlite.OwnedVal {
+    for i in 0..set.columns.len() { if set.columns[i].name == name { return set.rows[row].vals[i].clone() } }
+    .Null
+}
+
+/// `slug`, or with the agent's name behind it, or with a number behind that.
+priv fn free_slug(mut db: bsqlite.Database, slug: str, agent: str = "") -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "SELECT 1 FROM projects WHERE slug = ?"
+    if !found(mut db, sql, [bsqlite.OwnedVal.text(slug)])? { return slug.clone() }
+    let base = if agent.is_empty() { slug.clone() } else { "${cut_slug(slug, 63 - agent.len())}-$agent" }
+    let out = base.clone()
+    let n: u64 = 1
+    while found(mut db, sql, [bsqlite.OwnedVal.text(out)])? {
+        n += 1
+        out = "${cut_slug(base, 63 - "$n".len())}-$n"
+    }
+    out
+}
+
+/// At most `max` bytes, without `-` or `_` at the end.
+priv fn cut_slug(slug: str, max: u64) -> str {
+    let end = if slug.len() < max { slug.len() } else { max }
+    while end > 0 && (slug.byte(end - 1) == '-' || slug.byte(end - 1) == '_') { end -= 1 }
+    slug[0..end].clone()
+}
+
+/// The projects of `agent`, oldest first.
+pub fn projects_of(mut db: bsqlite.Database, agent: str, archived: bool = false) -> Vec<Project> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT id, slug, name, primary_path, archived FROM projects WHERE id IN (SELECT project_id FROM project_agents WHERE profile = ?) ORDER BY created_at ASC", [bsqlite.OwnedVal.text(agent)])?
+    let out: Vec<Project> = []
+    for r in rows.rows {
+        let hidden = r.vals[4].as_i64() == .Some(1)
+        if hidden && !archived { continue }
+        let id = r.vals[0].as_str() ?? continue
+        let first = one_text(mut db, "SELECT path FROM project_folders WHERE project_id = ? ORDER BY is_primary DESC, added_at ASC LIMIT 1", [bsqlite.OwnedVal.text(id)])?
+        out.push(Project { id, slug: r.vals[1].as_str() ?? "", name: r.vals[2].as_str() ?? "", primary: r.vals[3].as_str() ?? first ?? "", archived: hidden })
+    }
+    out
+}
+
+/// Makes a project for `agent` with at most one folder, already made absolute.
+pub fn create_project(mut db: bsqlite.Database, agent: str, name: str, folder: str = "") -> Project needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let bytes = std.sys.Random.bytes(4) catch { _ => fail bsqlite.Error.Io }
+    let id = "p_${std.enc.hex_str(bytes)}"
+    let now = bsqlite.OwnedVal.Int(std.sys.Clock.wall().ns / 1000000000)
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let slug = free_slug(mut tx, slug_of(name))?
+        let _ = tx.exec_params("INSERT INTO projects (id, slug, name, primary_path, created_at, archived) VALUES (?, ?, ?, ?, ?, 0)", [
+            bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(slug), bsqlite.OwnedVal.text(name), if folder.is_empty() { .Null } else { bsqlite.OwnedVal.text(folder) }, now.clone(),
+        ])?
+        if !folder.is_empty() {
+            let _ = tx.exec_params("INSERT INTO project_folders (project_id, path, label, is_primary, added_at) VALUES (?, ?, NULL, 1, ?)", [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(folder), now.clone()])?
+        }
+        let _ = tx.exec_params("INSERT INTO project_agents (project_id, profile, added_at) VALUES (?, ?, ?)", [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(agent), now.clone()])?
+        Project { id: id.clone(), slug, name: name.clone(), primary: folder.clone() }
+    })?
+}
+
+/// `Hermes Agent!` as `hermes-agent`.
+priv fn slug_of(name: str) -> str {
+    let out = ""
+    let low = std.text.ascii_lower_str(name)
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { out.push(low[i..i + 1]) }
+        else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    let cut = cut_slug(out, 64)
+    if cut.is_empty() { "project" } else { cut }
+}
+
+/// The oldest live project of `agent` whose main folder is `folder`.
+pub fn project_at(mut db: bsqlite.Database, agent: str, folder: str) -> Option<Project> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let want = absolute(folder)
+    for p in projects_of(mut db, agent)? { if !p.primary.is_empty() && absolute(p.primary) == want { return .Some(p.clone()) } }
+    .None
+}
+
+/// The project the agent's sidebar has open.
+pub fn active_project(mut db: bsqlite.Database, agent: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT project_id FROM project_active_by_profile WHERE profile = ?", [bsqlite.OwnedVal.text(agent)])?
+    if !rows.is_empty() { return rows.rows[0].vals[0].as_str() }
+    if agent == "default" { meta(mut db, "active_id")? } else { .None }
+}
+
+/// Opens a project in the agent's sidebar. For `default` older versions read `project_meta`, so it is kept there too.
+pub fn set_active_project(mut db: bsqlite.Database, agent: str, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let _ = tx.exec_params("INSERT INTO project_active_by_profile (profile, project_id) VALUES (?, ?) ON CONFLICT(profile) DO UPDATE SET project_id = excluded.project_id", [bsqlite.OwnedVal.text(agent), bsqlite.OwnedVal.text(id)])?
+        if agent == "default" { let _ = tx.exec_params(PUT_META, [bsqlite.OwnedVal.text("active_id"), bsqlite.OwnedVal.text(id)])? }
+    })?
+}
+
+/// The live project that owns `path`: the one with the innermost folder around it. A linked git worktree
+/// outside every folder counts as the same place in its main checkout.
+pub fn project_owning(mut db: bsqlite.Database, agent: str, path: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if path.trim().is_empty() { return .None }
+    let rows = db.query_params("SELECT f.project_id, f.path, p.archived FROM project_folders f JOIN projects p ON p.id = f.project_id WHERE f.project_id IN (SELECT project_id FROM project_agents WHERE profile = ?)", [bsqlite.OwnedVal.text(agent)])?
+    let known: Vec<str> = []
+    let live: Vec<(str, str)> = []
+    for r in rows.rows {
+        let folder = r.vals[1].as_str() ?? continue
+        known.push(folder.clone())
+        if r.vals[2].as_i64() != .Some(1) { live.push((folder, r.vals[0].as_str() ?? "")) }
+    }
+    let target = absolute(path)
+    let direct = innermost(target, live)
+    if direct.is_some() || live.is_empty() { return direct }
+    let main = in_main_checkout(target, known) ?? return .None
+    let real: Vec<(str, str)> = []
+    for (folder, id) in live { real.push((std.sys.Fs.resolve(folder) ?? folder.clone(), id.clone())) }
+    innermost(main, real)
+}
+
+priv fn innermost(target: str, folders: Vec<(str, str)>) -> Option<str> {
+    let best: Option<str> = .None
+    let depth: u64 = 0
+    for (folder, id) in folders {
+        if folder.len() > depth && hermes.config.is_within(target, folder) {
+            best = .Some(id.clone())
+            depth = folder.len()
+        }
+    }
+    best
+}
+
+/// Absolute, with `~` filled in and without a slash at the end.
+pub fn absolute(path: str) -> str needs { std.sys.Fs } {
+    let text = path.trim()
+    if !text.starts_with("/") { text = "${std.sys.Fs.resolve(".") ?? ""}/$text" }
+    std.path.normalize(text)
+}
+
+/// The checkout around `path`: the nearest folder with a `.git` in it.
+priv fn checkout_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    let at = std.sys.Fs.resolve(path) ?? return .None
+    loop {
+        if std.sys.Fs.exists("$at/.git") ?? false { return .Some(at) }
+        let up = std.path.parent(at) ?? return .None
+        if up == at { return .None }
+        at = up
+    }
+}
+
+/// Where a checkout keeps its git data: `.git`, or the folder that a `.git` file names.
+priv fn git_dir(checkout: str) -> Option<str> needs { std.sys.Fs } {
+    let mark = "$checkout/.git"
+    let st = std.sys.Fs.stat(mark) ?? return .None
+    if !(st.kind is .File) { return .Some(mark) }
+    let text = (std.sys.Fs.read_text(mark) ?? "").trim()
+    if !text.starts_with("gitdir:") { return .None }
+    let named = text[7..text.len()].trim()
+    .Some(if named.starts_with("/") { named } else { std.path.normalize("$checkout/$named") })
+}
+
+/// `path` as the same place in the main checkout, when it lies in a linked worktree. The link is read from
+/// git's own files, so another clone of the same remote never counts.
+priv fn in_main_checkout(path: str, folders: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let top = checkout_of(path) ?? return .None
+    let own = git_dir(top) ?? return .None
+    let link = (std.sys.Fs.read_text("$own/commondir") ?? return .None).trim()
+    let shared = std.sys.Fs.resolve(if link.starts_with("/") { link } else { "$own/$link" }) ?? return .None
+    let main = if (std.path.file_name(shared) ?? "") == ".git" { std.path.parent(shared) ?? "" } else { "" }
+    for folder in folders {
+        let near = checkout_of(folder) ?? continue
+        let is_file = match (try std.sys.Fs.stat("$near/.git")) { .Ok(st) => st.kind is .File, .Err(_) => false }
+        if !is_file { continue }
+        let dir = git_dir(near) ?? continue
+        if (std.sys.Fs.resolve(dir) ?? "") == shared { main = near; break }
+    }
+    if main.is_empty() || main == top { return .None }
+    let real = std.sys.Fs.resolve(path) ?? return .None
+    .Some(std.path.normalize("$main/${std.path.relative(top, real)}"))
+}

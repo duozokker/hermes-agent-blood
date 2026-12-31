@@ -1,0 +1,200 @@
+/// The log files under `logs/`. A record's `target` is upstream's logger name, such as `gateway.run`.
+namespace hermes.config
+
+/// Takes the secrets out of a text. Every log line passes through it; without a layer it changes nothing.
+pub shareable service Redactor default Redactor.None {
+    fn clean(text: str) -> str;
+}
+
+pub layer Redactor.None: Redactor {
+    fn clean(text: str) -> str { text.clone() }
+}
+
+/// What kind of process logs: the gateway and the desktop backend also keep a file of their own.
+pub enum LogMode { Plain, Gateway, Gui }
+
+pub struct LogOptions {
+    pub home: str
+    pub mode: LogMode
+    pub level: std.log.Level
+    pub max_bytes: u64
+    pub keep: u64
+    /// The files are shared with a group on an install that a package manager owns.
+    pub shared: bool
+}
+
+/// The options `logging.*` asks for, with the folder made.
+pub fn log_options(c: Config, mode: LogMode) -> LogOptions needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    make_dir(std.path.join(c.home, "logs"))?
+    let size = whole_setting(c, "logging.max_size_mb", 5)
+    LogOptions {
+        home: c.home.clone(),
+        mode: mode.clone(),
+        level: log_level(hermes.core.text_or(hermes.core.at(c.values, "logging") ?? .Null, "level", "INFO")),
+        max_bytes: size * 1024 * 1024,
+        keep: whole_setting(c, "logging.backup_count", 3),
+        shared: managed_by(c.home) is .Some,
+    }
+}
+
+/// A count from the settings; zero and nonsense give the fallback.
+priv fn whole_setting(c: Config, key: str, fallback: u64) -> u64 {
+    let n = (c.value(key) ?? .Null).as_u64() ?? 0
+    if n > 0 { n } else { fallback }
+}
+
+priv fn log_level(name: str) -> std.log.Level {
+    match std.text.upper(name) {
+        "DEBUG" => .Debug,
+        "WARNING" | "WARN" => .Warn,
+        "ERROR" | "CRITICAL" | "FATAL" => .Error,
+        _ => .Info,
+    }
+}
+
+/// Writes every record to the files it belongs in. The field `session` becomes the session tag. The field `home`
+/// sends the record to another profile's files, for a process that serves several; the files of a profile that
+/// was deleted are not made again. Each record opens the file anew, so one that was moved away is no problem.
+pub layer LogFiles(options: LogOptions): std.Log needs { std.Log, Redactor, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let one: std.sync.Semaphore = std.sync.Semaphore.new(1)
+    let is_down: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        level.severity() >= std.num.min(options.level.severity(), std.log.Level.Warn.severity())
+            || (level.severity() >= std.log.Level.Info.severity() && !(options.mode is .Plain)) || std.Log.enabled(level, target)
+    }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = Redactor.clean("${log_time()} ${level_word(level)}${session_tag(fields)} $target: $msg${extra_fields(fields)}\n")
+        let dir = std.path.join(field_text(fields, "home") ?? options.home, "logs")
+        one.with_permit(1) {
+            for f in log_files(options) {
+                if level.severity() < f.level.severity() || !is_component(f.component, target) { continue }
+                let path = std.path.join(dir, f.name)
+                match (try append_line(path, line, f, options.shared)) {
+                    .Ok(_) => is_down.store(0, std.sync.Ordering.Relaxed),
+                    // Without the folder the profile is gone.
+                    .Err(e) if e.kind is .NotFound => {},
+                    .Err(e) => if is_down.swap(1, std.sync.Ordering.Relaxed) == 0 {
+                        warn("hermes_logging: $path unavailable (${e.kind}); file logging paused until it recovers\n")
+                    },
+                }
+            }
+        }
+        std.Log.emit(level, target, ctx, msg, fields)
+    }
+    ..
+}
+
+/// `--verbose`: every record on stderr as well.
+pub layer VerboseLog: std.Log needs { std.Log, Redactor, std.sys.Clock, std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level.severity() >= std.log.Level.Debug.severity() }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if level.severity() >= std.log.Level.Debug.severity() {
+            warn(Redactor.clean("${local_time(std.sys.Clock.wall(), "%H:%M:%S")} - $target - ${level_word(level)}${session_tag(fields)} - $msg${extra_fields(fields)}\n"))
+        }
+        std.Log.emit(level, target, ctx, msg, fields)
+    }
+    ..
+}
+
+/// The time as it starts a line: `2026-12-31 02:55:12,345`.
+priv fn log_time() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let ms = now.ns / 1000000 % 1000
+    "${local_time(now, "%Y-%m-%d %H:%M:%S")},${ms / 100}${ms / 10 % 10}${ms % 10}"
+}
+
+priv fn local_time(t: std.time.Timestamp, format: str) -> str needs { std.sys.Clock } {
+    std.time.format_civil(std.time.at_offset(t, std.sys.Clock.zone_offset(t) ?? 0), format)
+}
+
+priv fn warn(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(text).view_of()) ?? () }
+
+priv struct LogFile {
+    name: str
+    level: std.log.Level
+    max_bytes: u64
+    keep: u64
+    /// Only records of this part of the program; empty for all.
+    component: str
+}
+
+priv fn log_files(o: LogOptions) -> Vec<LogFile> {
+    let mb: u64 = 1024 * 1024
+    let out: Vec<LogFile> = [
+        LogFile { name: "agent.log", level: o.level, max_bytes: o.max_bytes, keep: o.keep, component: "" },
+        LogFile { name: "errors.log", level: .Warn, max_bytes: 2 * mb, keep: 2, component: "" },
+    ]
+    match o.mode {
+        .Plain => {},
+        .Gateway => out.push(LogFile { name: "gateway.log", level: .Info, max_bytes: 5 * mb, keep: 3, component: "gateway" }),
+        .Gui => out.push(LogFile { name: "gui.log", level: .Info, max_bytes: 10 * mb, keep: 5, component: "gui" }),
+    }
+    out
+}
+
+/// Whether a logger belongs to a part of the program; `hermes logs --component` asks the same.
+pub fn is_component(component: str, target: str) -> bool {
+    let name = if target.starts_with("hermes_agent.") { target[13..].clone() } else { target.clone() }
+    let prefixes: Vec<str> = match component {
+        "" => return true,
+        "gateway" => ["gateway", "hermes_plugins", "plugins.platforms", "agent.memory_caller_scope"],
+        "agent" => ["agent", "run_agent", "model_tools", "batch_runner"],
+        "tools" => ["tools", "browser", "speech", "utils.url_safety", "approval", "bots", "terminal_backends"],
+        "cli" => ["hermes_cli", "cli"],
+        "cron" => ["cron"],
+        "gui" => ["hermes_cli.web_server", "hermes_cli.pty_bridge", "hermes_cli.desktop", "tui_gateway", "uvicorn"],
+        _ => return false,
+    }
+    prefixes.any({ p => name.starts_with(p) })
+}
+
+/// Appends one line, after moving a full file to `<name>.1` and so on.
+priv fn append_line(path: str, line: str, f: LogFile, shared: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = (try std.sys.Fs.stat(path)).ok()
+    let is_full = old is .Some(st) && st.kind is .File && st.len > 0 && st.len + line.len() >= f.max_bytes
+    if is_full {
+        for i in 1..f.keep {
+            let n = f.keep - i
+            std.sys.Fs.rename("$path.$n", "$path.${n + 1}") ?? ()
+        }
+        std.sys.Fs.rename(path, "$path.1")?
+    }
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    if old is .None || is_full {
+        let mode: Option<u32> = if shared { .Some(0o660u32) } else if old is .Some(st) { .Some(st.mode.to_u32() & 0o7777u32) } else { .None }
+        if mode is .Some(bits) { std.sys.set_file_mode(fd, bits) ?? () }
+    }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
+}
+
+priv fn level_word(level: std.log.Level) -> str {
+    match level { .Trace | .Debug => "DEBUG", .Info => "INFO", .Warn => "WARNING", .Error => "ERROR" }
+}
+
+priv fn session_tag(fields: [std.log.Field]) -> str {
+    match field_text(fields, "session") { .Some(id) => " [$id]", .None => "" }
+}
+
+priv fn field_text(fields: [std.log.Field], key: str) -> Option<str> {
+    for i in 0..fields.len() { if fields[i] is .Str(k, v) && k == key && v.len() > 0 { return .Some(v.to_owned()) } }
+    .None
+}
+
+/// The other fields behind the message, as ` key=value`.
+priv fn extra_fields(fields: [std.log.Field]) -> str {
+    let out = ""
+    for i in 0..fields.len() {
+        match fields[i] {
+            .Str(k, v) => if k != "session" && k != "home" { out.push(" $k=$v") },
+            .Int(k, v) => out.push(" $k=$v"),
+            .Uint(k, v) => out.push(" $k=$v"),
+            .Float(k, v) => out.push(" $k=$v"),
+            .Bool(k, v) => out.push(" $k=$v"),
+        }
+    }
+    out
+}

@@ -1,0 +1,154 @@
+namespace hermes
+
+priv struct ReviewUpdate {
+    id: str
+    finished: Option<(hermes.learn.Job, hermes.skills.Profile)> = .None
+}
+
+priv struct Reviewing {
+    id: str
+    session: std.sync.Shared<hermes.learn.Session>
+    last: u64
+}
+
+priv fn release_review(move session: std.sync.Shared<hermes.learn.Session>) {
+    std.sync.Shared.release_with(move session) { move s => s.release() }
+}
+
+priv fn retire(move item: Reviewing) {
+    std.sync.Shared.with(item.session, { s => s.stop() })
+    let Reviewing { session, .. } = move item
+    release_review(move session)
+}
+
+priv struct StartReview {
+    session: std.sync.Shared<hermes.learn.Session>
+    profile: hermes.skills.Profile
+}
+
+priv fn discard_start(move item: StartReview) {
+    let StartReview { session, .. } = move item
+    release_review(move session)
+}
+
+priv fn run_review(move item: StartReview, cfg: hermes.learn.Config)
+    needs { hermes.core.Model, hermes.core.Tools, hermes.core.Hooks, hermes.core.Front, std.sys.Fs, std.sys.Clock, std.sys.Process, hermes.skills.Runtime } {
+    let StartReview { session, profile } = move item
+    defer release_review(move session)
+    std.sync.Shared.with(session, { s => s.worker(profile, cfg) })
+}
+
+priv fn new_updates() -> std.sync.Channel<ReviewUpdate> { std.sync.Channel.unbounded<ReviewUpdate>() }
+priv fn close_updates(move q: std.sync.Channel<ReviewUpdate>) { std.sync.Channel.release(move q) }
+
+/// Only another turn in the same conversation may supersede an in-flight review.
+layer GatewayReviews: Background needs {
+    hermes.core.SideModel, hermes.core.Tools, hermes.core.Hooks, hermes.core.Front, hermes.core.Settings,
+    std.sys.Fs, std.sys.Clock, std.sys.Process, hermes.skills.Runtime, std.tasks.Tasks,
+} {
+    let updates: std.sync.Channel<ReviewUpdate> = new_updates()
+    defer close_updates(move updates)
+
+    fn begin(id: str) { let _ = updates.try_send(ReviewUpdate { id: id.clone() }) }
+    fn review(job: hermes.learn.Job, profile: hermes.skills.Profile) {
+        let _ = updates.try_send(ReviewUpdate { id: job.ctx.session_id.clone(), finished: .Some((job.clone(), profile.clone())) })
+    }
+    fn stop() { updates.close() }
+    fn run() {
+        let cfg = hermes.learn.config()
+        let pending = std.sync.Channel.unbounded<StartReview>()
+        defer std.sync.Channel.close_drain(move pending) { move item => discard_start(move item) }
+        provide { hermes.learn.ViaSideModel } {
+            supervise(updates, pending, cfg)
+        }
+    }
+}
+
+/// On its own so that its tasks get the services as arguments. Started where `ViaSideModel` is provided, the build refuses them.
+priv fn supervise(updates: std.sync.Channel<ReviewUpdate>, pending: std.sync.Channel<StartReview>, cfg: hermes.learn.Config) needs {
+    hermes.core.Model, hermes.core.Tools, hermes.core.Hooks, hermes.core.Front, std.sys.Fs, std.sys.Clock, std.sys.Process,
+    hermes.skills.Runtime, std.tasks.Tasks,
+} {
+    scope {
+        let jobs: Vec<std.tasks.Task<(), std.sync.ChannelClosed>> = []
+        let active: Vec<Reviewing> = []
+        loop {
+            let update = updates.recv() ?? break
+            let now = std.sys.Clock.now()
+            let found = false
+            let i: u64 = 0
+            while i < active.len() {
+                if active[i].id == update.id {
+                    found = true
+                    active[i].last = now
+                    std.sync.Shared.with(active[i].session) { s =>
+                        if update.finished is .Some((job, _)) { s.submit(job) } else { s.begin() }
+                    }
+                } else if (now - active[i].last) / 1000000000 > cfg.max_age {
+                    let .Ok(old) = try active.swap_remove(i) else { break }
+                    retire(move old)
+                    continue
+                }
+                i += 1
+            }
+            if found { continue }
+            let .Some((job, profile)) = update.finished else { continue }
+            if !job.due.memory && !job.due.skills { continue }
+            let session = std.sync.Shared.new(hermes.learn.Session.new())
+            std.sync.Shared.with(session, { s => s.submit(job) })
+            let start = StartReview { session: session.share(), profile: profile.clone() }
+            active.push(Reviewing { id: update.id.clone(), session: move session, last: now })
+            let waits = match move pending.try_send(move start) {
+                .Ok(_) => true,
+                .Err(.Full(item)) => { discard_start(move item); false },
+                .Err(.Closed(item)) => { discard_start(move item); false },
+            }
+            if waits { jobs.push(fork { run_review(pending.recv()?, cfg) }) }
+            i = 0
+            while i < jobs.len() {
+                if !jobs[i].is_finished() { i += 1; continue }
+                let .Ok(task) = try jobs.swap_remove(i) else { break }
+                let _ = task.join()
+            }
+        }
+        Vec.drain_with(move active) { move item => retire(move item) }
+        Vec.drain_with(move jobs) { move task => let _ = task.join() }
+    }
+}
+
+priv layer SlowReviews(started: std.sync.Channel<str>, ready: std.sync.Channel<bool>): hermes.core.SideModel {
+    fn ask(_task: str, messages: Vec<hermes.core.Message>) -> str fails { hermes.core.ModelError } {
+        let _ = started.send(messages[0].plain())
+        let _ = ready.recv_timeout(3000000000)
+        "done"
+    }
+}
+
+test "a pending review in one chat cannot cancel another chat's review" {
+    let started = std.sync.Channel.unbounded<str>()
+    defer started.release()
+    let ready = std.sync.Channel.unbounded<bool>()
+    defer ready.release()
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, hermes.core.Settings.None, hermes.core.Front.Silent,
+        hermes.core.Tools.None, hermes.core.Hooks.None, hermes.skills.Runtime.Offline,
+        SlowReviews(started, ready), GatewayReviews,
+    } {
+        scope {
+            let worker = fork { Background.run() }
+            defer worker.join_ok()
+            defer Background.stop()
+            defer ready.close()
+            let profile = hermes.skills.Profile { home: "" }
+            for name in ["alice", "bob"] {
+                Background.begin(name)
+                Background.review(hermes.learn.Job {
+                    request: hermes.core.ModelRequest { model: "test", messages: [hermes.core.Message.text(.User, name)] }
+                    ctx: hermes.core.ToolContext { session_id: name.clone(), call_id: "", workdir: "." }
+                    due: hermes.learn.Scope { memory: true }
+                }, profile)
+                assert started.recv_timeout(1500000000) is .Ok(id) && id == name
+            }
+        }
+    }
+}

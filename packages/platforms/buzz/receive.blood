@@ -1,0 +1,215 @@
+/// From a relay's events to messages: what is news, who is meant, who may write.
+namespace hermes.platforms.buzz
+
+/// How many events one question asks for.
+priv const FETCH: str = "50"
+
+/// A direct message in a channel nobody listed as direct: addressed to the bot by its key, without naming it in the text.
+priv fn is_direct(st: State, channel: str, e: Event) -> bool {
+    st.looks_direct(channel) && e.kind == CHAT && !e.author.is_empty() && e.author != st.me.key && is_tagged(e, st.me.key) && !names(st.me, e.text ?? "")
+}
+
+/// Once direct, a chat stays direct.
+pub fn State.latch(mut st: State, channel: str, e: Event) {
+    let .Some(i) = st.find(channel) else { return }
+    if !st.channels[i].is_dm && is_direct(st, channel, e) { st.channels[i].is_dm = true }
+}
+
+/// Starts to watch a channel where the last run stopped. False when that is not known.
+pub fn State.resume(mut st: State, channel: str) -> bool {
+    for i in 0..st.restored.len() {
+        if st.restored[i].id == channel { st.channels.push(st.restored[i].clone()); let _ = try st.restored.remove(i); return true }
+    }
+    false
+}
+
+/// Watches a channel from now on. What was written before is history: it is remembered for the answers
+/// to it, and never handed over.
+priv fn seed(s: std.sync.Shared<std.sync.Mutex<State>>, channel: str, is_dm: bool) needs { Cli, std.sys.Clock, std.Log } {
+    if std.sync.Shared.with_mutex(s, { mut st => st.resume(channel) }) { return }
+    let ran = Cli.run(["messages", "get", "--channel", channel.clone(), "--limit", FETCH], .None)
+    let now = unix_s()
+    if ran.code != 0 { std.Log.warn("Buzz: could not seed channel $channel — ${trouble(ran)}") }
+    std.sync.Shared.with_mutex(s, { mut st =>
+        // A channel that cannot be read right now must not replay its history later.
+        st.channels.push(Channel { id: channel.clone(), is_dm, last_at: if ran.code == 0 { 0 } else { now } })
+        let at = st.channels.len() - 1
+        for m in rows(ran) {
+            let e = read_event(m)
+            if e.id.is_empty() { continue }
+            st.mark_seen(channel, e.id)
+            if e.at > st.channels[at].last_at { st.channels[at].last_at = e.at }
+            st.remember(channel, e.id, e.author, e.text ?? "")
+            st.latch(channel, e)
+        }
+    })
+}
+
+/// Starts to watch a direct chat. One that appears while the bot runs is news from its first message on.
+priv fn adopt(s: std.sync.Shared<std.sync.Mutex<State>>, channel: str, is_start: bool) needs { Cli, std.sys.Clock, std.Log } {
+    if is_start { seed(s, channel, true) }
+    else { std.sync.Shared.with_mutex(s, { mut st => if !st.resume(channel) { st.channels.push(Channel { id: channel.clone(), is_dm: true }) } }) }
+}
+
+priv fn read_listed(ran: Ran) -> Vec<Listed> {
+    let out: Vec<Listed> = []
+    for r in rows(ran) {
+        let id = hermes.core.text_or(r, "channel_id", "")
+        if !id.is_empty() { out.push(Listed { id, name: hermes.core.text_or(r, "name", ""), description: hermes.core.text_or(r, "description", "") }) }
+    }
+    out
+}
+
+priv fn is_new(s: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> bool { std.sync.Shared.with_mutex(s, { st => st.is_new(id) }) }
+
+/// Finds direct chats, and channels the bot was added to. Some relays never list direct chats as such;
+/// there they are channels called "DM" without a description. Channels are only added when the settings name none.
+priv fn discover(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, is_start: bool) needs { Cli, std.sys.Clock, std.Log } {
+    for d in rows(Cli.run(["dms", "list"], .None)) {
+        let id = hermes.core.text_or(d, "dm_id", "")
+        if is_new(s, id) { adopt(s, id, is_start) }
+    }
+    let ran = Cli.run(["channels", "list"], .None)
+    if ran.code != 0 { return }
+    let listed = read_listed(ran)
+    std.sync.Shared.with_mutex(s, { mut st => st.listed = listed.clone() })
+    for l in listed {
+        if l.looks_direct() {
+            if is_new(s, l.id) { adopt(s, l.id, is_start) }
+            else { std.sync.Shared.with_mutex(s, { mut st => if st.find(l.id) is .Some(i) { st.channels[i].is_dm = true } }) }
+        } else if !is_start && c.channels.is_empty() && is_new(s, l.id) { seed(s, l.id, false) }
+    }
+}
+
+/// The name shown for a sender: their profile's, else the start of their npub.
+priv fn sender_name(s: std.sync.Shared<std.sync.Mutex<State>>, person: str) -> str needs { Cli } {
+    let known = std.sync.Shared.with_mutex(s, { st => let found: Option<str> = .None; for n in st.names { if n.0 == person { found = .Some(n.1.clone()) } }; found })
+    if known is .Some(name) { return name }
+    let name = ""
+    for p in rows(Cli.run(["users", "get", "--pubkey", person.clone()], .None)) { name = hermes.core.text_or(p, "display_name", "").trim(); break }
+    if name.is_empty() { name = hermes.platforms.kit.Unit.Chars.cut(npub_of(person) ?? person.clone(), 16) }
+    std.sync.Shared.with_mutex(s, { mut st => st.names.push((person.clone(), name.clone())); newest(mut st.names, MAX_SEEN) })
+    name
+}
+
+/// What the first look at an event says.
+priv enum Look { Ignore, Take { is_dm: bool, quoted: Option<Said>, title: str } }
+
+/// Remembers the event and says whether it is a message for the bot: a direct one, one that names it, or
+/// one that answers it.
+priv fn look(c: Config, mut st: State, channel: str, e: Event, has_files: bool) -> Look {
+    let .Some(i) = st.find(channel) else { return .Ignore }
+    if e.id.is_empty() || st.channels[i].seen.contains(e.id) { return .Ignore }
+    st.mark_seen(channel, e.id)
+    if e.at > st.channels[i].last_at { st.channels[i].last_at = e.at }
+    if !is_heard(e.kind) || e.author.is_empty() { return .Ignore }
+    let .Some(text) = e.text else { return .Ignore }
+    if text.trim().is_empty() && !has_files { return .Ignore }
+    st.remember(channel, e.id, e.author, text)
+    if e.author == st.me.key { return .Ignore }
+    // Before the question who is meant: the first message of a direct chat counts already.
+    st.latch(channel, e)
+    let is_dm = st.channels[i].is_dm
+    let quoted: Option<Said> = if parent_of(e) is .Some(id) { st.quoted(channel, id) } else { .None }
+    let is_ours = quoted is .Some(q) && q.author == st.me.key
+    if !is_dm && c.require_mention && !is_ours && !names(st.me, text) && !is_tagged(e, st.me.key) { return .Ignore }
+    .Take { is_dm, quoted, title: st.title(channel) }
+}
+
+/// Handles one event from start to end.
+priv fn handle(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, channel: str, e: Event)
+    needs { Cli, hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Fs, std.sys.Random, std.Log }
+{
+    let (files, refused) = described(e)
+    let .Take { is_dm, quoted, title } = std.sync.Shared.with_mutex(s, { mut st => look(c, mut st, channel, e, !files.is_empty() || refused > 0) }) else { return }
+    let me = std.sync.Shared.with_mutex(s, { st => st.me.clone() })
+    let text = e.text ?? ""
+    let root = root_of(e)
+    let source = hermes.platforms.kit.Source {
+        platform: "buzz", chat_id: channel.clone(), chat_name: .Some(title), chat_type: if is_dm { .Dm } else { .Group },
+        user_id: .Some(e.author.clone()), thread_id: root.clone(), message_id: .Some(e.id.clone()),
+    }
+    // `.None` is somebody unknown: with a list of our own they are out, without one the gateway answers them.
+    let word = hermes.platforms.kit.Access.admits(source)
+    if !(word ?? (c.allowed_users.is_empty() || c.allowed_users.contains(e.author))) {
+        if c.reaction_only_users.contains(e.author) && is_tagged(e, me.key) && names(me, text) { react_to(e.id, "👀") }
+        return
+    }
+    let is_trusted = word == .Some(true)
+    source.user_name = .Some(sender_name(s, e.author))
+    std.sync.Shared.with_mutex(s, { mut st => st.note_root(e.id, root ?? "") })
+    let m = hermes.platforms.kit.Inbound { source, text: strip_name(me, text), message_id: e.id.clone(), sent_at_ms: e.at * 1_000 }
+    if parent_of(e) is .Some(id) {
+        m.reply = .Some(match quoted {
+            .Some(q) => hermes.platforms.kit.Quote { message_id: id, text: .Some(q.text.clone()), author_id: .Some(q.author.clone()), own: q.author == me.key },
+            .None => hermes.platforms.kit.Quote { message_id: id },
+        })
+    }
+    let notes: Vec<str> = []
+    if refused > 0 { notes.push("[${if refused > 999 { "999+" } else { "$refused" }} Buzz attachment(s) rejected as malformed or over limits.]") }
+    if is_trusted { attach(c, files, mut m, mut notes) }
+    if !notes.is_empty() { m.note = .Some(std.text.join(notes, "\n")) }
+    m.kind = if m.attachments.is_empty() && m.text.starts_with("/") { .Command } else { message_kind(m.attachments) }
+    if std.tasks.scope_cancelled() { return }
+    hermes.platforms.kit.Inbox.receive(.Message(m))
+}
+
+/// Fetches the files of a message: the described ones, and the relay's own that the text links to.
+priv fn attach(c: Config, files: Vec<Described>, mut m: hermes.platforms.kit.Inbound, mut notes: Vec<str>) needs { Cli, http.Client, std.sys.Fs, std.sys.Random, std.Log } {
+    let lost: u64 = 0
+    for d in files { match fetch(c, d) { .Some(a) => m.attachments.push(a), .None => lost += 1 } }
+    if lost > 0 { notes.push("[$lost Buzz attachment(s) could not be downloaded or failed integrity checks.]") }
+    let found = links(c, m.text)
+    if found.is_empty() { return }
+    let asked: Vec<str> = []
+    let got: u64 = 0
+    for l in found {
+        if asked.contains(l.url) { continue }
+        asked.push(l.url.clone())
+        if fetch_own(c, l) is .Some(a) { m.attachments.push(a); got += 1 }
+    }
+    m.text = without(m.text, found)
+    if m.text.is_empty() { m.text = if got > 0 { "(attachment)" } else { "(Buzz media attachment unavailable)" } }
+}
+
+/// Handles events of one channel in order. The cursor is written after the messages are handed over: a
+/// crash in between repeats them instead of losing them.
+priv fn take_in(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, channel: str, events: Vec<std.json.Value>)
+    needs { Cli, hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Fs, std.sys.Random, std.Log }
+{
+    let before = std.sync.Shared.with_mutex(s, { st => st.mark(channel) })
+    for v in events { handle(c, s, channel, read_event(v)); if std.tasks.scope_cancelled() { return } }
+    // A quiet channel does not write the file again and again.
+    if std.sync.Shared.with_mutex(s, { st => st.mark(channel) }) != before { save_cursors(c, s) }
+}
+
+/// Asks for the news of one channel.
+priv fn poll_channel(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, channel: str)
+    needs { Cli, hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Fs, std.sys.Random, std.Log }
+{
+    let since = std.sync.Shared.with_mutex(s, { st => match st.find(channel) { .Some(i) => st.channels[i].last_at, .None => 0 } })
+    let args: Vec<str> = ["messages", "get", "--channel", channel.clone(), "--limit", FETCH]
+    // The second itself is included, so nothing that shares it is lost; what is known already is dropped by id.
+    if since > 0 { args.push("--since"); args.push("$since") }
+    let ran = Cli.run(args, .None)
+    if ran.code != 0 { std.Log.debug("Buzz: poll of channel $channel failed — ${trouble(ran)}"); return }
+    take_in(c, s, channel, rows(ran))
+}
+
+/// How many rounds of polling pass between two looks for new chats.
+priv const DISCOVER_EVERY: u64 = 5
+
+/// Asks every channel in turn until the task is cancelled.
+priv fn poll(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>)
+    needs { Cli, hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.Log }
+{
+    let round: u64 = 0
+    while pause(c.poll_ms) {
+        round += 1
+        if round % DISCOVER_EVERY == 0 { discover(c, s, false) }
+        for id in std.sync.Shared.with_mutex(s, { st => st.channels.map({ x => x.id.clone() }) }) {
+            poll_channel(c, s, id)
+            if std.tasks.scope_cancelled() { return }
+        }
+    }
+}

@@ -1,0 +1,102 @@
+namespace hermes.store
+
+pub struct Delegation {
+    pub id: str
+    pub origin: str
+    pub session_id: str = ""
+    pub ui_session: str = ""
+    pub parent: Option<str> = .None
+    pub pid: i64
+    pub started: i64
+    pub task: std.json.Value
+}
+
+pub fn dispatch(mut db: bsqlite.Database, tasks: [Delegation]) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let n = tx.query("SELECT count(*) FROM async_delegations WHERE delivery_state='pending'")?.rows[0].vals[0].as_i64() ?? 0
+        if n.to_u64()+tasks.len()>1000 { fail Error.Invalid("delegation_capacity") }
+        let stamp = now()
+        for task in tasks {
+            match task.origin {
+                "cli" | "tui" | "gui" | "tool" | "oneshot" => {},
+                _ => fail Error.Invalid("unsupported_producer"),
+            }
+            if tx.exec_params("""
+                INSERT OR IGNORE INTO async_delegations(delegation_id,origin_session,origin_ui_session_id,parent_session_id,state,
+                    dispatched_at,updated_at,owner_pid,owner_started_at,task_json,origin_session_id)
+                VALUES(?,?,?,?,'running',?,?,?,?,?,?)
+                """,[bsqlite.OwnedVal.text(task.id),bsqlite.OwnedVal.text(task.origin),bsqlite.OwnedVal.text(task.ui_session),
+                    nullable(task.parent),.Real(stamp),.Real(stamp),.Int(task.pid),.Int(task.started),
+                    bsqlite.OwnedVal.text(task.task.encode()),bsqlite.OwnedVal.text(task.session_id)])? != 1 {
+                fail Error.Invalid("admission_conflict")
+            }
+        }
+    })?
+}
+
+pub fn complete_delegation(mut db: bsqlite.Database, id: str, state: str, event: std.json.Value, result: std.json.Value) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.exec_params("""
+        UPDATE async_delegations SET state=?1,completed_at=?2,updated_at=?2,event_json=?3,result_json=?4
+        WHERE delegation_id=?5 AND state='running'
+        """,[bsqlite.OwnedVal.text(state),.Real(now()),bsqlite.OwnedVal.text(event.encode()),
+            bsqlite.OwnedVal.text(result.encode()),bsqlite.OwnedVal.text(id)])? == 1
+}
+
+/// After the host verifies process identity, match both columns again in the update.
+pub fn recover_delegations(mut db: bsqlite.Database, pid: i64, started: i64, event: std.json.Value) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.exec_params("""
+        UPDATE async_delegations SET state='unknown',completed_at=?1,updated_at=?1,event_json=?2
+        WHERE state='running' AND owner_pid=?3 AND owner_started_at=?4
+        """,[bsqlite.OwnedVal.Real(now()),bsqlite.OwnedVal.text(event.encode()),.Int(pid),.Int(started)])?
+}
+
+pub fn claim_delivery(mut db: bsqlite.Database, id: str, token: str, orphan: bool = false) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<std.json.Value> {
+        let stamp = now()
+        let rows = tx.query_params("""
+            SELECT event_json,delivery_attempts,coalesce(nullif(completed_at,0),dispatched_at) FROM async_delegations
+            WHERE delegation_id=? AND state<>'running' AND event_json IS NOT NULL AND delivery_state='pending'
+              AND (delivery_claim IS NULL OR delivery_claimed_at<?) AND (?=0 OR updated_at<?)
+            """,[bsqlite.OwnedVal.text(id),.Real(stamp-300.0),bsqlite.OwnedVal.bool(orphan),.Real(stamp-60.0)])?
+        if rows.is_empty() { return .None }
+        let v = rows.rows[0].vals
+        if (v[1].as_i64() ?? 0)>=8 || real(v[2])<stamp-172800.0 {
+            let _ = tx.exec_params("""
+                UPDATE async_delegations SET delivery_state='dropped',delivery_claim=NULL,delivery_claimed_at=NULL,updated_at=? WHERE delegation_id=?
+                """,[bsqlite.OwnedVal.Real(stamp),bsqlite.OwnedVal.text(id)])?
+            return .None
+        }
+        let .Ok(event) = try std.json.Value.parse(v[0].as_str() ?? "") else { return .None }
+        let _ = tx.exec_params("""
+            UPDATE async_delegations SET delivery_claim=?1,delivery_claimed_at=?2,updated_at=?2,
+                delivery_attempts=delivery_attempts+1 WHERE delegation_id=?3
+            """,[bsqlite.OwnedVal.text(token),.Real(stamp),bsqlite.OwnedVal.text(id)])?
+        .Some(event)
+    })?
+}
+
+pub fn finish_delivery(mut db: bsqlite.Database, id: str, token: str, delivered: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.exec_params("""
+        UPDATE async_delegations SET delivery_claim=NULL,delivery_claimed_at=NULL,updated_at=?1,
+            delivered_at=CASE WHEN ?2 THEN ?1 ELSE NULL END,
+            delivery_state=CASE WHEN ?2 THEN 'delivered' WHEN delivery_attempts>=8 THEN 'dropped' ELSE 'pending' END
+        WHERE delegation_id=?3 AND delivery_claim=?4 AND delivery_state='pending'
+        """,[bsqlite.OwnedVal.Real(now()),bsqlite.OwnedVal.bool(delivered),bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(token)])? == 1
+}
+
+pub fn prune_delegations(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let keep = """
+            AND delegation_id NOT IN (SELECT CAST(json_extract(record_json,'$.unit_id') AS TEXT) FROM resumable_subagents
+                WHERE json_valid(record_json) AND json_extract(record_json,'$.unit_id') IS NOT NULL
+                  AND (state='claimed' OR (state IN ('resumable','expired') AND json_extract(record_json,'$.auto_promised')
+                       AND json_extract(record_json,'$.auto_gave_up') IS NULL)))
+            """
+        let _ = tx.exec_params("DELETE FROM async_delegations WHERE delivery_state='delivered' AND updated_at<? $keep",[bsqlite.OwnedVal.Real(now()-604800.0)])?
+        let _ = tx.exec("""
+            DELETE FROM async_delegations WHERE delegation_id IN (
+                SELECT delegation_id FROM async_delegations WHERE state<>'running' AND delivery_state<>'pending' $keep
+                ORDER BY CASE WHEN delivery_state='delivered' THEN 0 ELSE 1 END DESC,updated_at DESC,delegation_id DESC LIMIT -1 OFFSET 50)
+            """)?
+    })?
+}

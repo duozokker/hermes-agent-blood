@@ -1,0 +1,244 @@
+/// The dashboard's routes and what answers them.
+namespace hermes.server
+
+priv const PANEL_WORKERS: u64 = 8
+priv const HOSTED_ROOT: str = "/opt/data"
+priv const STATUS_PATH: str = "/api/status"
+
+/// Everything under `/api/` that is not named here goes through one pattern: a path that is named for one
+/// method answers every other with 405. The open ones are named, because what is open is decided by pattern.
+priv const PANEL_ROUTES: str = """
+    GET /login
+    POST /auth/password-login
+    POST /auth/logout
+    GET /api/auth/providers
+    GET /api/auth/me
+    POST /api/auth/ws-ticket
+    GET /api/health
+    GET /api/status
+    GET /api/config/defaults
+    GET /api/config/schema
+    GET /api/model/info
+    GET /api/*rest
+    POST /api/*rest
+    PUT /api/*rest
+    PATCH /api/*rest
+    DELETE /api/*rest
+    GET /page/*path
+    POST /page/*path
+    GET /
+    GET /*path
+    """
+
+priv layer PanelExchange(site: PanelSite, desk: Desk): http.Exchange needs { std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        // A worker cannot hand a connection over, so the socket is answered on the listener itself.
+        b.add_with_plan(.Get, "/api/ws", 0, .Discard)?
+        let id: u32 = 1
+        for (method, pattern) in route_lines(PANEL_ROUTES) {
+            b.add_with_plan(method, pattern, id, .Worker {})?
+            id += 1
+        }
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        match check_panel(site, req) { .Some(answer) => .Reply(move answer), .None => .Proceed }
+    }
+
+    /// The socket, and requests no route takes.
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_pattern() == .Some("/api/ws") { return open_socket(site, desk, req) }
+        .Reply(detail_reply(meta.match_status, if meta.match_status == 405 { "Method Not Allowed" } else { "Not Found" }))
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        for (name, value) in [("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", "frame-ancestors 'self'"), ("Referrer-Policy", "no-referrer")] {
+            if !head.headers.contains(name) { let _ = try head.headers.set(name, value) }
+        }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let (_, fd, early) = http.DetachedConn.into_raw(move detached)
+        desk.admit(Upgraded { fd, early: early.view_of().to_vec() })
+        .None
+    }
+}
+
+/// `env` is what the server started with: workers run at once, and the environment is read by one at a time.
+priv layer PanelHandler(site: PanelSite, desk: Desk, h: hermes.rpc.Host, client: u64, env: std.sys.EnvMap): http.WorkerHandler
+    needs {
+        hermes.core.HostMethods, hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal
+        std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process
+    }
+{
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let answer: http.Response = if req.body_bytes().len() > MAX_BODY {
+            detail_reply(413, "Request body too large.")
+        } else {
+            match (provide { std.sys.Env.Fixed(env.clone()) } { try panel_answer(site, desk, h, client, req) }) {
+                .Ok(r) => move r,
+                .Err(e) => if e.message.is_empty() { e.response } else { detail_reply(e.response.status, e.message) },
+            }
+        }
+        // The access token ran out while the page was open: the browser gets the next pair with this answer.
+        if site.is_gated() && caller_of(site, req) is .Lapsed { refresh } && !is_open(site, req) {
+            let signed: Option<Signed> = match site.login { .Some(login) => login.renew(refresh), .None => .None }
+            if signed is .Some(s) { answer = with_session(move answer, s, is_https(site, req)) }
+        }
+        .Reply(move answer)
+    }
+}
+
+priv fn panel_answer(site: PanelSite, desk: Desk, h: hermes.rpc.Host, client: u64, req: http.Request) -> http.Response
+    needs {
+        hermes.core.HostMethods, hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal
+        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process
+    }
+    fails { Refused }
+{
+    let route = "${req.method().name()} ${req.route_pattern() ?? ""}"
+    match route {
+        "GET /login" => login_page(site, safe_next(hermes.core.text_or(query_of(req), "next", "")), "", 200),
+        "POST /auth/password-login" => sign_in(site, desk, req),
+        "POST /auth/logout" => sign_out(site, req),
+        "GET /api/auth/providers" => login_providers(site),
+        "GET /api/auth/me" => who_am_i(site, req),
+        "POST /api/auth/ws-ticket" => {
+            let o = hermes.core.Obj.new()
+            o.text("ticket", desk.mint_ticket() catch { _ => fail refuse_with(503, "No random numbers for a ticket") })
+            o.uint("ttl_seconds", TICKET_SECONDS)
+            json_reply(200, hermes.core.Obj.done(move o))
+        },
+        "GET /api/status" => panel_status(site, req)?,
+        "GET /page/*path" | "POST /page/*path" => draw_page(site, h, client, req),
+        "GET /" | "GET /*path" => static_page(site, req),
+        _ => rest_answer(site, req)?,
+    }
+}
+
+/// A route of the dashboard package, or one of those it does not have yet that are answered here.
+priv fn rest_answer(site: PanelSite, req: http.Request) -> http.Response
+    needs { hermes.core.HostMethods, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused }
+{
+    let path = ""
+    std.enc.push_percent_decode(mut path, path_of(req)) catch { _ => fail refuse_with(400, "Invalid path") }
+    let method = if req.method() == .Head { "GET" } else { req.method().name() }
+    let query = query_of(req)
+    let body = if method == "GET" || req.body_bytes().is_empty() { std.json.Value.Null } else { body_object(req)? }
+    let at = scope_of(site, if hermes.core.text_or(body, "profile", "").is_empty() { query } else { body })?
+    if own_answer(site, at, "$method $path", query, body)? is .Some(done) { return done }
+    let params: Vec<(str, str)> = []
+    hermes.core.each_field(query) { key, v => params.push((key.clone(), v.as_str() ?? "")) }
+    let on_files = ["/api/files", "/api/fs/", "/api/git/"].any({ p => path.starts_with(p) })
+    match ask_rest(site, at, method, path, params, body, if on_files { files_root()? } else { "" }) {
+        .Some(reply) => json_reply(reply.status, reply.body),
+        .None => detail_reply(404, "No such API endpoint: $path"),
+    }
+}
+
+/// The folder the file and git routes stay in: `HERMES_DASHBOARD_FILES_ROOT`, in a hosted container its data
+/// folder, else the user's home. A root that was asked for and is not there is an error and never another one.
+priv fn files_root() -> str needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let forced = env("HERMES_DASHBOARD_FILES_ROOT")
+    if forced.is_empty() && !env("HERMES_HOME").is_empty() && (std.sys.Fs.resolve(hermes.config.home_root()) ?? "") == HOSTED_ROOT { forced = HOSTED_ROOT }
+    if forced.is_empty() { return std.sys.Fs.resolve(hermes.config.expand_path("~")) ?? "" }
+    if forced.starts_with("~") { forced = hermes.config.expand_path(forced) }
+    std.sys.Fs.make_dir_all(forced) catch { e => fail refuse_with(500, "Managed files root is unavailable: $e") }
+    let root = std.sys.Fs.resolve(forced) catch { e => fail refuse_with(500, "Managed files root is unavailable: $e") }
+    match (try std.sys.Fs.stat(root)) {
+        .Ok(found) if found.kind == .Dir => root,
+        _ => fail refuse_with(500, "Managed files root is not a directory"),
+    }
+}
+
+/// Asks the dashboard package on behalf of someone this server let in.
+pub fn ask_rest(site: PanelSite, at: Scope, method: str, path: str, params: Vec<(str, str)>, body: std.json.Value, files: str = "") -> Option<hermes.dashboard.Reply>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process }
+{
+    let query: Map<str, str> = Map.new()
+    for (key, value) in params { query.insert(key.clone(), value.clone()) }
+    hermes.dashboard.answer(hermes.dashboard.Request {
+        method: method.clone(), path: path.clone(), query, body: body.clone(), home: at.home.clone()
+        // Anyone may ask for the status. Where people sign in it does not name folders and processes.
+        gate_passed: path != STATUS_PATH || !site.is_gated()
+        version: site.version.clone(), auth_required: site.is_gated(), serves_spa: !site.static_dir.is_empty()
+        host_role: if site.headless { "serve" } else { "dashboard" }, state_path: at.state_path.clone(), files_root: files.clone()
+    })
+}
+
+/// The routes the dashboard package answers with "not ported yet". Each goes once it is there.
+priv fn own_answer(site: PanelSite, at: Scope, route: str, query: std.json.Value, body: std.json.Value) -> Option<http.Response>
+    needs { hermes.core.HostMethods, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused }
+{
+    let parts = route.split("/")
+    match route {
+        "PUT /api/config" => .Some(save_settings(at, body)?),
+        "GET /api/config/schema" => .Some(json_reply(200, config_schema())),
+        "GET /api/model/options" => ask_host("model.options", query),
+        "POST /api/model/set" => .Some(set_model(at, body)?),
+        "DELETE /api/sessions/empty" | "POST /api/sessions/bulk-delete" => .Some(change_sessions(at, route, "", query, body)?),
+        r if parts.len() == 4 && (r.starts_with("PATCH /api/sessions/") || r.starts_with("DELETE /api/sessions/")) =>
+            .Some(change_sessions(at, parts[0].trim(), parts[3], query, body)?),
+        r if parts.len() == 5 && parts[4] == "model" && r.starts_with("PUT /api/profiles/") => .Some(set_profile_model(named_scope(site, parts[3])?, body)?),
+        _ => .None,
+    }
+}
+
+priv fn login_providers(site: PanelSite) -> http.Response {
+    if site.login is .None { return detail_reply(503, "no auth providers registered") }
+    let o = hermes.core.Obj.new()
+    o.text("name", "basic")
+    o.text("display_name", "Username & Password")
+    o.flag("supports_password", true)
+    json_reply(200, wrap("providers", hermes.core.list([hermes.core.Obj.done(move o)])))
+}
+
+priv fn who_am_i(site: PanelSite, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let (id, name, provider, until): (str, str, str, u64) = match caller_of(site, req) {
+        .User { name } => (name.clone(), name.clone(), "basic", unix_seconds() + (match site.login { .Some(l) => l.ttl, .None => 0 })),
+        .Lapsed { .. } => match site.login { .Some(l) => (l.username.clone(), l.username.clone(), "basic", unix_seconds() + l.ttl), .None => ("", "", "", 0) },
+        _ => ("local", "Local", "loopback", 0),
+    }
+    let o = hermes.core.Obj.new()
+    o.text("user_id", id)
+    o.text("email", "")
+    o.text("display_name", name)
+    o.text("org_id", "")
+    o.text("provider", provider)
+    o.uint("expires_at", until)
+    json_reply(200, hermes.core.Obj.done(move o))
+}
+
+/// Whether the server is there, how the gateway stands and what is asked of a client.
+priv fn panel_status(site: PanelSite, req: http.Request) -> http.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused }
+{
+    let .Some(known) = ask_rest(site, scope_of(site, query_of(req))?, "GET", STATUS_PATH, [], .Null) else { fail refuse_with(503, "Status is not available") }
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(known.body) { key, v => o.put(key, v.clone()) }
+    o.list("auth_providers", if site.login is .Some(_) { [.Str("basic")] } else { [] })
+    o.list("auth_flows", if site.is_gated() { [.Str("cookie")] } else { [] })
+    o.list("profiles", profile_names(site).map({ n => std.json.Value.Str(n.clone()) }))
+    json_reply(known.status, hermes.core.Obj.done(move o))
+}
+
+/// A file of the built dashboard, its start page for every address inside it, or a line that says what runs here.
+priv fn static_page(site: PanelSite, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let path = path_of(req)
+    if site.static_dir.is_empty() {
+        if path != "/" { return detail_reply(404, "Not Found") }
+        if site.is_gated() && !site.headless { return see_other("${site.page_base()}/") }
+        return page(200, "Hermes Agent", "<h1>Hermes Agent ${escape_html(site.version)}</h1><p>The dashboard API is running here, under <code>/api/</code>.${if site.headless { "" } else { " For its pages open the link <code>hermes dashboard</code> printed when it started." }}</p>")
+    }
+    let root = std.path.OsPath.from_str(site.static_dir)
+    if path != "/" && path != "/index.html" {
+        let cache = if path.starts_with("/assets/") { "public, max-age=31536000, immutable" } else { "no-cache" }
+        let found = http.open_static_file(root, path, req, http.FileOptions { index: .None, cache_control: .Some(cache) })
+        let reply = found.into_response(MAX_BODY)
+        // An address with a file ending is a file; any other is a page inside the dashboard.
+        if reply.status != 404 || (std.path.file_name(path) ?? "").contains(".") { return reply }
+    }
+    let text = std.sys.Fs.read_text(std.path.join(site.static_dir, "index.html")) catch { _ => return detail_reply(404, "Frontend not built. Run: pnpm --dir web run build") }
+    let setup = "<script>window.__HERMES_DASHBOARD_EMBEDDED_CHAT__=true;window.__HERMES_BASE_PATH__=\"\";window.__HERMES_AUTH_REQUIRED__=${site.is_gated()};window.__HERMES_INITIAL_PROFILE__=\"\";window.__HERMES_DASHBOARD_PROFILE__=${std.json.Value.Str(site.profile.clone()).encode().replace("</", "<\\/")};</script>"
+    http.Response.text(200, text.replace("</head>", "$setup</head>")).with_content_type("text/html; charset=utf-8").with_header("Cache-Control", "no-store")
+}

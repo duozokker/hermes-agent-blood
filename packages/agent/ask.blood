@@ -1,0 +1,167 @@
+/// One model call as the turn sees it: streamed to the user, retried, and waited out when the provider is away.
+namespace hermes.agent
+
+priv enum Asked {
+    /// `cut` means the connection died after text was shown, so the reply holds only that text.
+    /// `began_call` means the model had started a tool call, whether or not the reply still has it.
+    Reply { reply: hermes.core.ModelReply, cut: bool, began_call: bool },
+    /// The model repeats itself without end; the stream was closed.
+    Looping,
+    Stopped { shown: str, waited_ms: u64 },
+    /// `attempts` counts the requests that were sent.
+    Failed { error: hermes.core.ModelError, shown: str, attempts: u64 },
+}
+
+/// What one model call has said so far. The call runs in a task of its own, so this is shared with it.
+priv struct Heard {
+    shown: str = ""
+    looping: bool = false
+    began_call: bool = false
+    next_check: u64 = RUNAWAY_TEXT
+}
+
+/// One request. A model that sends nothing cannot be asked to stop, so somebody watches the wait.
+priv fn listen(req: hermes.core.ModelRequest, heard: std.sync.Shared<std.sync.Mutex<Heard>>) -> Result<hermes.core.ModelReply, hermes.core.ModelError>
+    needs { hermes.core.Model, hermes.core.Front, std.tasks.Tasks }
+{
+    let looks: u64 = 0
+    hermes.core.beside({ =>
+        try hermes.core.Model.send(req, { d =>
+            match d {
+                .Text(value) => {
+                    std.sync.Shared.with_mutex(heard, { mut h =>
+                        h.shown.push(value)
+                        if h.shown.len() >= h.next_check {
+                            h.next_check = h.shown.len() * 2
+                            h.looping = is_runaway(h.shown)
+                        }
+                    })
+                    hermes.core.Front.emit(.Text(value.clone()))
+                },
+                .Reasoning(value) => hermes.core.Front.emit(.Reasoning(value.clone())),
+                .Tool { .. } => std.sync.Shared.with_mutex(heard, { mut h => h.began_call = true }),
+            }
+            !std.sync.Shared.with_mutex(heard, { mut h => h.looping }) && !hermes.core.Front.stopped()
+        })
+    }, { =>
+        if hermes.core.Front.stopped() { return .Some(.Err(hermes.core.ModelError { kind: .Cancelled, message: "Stopped by the user" })) }
+        looks += 1
+        std.tasks.sleep(std.time.millis(if looks < 200 { 1 } else { 10 })) ?? ()
+        .None
+    })
+}
+
+/// Waits, but not past a stop by the user. Answers whether the time passed.
+priv fn wait_unless_stopped(ms: u64) -> bool needs { hermes.core.Front, std.tasks.Tasks } {
+    let left = ms
+    while left > 0 {
+        if hermes.core.Front.stopped() { return false }
+        let step: u64 = if left < 200 { left } else { 200 }
+        if (try std.tasks.sleep(std.time.millis(step.to_i64()))) is .Err(_) { return false }
+        left -= step
+    }
+    !hermes.core.Front.stopped()
+}
+
+/// `base` doubled for every earlier attempt, at most `cap`, plus up to `percent` extra so that many
+/// sessions do not come back at the same moment.
+priv fn backoff_ms(attempt: u64, base: u64, cap: u64, percent: u64) -> u64 needs { std.sys.Random } {
+    let doublings: u64 = if attempt > 16 { 15 } else { attempt - 1 }
+    let ms = base << doublings
+    if ms > cap { ms = cap }
+    let dice = std.sys.Random.bytes(2) ?? [0u8, 0].to_vec()
+    ms + ms * percent / 100 * (dice[0].to_u64() * 256 + dice[1].to_u64()) / 65_535
+}
+
+/// A provider that is briefly away, as opposed to one that says no.
+priv fn is_outage(e: hermes.core.ModelError) -> bool {
+    match e.kind { .Overloaded | .ServerError | .Timeout | .Network => true, _ => false }
+}
+
+/// How the user ends a long wait where this turn runs.
+priv fn stop_hint(platform: str) -> str {
+    match platform {
+        "cli" | "tui" | "desktop" => "; press Esc to stop",
+        "api_server" => "; cancel the request to stop",
+        "cron" | "subagent" => "",
+        _ => "; send /stop to cancel",
+    }
+}
+
+priv fn seconds(ms: u64) -> str { "${(ms + 999) / 1000}" }
+
+/// An answer of "no": what was tried shows up at once.
+priv fn refused(e: hermes.core.ModelError, shown: str, attempt: u64, max: u64, trace: Vec<str>) -> Asked needs { hermes.core.Front } {
+    let n = if e.tries > 0 { e.tries } else { attempt }
+    if e.kind != .ContextOverflow && e.kind != .PayloadTooLarge {
+        for line in trace { hermes.core.Front.emit(.Notice(line.clone())) }
+        hermes.core.Front.emit(.Notice("⚠️  Attempt $n/$max, not retryable failed: ${summary_of(e)}"))
+    }
+    .Failed { error: e.clone(), shown: shown.clone(), attempts: n }
+}
+
+/// Sends the request until it is answered, refused or given up. A model service that did its own retries
+/// (`ModelError.tries`) is asked once. Text the user has seen is never sent
+/// twice: a call that dies after its first visible piece is answered as a cut reply.
+priv fn ask(req: hermes.core.ModelRequest, max_attempts: u64, platform: str) -> Asked
+    needs { hermes.core.Model, hermes.core.Front, hermes.core.Settings, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let timer = std.time.Timer.start()
+    let cycles = hermes.core.setting_uint("agent.auto_recovery_cycles", 5)
+    let trace: Vec<str> = []
+    let away_since = std.sys.Clock.wall()
+    loop (attempt: u64 = 1, cycle: u64 = 0) {
+        if hermes.core.Front.stopped() { return .Stopped { shown: "", waited_ms: timer.elapsed_ms() } }
+        let heard = std.sync.Shared.new_mutex(Heard {})
+        defer std.sync.Shared.release_mutex(move heard)
+        let outcome = listen(req, heard)
+        let (shown, looping, began_call) = std.sync.Shared.with_mutex(heard, { mut h => (h.shown.clone(), h.looping, h.began_call) })
+        if looping { return .Looping }
+        match move outcome {
+            .Ok(reply) => return .Reply { reply, cut: false, began_call },
+            .Err(e) => {
+                if e.kind == .Cancelled || hermes.core.Front.stopped() {
+                    return .Stopped { shown, waited_ms: timer.elapsed_ms() }
+                }
+                if shown.trim().len() > 0 {
+                    if !e.is_retryable() { return refused(e, shown, attempt, max_attempts, trace) }
+                    let message = hermes.core.Message.text(.Assistant, shown)
+                    return .Reply { reply: hermes.core.ModelReply { message, finish: .Length }, cut: true, began_call }
+                }
+                if !e.is_retryable() { return refused(e, shown, attempt, max_attempts, trace) }
+                let limited = e.kind == .RateLimit
+                if e.tries > 0 { attempt = e.tries }
+                trace.push("⚠️  Attempt $attempt/$max_attempts failed: ${summary_of(e)}")
+                if e.tries == 0 && attempt < max_attempts {
+                    let asked = e.retry_after_ms ?? 0
+                    let wait: u64 = if asked > 0 {
+                        if asked < 1_000 { 1_000 } else if asked > 600_000 { 600_000 } else { asked }
+                    } else { backoff_ms(attempt, 2_000, 60_000, 50) }
+                    let long = std.text.fmt_f64_fixed_ties_even(wait.to_f64() / 1_000.0, 1)
+                    let resets = if limited && asked >= 1_000 { " Resets in ${reset_hint(asked)}." } else { "" }
+                    let line = if limited { "⏱️ Rate limited.$resets Waiting ${long}s (attempt ${attempt + 1}/$max_attempts)..." }
+                        else { "⏳ Retrying in ${long}s (attempt $attempt/$max_attempts)..." }
+                    // The line for the scrollback waits until every attempt failed, except for a long silence.
+                    if !limited && asked > 60_000 { hermes.core.Front.emit(.Notice(line)) } else { trace.push(line) }
+                    let why = if resets.is_empty() { "waiting on provider —" } else { "rate limited — resets in ${reset_hint(asked)}," }
+                    hermes.core.Front.emit(.Status("⏳ $why retrying in ${seconds(wait)}s (attempt $attempt/$max_attempts)"))
+                    if !wait_unless_stopped(wait) { return .Stopped { shown: "", waited_ms: timer.elapsed_ms() } }
+                    continue(attempt + 1, cycle)
+                }
+                if e.tries == 0 && is_outage(e) && cycle < cycles {
+                    if cycle == 0 { away_since = std.sys.Clock.wall() }
+                    let asked = e.retry_after_ms ?? 0
+                    let wait = if asked > 120_000 { 120_000 } else if asked > 0 { asked } else { backoff_ms(cycle + 1, 15_000, 60_000, 20) }
+                    hermes.core.Front.emit(.Notice("⏳ Provider temporarily unavailable — retrying automatically in ${seconds(wait)}s (cycle ${cycle + 1}/$cycles)${stop_hint(platform)}"))
+                    if !wait_unless_stopped(wait) { return .Stopped { shown: "", waited_ms: timer.elapsed_ms() } }
+                    continue(1, cycle + 1)
+                }
+                if cycle > 0 {
+                    hermes.core.Front.emit(.Notice("⏳ Automatic recovery gave up after $cycle cycles — the provider is still unavailable (since ${clock_text(away_since)})."))
+                }
+                for line in trace { hermes.core.Front.emit(.Notice(line.clone())) }
+                return .Failed { error: e, shown, attempts: attempt }
+            },
+        }
+    }
+}

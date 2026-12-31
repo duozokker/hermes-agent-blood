@@ -1,0 +1,108 @@
+/// `delegate_task` for subagents that exist already: list, steer, stop and continue. A conversation reaches only
+/// the subagents below it.
+namespace hermes.agent
+
+priv fn control(action: str, args: std.json.Value, session: str) -> hermes.core.ToolOutput needs { Subagents, std.sys.Clock } {
+    if action == "list" { return list_members(session) }
+    if action != "steer" && action != "stop" {
+        return hermes.core.ToolOutput.error("Unknown action '$action'. Use spawn (default), list, steer, stop, or continue.")
+    }
+    let id = hermes.core.text_or(args, "subagent_id", "").trim()
+    if id.is_empty() {
+        return hermes.core.ToolOutput.error("action='$action' requires subagent_id (from the spawn dispatch response or action='list').")
+    }
+    let member = member_below(session, id) ?? return hermes.core.ToolOutput.error("No live subagent '$id' in this conversation's spawn tree. It may have already finished (its result arrives as a normal completion message). Use action='list' to see live children.")
+    let (status, note) = if action == "steer" {
+        let text = hermes.core.text_or(args, "message", "").trim()
+        if text.is_empty() { return hermes.core.ToolOutput.error("action='steer' requires a non-empty 'message' describing the course correction.") }
+        if member.started is .None {
+            return hermes.core.ToolOutput.error("Subagent '$id' has not started yet and cannot take steering. Stop it and spawn a corrected task, or steer it once action='list' shows it running.")
+        }
+        if !Subagents.steer(id, text) {
+            return hermes.core.ToolOutput.error("Subagent '$id' is no longer accepting steering (finishing or already finished). Its result arrives as a normal completion message; once it has, action='continue' with this subagent_id gives it a follow-up.")
+        }
+        ("queued", "Steering text queued. The subagent sees it as a user message after its current tool calls, which are never cut. If the child finishes before a delivery boundary remains, the text is reported back as missed_steer in its completion entry.")
+    } else {
+        match Subagents.stop(id, "parent") {
+            .Unknown => return hermes.core.ToolOutput.error("Could not interrupt '$id' — it likely finished in the last moment. Its result arrives as a normal completion message."),
+            .Asked => ("interrupt_requested", "The subagent stops at its next iteration boundary (in-flight tool calls are asked to cancel). Its partial result still re-enters the conversation as a completion message — do not wait or poll."),
+            .NeverStarts => ("interrupt_requested", "It had not started yet: it will never start, and the call reports it as not started."),
+        }
+    }
+    let o = hermes.core.Obj.new()
+    o.text("action", action)
+    o.text("subagent_id", id)
+    o.text("status", status)
+    o.text("note", note)
+    hermes.core.ToolOutput.ok(move o)
+}
+
+priv fn member_below(session: str, id: str) -> Option<Member> needs { Subagents } {
+    for m in Subagents.members(session) { if m.id == id { return .Some(m.clone()) } }
+    .None
+}
+
+priv fn list_members(session: str) -> hermes.core.ToolOutput needs { Subagents, std.sys.Clock } {
+    let now = unix_seconds()
+    let list: Vec<std.json.Value> = []
+    for m in Subagents.members(session) {
+        let o = hermes.core.Obj.new()
+        o.text("subagent_id", m.id)
+        if m.parent is .Some(p) { o.text("parent_id", p) } else { o.null("parent_id") }
+        o.text("goal", m.goal)
+        o.text("model", m.model)
+        o.text("status", if m.started is .None { "queued" } else { "running" })
+        if m.started is .Some(at) { o.float("running_seconds", ((now - at) * 10.0).round() / 10.0) } else { o.null("running_seconds") }
+        o.flag("accepting_steer", m.steerable)
+        if m.log is .Some(path) { o.text("live_transcript", path) } else { o.null("live_transcript") }
+        list.push(hermes.core.Obj.done(move o))
+    }
+    let o = hermes.core.Obj.new()
+    o.text("action", "list")
+    o.uint("count", list.len())
+    let empty = list.is_empty()
+    o.list("subagents", list)
+    if empty { o.text("note", "No live subagents right now. Children that already finished have delivered (or will deliver) their results as normal completion messages — there is nothing to steer or stop.") }
+    hermes.core.ToolOutput.ok(move o)
+}
+
+priv fn still_running(id: str) -> str { "Subagent '$id' is still running: use action='steer' to send it this message." }
+
+/// The task of `action='continue'`: the message as the next user turn of a finished subagent. Its saved
+/// conversation is found by name, so this also works after a restart.
+priv fn follow_up(args: std.json.Value, parent: TurnOptions) -> std.Result<Task, str>
+    needs { Subagents, hermes.core.Journal, hermes.core.Settings }
+{
+    let id = hermes.core.text_or(args, "subagent_id", "").trim()
+    let text = hermes.core.text_or(args, "message", "").trim()
+    if id.is_empty() || text.is_empty() {
+        return .Err("action='continue' requires subagent_id (a finished child of yours) and a non-empty 'message' (its next instruction).")
+    }
+    if parent.finite { return .Err("action='continue' is unavailable in one-shot sessions. Spawn a new task instead.") }
+    if Subagents.paused() { return .Err(PAUSED) }
+    let deepest = spawn_depth()
+    if parent.depth >= deepest { return .Err("Delegation depth limit reached (depth=${parent.depth}, max_spawn_depth=$deepest).") }
+    if member_below(parent.session_id, id) is .Some(_) { return .Err(still_running(id)) }
+    let unknown = "No finished subagent '$id' in this conversation's spawn tree can be continued (unknown id, not yours, or no longer retained). Spawn a new task instead."
+    if !is_subagent_id(id) { return .Err(unknown) }
+    let kept = Subagents.past(id)
+    if kept is .Some(p) && !is_below(p.session_id, parent.session_id) { return .Err(unknown) }
+    let known = kept is .Some(_)
+    let past = kept ?? Past { id: id.clone(), session_id: "${parent.session_id}-$id", model: "" }
+    let history = match (try hermes.core.Journal.load(past.session_id)) {
+        .Ok(rows) => rows.clone(),
+        .Err(e) => return .Err("Could not continue subagent '$id': ${e.message}"),
+    }
+    if history.is_empty() {
+        return .Err(if known { "Subagent '$id' has no saved transcript to continue from. Spawn a new task instead." } else { unknown })
+    }
+    .Ok(Task { goal: text, schema: past.schema.clone(), earlier: .Some(past), history })
+}
+
+/// `sa-0-1a2b3c4d`: the model chose the text, and it becomes part of a session's name.
+priv fn is_subagent_id(id: str) -> bool {
+    if !id.starts_with("sa-") || id.len() > 40 { return false }
+    let bytes: [u8] = id
+    for b in bytes { if !std.text.is_ascii_alnum(b) && b != '-' { return false } }
+    true
+}

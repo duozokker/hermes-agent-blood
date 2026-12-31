@@ -1,0 +1,208 @@
+namespace hermes.kanban
+
+pub struct Work {
+    pub board: Board
+    pub log_limit: u64
+    pub log_backups: u64
+    pub claim: Lease
+    pub turn: hermes.core.TurnRequest
+    pub tools: Vec<hermes.core.ToolSpec>
+    pub env: Map<str,str>
+}
+
+pub enum Launch { Started { pid:i64,fingerprint:str }, Exited { code:i64 } }
+pub enum Life { Alive, Dead { code:i64 }, Unknown }
+
+/// A synchronous runner calls the board tools before returning Exited. A process
+/// runner returns Started and reports the same process incarnation to probe.
+pub service Workers {
+    fn start(work: Work) -> Launch;
+    fn probe(pid: i64,fingerprint: str) -> Life;
+    /// Look up the retained child by run, pid and fingerprint. Use stop_owned.
+    /// Return false for any identity mismatch or if exit is unconfirmed.
+    fn stop(run: i64, pid: i64, fingerprint: str) -> bool;
+    /// Optional process stats. Null means the host cannot read them.
+    fn inspect(pid: i64, fingerprint: str) -> std.json.Value;
+}
+
+pub fn request(mut db: bsqlite.Database,b: Board,c: Lease,limits: Limits = Limits {}) -> Work
+    needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { bsqlite.Error,Refused } {
+    let t=task(mut db,c.id)?
+    let path=workspace(b,t)?
+    if db.exec_params("UPDATE tasks SET workspace_path=? WHERE id=? AND current_run_id=? AND claim_lock=?",
+        [sql(path),sql(c.id),.Int(c.run),sql(c.lock)])?!=1 { fail Refused { message:"stale worker claim" } }
+    let env=Map.new<str,str>()
+    env.insert("HERMES_KANBAN_TASK",c.id.clone())
+    env.insert("HERMES_KANBAN_DB",b.db.clone())
+    env.insert("HERMES_KANBAN_BOARD",b.slug.clone())
+    env.insert("HERMES_KANBAN_WORKSPACE",path.clone())
+    env.insert("HERMES_KANBAN_WORKSPACES_ROOT",b.workspaces.clone())
+    env.insert("HERMES_KANBAN_RUN_ID","${c.run}")
+    env.insert("HERMES_KANBAN_CLAIM_LOCK",c.lock.clone())
+    env.insert("HERMES_SESSION_SOURCE","kanban")
+    env.insert("TERMINAL_CWD",path.clone())
+    env.insert("HERMES_PROFILE",c.profile.clone())
+    if hermes.core.text_at(t,"branch_name") is .Some(branch) { env.insert("HERMES_KANBAN_BRANCH",branch.clone()) }
+    if hermes.core.text_at(t,"tenant") is .Some(tenant) { env.insert("HERMES_TENANT",tenant.clone()) }
+    if hermes.core.flag_at(t,"goal_mode") ?? false {
+        env.insert("HERMES_KANBAN_GOAL_MODE","1")
+        if hermes.core.uint_at(t,"goal_max_turns") is .Some(n) { env.insert("HERMES_KANBAN_GOAL_MAX_TURNS","$n") }
+    }
+    let runtime = number(t,"max_runtime_seconds")
+    if runtime > 0 { env.insert("TERMINAL_TIMEOUT","${std.num.max(1,runtime-30)}") }
+    let loaded=task(mut db,c.id)?
+    let turn=hermes.core.TurnRequest { turn_id:"kanban:${c.id}:${c.run}",session_id:"kanban_${c.id}_${c.run}",
+        platform:"kanban",workdir:path.clone(),text:context(mut db,loaded)?,
+        model:field(t,"model_override"),provider:field(t,"provider_override"),effort:hermes.core.text_at(t,"reasoning_effort") }
+    Work { log_limit:limits.log_limit,log_backups:limits.log_backups,board:b.clone(),claim:c.clone(),turn,tools:specs(true,false),env }
+}
+
+pub fn dispatch(b: Board,owner: str,limits: Limits = Limits {},route: Routing = Routing {},auto_limit: u64 = 0) -> Vec<str>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Random,Workers,Auxiliary } fails { bsqlite.Error,Refused,std.sys.IoError } {
+    let result=dispatch_once(b,owner,limits,false,route,auto_limit)?
+    let ids: Vec<str> = []
+    for row in result.spawned { ids.push(row.0.clone()) }
+    move ids
+}
+
+pub struct TickResult {
+    pub spawned: Vec<(str,str,str)> = []
+    pub unassigned: Vec<str> = []
+    pub assigned: Vec<str> = []
+    pub skipped: Vec<str> = []
+    pub guarded: Vec<(str,str)> = []
+    pub capped: Vec<(str,str,u64)> = []
+    pub changes: Vec<std.json.Value> = []
+    pub locked: bool = false
+}
+
+pub fn dispatch_once(b: Board,owner: str,limits: Limits,dry: bool = false,route: Routing = Routing {},auto_limit: u64 = 0) -> TickResult
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Random,Workers,Auxiliary } fails { bsqlite.Error,Refused,std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(b.db) ?? ".")?
+    // Reserve capacity across boards before inspecting any board's running rows.
+    let shared=std.sys.Fs.open("${b.root}/kanban.dispatch.lock",.ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move shared)
+    std.sys.Fs.lock(shared,.ExclusiveNonBlocking) catch { e => {
+        if e.kind is .WouldBlock { return TickResult { locked:true } }
+        fail e
+    } }
+    let fd=std.sys.Fs.open("${b.db}.dispatch.lock",.ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd,.ExclusiveNonBlocking) catch { e => {
+        if e.kind is .WouldBlock { return TickResult { locked:true } }
+        fail e
+    } }
+    let db=open(b.db,limits.busy_ms)?
+    defer bsqlite.Database.close(move db)
+    let result=TickResult {}
+    let cursor=latest(mut db)?
+    maintain(mut db,owner,limits)?
+    result.changes=rows(mut db,"SELECT kind,task_id FROM task_events WHERE id>? ORDER BY id",[bsqlite.OwnedVal.Int(cursor)])?
+    if !dry { auto_decompose(mut db,route,auto_limit)? }
+    let local=limits.clone()
+    let fallback=field(metadata(b),"default_workdir")
+    let busy=running(mut db,fallback)?
+    let local_count=busy.len()
+    other_boards(b,mut busy)?
+    let outside=busy.len()-local_count
+    if outside>=local.max_in_progress { return result }
+    local.max_in_progress-=outside
+    let profiles=Map.new<str,u64>()
+    let paths=Set.new<str>()
+    for row in busy {
+        profiles.insert(row.0.clone(),(profiles.get(row.0) ?? 0)+1)
+        let _ = paths.insert(row.1.clone())
+    }
+    for t in rows(mut db,"SELECT * FROM tasks WHERE status IN ('ready','review') ORDER BY priority DESC,created_at ASC",[])? {
+        let id=field(t,"id")
+        let review=field(t,"status")=="review"
+        if review && !limits.review { continue }
+        let profile=field(t,"assignee")
+        if profile.is_empty() && !review && !limits.default_assignee.is_empty() {
+            profile=limits.default_assignee.clone()
+            if !dry {
+                if db.exec_params("UPDATE tasks SET assignee=? WHERE id=? AND status='ready' AND assignee IS NULL",[sql(profile),sql(id)])?!=1 { continue }
+                event(mut db,id,"assigned",envelope("assignee",.Str(profile.clone())))?
+            }
+            result.assigned.push(id.clone())
+        }
+        if profile.is_empty() { result.unassigned.push(id.clone())
+            continue }
+        if result.spawned.len()>=limits.max_spawn || busy.len()+result.spawned.len()>=limits.max_in_progress { continue }
+        if (limits.restricted || !limits.profiles.is_empty()) && !limits.profiles.contains(profile) {
+            result.skipped.push(id.clone())
+            if !dry && field(previous(mut db,id,"skipped_nonspawnable")?,"assignee")!=profile {
+                event(mut db,id,"skipped_nonspawnable",envelope("assignee",.Str(profile.clone())))?
+            }
+            continue
+        }
+        let count=profiles.get(profile) ?? 0
+        if limits.per_profile>0 && count>=limits.per_profile {
+            result.capped.push((id.clone(),profile.clone(),count))
+            continue
+        }
+        if respawn_guard(mut db,t)? is .Some(guard) {
+            result.guarded.push((id.clone(),guard.clone()))
+            if !dry { event(mut db,id,"respawn_guarded",envelope("reason",.Str(guard.clone())))? }
+            continue
+        }
+        let path=workspace_key(t,fallback)
+        if !path.is_empty() && paths.contains(path) {
+            result.guarded.push((id.clone(),"workspace_busy"))
+            continue
+        }
+        if dry {
+            if !satisfied(mut db,id)? || loop_held(mut db,id)? { continue }
+            let _ = paths.insert(path.clone())
+            result.spawned.push((id.clone(),profile.clone(),""))
+            profiles.insert(profile.clone(),count+1)
+            continue
+        }
+        let .Some(c)=claim(mut db,id,owner,local,profile,.Some(b.clone()))? else { continue }
+        let work=request(mut db,b,c,limits) catch {
+            Refused { message,.. } => { exit_worker(mut db,c,1,limits,message)?
+                continue },
+            e => fail e,
+        }
+        let _ = paths.insert(work.turn.workdir.clone())
+        result.spawned.push((id.clone(),profile.clone(),work.turn.workdir.clone()))
+        profiles.insert(profile.clone(),count+1)
+        match Workers.start(work) {
+            .Started { pid,fingerprint } => {
+                if register(mut db,c,pid,fingerprint)? {
+                    let receipt=hermes.core.Obj.new()
+                    receipt.int("pid",pid)
+                    receipt.text("started_at",fingerprint)
+                    event(mut db,id,"spawned",hermes.core.Obj.done(move receipt),c.run)?
+                }
+            },
+            .Exited(code) => {
+                exit_worker(mut db,c,code,limits)?
+                cleanup(mut db,b,id)?
+            },
+        }
+    }
+    move result
+}
+
+
+priv fn running(mut db: bsqlite.Database,fallback: str) -> Vec<(str,str)>
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let busy: Vec<(str,str)> = []
+    for t in rows(mut db,"SELECT assignee,workspace_kind,workspace_path FROM tasks WHERE status='running'",[])? {
+        busy.push((field(t,"assignee"),workspace_key(t,fallback)))
+    }
+    move busy
+}
+
+priv fn other_boards(b: Board,mut busy: Vec<(str,str)>) needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    for slug in board_list(b.root,false) {
+        if slug==b.slug { continue }
+        let other=board(b.root,slug) catch { _ => continue }
+        if !(std.sys.Fs.exists(other.db) ?? false) { continue }
+        if (std.sys.Fs.resolve(other.db) ?? other.db.clone())==(std.sys.Fs.resolve(b.db) ?? b.db.clone()) { continue }
+        let db=open(other.db)?
+        defer bsqlite.Database.close(move db)
+        for row in running(mut db,field(metadata(other),"default_workdir"))? { busy.push(row.clone()) }
+    }
+}

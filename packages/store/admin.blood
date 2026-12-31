@@ -1,0 +1,280 @@
+namespace hermes.store
+
+priv fn integrity(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("PRAGMA integrity_check")?
+    rows.len()==1 && rows.rows[0].vals[0].as_str() == .Some("ok")
+}
+
+/// Verify a standalone backup. Large images get the preflight only.
+pub fn verify(path: str) needs { std.sys.Fs } fails { Error, bsqlite.Error, std.sys.IoError } {
+    let size = std.sys.Fs.stat(path)?.len
+    if size<100 { fail Error.Invalid("too small ($size bytes) to be a valid SQLite database") }
+    {
+        let fd = std.sys.Fs.open(path,.Read)?
+        defer std.sys.Fs.close(move fd) ?? ()
+        let header = std.bytes.Bytes.new()
+        if std.sys.Fs.read_at(fd,0,100,mut header)? != 100 || (std.text.from_utf8_slice(header.view_of()[0..16]) ?? "") != "SQLite format 3\x00" {
+            fail Error.Invalid("missing SQLite header magic")
+        }
+        // bsqlite walks live btrees but does not check the freelist header.
+        let bytes=header.view_of()
+        if size<=2147483648 && (bytes[32..36]==[0u8,0u8,0u8,0u8])!=(bytes[36..40]==[0u8,0u8,0u8,0u8]) {
+            fail Error.Invalid("Inconsistent SQLite freelist header")
+        }
+    }
+    if size>2147483648 { return }
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    if !integrity(mut db)? { fail Error.Invalid("Database integrity check failed") }
+}
+
+pub struct Health {
+    pub journal: str
+    pub writable: bool
+    pub search: bool
+    pub intact: bool
+    pub write_notice: str = ""
+}
+
+priv fn probe_write(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    defer { let _ = try db.exec("ROLLBACK") }
+    let _ = db.exec("INSERT OR REPLACE INTO state_meta(key,value) VALUES('doctor.probe','1')")?
+}
+
+pub fn doctor(mut db: bsqlite.Database, skip_write: bool = false) -> Health needs { std.sys.Fs } fails { bsqlite.Error } {
+    let mode = db.query("PRAGMA journal_mode")?.rows[0].vals[0].as_str() ?? ""
+    let healthy = db.query("SELECT key FROM state_meta WHERE key IN ('fts_stale','fts_rebuild_high_water')")?.is_empty() && (try db.query("SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'hermes' LIMIT 1")) is .Ok(_)
+    Health { journal: mode, writable: !skip_write && (try probe_write(mut db)) is .Ok(_), search: healthy, intact: integrity(mut db)? }
+}
+
+/// A short writer reservation makes the pair stable while it is copied. Checkpoint only
+/// the private image. The source keeps its own WAL and other readers keep their snapshots.
+priv fn snapshot(path: str, repair: bool) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { Error, bsqlite.Error, std.sys.IoError } {
+    let (main,wal) = {
+        let src = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move src)
+        src.set_busy_timeout(std.time.seconds(10))
+        src.transaction_immediate(|mut _db: bsqlite.Database| -> (Vec<u8>,Vec<u8>) {
+            let bytes = std.sys.Fs.read(path)?
+            let log = if std.sys.Fs.exists("$path-wal")? { std.sys.Fs.read("$path-wal")? } else { [] }
+            (bytes,log)
+        })?
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/copy",main)?
+        if !wal.is_empty() { std.sys.Fs.write("/copy-wal",wal)? }
+        {
+            let copy = bsqlite.Database.open_rw("/copy")?
+            defer bsqlite.Database.close(move copy)
+            if repair {
+                let versions = copy.query("SELECT version FROM schema_version LIMIT 1")?
+                if versions.is_empty() || versions.rows[0].vals[0].as_i64() != .Some(35) { fail Error.Invalid("Unsupported schema") }
+                copy.seed_random()?
+                let _ = copy.exec(SCHEMA)?
+                rebuild_index(mut copy)?
+            }
+            let _ = copy.exec("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE")?
+        }
+        verify("/copy")?
+        std.sys.Fs.read("/copy")?
+    }
+}
+
+pub fn backup(source: str, target: str, repair: bool = false) needs { std.sys.Fs, std.sys.Random } fails { Error, bsqlite.Error, std.sys.IoError } {
+    let image = snapshot(source,repair)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target),.CreateNew,384)?
+    errdefer { std.sys.Fs.remove(target) ?? () }
+    {
+        defer std.sys.Fs.close(move fd) ?? ()
+        std.sys.Fs.write_all(fd,image)?
+        std.sys.Fs.sync(fd,.Stable)?
+    }
+    verify(target)?
+}
+
+pub fn rebuild_index(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let _ = tx.exec("DROP TABLE IF EXISTS messages_fts")?
+        let _ = tx.exec(SCHEMA)?
+        let _ = tx.exec("""
+            INSERT INTO messages_fts(rowid,content,tool_name,tool_calls) SELECT id,content,tool_name,tool_calls FROM messages_fts_src;
+            DELETE FROM state_meta WHERE key IN ('fts_stale','fts_rebuild_high_water','fts_rebuild_progress')
+            """)?
+    })?
+}
+
+pub struct Repair {
+    pub repaired: bool
+    pub strategy: str
+    pub backup_path: Option<str> = .None
+    pub journal_mode_before: str
+}
+
+pub fn maintenance_lock(path: str, timeout_ms: u64) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let fd=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.ReadWriteCreateNoFollow,384)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { fail std.sys.io(.Invalid,path) }
+    let elapsed=std.time.Timer.start()
+    loop {
+        match (try std.sys.Fs.lock(fd,.ExclusiveNonBlocking)) {
+            .Ok(_) => return move fd,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail e }
+                if elapsed.elapsed_ms()>=timeout_ms { fail std.sys.io(.TimedOut,path) }
+                std.sys.Clock.sleep(std.time.millis(50))
+            },
+        }
+    }
+}
+
+/// Visible Linux holders of the main file and its SQLite sidecars, excluding this process by default.
+pub fn holders(path: str, include_self: bool = false) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target=std.sys.Fs.resolve(path)?
+    let own=std.sys.Fs.read_link("/proc/self")?
+    let found: Vec<str> = []
+    for proc in std.sys.Fs.list("/proc")? {
+        let pid=proc.name
+        if (!include_self && pid==own) || (std.num.parse_u64(pid) ?? 0)==0 { continue }
+        let folder="/proc/$pid/fd"
+        let files=std.sys.Fs.list(folder) ?? continue
+        for file in files {
+            let at=std.sys.Fs.read_link("$folder/${file.name}") ?? continue
+            if at==target || at=="$target (deleted)" || at=="$target-journal" || at=="$target-wal" || at=="$target-shm" || at=="$target-wal (deleted)" || at=="$target-shm (deleted)" {
+                found.push(pid.clone())
+                break
+            }
+        }
+    }
+    found
+}
+
+pub fn diagnose(path: str) -> Health needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, bsqlite.Error, std.sys.IoError } {
+    let big=std.sys.Fs.stat(path)?.len>1073741824
+    let skip=big && !(holders(path) ?? []).is_empty()
+    let db=open(path,if skip { Access.Reader } else { .Writer })?
+    defer bsqlite.Database.close(move db)
+    let health=doctor(mut db,skip)?
+    if skip { health.write_notice="state.db write-health probe skipped: store is held by a live writer and larger than 1 GB (run 'hermes doctor --fix' to probe it)" }
+    health
+}
+
+/// Check a repaired private snapshot before repeating its DDL on the live file under a writer transaction.
+/// This retains the inode and all committed messages, including writes that arrived during the dry run.
+pub fn repair(path: str, check_only: bool = false, make_backup: bool = true, timeout_ms: u64 = 120000)
+    -> Repair needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, bsqlite.Error, std.sys.IoError } {
+    let health={
+        let reader=open(path,.Reader)?
+        defer bsqlite.Database.close(move reader)
+        doctor(mut reader,true)?
+    }
+    if !health.intact { fail Error.Invalid("Database integrity check failed") }
+    let report=Repair { repaired:false,strategy:if health.search { "none" } else { "rebuild_fts" },journal_mode_before:health.journal.clone() }
+    if check_only || health.search { return report }
+    let lock=maintenance_lock("$path.repair.lock",timeout_ms)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let index_lock=maintenance_lock("$path.fts_rebuild.lock",timeout_ms)?
+    defer std.sys.Fs.close_quiet(move index_lock)
+    let others=holders(path)?
+    if !others.is_empty() { fail Error.Invalid("state.db is held by processes ${std.text.join(others,", ")}") }
+    let _=snapshot(path,true)?
+    if make_backup {
+        let target="$path.${uuid()?}.bak"
+        backup(path,target)?
+        report.backup_path=.Some(target)
+    }
+    let db=bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.seed_random()?
+    rebuild_index(mut db)?
+    report.repaired=true
+    report
+}
+
+priv fn offline(path: str, force: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let owners=holders(path,true) catch {
+        e => {
+            if force { return }
+            fail e
+        }
+    }
+    if !owners.is_empty() { fail Error.Invalid("state.db is held by processes ${std.text.join(owners,", ")}") }
+}
+
+/// The force flag covers an unavailable holder scan, never a known live writer.
+pub fn set_journal_mode(path: str, mode: str, force: bool = false) -> (str,str)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error, std.sys.IoError } {
+    if mode!="wal" && mode!="delete" { fail Error.Invalid("Invalid journal mode") }
+    if !std.sys.Fs.exists(path)? { fail Error.Invalid("No database at $path (nothing to convert).") }
+    let lock=maintenance_lock("$path.repair.lock",0)?
+    defer std.sys.Fs.close_quiet(move lock)
+    offline(path,force)?
+    let db=bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let before=db.query("PRAGMA journal_mode")?.rows[0].vals[0].as_str() ?? fail bsqlite.Error.InvalidHeader
+    if mode==before { return (before,mode.clone()) }
+    if mode=="wal" { configure_journal(mut db,path,std.json.Value.parse(r#"{"journal_mode":"wal"}"#) ?? .Null)? }
+    else { let _=db.exec("PRAGMA journal_mode=DELETE")? }
+    let after=db.query("PRAGMA journal_mode")?.rows[0].vals[0].as_str() ?? ""
+    if after!=mode { fail Error.Invalid("Refusing to change the journal mode of $path to $mode") }
+    (before,after)
+}
+
+priv fn epoch_floor(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows=db.query("SELECT epoch FROM runtime_epoch WHERE singleton=1")?
+    if rows.is_empty() { return 0 }
+    rows.rows[0].vals[0].as_i64() ?? fail bsqlite.Error.Corrupt
+}
+
+/// Publish a verified standalone backup. Never replace a live image or reuse an earlier worker epoch.
+pub fn restore(source: str, target: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Error, bsqlite.Error, std.sys.IoError } {
+    verify(source)?
+    let home=std.path.parent(target) ?? "."
+    let owner=maintenance_lock(std.path.join(home,"gateway.lock"),0)?
+    defer std.sys.Fs.close_quiet(move owner)
+    let lock=maintenance_lock("$target.repair.lock",0)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let existing=std.sys.Fs.exists(target)?
+    if existing {
+        offline(target,false)?
+        if std.sys.Fs.resolve(source)?==std.sys.Fs.resolve(target)? { fail Error.Invalid("The backup must be a separate file") }
+    }
+    let staged="$target.${uuid()?}.restore"
+    backup(source,staged)?
+    errdefer { std.sys.Fs.remove(staged) ?? () }
+    let prior=if existing {
+        let db=open(target,.Reader)?
+        defer bsqlite.Database.close(move db)
+        epoch_floor(mut db)?
+    } else { 0i64 }
+    {
+        let db=bsqlite.Database.open_rw(staged)?
+        defer bsqlite.Database.close(move db)
+        if uninitialized(mut db)? { fail bsqlite.Error.InvalidHeader }
+        if epoch_floor(mut db)?<prior {
+            let _=db.exec_params("INSERT OR REPLACE INTO runtime_epoch VALUES(1,?,'offline-restore')",[bsqlite.OwnedVal.Int(prior)])?
+        }
+    }
+    verify(staged)?
+    if existing {
+        let db=bsqlite.Database.open_rw(target)?
+        defer bsqlite.Database.close(move db)
+        let _=db.exec("PRAGMA journal_mode=DELETE; BEGIN IMMEDIATE")?
+        defer { let _=try db.exec("ROLLBACK") }
+        if epoch_floor(mut db)?!=prior { fail Error.Invalid("stale_epoch") }
+        check_sidecars(target)?
+        std.sys.Fs.rename(staged,target)?
+    } else {
+        check_sidecars(target)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(staged),std.path.OsPath.from_str(target))?
+        std.sys.Fs.remove(staged)?
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(home))?
+}
+
+priv fn check_sidecars(target: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    for suffix in ["-wal","-shm","-journal"] {
+        if std.sys.Fs.exists("$target$suffix")? { fail Error.Invalid("Live sidecar at $target$suffix") }
+    }
+}

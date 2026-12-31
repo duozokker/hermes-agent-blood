@@ -1,0 +1,145 @@
+namespace hermes.cli
+
+priv fn session_error(message: str) -> Outcome { Outcome { code: 1, text: clean(message) } }
+
+/// Opening the normal store would take a writer lease and apply the configured mode first.
+fn session_journal(home: str, args: Invocation) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, hermes.core.Settings } {
+    let path = if args.has("db") { args.value("db") } else { hermes.store.choose_path(home) }
+    let mode = args.value("mode")
+    let (before,after) = hermes.store.set_journal_mode(path,mode,args.has("force")) catch {
+        hermes.store.Error.Invalid(message) => return session_error(if message.starts_with("No database at ") { message.clone() } else { "✗ $message" }),
+        hermes.store.Error.Version(v) => return session_error("✗ ${hermes.store.Error.Version(v).message()}"),
+        hermes.store.Error.TooLarge(n) => return session_error("✗ ${hermes.store.Error.TooLarge(n).message()}"),
+        hermes.store.Error.Conflict { title,holder } => return session_error("✗ Title '$title' is already in use by session $holder"),
+        std.sys.IoError { path: file,kind } => return session_error("✗ $file: $kind"),
+        e => return session_error("✗ ${bsqlite.error_text(e)}"),
+    }
+    if before == after { return Outcome { text: clean("✓ $path is already journal_mode=$mode.") } }
+    let failed = session_error("✗ Could not verify journal_mode=$mode for $path.")
+    let fd = std.sys.Fs.open(path,.Read) ?? return failed
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_exact_at(fd,18,2) ?? return failed
+    let version = if mode == "wal" { 2u8 } else { 1u8 }
+    if bytes[0] != version || bytes[1] != version { return failed }
+    let text = "✓ $path: journal_mode $before → $after (header verified)."
+    let configured = hermes.core.setting_text("database.journal_mode","wal")
+    if configured != mode {
+        text.push("\n  Note: config.yaml has database.journal_mode: $configured — the next open would switch the file back. Set `database.journal_mode: $mode` in config.yaml to keep it.")
+    }
+    Outcome { text: clean(text) }
+}
+
+priv fn console_line(prompt: str, newline_at_eof: bool = true) -> Option<str> needs { std.sys.Stdio } {
+    write(prompt)
+    let line = std.bytes.Bytes.new()
+    while line.len() < 4096 {
+        let n = std.sys.Stdio.read_in_max(mut line,1) ?? return .None
+        if n == 0 && line.is_empty() {
+            if newline_at_eof { write("\n") }
+            return .None
+        }
+        if n == 0 || line.view_of()[line.len()-1] == 10 { return .Some((line.to_str() ?? "").trim().clone()) }
+    }
+    .None
+}
+
+priv fn padded_cell(text: str, width: u64, right: bool = false) -> str {
+    let value = hermes.store.take_chars(clean(text).replace("\n"," ").replace("\t"," "),width)
+    let spaces = " ".repeat(width.saturating_sub(value.char_count()))
+    if right { "$spaces$value" } else { "$value$spaces" }
+}
+
+fn browse_sessions(mut db: bsqlite.Database, rows: Vec<hermes.store.Session>) -> Outcome
+    needs { std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock } fails { bsqlite.Error } {
+    if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) { return pick_session(rows) }
+    write("\n  Browse sessions  (enter number to resume, q to cancel)\n\n")
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let label = row.title ?? row.preview.clone()
+        let ended = db.query_params("SELECT ended_at FROM sessions WHERE id=?",[bsqlite.OwnedVal.text(row.id)])?
+        let status = if ended.is_empty() || ended.rows[0].vals[0] is .Null { "idle" } else { "done" }
+        write("  ${padded_cell("${i+1}",3,true)}. ${padded_cell(label,50)}  ${padded_cell(status,5)}  ${padded_cell("${row.message_count}",5,true)}  ${padded_cell(last_active(row.last_active_at),10)}  ${clean(hermes.store.take_chars(row.source,6))}\n")
+    }
+    loop {
+        let text = std.text.lower(console_line("\n  Select [1-${rows.len()}]: ") ?? "")
+        if text.is_empty() || text == "q" || text == "quit" || text == "exit" { return Outcome { text:"Cancelled." } }
+        let index: Option<u64> = try std.num.parse_u64(text)
+        if index is .Some(n) {
+            if n > 0 && n <= rows.len() { return Outcome { session_id:rows[n-1].id.clone() } }
+            write("  Invalid selection. Enter 1-${rows.len()} or q to cancel.\n")
+        } else { write("  Invalid input. Enter a number or q to cancel.\n") }
+    }
+}
+
+fn session_workspace(mut db: bsqlite.Database, mut row: hermes.store.Session) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let result = db.query_params("SELECT git_repo_root,cwd,created_source FROM sessions WHERE id=?", [bsqlite.OwnedVal.text(row.id)])?
+    if result.is_empty() { return "" }
+    let cells = result.rows[0].vals
+    let created = cells[2].as_str() ?? ""
+    if !created.is_empty() && created != row.source { row.source = "$created→${row.source}" }
+    let repo = cells[0].as_str() ?? ""
+    if repo.is_empty() { cells[1].as_str() ?? "" } else { repo }
+}
+
+fn rename_session(mut db: bsqlite.Database, profile: str, args: Invocation) -> Outcome needs { std.sys.Fs }
+    fails { bsqlite.Error, hermes.store.Error } {
+    let raw = args.value("session_id")
+    let missing_id = session_error("No session '$raw'. Run: hermes sessions list to find the id.")
+    let id = hermes.store.resolve_id(mut db,raw)? ?? return missing_id
+    if !hermes.store.owns_session(mut db,id,profile)? { return missing_id }
+    let title = std.text.join(args.values.get("title") ?? []," ")
+    if title.trim().is_empty() { return session_error("Error: title cannot be empty or whitespace-only.") }
+    if title.contains("\n") || title.contains("\r") { return session_error("Error: title cannot contain newlines.") }
+    if !hermes.store.set_title(mut db,id,title,.User)? { return missing_id }
+    Outcome { text:clean("Session '$id' renamed to: $title") }
+}
+
+fn delete_session(mut db: bsqlite.Database, profile: str, args: Invocation) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error, hermes.store.Error } {
+    let raw = args.value("session_id")
+    let missing_id = session_error("No session '$raw'. Run: hermes sessions list to find the id.")
+    let id = hermes.store.resolve_id(mut db,raw)? ?? return missing_id
+    let rows = db.query_params("SELECT pinned FROM sessions WHERE id=? AND (profile_name IS NULL OR profile_name=?)",
+        [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(profile)])?
+    if rows.is_empty() { return missing_id }
+    let pinned = rows.rows[0].vals[0].as_i64() == .Some(1)
+    if !args.has("yes") {
+        let note = if pinned { " (this session is PINNED)" } else { "" }
+        let response = console_line("Delete session '${clean(id)}'$note and all its messages? [y/N] ")
+        if response.is_none() && !std.sys.Stdio.is_tty(0) {
+            return session_error("No answer on a non-interactive stdin; nothing was changed. Pass --yes to run it unattended.")
+        }
+        let reply = std.text.lower(response ?? "")
+        if reply != "y" && reply != "yes" { return Outcome { text:"Cancelled." } }
+    } else if pinned { write("Warning: deleting a pinned session '${clean(id)}'.\n") }
+    // The epoch stays the gateway's. One that starts meanwhile takes the next, and ours is refused; a
+    // session with a turn that waits or runs is refused as well.
+    let _ = db.exec("INSERT OR IGNORE INTO runtime_epoch(singleton,epoch,instance_id) VALUES(1,1,'cli-maintenance')")?
+    let epoch = db.query("SELECT epoch FROM runtime_epoch WHERE singleton=1")?.rows[0].vals[0].as_i64() ?? 1
+    let deleted = hermes.store.delete_sessions(mut db,epoch,profile,[id.clone()],false) catch {
+        hermes.store.Error.Invalid(reason) => {
+            if reason == "unknown_execution" { return session_error("Cannot delete session '$id': a turn was lost across a gateway restart. Acknowledge it first with: hermes sessions discard $id") }
+            if reason == "session_busy" { return session_error("Cannot delete session '$id': it has a queued or running turn. Wait for it to finish (or stop it), then retry.") }
+            return session_error("Cannot delete session '$id': $reason")
+        },
+        hermes.store.Error.Version(v) => fail hermes.store.Error.Version(v),
+        hermes.store.Error.TooLarge(n) => fail hermes.store.Error.TooLarge(n),
+        hermes.store.Error.Conflict { title,holder } => fail hermes.store.Error.Conflict { title,holder },
+        e => fail e,
+    }
+    if deleted.is_empty() { return missing_id }
+    Outcome { text:clean("Deleted session '$id'.") }
+}
+
+fn optimize_sessions(mut db: bsqlite.Database, path: str) -> Outcome needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let before = (std.sys.Fs.stat(path) ?? return session_error("Cannot inspect $path")).len.to_f64() / 1048576.0
+    write("Optimizing session store (FTS merge + VACUUM)…\n")
+    hermes.store.rebuild_index(mut db)?
+    let _ = db.exec("VACUUM")?
+    let after = (std.sys.Fs.stat(path) ?? return session_error("Cannot inspect $path")).len.to_f64() / 1048576.0
+    let verb = if after > before { "grew by" } else { "reclaimed" }
+    let delta = std.text.fmt_f64_fixed_ties_even((before-after).abs(),1)
+    let first = std.text.fmt_f64_fixed_ties_even(before,1)
+    let last = std.text.fmt_f64_fixed_ties_even(after,1)
+    Outcome { text:"Optimized 1 FTS index(es).\nDatabase size: $first MB -> $last MB ($verb $delta MB)" }
+}

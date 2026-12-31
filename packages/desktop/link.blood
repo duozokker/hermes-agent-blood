@@ -1,0 +1,207 @@
+/// The WebSocket to a session host. It lives in a task of its own, so a slow network never stops the window: the
+/// window hands over frames and takes news, both through one locked `Post`.
+namespace hermes.desktop
+
+/// `shared/src/reconnect-backoff.ts`: the longest wait before a new attempt doubles from here to there.
+const FIRST_WAIT_MS: u64 = 300
+const LONGEST_WAIT_MS: u64 = 15_000
+/// A connection that dies sooner counts as a failed attempt.
+const STABLE_MS: u64 = 5_000
+
+/// `shared/src/gateway-liveness-policy.ts`: silence this long is asked about, and an unanswered question ends the
+/// connection; while a turn runs only the second one does.
+const SILENT_MS: u64 = 15_000
+const PING_MS: u64 = 5_000
+const AGAIN_MS: u64 = 3_000
+
+pub enum News { Up, Frame(str), Down(str), Probed(str) }
+
+priv struct Post {
+    news: Vec<News> = []
+    out: Vec<str> = []
+    busy: bool = false
+    url: str
+    /// Counts the addresses, so that nothing of an earlier one is told.
+    turn: u64 = 0
+    /// An address to test beside the connection.
+    probe: str = ""
+    /// Someone asked for a new attempt now.
+    hurry: bool = false
+    over: bool = false
+}
+
+pub struct Wire { priv line: std.sync.Shared<std.sync.Mutex<Post>> }
+
+/// A wire to `url`, or to nowhere yet.
+pub fn Wire.new(url: str) -> Wire { Wire { line: std.sync.Shared.new_mutex(Post { url: url.clone() }) } }
+
+pub fn Wire.release(move w: Wire) {
+    let Wire { line } = move w
+    std.sync.Shared.release_mutex(move line)
+}
+
+/// Hands over what the window has to send and takes what came in.
+pub fn Wire.trade(w: Wire, move out: Vec<str>, busy: bool) -> Vec<News> {
+    std.sync.Shared.with_mutex(w.line) { mut l =>
+        for f in out { l.out.push(f.clone()) }
+        l.busy = busy
+        std.mem.take(mut l.news)
+    }
+}
+
+pub fn Wire.hurry(w: Wire) { std.sync.Shared.with_mutex(w.line) { mut l => l.hurry = true } }
+
+/// Leaves the present address for `url`.
+pub fn Wire.aim(w: Wire, url: str) {
+    std.sync.Shared.with_mutex(w.line) { mut l =>
+        l.url = url.clone()
+        l.turn += 1
+        l.news.clear()
+        l.out.clear()
+        l.hurry = true
+    }
+}
+
+/// Asks `keep_testing` to dial `url` once; `Probed` tells how it went.
+pub fn Wire.test(w: Wire, url: str) { std.sync.Shared.with_mutex(w.line) { mut l => l.probe = url.clone() } }
+
+/// Ends `keep` and `keep_testing`.
+pub fn Wire.end(w: Wire) { std.sync.Shared.with_mutex(w.line) { mut l => l.over = true } }
+
+priv fn Wire.tell(w: Wire, turn: u64, n: News) { std.sync.Shared.with_mutex(w.line) { mut l => if l.turn == turn { l.news.push(n.clone()) } } }
+
+priv fn Wire.over(w: Wire) -> bool { std.sync.Shared.with_mutex(w.line) { mut l => l.over } }
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// The address behind what a user types: a scheme is optional, a path is kept (`electron/connection-config.ts`).
+pub fn base_url(typed: str) -> Result<str, str> {
+    let base = typed.trim()
+    if base.is_empty() { return .Err("Remote gateway URL is required.") }
+    if !base.contains("://") { base = "http://$base" }
+    let (scheme, rest) = match (try base.split_once("://")) { .Ok(p) => (std.text.ascii_lower_str(p.before), p.after), .Err(_) => ("", base) }
+    if !(scheme is "http" | "https") { return .Err("Remote gateway URL must be http:// or https://, got $scheme:") }
+    for mark in ["#", "?"] { if (try rest.split_once(mark)) is .Ok(p) { rest = p.before } }
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    if rest.is_empty() || rest.contains(" ") { return .Err("Remote gateway URL is not valid: $typed") }
+    .Ok("$scheme://$rest")
+}
+
+/// Where the WebSocket of the gateway at `base` is.
+pub fn socket_url(base: str, token: str) -> str {
+    let out = "ws${base[4..]}/api/ws?token="
+    std.url.encode_component(mut out, token)
+    out
+}
+
+/// The longest wait before attempt `n`, counted from 0.
+pub fn wait_ceiling(n: u64) -> u64 { if n > 6 { LONGEST_WAIT_MS } else { std.num.min<u64>(FIRST_WAIT_MS << n, LONGEST_WAIT_MS) } }
+
+/// How many attempts failed in a row, once a connection ended that was open for `open_ms`.
+pub fn failed_after(failed: u64, open_ms: u64) -> u64 { if open_ms >= STABLE_MS { 0 } else { failed } }
+
+pub enum Silence { Fine, Ask, Dead }
+
+/// When the host was last heard, and the question about its silence.
+pub struct Pulse { priv heard: u64, priv asked: u64 = 0, priv missed: u64 = 0 }
+
+pub fn Pulse.new(now: u64) -> Pulse { Pulse { heard: now } }
+
+/// What the silence until `now` calls for; `busy` while a turn runs.
+pub fn Pulse.check(mut p: Pulse, now: u64, busy: bool) -> Silence {
+    if p.asked > 0 && now - p.asked >= PING_MS {
+        p.missed += 1
+        if !busy || p.missed >= 2 { return .Dead }
+        p.heard = now - SILENT_MS + AGAIN_MS
+        p.asked = 0
+    }
+    if p.asked > 0 || now - p.heard < SILENT_MS { return .Fine }
+    p.asked = now
+    .Ask
+}
+
+/// Connects, carries frames, and connects again, until `end`.
+pub fn Wire.keep(w: Wire) needs { hermes.socket.Sockets, std.sys.Clock, std.sys.Random } {
+    let failed: u64 = 0
+    let last: u64 = 0
+    while !w.over() {
+        let (url, turn) = std.sync.Shared.with_mutex(w.line) { mut l => (l.url.clone(), l.turn) }
+        if url.is_empty() { nap(50); continue }
+        if turn != last { last = turn; failed = 0 }
+        let open_ms: u64 = 0
+        let why = match move (try dial(url)) {
+            .Ok(c) => {
+                // What was written to a dead connection is asked for again by its owner, never sent twice.
+                std.sync.Shared.with_mutex(w.line) { mut l => l.out.clear() }
+                w.tell(turn, .Up)
+                let began = now_ms()
+                let why = w.carry(turn, mut c)
+                open_ms = now_ms() - began
+                hermes.socket.Sockets.close(move c, 1000)
+                why
+            }
+            .Err(e) => refusal(e)
+        }
+        if w.over() { return }
+        w.tell(turn, .Down(why))
+        failed = failed_after(failed, open_ms)
+        let wait = std.rand.below(std.rand.Bound(wait_ceiling(failed))) ?? 0
+        failed += 1
+        while wait > 0 {
+            let stop = std.sync.Shared.with_mutex(w.line) { mut l => let h = l.hurry; l.hurry = false; h || l.over }
+            if stop { break }
+            let part = std.num.min<u64>(wait, 50)
+            nap(part)
+            wait -= part
+        }
+    }
+}
+
+/// Dials the addresses given to `test`, until `end`.
+pub fn Wire.keep_testing(w: Wire) needs { hermes.socket.Sockets, std.sys.Clock } {
+    while !w.over() {
+        let url = std.sync.Shared.with_mutex(w.line) { mut l => std.mem.take(mut l.probe) }
+        if url.is_empty() { nap(50); continue }
+        let why = match move (try dial(url)) {
+            .Ok(c) => { hermes.socket.Sockets.close(move c, 1000); "" }
+            .Err(e) => refusal(e)
+        }
+        std.sync.Shared.with_mutex(w.line) { mut l => l.news.push(.Probed(why)) }
+    }
+}
+
+priv fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+priv fn dial(url: str) -> hermes.socket.Connection needs { hermes.socket.Sockets } fails { hermes.socket.SocketError } {
+    hermes.socket.Sockets.open(hermes.socket.Dial { url: url.clone(), local: url.starts_with("ws://") })?
+}
+
+priv fn refusal(e: hermes.socket.SocketError) -> str {
+    if e.status == 401 || e.status == 403 { "Hermes refused the token of this app." } else { e.message.clone() }
+}
+
+/// Carries frames until the connection ends, and tells why it did.
+priv fn Wire.carry(w: Wire, turn: u64, mut c: hermes.socket.Connection) -> str needs { hermes.socket.Sockets, std.sys.Clock } {
+    let pulse = Pulse.new(now_ms())
+    loop {
+        // Another address takes the frames that wait: they are for its host.
+        let (out, busy, over) = std.sync.Shared.with_mutex(w.line) { mut l =>
+            let over = l.over || l.turn != turn
+            (if over { [] } else { std.mem.take(mut l.out) }, l.busy, over)
+        }
+        if over { return "" }
+        for f in out { if (try hermes.socket.Sockets.send(mut c, f)) is .Err(e) { return e.message } }
+        match (try hermes.socket.Sockets.next(mut c, 15)) {
+            .Ok(.Text(text)) => { pulse = Pulse.new(now_ms()); w.tell(turn, .Frame(text)); continue }
+            .Ok(.Binary(_)) => { pulse = Pulse.new(now_ms()); continue }
+            .Ok(.Quiet) => {}
+            .Ok(.Closed { reason, .. }) => return if reason.is_empty() { "Hermes closed the connection." } else { reason }
+            .Err(e) => return e.message
+        }
+        match pulse.check(now_ms(), busy) {
+            .Fine => {}
+            .Ask => if (try hermes.socket.Sockets.send(mut c, r#"{"jsonrpc":"2.0","id":"ping","method":"gateway.ping","params":{}}"#)) is .Err(e) { return e.message }
+            .Dead => return "Hermes did not answer in time."
+        }
+    }
+}

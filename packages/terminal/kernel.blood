@@ -1,0 +1,385 @@
+/// The Python process behind `execute_code`: one per session, kept between calls.
+///
+/// Whoever runs a cell drives it: reads what it prints, answers its tool calls and watches the clock.
+/// Nothing runs beside that, so a kernel at rest is only a child waiting on its input.
+namespace hermes.terminal
+
+/// What the next bytes of the output are.
+priv enum Stage { Raw, Length, Body { bytes: u64 } }
+
+pub linear struct Kernel {
+    /// The session or subagent it belongs to, and with the settings it was started for.
+    priv owner: str
+    priv key: str
+    priv child: std.sys.IoChild
+    /// Read directly after the spawn: a child that was reaped answers 0.
+    priv pid: u64
+    priv stop: Option<std.sys.Command>
+    priv mark: str
+    priv stage: Stage
+    priv pending: std.bytes.Bytes
+    priv err_pending: std.bytes.Bytes
+    priv cells: u64
+    priv used_ms: u64
+    /// A subagent's kernel lives as long as the subagent, whatever the limit says.
+    priv pinned: bool
+}
+
+/// Which kernels are in use, and why some are gone.
+pub struct Desk {
+    priv busy: Vec<str> = []
+    priv lost: Vec<(str, str)> = []
+}
+
+pub fn Desk.new() -> Desk { Desk {} }
+
+test "a fresh kernel desk accepts and releases a session" {
+    provide { hermes.core.Front.Silent, std.sys.Clock.Test } {
+        let desk = std.sync.Mutex.new(Desk.new())
+        assert claim(desk, "one")
+        unclaim(desk, "one")
+        assert std.sync.Mutex.into_inner(move desk).busy.is_empty()
+    }
+}
+
+pub fn no_kernels() -> std.sync.Mutex<Vec<Kernel>> { std.sync.Mutex.new(Vec.new_linear<Kernel>()) }
+
+/// Ends the process with everything its cells started.
+pub fn end_kernel(move k: Kernel) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let Kernel { child, pid, stop, .. } = move k
+    stop_there(stop)
+    kill_tree(pid, 1000)
+    child.abort()
+}
+
+pub enum Pick { Key { key: str }, Owner { owner: str }, UnusedSince { ms: u64 }, Oldest, Any }
+
+/// Takes one kernel at rest out of the list.
+pub fn take_kernel(kernels: std.sync.Mutex<Vec<Kernel>>, pick: Pick) -> Option<Kernel> {
+    kernels.with { mut all =>
+        let found: Option<u64> = .None
+        let oldest = 0xFFFF_FFFF_FFFF_FFFFu64
+        for i in 0..all.len_linear() {
+            let k = all.view_linear()[i]
+            let hit = match pick {
+                .Key { key } => k.key == key,
+                .Owner { owner } => k.owner == owner,
+                .UnusedSince { ms } => k.used_ms < ms,
+                .Oldest => !k.pinned && k.used_ms < oldest,
+                .Any => true,
+            }
+            if !hit { continue }
+            found = .Some(i)
+            oldest = k.used_ms
+        }
+        match found {
+            .Some(i) => all.try_remove(i),
+            .None => .None,
+        }
+    }
+}
+
+/// Ends all kernels at rest that `pick` names, and answers how many that were.
+pub fn end_kernels(kernels: std.sync.Mutex<Vec<Kernel>>, pick: Pick) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let n = 0u64
+    loop {
+        match move take_kernel(kernels, pick) {
+            .Some(k) => end_kernel(move k),
+            .None => return n,
+        }
+        n = n + 1
+    }
+}
+
+pub fn close_kernels(move kernels: std.sync.Mutex<Vec<Kernel>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    std.sync.Mutex.into_inner(move kernels).drain_with(|move k| end_kernel(move k))
+}
+
+/// Remembers why a kernel is gone, for the owner's next call.
+priv fn mark_lost(desk: std.sync.Mutex<Desk>, key: str, why: str) {
+    desk.with { mut d =>
+        d.lost.retain({ l => l.0 != key })
+        d.lost.push((key.clone(), why.clone()))
+        // Sessions that never come back must not pile up.
+        if d.lost.len() > 256 { let _ = d.lost.try_remove(0) }
+    }
+}
+
+priv fn take_lost(desk: std.sync.Mutex<Desk>, key: str) -> str {
+    desk.with { mut d =>
+        let why = ""
+        for l in d.lost { if l.0 == key { why = l.1.clone() } }
+        d.lost.retain({ l => l.0 != key })
+        why
+    }
+}
+
+/// Ends kernels that rested too long and makes room for one more.
+priv fn make_room(kernels: std.sync.Mutex<Vec<Kernel>>, desk: std.sync.Mutex<Desk>, max: u64, idle_ms: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let since = wall_ms().saturating_sub(idle_ms)
+    while lose_kernel(kernels, desk, .UnusedSince { ms: since }, "idle") {}
+    let busy = desk.with { mut d => d.busy.len() }
+    while count_kernels(kernels) + busy > max {
+        if !lose_kernel(kernels, desk, .Oldest, "evicted") { return }
+    }
+}
+
+/// Ends the kernel `pick` names and remembers why. False when there is none.
+priv fn lose_kernel(kernels: std.sync.Mutex<Vec<Kernel>>, desk: std.sync.Mutex<Desk>, pick: Pick, why: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    match move take_kernel(kernels, pick) {
+        .None => false,
+        .Some(k) => {
+            mark_lost(desk, k.key, why)
+            end_kernel(move k)
+            true
+        },
+    }
+}
+
+priv fn count_kernels(kernels: std.sync.Mutex<Vec<Kernel>>) -> u64 {
+    kernels.with { mut all =>
+        let n = 0u64
+        for k in all.view_linear() { if !k.pinned { n = n + 1 } }
+        n
+    }
+}
+
+/// A kernel to run the next cell in, and what became of the one before it.
+pub linear struct Ready {
+    kernel: Kernel
+    reused: bool
+    state_reset: bool
+    lost: str
+}
+
+/// What a kernel is started with.
+pub struct Setup {
+    owner: str
+    key: str
+    pinned: bool
+    /// The command that becomes the interpreter.
+    sent: Sent
+    tools: Vec<str>
+}
+
+priv fn start_kernel(s: Setup) -> Kernel
+    needs { std.sys.Process, std.sys.Random, std.sys.Clock } fails { std.sys.IoError }
+{
+    let child = std.sys.spawn_io(s.sent.cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true
+    })?
+    let pid = child.pid().to_u64()
+    let mark = "@@HERMES-KERNEL-${token(12)}@@"
+    let hello = hermes.core.Obj.new()
+    hello.text("mark", mark)
+    hello.text("tools", tools_module(s.tools))
+    let k = Kernel {
+        owner: s.owner.clone(), key: s.key.clone(), child: move child, pid, stop: s.sent.stop.clone(), mark, stage: .Raw
+        pending: std.bytes.Bytes.new(), err_pending: std.bytes.Bytes.new(), cells: 0, used_ms: wall_ms(), pinned: s.pinned
+    }
+    k.tell(hermes.core.Obj.encode(move hello))
+    // What a remote login shell says first is not a cell's output.
+    let gate = Gate.new(s.sent.framed)
+    let timer = std.time.Timer.start()
+    while !gate.open && timer.elapsed_ms() < 20_000 {
+        let piece = std.bytes.Bytes.new()
+        match (try k.child.read_stdout_within(mut piece, SLICE_NS)) {
+            .Ok(0) => break,
+            .Ok(_) => { k.pending.push_bytes(gate.pass(piece.view_of()).view_of()) },
+            .Err(e) => { if !(e.kind is .TimedOut) { break } },
+        }
+    }
+    k
+}
+
+/// How the process ended, or -1 while it runs.
+pub fn Kernel.exit_code(mut k: Kernel) -> i64 { exit_number((k.child.wait_within(500_000_000) ?? .None) ?? .Unknown) }
+
+/// Sends one line. A kernel that is gone shows at the next read.
+priv fn Kernel.tell(mut k: Kernel, line: str) { k.child.write_all(std.bytes.of_str("$line\n").view_of()) ?? () }
+
+/// The session's kernel, or a new one. The caller holds the key.
+pub fn ready_kernel(kernels: std.sync.Mutex<Vec<Kernel>>, desk: std.sync.Mutex<Desk>, s: Setup, reset: bool, max: u64, idle_ms: u64) -> Ready
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { std.sys.IoError }
+{
+    make_room(kernels, desk, max, idle_ms)
+    let lost = take_lost(desk, s.key)
+    let state_reset = false
+    match move take_kernel(kernels, .Key { key: s.key.clone() }) {
+        .None => (),
+        .Some(k) => {
+            let dead = (k.child.try_wait() ?? .Some(.Unknown)) is .Some(_)
+            if !dead && !reset { return Ready { kernel: move k, reused: true, state_reset: false, lost: "" } }
+            end_kernel(move k)
+            if dead { lost = "died" }
+            state_reset = reset
+        },
+    }
+    if reset { lost = "" }
+    match (try start_kernel(s)) {
+        .Ok(k) => Ready { kernel: move k, reused: false, state_reset, lost },
+        .Err(e) => {
+            if lost.len() > 0 { mark_lost(desk, s.key, lost) }
+            fail e
+        },
+    }
+}
+
+/// Puts a kernel back for the next call.
+pub fn rest_kernel(kernels: std.sync.Mutex<Vec<Kernel>>, move k: Kernel) needs { std.sys.Clock } {
+    k.used_ms = wall_ms()
+    kernels.with { mut all => all.push_linear(move k) }
+}
+
+/// Waits until no other cell of this session runs. False when the turn was stopped meanwhile.
+pub fn claim(desk: std.sync.Mutex<Desk>, key: str) -> bool needs { hermes.core.Front, std.sys.Clock } {
+    loop {
+        let mine = desk.with { mut d =>
+            let free = !d.busy.contains(key)
+            if free { d.busy.push(key.clone()) }
+            free
+        }
+        if mine { return true }
+        if hermes.core.Front.stopped() { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+pub fn unclaim(desk: std.sync.Mutex<Desk>, key: str) { desk.with { mut d => d.busy.retain({ b => b != key }) } }
+
+/// Cuts the first `n` bytes off `from`.
+priv fn take_bytes(mut from: std.bytes.Bytes, n: u64) -> std.bytes.Bytes {
+    let first = std.bytes.Bytes.new()
+    let rest = std.bytes.Bytes.new()
+    first.push_bytes(from.view_of()[0..n])
+    rest.push_bytes(from.view_of()[n..from.len()])
+    from = move rest
+    first
+}
+
+/// Moves what comes before `mark` into `out` and drops the mark. Without one, only an end that could
+/// be the start of a mark stays behind.
+priv fn read_to_mark(mut from: std.bytes.Bytes, mark: str, mut out: Capture) -> bool {
+    let size = from.len()
+    let at = std.bytes.find(from.view_of(), 0, size, std.bytes.of_str(mark).view_of())
+    let found = at + mark.len() <= size
+    let before = take_bytes(mut from, if found { at } else { size.saturating_sub(mark.len() - 1) })
+    out.add(before.view_of())
+    if found { let _ = take_bytes(mut from, mark.len()) }
+    found
+}
+
+priv const MAX_FRAME: u64 = 67_108_864
+
+priv enum Got { Frame { value: std.json.Value }, Nothing, Closed }
+
+/// Reads on until a frame is complete or nothing came for a moment.
+priv fn Kernel.next(mut k: Kernel, mut raw: Capture) -> Got {
+    loop {
+        match k.stage.clone() {
+            .Raw => {
+                if read_to_mark(mut k.pending, "\n${k.mark} ", mut raw) {
+                    k.stage = .Length
+                    continue
+                }
+            },
+            .Length => {
+                if std.bytes.find_byte_opt(k.pending.view_of(), '\n') is .Some(at) {
+                    let line = take_bytes(mut k.pending, at + 1)
+                    let size: Option<u64> = try std.text.parse_u64(std.text.from_utf8_lossy(line.view_of()).trim())
+                    // Printed text ends at 5 million characters: a longer frame is not from the runner.
+                    if size is .Some(bytes) && bytes > MAX_FRAME { return .Closed }
+                    k.stage = if size is .Some(bytes) { .Body { bytes } } else { .Raw }
+                    continue
+                }
+            },
+            .Body { bytes } => {
+                if k.pending.len() >= bytes {
+                    let body = take_bytes(mut k.pending, bytes)
+                    k.stage = .Raw
+                    return .Frame { value: std.json.Value.parse(std.text.from_utf8_lossy(body.view_of())) ?? .Null }
+                }
+            },
+        }
+        let got = try k.child.read_stdout_within(mut k.pending, SLICE_NS)
+        let _ = k.child.read_stderr_within(mut k.err_pending, 0) ?? 0
+        match got {
+            .Ok(0) => {
+                raw.add(k.pending.view_of())
+                k.pending.clear()
+                return .Closed
+            },
+            .Ok(_) => (),
+            .Err(e) => return if e.kind is .TimedOut { .Nothing } else { .Closed },
+        }
+    }
+}
+
+/// How a cell ended. Without a reply the process died or was stopped.
+pub struct CellEnd {
+    ending: Ending
+    reply: Option<std.json.Value>
+    /// Bytes its programs wrote past Python.
+    raw: Capture
+    err: Capture
+    calls: Calls
+    ms: u64
+}
+
+/// Runs one cell to its end and answers its tool calls meanwhile.
+pub fn Kernel.run_cell(mut k: Kernel, cell: Cell) -> CellEnd
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, hermes.core.Tools, hermes.core.Front }
+{
+    // What came between two cells belongs to neither.
+    while (try k.child.read_stdout_within(mut k.pending, 0)) is .Ok(n) { if n == 0 { break } }
+    while (try k.child.read_stderr_within(mut k.err_pending, 0)) is .Ok(n) { if n == 0 { break } }
+    k.pending.clear()
+    k.err_pending.clear()
+    k.stage = .Raw
+    k.cells = k.cells + 1
+    let ask = hermes.core.Obj.new()
+    ask.text("code", cell.code)
+    ask.text("cwd", cell.cwd)
+    k.tell(hermes.core.Obj.encode(move ask))
+    let timer = std.time.Timer.start()
+    let end = CellEnd { ending: .Exited, reply: .None, raw: Capture.new(0), err: Capture.new(0), calls: Calls {}, ms: 0 }
+    loop {
+        if hermes.core.Front.stopped() { end.ending = .Interrupted }
+        else if timer.elapsed_ms() >= cell.timeout_s.saturating_mul(1000) { end.ending = .TimedOut }
+        if !(end.ending is .Exited) { break }
+        match k.next(mut end.raw) {
+            .Nothing => (),
+            .Closed => break,
+            .Frame { value } => {
+                let .Some(tool) = hermes.core.text_at(value, "call") else {
+                    end.reply = .Some(value.clone())
+                    break
+                }
+                // A turn stopped, or a cell out of time, starts nothing more.
+                if hermes.core.Front.stopped() { end.ending = .Interrupted; break }
+                if timer.elapsed_ms() >= cell.timeout_s.saturating_mul(1000) { end.ending = .TimedOut; break }
+                let said = answer_call(cell, mut end.calls, tool, hermes.core.at(value, "args") ?? .Null)
+                let o = hermes.core.Obj.new()
+                o.uint("n", hermes.core.uint_at(value, "n") ?? 0)
+                o.text("result", said)
+                k.tell(hermes.core.Obj.encode(move o))
+            },
+        }
+    }
+    // The reply and the rest of the error output come through two pipes.
+    let from = timer.elapsed_ms()
+    while !read_to_mark(mut k.err_pending, k.mark, mut end.err) {
+        if end.reply is .None || timer.elapsed_ms() - from > 2000 { break }
+        if (try k.child.read_stderr_within(mut k.err_pending, SLICE_NS)) is .Ok(0) { break }
+    }
+    if end.reply is .None {
+        end.err.add(k.err_pending.view_of())
+        k.err_pending.clear()
+    }
+    end.ms = timer.elapsed_ms()
+    end
+}

@@ -1,0 +1,485 @@
+namespace hermes.compact
+
+priv layer Shelf(kept: std.sync.Shared<std.sync.Mutex<Vec<Vec<hermes.core.Message>>>>, works: bool): History {
+    fn replace(_session_id: str, messages: Vec<hermes.core.Message>) -> bool {
+        if works { std.sync.Shared.with_mutex(kept) { mut k => k.push(messages.clone()) } }
+        works
+    }
+}
+
+priv fn done(o: Outcome) -> Vec<hermes.core.Message> { if o is .Done { history, .. } { history.clone() } else { [] } }
+
+priv fn name(o: Outcome) -> str {
+    match o {
+        .Nothing => "nothing",
+        .Stopped => "stopped",
+        .Aborted(_) => "aborted",
+        .Grew => "grew",
+        .Busy => "busy",
+        .Done { error, .. } => if error == "" { "summary" } else { "fallback" },
+    }
+}
+
+priv fn chat(n: u64) -> Vec<hermes.core.Message> {
+    let rows: Vec<hermes.core.Message> = []
+    for i in 0..n { rows.push(if i % 2 == 0 { t_user("msg $i ${"word ".repeat(400)}") } else { t_reply("msg $i ${"word ".repeat(400)}") }) }
+    rows
+}
+
+/// Rounds of one tool call each, too many for the tail.
+priv fn rounds(mut rows: Vec<hermes.core.Message>, from: u64, to: u64) {
+    for i in from..to {
+        rows.push(t_call("call_$i", "inspect_shard", "x".repeat(440)))
+        rows.push(t_result("call_$i", "result-$i:${"r".repeat(110)}"))
+    }
+}
+
+priv fn long_turn(request: hermes.core.Message, groups: u64) -> Vec<hermes.core.Message> {
+    let rows: Vec<hermes.core.Message> = [t_system(), t_user("older request"), t_reply("older request completed"), request.clone()]
+    rounds(mut rows, 0, groups)
+    rows
+}
+
+/// Compacts once with this answer of the side model, as if the user had asked for it.
+priv fn once(mut state: State, rows: Vec<hermes.core.Message>, policy: Policy, answer: TAnswer) -> Outcome {
+    let answers: Vec<TAnswer> = [answer.clone()]
+    let w = std.sync.Shared.new_mutex(t_world(answers))
+    defer std.sync.Shared.release_mutex(move w)
+    provide { TScribe(w), TScreen(w), TCensor, TNowhere, std.sys.Clock.Fixed } { compact(mut state, "s", policy, rows, true, .None, true) }
+}
+
+priv fn split_policy(tail: u64, first: u64) -> Policy {
+    let p = t_policy(100_000, tail, 3)
+    p.protect_first = first
+    p
+}
+
+const DOWN: hermes.core.ModelErrorKind = .Timeout
+priv fn down() -> TAnswer { .Breaks { kind: DOWN, status: 0, message: "timed out" } }
+priv fn good() -> TAnswer { .Says("## Goal\nRead logs.") }
+
+test "what each failure does to the conversation" {
+    let cases: Vec<(hermes.core.ModelErrorKind, u16, str)> = [
+        (.Auth, 401, "aborted"), (.Billing, 402, "aborted"), (.Network, 0, "aborted"), (.ServerError, 500, "aborted"),
+        (.Overloaded, 503, "aborted"), (.Malformed, 0, "aborted"), (.Cancelled, 0, "stopped"),
+        (.Timeout, 0, "fallback"), (.RateLimit, 429, "fallback"), (.BadRequest, 400, "fallback"), (.ModelNotFound, 0, "fallback"),
+    ]
+    for (kind, status, expected) in cases {
+        let s = State {}
+        assert name(once(mut s, chat(14), split_policy(200, 0), .Breaks { kind, status, message: "no" })) == expected
+        assert (s.compactions == 1) == (expected == "fallback")
+        let strict = split_policy(200, 0)
+        strict.abort_on_failure = true
+        let t = State {}
+        assert name(once(mut t, chat(14), strict, .Breaks { kind, status, message: "no" })) == (if expected == "stopped" { "stopped" } else { "aborted" })
+    }
+}
+
+test "the third overload in a row commits a plain summary, a good one restarts the count" {
+    let s = State {}
+    let busy: TAnswer = .Breaks { kind: .Overloaded, status: 503, message: "Our servers are currently overloaded." }
+    for _ in 0..2 { assert name(once(mut s, chat(14), split_policy(200, 0), busy)) == "aborted" }
+    assert name(once(mut s, chat(14), split_policy(200, 0), busy)) == "fallback"
+    let t = State {}
+    for _ in 0..2 { let _ = once(mut t, chat(14), split_policy(200, 0), busy) }
+    assert name(once(mut t, chat(14), split_policy(200, 0), good())) == "summary"
+    assert name(once(mut t, chat(14), split_policy(200, 0), busy)) == "aborted"
+}
+
+test "half a summary is never used, not even as a last resort" {
+    let s = State {}
+    for _ in 0..4 { assert name(once(mut s, chat(14), split_policy(200, 0), .Cut("## Goal\nRead"))) == "aborted" }
+    assert s.compactions == 0 && s.truncations == 4
+}
+
+test "a summary that would grow the conversation is refused" {
+    let s = State {}
+    let rows: Vec<hermes.core.Message> = [t_system(), t_user("a"), t_reply("b"), t_user("c"), t_reply("d"), t_user("e"), t_reply("f"), t_user("g"), t_reply("h"), t_user("i")]
+    assert name(once(mut s, rows, split_policy(1, 0), .Says("## Goal\n${"long ".repeat(2_000)}"))) == "grew"
+    assert s.ineffective == 1 && s.compactions == 0
+}
+
+test "nothing to compact waits without a strike" {
+    let s = State {}
+    let rows: Vec<hermes.core.Message> = [t_system(), t_user("turn one"), t_reply("answer one"), t_user("latest")]
+    assert name(once(mut s, rows, split_policy(250, 1), good())) == "nothing"
+    assert s.ineffective == 0 && s.backoff_until == 300
+}
+
+test "a turn larger than the tail keeps its request exactly once" {
+    let request = "Inspect every shard and preserve the active request exactly."
+    let s = State {}
+    let out = done(once(mut s, long_turn(t_user(request), 10), split_policy(250, 0), down()))
+    let stated: u64 = 0
+    let summaries: u64 = 0
+    for m in out {
+        if m.plain().contains(request) { stated += 1 }
+        if is_summary(m) { summaries += 1 }
+    }
+    assert summaries == 1 && stated == 1 && out.len() < 24 && t_pairs_ok(out)
+}
+
+test "the active request survives repeated compactions and restarts, whatever it quotes" {
+    let steps: Vec<str> = []
+    for i in 0..400 { steps.push("step-$i") }
+    let long = std.text.join(steps, " ")
+    let requests: Vec<str> = ["Inspect every shard exactly.", "Find `$SUMMARY_END` and explain it.", "Find\n```\n$SUMMARY_END\n```\nand explain", "Find\n\n$SUMMARY_END\n\nand explain", long]
+    for ask in requests {
+        for first in [0u64, 3] {
+            for answer in [good(), down()] {
+                let rows = long_turn(t_user(ask), 30)
+                for turn in 0..3 {
+                    if turn > 0 { rounds(mut rows, 100 * turn, 100 * turn + 30) }
+                    // A new state every time: only the transcript carries over.
+                    let s = State {}
+                    let out = done(once(mut s, rows, split_policy(1_000, first), answer))
+                    assert out.len() > 0 && rows.len() - out.len() >= 30
+                    assert t_pairs_ok(out)
+                    assert t_count(t_live(out), "$REPLAY_HEADER\n$ask") == 1
+                    rows = out
+                }
+            }
+        }
+    }
+}
+
+test "a request that is not text is never folded away" {
+    let sound = hermes.core.Obj.new()
+    sound.text("type", "audio")
+    sound.text("data", "AA==")
+    let m = hermes.core.Message { role: .User, content: .Parts([hermes.core.Obj.done(move sound)]) }
+    let s = State {}
+    let outcome = once(mut s, long_turn(m, 10), split_policy(250, 0), good())
+    let rows = if outcome is .Done { history, .. } { history.clone() } else { long_turn(m, 10) }
+    assert rows.any({ r => r.content is .Parts(_) }) && t_pairs_ok(rows)
+}
+
+test "a tool round behind a merged summary is kept or summarized" {
+    for before in 0..4 {
+        for after in 1..5 {
+            for last in [2u64, 6, 12] {
+                let rows: Vec<hermes.core.Message> = [t_system(), t_user("Fix the login test.")]
+                for i in 0..before {
+                    rows.push(t_call("b$i", "read_file", "{}"))
+                    rows.push(t_result("b$i", "RESULT_b$i ${"x ".repeat(900)}"))
+                }
+                let carrier = t_call("c10", "read_file", "{}")
+                carrier.content = .Text("$PRIOR_START\n\n\n$PRIOR_END\n\n$SUMMARY_PREFIX\n## Goal\nEarlier work.\n\n$SUMMARY_END")
+                carrier.carry.push((SUMMARY_KEY.clone(), .Bool(true)))
+                rows.push(carrier)
+                rows.push(t_result("c10", "RESULT_c10 ${"y ".repeat(900)}"))
+                for i in 0..after {
+                    rows.push(t_call("a$i", "read_file", "{}"))
+                    rows.push(t_result("a$i", "RESULT_a$i ${"z ".repeat(900)}"))
+                }
+                let answers: Vec<TAnswer> = [good()]
+                let w = std.sync.Shared.new_mutex(t_world(answers))
+                defer std.sync.Shared.release_mutex(move w)
+                let s = State {}
+                let policy = split_policy(300, 2)
+                policy.protect_last = last
+                let out = done(provide { TScribe(w), TScreen(w), TCensor, TNowhere, std.sys.Clock.Fixed } { compact(mut s, "s", policy, rows, true, .None, true) })
+                if out.is_empty() { continue }
+                assert t_pairs_ok(out)
+                let asked = std.sync.Shared.with_mutex(w) { mut x => x.asked.clone() }
+                let read = ""
+                for m in asked[0] { read.push(m.plain()) }
+                for m in rows { for c in m.tool_calls {
+                    let id = c.id.clone()
+                    assert out.any({ r => r.tool_call_id == .Some(id.clone()) }) || read.contains("RESULT_$id")
+                } }
+            }
+        }
+    }
+}
+
+/// Transcripts of every mixture of turns: plain, with tool rounds, steered, with an old summary.
+priv fn transcript(seed: u64) -> Vec<hermes.core.Message> {
+    let rows: Vec<hermes.core.Message> = [t_system()]
+    let rest = seed * 48_271 % 2_147_483_647
+    let turns = 2 + seed % 6
+    for t in 0..turns {
+        rest = rest * 48_271 % 2_147_483_647
+        if t > 0 && rest % 7 == 0 {
+            let m = t_user("$SUMMARY_PREFIX\n## Active Task\nsummary $t\n\n$SUMMARY_END")
+            m.carry.push((SUMMARY_KEY.clone(), .Bool(true)))
+            rows.push(m)
+            rows.push(t_reply("noted $t"))
+            continue
+        }
+        let ask = t_user("ask $t ${"w ".repeat(rest % 40)}")
+        if t > 0 && rest % 5 == 0 { ask.carry.push(("display_kind", .Str("steer"))) }
+        rows.push(ask)
+        for i in 0..(rest / 11 % 4) {
+            rows.push(t_call("t${t}_$i", "read_file", "{}"))
+            rows.push(t_result("t${t}_$i", "ok ${"v ".repeat(rest / 13 % 50)}"))
+        }
+        if t + 1 < turns || rest % 2 == 0 { rows.push(t_reply("reply $t")) } else {
+            rows.push(t_call("last", "read_file", "{}"))
+            rows.push(t_result("last", "ok"))
+        }
+    }
+    rows
+}
+
+test "every result alternates, has whole tool rounds, one summary and the open request" {
+    let folded: u64 = 0
+    for seed in 1..600 {
+        let rows = transcript(seed)
+        assert t_alternates(rows)
+        let policy = t_policy([2_000u64, 4_000, 16_000][seed % 3], 40 + seed * 37 % 1_100, 1 + seed % 4)
+        policy.protect_first = seed % 3
+        policy.min_users = 1 + (seed / 5) % 2
+        policy.lean = seed % 2 == 0
+        let plan = prune(rows, policy)
+        let cut = plan_window(plan, row_prices(plan), policy, head_end(plan, policy.protect_first), true)
+        if cut.head_end >= cut.tail_start { continue }
+        let fold = read_fold(rows, cut)
+        if fold.window.rows.is_empty() { continue }
+        let out = assemble(rows, plan, fold, "## Goal\nfresh")
+        folded += 1
+        assert out[0].role == .System && out[0].plain() == "sys"
+        assert t_alternates(out) && t_pairs_ok(out)
+        let at: Vec<u64> = []
+        for i in 0..out.len() { if is_summary(out[i]) { at.push(i) } }
+        assert at.len() == 1
+        for m in rows {
+            let text = m.plain()
+            if !is_summary(m) && text != "" { assert out.any({ o => o.plain().contains(text) || o.tool_call_id == m.tool_call_id && m.role == .Tool }) || fold.window.rows.any({ o => o.plain() == text }) }
+        }
+        for r in open_requests(rows) { assert t_live(out.slice(at[0], out.len())).contains(r.text) }
+        let visible: Vec<hermes.core.Role> = []
+        for m in out { if visible_role(m) is .Some(role) && role != .System { visible.push(role) } }
+        assert visible[0] == .User
+    }
+    assert folded > 200
+}
+
+priv fn same(a: Vec<hermes.core.Message>, b: Vec<hermes.core.Message>) -> bool {
+    if a.len() > b.len() { return false }
+    for i in 0..a.len() { if a[i].to_json().encode() != b[i].to_json().encode() { return false } }
+    true
+}
+
+test "a long conversation compacts once and everything it still needs is there" {
+    let answers: Vec<TAnswer> = [.Says("## Goal\nPort the shards.")]
+    let w = std.sync.Shared.new_mutex(t_world(answers))
+    defer std.sync.Shared.release_mutex(move w)
+    let memory = std.sync.Shared.new_mutex(Map.new<str, State>())
+    defer std.sync.Shared.release_mutex(move memory)
+    let shelf: std.sync.Shared<std.sync.Mutex<Vec<Vec<hermes.core.Message>>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move shelf)
+    let rows: Vec<hermes.core.Message> = [t_system()]
+    let sent: Vec<hermes.core.Message> = []
+    let compactions: u64 = 0
+    provide { TScribe(w), TScreen(w), TCensor, Shelf(shelf, true), hermes.core.Settings.Of([("model.context_length", .from_u64(100_000))]), std.sys.Fs.Empty, std.sys.Clock.Test } {
+        provide { Folding(memory) } {
+            for turn in 0..30 {
+                rows.push(t_user("request $turn"))
+                let used: u64 = 0
+                for step in 0..4 {
+                    let answer = hermes.core.Compactor.shrink(hermes.core.ShrinkRequest { session_id: "s", model: "m", messages: rows.clone(), window: 100_000, used })
+                    if answer is .Shorter(shorter) {
+                        compactions += 1
+                        assert shorter.len() < rows.len() && t_pairs_ok(shorter) && t_alternates(shorter)
+                        assert shorter[0].plain() == "sys"
+                        assert t_count(t_live(shorter), "request $turn") == 1
+                        let stored = std.sync.Shared.with_mutex(shelf) { mut k => k[0].clone() }
+                        assert same(stored, shorter.slice(1, shorter.len())) && stored.len() + 1 == shorter.len()
+                        rows = shorter.clone()
+                    } else {
+                        // Nothing that was sent before has changed.
+                        assert same(sent, rows)
+                    }
+                    sent = rows.clone()
+                    used = request_tokens(rows, [])
+                    if step == 3 { rows.push(t_reply("answer $turn")) } else {
+                        rows.push(t_call("c${turn}_$step", "terminal", r#"{"command":"make"}"#))
+                        rows.push(t_result("c${turn}_$step", "line $turn $step ${"output ".repeat(560)}"))
+                    }
+                    std.sys.Clock.Test.advance(std.time.seconds(20))
+                }
+            }
+        }
+    }
+    assert compactions == 1
+    let world = std.sync.Shared.with_mutex(w) { mut s => s.shown.clone() }
+    assert world.any({ l => l == COMPACTING }) && world.any({ l => l == COMPACTED })
+    assert world.any({ l => l.starts_with("📦 Pre") })
+}
+
+priv fn refuse(settings: Vec<(str, std.json.Value)>, detail: str, answer: TAnswer) -> (hermes.core.Shrunk, Vec<str>) {
+    let answers: Vec<TAnswer> = [answer.clone()]
+    let w = std.sync.Shared.new_mutex(t_world(answers))
+    defer std.sync.Shared.release_mutex(move w)
+    let rows = chat(80)
+    rows.push(t_user("the last question"))
+    let state = State {}
+    let out = provide { TScribe(w), TScreen(w), TCensor, hermes.core.Settings.Of(settings.clone()), TNowhere, Guards.None, std.sys.Clock.Fixed } {
+        shrink(mut state, hermes.core.ShrinkRequest { session_id: "s", model: "m", messages: rows, window: 200_000, cause: .ContextOverflow, detail: detail.clone() })
+    }
+    (out, std.sync.Shared.with_mutex(w) { mut s => s.shown.clone() })
+}
+
+test "a refused request is compacted at once, for the window the provider states" {
+    let (out, shown) = refuse([], "This model's maximum context length is 32768 tokens.", good())
+    assert out is .Shorter(_) && shown.contains("🗜️ Context reduced to 32,768 tokens (was 200,000), retrying...")
+    if out is .Shorter(rows) { assert rows[rows.len() - 1].plain().contains("the last question") }
+    let (off, _) = refuse([("compression.enabled", .Bool(false))], "", good())
+    assert off is .Off
+    let (kept, _) = refuse([("compression.checkpoint_required", .Bool(true))], "", good())
+    if kept is .Unable(why) { assert why.contains("compression.checkpoint_required: false") } else { assert false }
+    let (failed, _) = refuse([], "", .Breaks { kind: .Auth, status: 401, message: "bad key sk-secret" })
+    if failed is .Unable(why) { assert why.contains("Compression aborted: bad key [REDACTED].") } else { assert false }
+}
+
+/// Asks once for every request, one session, on a shelf that `works`. Answers what came back, how
+/// often the side model was asked, and whether a context overflow would now end the session.
+priv fn asked_in_turn(works: bool, says: TAnswer, requests: Vec<hermes.core.ShrinkRequest>) -> (Vec<str>, u64, bool) {
+    let answers: Vec<TAnswer> = [says.clone()]
+    let w = std.sync.Shared.new_mutex(t_world(answers))
+    defer std.sync.Shared.release_mutex(move w)
+    let memory = std.sync.Shared.new_mutex(Map.new<str, State>())
+    defer std.sync.Shared.release_mutex(move memory)
+    let shelf: std.sync.Shared<std.sync.Mutex<Vec<Vec<hermes.core.Message>>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move shelf)
+    let out: Vec<str> = []
+    provide { TScribe(w), TScreen(w), TCensor, Shelf(shelf, works), hermes.core.Settings.None, Guards.None, TNowhere, std.sys.Clock.Fixed } {
+        for req in requests {
+            out.push(match answer(memory, req) {
+                .Unable(why) => why.clone(),
+                .Shorter(_) => "shorter",
+                .NotNeeded => "not needed",
+                .Off => "off",
+            })
+        }
+    }
+    (out, std.sync.Shared.with_mutex(w) { mut s => s.asked.len() }, exhausted(memory, "s", "context_overflow"))
+}
+
+priv fn overflowing(rows: Vec<hermes.core.Message>) -> hermes.core.ShrinkRequest {
+    hermes.core.ShrinkRequest { session_id: "s", model: "m", messages: rows.clone(), window: 200_000, cause: .ContextOverflow }
+}
+
+test "a compacted conversation that cannot be stored is not used, and waiting for it has an end" {
+    let opening = chat(80)
+    opening.push(t_user("next"))
+    let turn = hermes.core.ShrinkRequest { session_id: "s", model: "m", messages: opening, window: 200_000 }
+    let first = asked_in_turn(false, good(), [overflowing(chat(80))])
+    assert first.0 == [NOT_STORED.clone()] && first.1 == 1 && !first.2
+    // The same turn does not pay for another summary.
+    let waiting = asked_in_turn(false, good(), [overflowing(chat(80)), overflowing(chat(80)), overflowing(chat(80))])
+    assert waiting.0[1] == PAUSED && waiting.0[2] == PAUSED && waiting.1 == 1 && !waiting.2
+    let over = asked_in_turn(false, good(), [overflowing(chat(80)), overflowing(chat(80)), overflowing(chat(80)), overflowing(chat(80))])
+    assert over.0[3].contains("(unread_rows)") && over.1 == 1 && over.2
+    // The next turn tries again.
+    let again = asked_in_turn(false, good(), [overflowing(chat(80)), turn, overflowing(chat(80))])
+    assert again.0[2] == NOT_STORED && again.1 == 2 && !again.2
+}
+
+test "only a conversation that cannot shrink ends its session" {
+    let small: Vec<hermes.core.Message> = [t_system(), t_user("only this")]
+    assert asked_in_turn(true, good(), [overflowing(small)]).2
+    // The loop's attempts are used up although every compaction worked.
+    assert asked_in_turn(true, good(), [overflowing(chat(80))]).2
+    for kind in [hermes.core.ModelErrorKind.ServerError, .Auth, .Cancelled] {
+        assert !asked_in_turn(true, .Breaks { kind, status: 500, message: "no" }, [overflowing(chat(80))]).2
+    }
+    // Too many bytes in the newest message alone say nothing about the rest.
+    let huge = chat(4)
+    huge.push(t_user("x".repeat(100_000)))
+    let req = overflowing(huge)
+    req.cause = .PayloadTooLarge
+    assert !asked_in_turn(true, good(), [req]).2
+}
+
+test "a session that comes back after a pause compacts first, but not again before it has grown" {
+    let answers: Vec<TAnswer> = [good()]
+    let w = std.sync.Shared.new_mutex(t_world(answers))
+    defer std.sync.Shared.release_mutex(move w)
+    let rows = chat(80)
+    for i in 0..rows.len() { rows[i].carry.push(("timestamp", std.json.Value.from_f64(100.5))) }
+    rows.push(t_user("I am back"))
+    let ask = hermes.core.ShrinkRequest { session_id: "s", model: "m", messages: rows, window: 200_000 }
+    let on: Vec<(str, std.json.Value)> = [("compression.idle_compact_after_seconds", .from_u64(1_800))]
+    provide { TScribe(w), TScreen(w), TCensor, TNowhere, Guards.None, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_800))
+        let s = State {}
+        provide { hermes.core.Settings.Of(on.clone()) } { assert shrink(mut s, ask) is .NotNeeded }
+        std.sys.Clock.Test.advance(std.time.seconds(300))
+        provide { hermes.core.Settings.None } { assert shrink(mut s, ask) is .NotNeeded }
+        provide { hermes.core.Settings.Of(on.clone()) } {
+            let .Shorter(shorter) = shrink(mut s, ask) else {
+                assert false
+                return
+            }
+            assert shorter[shorter.len() - 1].plain().contains("I am back")
+            let back = ask.clone()
+            back.messages = shorter.clone()
+            back.messages.push(t_reply("welcome"))
+            back.messages.push(t_user("and again"))
+            back.messages[1].carry.push(("timestamp", std.json.Value.from_f64(100.5)))
+            assert shrink(mut s, back) is .NotNeeded
+        }
+    }
+    let shown = std.sync.Shared.with_mutex(w) { mut s => s.shown.clone() }
+    assert shown[0].starts_with("💤 Resumed after 2000s idle — compacting ~") || shown[0].starts_with("💤 Resumed after 1999s idle") || shown[0].starts_with("💤 Resumed after 2100s idle")
+}
+
+test "a turn that only reads again what was dropped keeps its working set" {
+    let answers: Vec<TAnswer> = [good()]
+    let w = std.sync.Shared.new_mutex(t_world(answers))
+    defer std.sync.Shared.release_mutex(move w)
+    let page = "the same page of the same file ".repeat(300)
+    let compactions: u64 = 0
+    provide { TScribe(w), TScreen(w), TCensor, TNowhere, Guards.None, hermes.core.Settings.None, std.sys.Clock.Test } {
+        let s = State {}
+        let rows: Vec<hermes.core.Message> = [t_system(), t_user("compare the pages")]
+        let used: u64 = 0
+        for step in 0..140 {
+            match shrink(mut s, hermes.core.ShrinkRequest { session_id: "s", model: "m", messages: rows.clone(), window: 100_000, used }) {
+                .Shorter(shorter) => {
+                    compactions += 1
+                    rows = shorter.clone()
+                },
+                _ => {},
+            }
+            used = request_tokens(rows, [])
+            if used > 99_000 { break }
+            rows.push(t_call("c$step", "read_file", r#"{"path":"a.txt"}"#))
+            rows.push(t_result("c$step", page))
+            std.sys.Clock.Test.advance(std.time.seconds(20))
+        }
+    }
+    let shown = std.sync.Shared.with_mutex(w) { mut s => s.shown.clone() }
+    assert shown.any({ l => l.starts_with("⚠ Automatic summaries keep dropping content") })
+    assert compactions == 3
+}
+
+test "a legacy in_place setting is mentioned once" {
+    let w = std.sync.Shared.new_mutex(t_world([]))
+    defer std.sync.Shared.release_mutex(move w)
+    let memory = std.sync.Shared.new_mutex(Map.new<str, State>())
+    defer std.sync.Shared.release_mutex(move memory)
+    let shelf: std.sync.Shared<std.sync.Mutex<Vec<Vec<hermes.core.Message>>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move shelf)
+    provide { TScribe(w), TScreen(w), TCensor, Shelf(shelf, true), hermes.core.Settings.Of([("compression.in_place", .Bool(false))]), std.sys.Fs.Empty, std.sys.Clock.Fixed } {
+        provide { Folding(memory) } {
+            for id in ["a", "b", "a"] { let _ = hermes.core.Compactor.shrink(hermes.core.ShrinkRequest { session_id: id.clone(), model: "m", messages: chat(2), window: 200_000 }) }
+        }
+    }
+    assert std.sync.Shared.with_mutex(w) { mut s => s.shown.clone() } == [ALWAYS_IN_PLACE.clone()]
+}
+
+test "three marginal refills in a row pause automatic compaction" {
+    let s = State {}
+    assert cycle(mut s, 9_600, 1, 10_050) == "" && cycle(mut s, 9_600, 1, 10_050) == ""
+    assert cycle(mut s, 9_600, 1, 10_050) == "rapid_refill"
+    assert s.blocked(0, 0, true) is .None
+    let w = std.sync.Shared.new_mutex(t_world([]))
+    defer std.sync.Shared.release_mutex(move w)
+    provide { TScreen(w) } { for _ in 0..3 { s.warn_blocked("rapid_refill", 10_200, MARK) } }
+    let shown = std.sync.Shared.with_mutex(w) { mut x => x.shown.clone() }
+    assert shown.len() == 1 && shown[0].contains("/compress <topic>") && shown[0].contains("~9,600 of 10,000")
+    assert cycle(mut s, 5_000, 1, 10_050) == ""
+}

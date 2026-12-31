@@ -1,0 +1,188 @@
+namespace hermes.web
+
+priv layer PageDns: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host=="private.test" { return ["10.0.0.1"] }
+        ["8.8.8.8"]
+    }
+}
+
+test "extract gates run before HTTP and before reuse of the final URL" {
+    let c = http.ClientStubConfig { routes: [
+        http.StubRoute.text(.Post, .Exact("/extract"), 200, r#"{"results":[{"url":"https://final.test/doc","raw_content":"Here ![alt](data:image/png;base64,AAAA)"}]}"#),
+    ] }
+    let vars = std.sys.EnvMap.from([("TAVILY_API_KEY","fixture"), ("HERMES_HOME","/test")])?
+    let args = std.json.Value.parse(r#"{"urls":["https://public.test/doc"]}"#)?
+    provide { http.Client.Stub(move c), PageDns, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.MemFs,
+        hermes.core.Front.Silent, FromEnv(vars) } {
+        provide { hermes.core.Settings.None, hermes.net.GuardedLookup(false) } {
+            assert extract(std.json.Value.parse(r#"{"urls":["https://public.test/?token=foo"]}"#)?).is_error
+            assert extract(std.json.Value.parse(r#"{"urls":["https://private.test/"]}"#)?).text.contains("Blocked")
+            assert extract(std.json.Value.parse(r#"{"urls":[42,{"url":false}]}"#)?).text.contains("Invalid URL item at index 1")
+            assert http.ClientStubCtrl.request_count() == 0
+            let first_read = extract(args).text
+            assert first_read.contains("Here [IMAGE: alt]")
+            assert extract(args).text == first_read
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+        let rules = std.json.Value.parse(r#"["final.test"]"#)?
+        provide { hermes.core.Settings.Of([("security.website_blocklist.enabled",.Bool(true)),("security.website_blocklist.domains",rules)]), hermes.net.GuardedLookup(false) } {
+            let denied = extract(args).text
+            assert denied.contains("blocked_by_policy") && !denied.contains("Here")
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "inline images preserve alt text and leave real links untouched" {
+    assert clean_images("![猫]( data:image/svg+xml;base64,YQ== ) ![bird](https://a.test/p)") == "[IMAGE: 猫] ![bird](https://a.test/p)"
+    assert clean_images("A data:image/jpeg;base64,eA==. (data:image/png;base64,AA==)") == "A [IMAGE]. [IMAGE]"
+}
+
+priv layer Summary: hermes.core.SideModel {
+    fn ask(task: str, messages: Vec<hermes.core.Message>) -> str fails { hermes.core.ModelError } {
+        if task=="web_extract" && messages[0].plain()=="Summarize" && messages[1].plain()=="Page text" { return "Summary" }
+        fail hermes.core.ModelError { kind: .BadRequest, message: "Bad page message" }
+    }
+}
+
+test "only explicit page summaries invoke the side model" {
+    provide { Summary } { assert summarize_page("Page text","Summarize")? == "Summary" }
+}
+
+test "extract rejects search-only and disabled providers before the cache and HTTP" {
+    let args = std.json.Value.parse(r#"{"urls":[{"url":"","href":"https://public.test/"}]}"#)?
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), PageDns, std.sys.Random.Live, std.sys.Clock.Fixed,
+        std.sys.MemFs, hermes.core.Front.Silent, FromEnv(std.sys.EnvMap.empty()) } {
+        provide { hermes.core.Settings.Of([("web.backend",.Str("brave-free"))]), hermes.net.GuardedLookup(false) } {
+            let result = extract(args)
+            assert result.is_error && result.text == r#"{"success": false, "error": "Brave Search (Free) is a search-only backend and cannot extract URL content. Set web.extract_backend to firecrawl, tavily, keenable, exa, or parallel."}"#
+            assert extract(std.json.Value.parse(r#"{"urls":["https://private.test/"]}"#)?).text.contains("Blocked")
+        }
+        let disabled = std.json.Value.parse(r#"["web/tavily"]"#)?
+        provide { hermes.core.Settings.Of([("web.backend",.Str("tavily")),("plugins.disabled",disabled)]), hermes.net.GuardedLookup(false) } {
+            assert extract(args).text.contains("web.extract_backend is set to 'tavily'")
+            assert search(std.json.Value.parse(r#"{"query":"birds"}"#)?).text.contains("hermes plugins enable web/tavily")
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "extract excludes empty pages, challenges, binary bodies and origin errors from cache" {
+    let vars = std.sys.EnvMap.from([("FIRECRAWL_API_KEY","fixture"), ("HERMES_HOME","/test")])?
+    let args = std.json.Value.parse(r#"{"urls":["https://public.test/"]}"#)?
+    provide { PageDns, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.MemFs, hermes.core.Settings.None,
+        hermes.net.GuardedLookup(false), hermes.core.Front.Silent, FromEnv(vars) } {
+        for (page, expected) in [(r#"{"markdown":"   "}"#, "No content was extracted"),
+            (r#"{"markdown":"Checking","metadata":{"title":"Just a moment..."}}"#, "Blocked by anti-bot"),
+            (r#"{"markdown":"Verify you are human. Enable JavaScript and cookies to continue."}"#, "Blocked by anti-bot"),
+            (r#"{"markdown":"SQLite format 3\u0000abc"}"#, "URL returned binary content (SQLite database)"),
+            (r#"{"markdown":"Not found","metadata":{"statusCode":404}}"#, "HTTP 404 from origin")] {
+            let routes = http.ClientStubConfig { routes: [http.StubRoute.text(.Post,.Exact("/v2/scrape"),200,page)] }
+            provide { http.Client.Stub(move routes) } {
+                assert extract(args).text.contains(expected)
+                assert extract(args).text.contains(expected)
+                assert http.ClientStubCtrl.request_count() == 2
+            }
+        }
+        assert binary_kind("GIF89a...") == "GIF image data"
+        assert binary_kind("MZ is a word").is_empty()
+    }
+}
+
+test "page windows count characters and point to the first omitted line" {
+    provide { std.sys.MemFs, FromEnv(std.sys.EnvMap.from([("HERMES_HOME","/test")])?) } {
+        let url = "https://example.test/article"
+        let body = "${std.text.repeat("猫",1200)}\n${std.text.repeat("a",900)}\n${std.text.repeat("ü",400)}"
+        let text = window(body,url,2000)
+        let hash = std.enc.hex_str(std.crypto.sha256(url))
+        let file = "/test/cache/web/example.test-${hash[0..10]}.md"
+        assert text.contains("Showing 1,200 chars (head) + 400 chars (tail) of 2,502 total clean characters.")
+        assert text.contains("read_file path=\"$file\" offset=2 limit=200")
+        assert std.sys.Fs.read(file)?.to_str()? == body
+        assert window(body,url,2502) == body
+        let huge = std.text.repeat("x",2_000_000)
+        assert window("${huge}omitted",url,15000).contains("11,250 chars (head) + 3,750 chars (tail)")
+        let saved = std.sys.Fs.read(file)?.to_str()?
+        assert saved.starts_with(huge) && !saved.contains("omitted")
+        assert saved.contains("stored copy truncated at 2,000,000 chars of 2,000,007")
+    }
+}
+
+test "extract bounds dispatch, preserves timeout text and sends IDNA URLs" {
+    let c = http.ClientStubConfig { routes:[http.StubRoute.text(.Post,.Exact("/extract"),200,r#"{"results":[]}"#)] }
+    let vars = std.sys.EnvMap.from([("TAVILY_API_KEY","fixture")])?
+    let args = std.json.Value.parse(r#"{"urls":["https://bücher。de/東京"]}"#)?
+    provide { http.Client.Stub(move c), PageDns, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.MemFs,
+        hermes.core.Settings.Of([("web.extract_timeout",std.json.Value.from_u64(4)),("web.keyless_rescue",.Bool(false))]),
+        hermes.net.GuardedLookup(false), hermes.core.Front.Silent, FromEnv(vars) } {
+        assert extract(args).text.contains("Extract backend returned no result for this URL")
+        let calls = http.ClientStubCtrl.requests()
+        assert calls[0].timeout.total_ms==4000
+        assert calls[0].body is .Json(s) && s.contains("https://xn--bcher-kva.de/%E6%9D%B1%E4%BA%AC")
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), PageDns, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.MemFs,
+        hermes.core.Settings.Of([("web.keyless_rescue",.Bool(false))]), hermes.net.GuardedLookup(false), hermes.core.Front.Silent, FromEnv(vars) } {
+        http.ClientStubCtrl.on_error(.Post,.Exact { path:"/extract" },.Timeout { phase:.Connect })
+        assert extract(args).text.contains("Extract timed out after 120s via tavily")
+    }
+}
+
+test "one-shot extract rescue never populates the paid cache" {
+    let c = http.ClientStubConfig { routes:[
+        http.StubRoute.text(.Post,.Exact("/extract"),503,""),
+        http.StubRoute.text(.Post,.Url("https://mcp.exa.ai/mcp"),200,r#"{"result":{"content":[{"type":"text","text":"First rescue"}]}}"#),
+    ] }
+    let vars = std.sys.EnvMap.from([("TAVILY_API_KEY","fixture"), ("HERMES_HOME","/test")])?
+    let args = std.json.Value.parse(r#"{"urls":["https://public.test/doc"]}"#)?
+    provide { http.Client.Stub(move c), PageDns, std.sys.Random.Live, std.sys.Clock.Fixed, std.sys.MemFs,
+        hermes.core.Settings.None, hermes.net.GuardedLookup(false), hermes.core.Front.Silent, FromEnv(vars) } {
+        assert extract(args).text.contains("First rescue")
+        assert cached_page("https://public.test/doc","tavily").is_none()
+        assert cached_page("https://public.test/doc","exa").is_none()
+        assert http.ClientStubCtrl.request_count()==2
+    }
+}
+
+test "extract cache expires, respects host exclusions and retains the newest 500 entries" {
+    let vars = std.sys.EnvMap.from([("HERMES_HOME","/test")])?
+    let page = Page { url:"https://site.test/", title:"A", content:"B" }
+    let rules = std.json.Value.parse(r#"["*.dev.test"]"#)?
+    provide { std.sys.MemFs, std.sys.Clock.Test, FromEnv(vars) } {
+        provide { hermes.core.Settings.Of([("web.cache_ttl_minutes",std.json.Value.from_u64(0)),("web.cache_exempt_hosts",rules)]) } {
+            assert ttl()==60
+            for u in ["https://dev.test/", "https://sub.dev.test/", "http://127.0.0.1/", "http://machine/", "http://10.1.1.1/"] {
+                store_page(u,"tavily",page)
+                assert cached_page(u,"tavily").is_none()
+            }
+            let old = hermes.core.Obj.new()
+            for i in 0..500 { old.put("$i",.Null) }
+            std.sys.Fs.make_dir_all("/test/cache/web")?
+            let index = "/test/cache/web/extract-index.json"
+            std.sys.Fs.write_atomic(index,hermes.core.Obj.encode(move old))?
+            store_page(page.url,"tavily",page)
+            assert std.json.Value.parse(std.sys.Fs.read_text(index)?)?.len()==500
+            assert cached_page(page.url,"tavily").is_some() && cached_page(page.url,"exa").is_none()
+            std.sys.Clock.Test.advance(std.time.millis(60000))
+            assert cached_page(page.url,"tavily").is_none()
+        }
+        provide { hermes.core.Settings.Of([("web.cache_ttl_minutes",std.json.Value.from_u64(1441)),("web.cache_enabled",.Bool(false))]) } {
+            assert ttl()==86400
+            assert cached_page(page.url,"tavily").is_none()
+        }
+    }
+}
+
+test "extract clamps each caller budget even on cache hits" {
+    let vars = std.sys.EnvMap.from([("HERMES_HOME","/test"),("TAVILY_API_KEY","fixture")])?
+    let url = "https://public.test/big"
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), PageDns, std.sys.Random.Live, std.sys.Clock.Fixed,
+        std.sys.MemFs, hermes.core.Settings.None, hermes.net.GuardedLookup(false), hermes.core.Front.Silent, FromEnv(vars) } {
+        store_page(url,"tavily",Page { url:url.clone(), title:"Big", content:std.text.repeat("x",500001) })
+        for (extra,head) in [("","11,250"),(",\"char_limit\":1","1,500"),(",\"char_limit\":1000000","375,000")] {
+            let args = std.json.Value.parse("{\"urls\":[\"$url\"]${extra}}")?
+            assert extract(args).text.contains("Showing $head chars (head)")
+        }
+        assert http.ClientStubCtrl.request_count()==0
+    }
+}

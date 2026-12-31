@@ -1,0 +1,193 @@
+/// The `vercel_sandbox` backend. The wire format is that of Vercel's own client, version 0.7.
+///
+/// A sandbox there lives for a few minutes and is never woken again. What should last is saved as a
+/// snapshot when the session ends, and the next sandbox starts from that.
+namespace hermes.terminal
+
+priv const VERCEL_API: str = "https://api.vercel.com"
+priv const VERCEL_IMAGE: str = "vercel/sandbox/universal:latest"
+priv const VERCEL_HOME: str = "/vercel/sandbox"
+
+priv const RUNTIMES: [str; 3] = ["node24", "node22", "python3.13"]
+
+/// A claim of a token Vercel signed. It is only passed on, so nothing is verified here.
+priv fn token_claim(token: str, name: str) -> str {
+    let parts = token.split(".")
+    if parts.len() != 3 { return "" }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]).view_of(), .UrlNoPad) ?? return ""
+    hermes.core.text_or(std.json.Value.parse(std.text.from_utf8_lossy(bytes.view_of())) ?? .Null, name, "")
+}
+
+/// Vercel sizes memory by the number of processors, and has 1 or an even number up to 32 of them.
+priv fn vercel_size(own: [EnvVar]) -> Option<std.json.Value> needs { hermes.core.Settings } {
+    let cpu = std.num.parse_f64(option_text(own, "container_cpu", "1")) ?? 1.0
+    let memory = std.text.parse_u64(option_text(own, "container_memory", "5120")) ?? 0
+    let o = hermes.core.Obj.new()
+    if cpu > 0.0 { o.uint("vcpus", std.num.clamp(std.num.min(cpu, 32.0).to_u64() / 2 * 2, 1, 32)) }
+    else if memory > 0 { o.uint("memory", memory) }
+    let size = hermes.core.Obj.done(move o)
+    if hermes.core.at(size, "vcpus") is .None && hermes.core.at(size, "memory") is .None { .None } else { .Some(size) }
+}
+
+/// Makes the sandbox of this session, from its last snapshot when there is one.
+pub fn vercel_place(own: [EnvVar], ctx: hermes.core.ToolContext) -> Result<Place, Trouble>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, hermes.core.Settings, hermes.core.Front }
+{
+    let runtime = option_text(own, "vercel_runtime", "")
+    if runtime.len() > 0 && !is_in(runtime, RUNTIMES) {
+        return .Err(Trouble { reason: "Vercel Sandbox runtime '$runtime' is not supported. Set TERMINAL_VERCEL_RUNTIME to one of: ${std.text.join(RUNTIMES.to_vec(), ", ")}." })
+    }
+    let disk = option_text(own, "container_disk", "51200")
+    if !(disk is "0" | "51200") {
+        return .Err(Trouble { reason: "Vercel Sandbox does not support custom TERMINAL_CONTAINER_DISK=$disk. Use the default shared setting (51200 MB)." })
+    }
+    let key = env_get(own, "VERCEL_TOKEN").trim()
+    let project = env_get(own, "VERCEL_PROJECT_ID").trim()
+    let team = env_get(own, "VERCEL_TEAM_ID").trim()
+    if key.len() == 0 || project.len() == 0 || team.len() == 0 {
+        let short = env_get(own, "VERCEL_OIDC_TOKEN").trim()
+        if short.len() == 0 {
+            let head = if key.len() + project.len() + team.len() > 0 {
+                "selected with token auth, but VERCEL_TOKEN, VERCEL_PROJECT_ID, and VERCEL_TEAM_ID must all be set together."
+            } else { "selected but no supported auth configuration was found. Set VERCEL_TOKEN, VERCEL_PROJECT_ID, and VERCEL_TEAM_ID for normal use." }
+            return .Err(Trouble { reason: "Vercel Sandbox backend $head VERCEL_OIDC_TOKEN is supported for one-off local development only." })
+        }
+        if project.len() == 0 { project = token_claim(short, "project_id") }
+        if team.len() == 0 { team = token_claim(short, "owner_id") }
+        key = short.clone()
+        if project.len() == 0 { return .Err(Trouble { reason: "Sandbox credentials did not include a project ID" }) }
+    }
+    let keep = option_flag(own, "container_persistent", true)
+    let wish = hermes.core.Obj.new()
+    wish.text("projectId", project)
+    let seconds = setting_or_env(own, "TERMINAL_TIMEOUT", "terminal.timeout", 180)
+    wish.uint("timeout", std.num.max(seconds, 300).saturating_mul(1000))
+    if vercel_size(own) is .Some(size) { wish.put("resources", size) }
+    // The provider refuses both together; its older `runtime` counts only when the user still names one.
+    if runtime.len() > 0 { wish.text("runtime", runtime) } else { wish.text("image", option_text(own, "vercel_image", VERCEL_IMAGE)) }
+    let c = Cloud {
+        backend: "vercel_sandbox", task: cloud_task(own, ctx, keep), keep, base: VERCEL_API, key, team
+        wish: hermes.core.Obj.done(move wish), store: std.path.join(home_of(own), "vercel_sandbox_snapshots.json")
+    }
+    match (try c.vercel_open()) {
+        .Err(no) => .Err(Trouble {
+            reason: "Vercel Sandbox: ${no.why}"
+            hint: "Check the Vercel credentials and the project's sandbox limits, then retry, $LOCAL_WAY_OUT"
+        }),
+        .Ok(open) => {
+            let home = (open.ask("printf %s \"$$HOME\"", 30) ?? "").trim()
+            let cwd = cloud_cwd(own, VERCEL_HOME)
+            if cwd == "~" { cwd = if home.starts_with("/") { home } else { open.root.clone() } }
+            else if cwd == VERCEL_HOME { cwd = open.root.clone() }
+            .Ok(Place { backend: "vercel_sandbox", cloud: .Some(open), cwd })
+        },
+    }
+}
+
+pub fn Cloud.vercel_url(c: Cloud, more: str) -> str {
+    let mark = if more.contains("?") { "&" } else { "?" }
+    "${c.base}/v1/sandboxes$more${if c.team.len() > 0 { "${mark}teamId=${encoded(c.team)}" } else { "" }}"
+}
+
+pub fn Cloud.vercel_open(c: Cloud) -> Cloud needs { http.Client, std.sys.Clock, std.sys.Fs, hermes.core.Front } fails { Refused } {
+    let made: std.json.Value = .Null
+    let saved = if c.keep { hermes.core.text_or(read_snapshots(c.store), c.task, "") } else { "" }
+    if saved.len() > 0 {
+        // A snapshot brings its own file system, so neither an image nor a runtime goes with it.
+        let source = hermes.core.Obj.new()
+        source.text("type", "snapshot")
+        source.text("snapshotId", saved)
+        let wish = hermes.core.Obj.new()
+        hermes.core.each_field(c.wish, { key, value => if !(key is "image" | "runtime") { wish.put(key, value.clone()) } })
+        wish.put("source", hermes.core.Obj.done(move source))
+        match (try c.fetch_json(.Post, c.vercel_url(""), .Some(hermes.core.Obj.done(move wish)), 180, TRIES)) {
+            .Ok(v) => made = v.clone(),
+            .Err(_) => save_snapshot(c.store, c.task, ""),
+        }
+    }
+    if made is .Null { made = c.fetch_json(.Post, c.vercel_url(""), .Some(c.wish.clone()), 180, TRIES)? }
+    let out = c.clone()
+    let box = hermes.core.at(made, "sandbox") ?? .Null
+    out.id = hermes.core.text_or(box, "id", "")
+    if out.id.len() == 0 { fail Refused { status: 502, why: "the answer about the sandbox lacks its id" } }
+    let cwd = hermes.core.text_or(box, "cwd", "")
+    out.root = if cwd.starts_with("/") { cwd } else { VERCEL_HOME.clone() }
+    if (try out.vercel_await(box)) is .Err(no) {
+        // It would run on, and cost, until its own time is up.
+        let _ = try c.fetch(.Post, c.vercel_url("/${encoded(out.id)}/stop"), .None, 30)
+        fail no.clone()
+    }
+    out
+}
+
+priv fn is_over(status: str) -> bool { status is "aborted" | "failed" | "stopped" }
+
+/// Waits up to half a minute until it runs.
+pub fn Cloud.vercel_await(c: Cloud, first: std.json.Value) needs { http.Client, std.sys.Clock, hermes.core.Front } fails { Refused } {
+    let status = hermes.core.text_or(first, "status", "running")
+    let timer = std.time.Timer.start()
+    while status != "running" {
+        if is_over(status) { fail Refused { status: 409, why: "Sandbox entered terminal state: $status" } }
+        if timer.elapsed_ms() > 30_000 { fail Refused { status: 0, why: "Sandbox did not reach running state (last status: $status)" } }
+        if hermes.core.Front.stopped() { fail Refused { status: 409, why: STOPPED } }
+        std.sys.Clock.sleep(std.time.millis(250))
+        status = c.vercel_status()?
+    }
+}
+
+pub fn Cloud.vercel_status(c: Cloud) -> str needs { http.Client, std.sys.Clock } fails { Refused } {
+    let now = c.fetch_json(.Get, c.vercel_url("/${encoded(c.id)}"), .None, 30, TRIES)?
+    hermes.core.text_or(hermes.core.at(now, "sandbox") ?? .Null, "status", "")
+}
+
+/// Starts the script, waits for its end and fetches what it printed: three calls.
+pub fn Cloud.vercel_ask(c: Cloud, script: str, seconds: u64) -> str needs { http.Client, std.sys.Clock } fails { Refused } {
+    let o = hermes.core.Obj.new()
+    o.text("command", "bash")
+    o.list("args", [.Str("-c"), .Str(script.clone())])
+    o.put("env", hermes.core.Obj.done(hermes.core.Obj.new()))
+    o.flag("sudo", false)
+    o.text("cwd", c.root)
+    let here = "/${encoded(c.id)}/cmd"
+    let started = c.fetch_json(.Post, c.vercel_url(here), .Some(hermes.core.Obj.done(move o)), 30)?
+    let id = encoded(hermes.core.text_or(hermes.core.at(started, "command") ?? .Null, "id", ""))
+    c.fetch(.Get, c.vercel_url("$here/$id?wait=true"), .None, seconds + 5, TRIES)?
+    let out = ""
+    for line in c.fetch(.Get, c.vercel_url("$here/$id/logs"), .None, seconds + 5, TRIES)?.lines() {
+        let entry = std.json.Value.parse(line) ?? continue
+        if hermes.core.text_or(entry, "stream", "") == "stdout" { out.push(hermes.core.text_or(entry, "data", "")) }
+    }
+    out
+}
+
+pub fn Cloud.vercel_pulse(c: Cloud) -> Pulse needs { http.Client, std.sys.Clock, hermes.core.Front } {
+    let status = c.vercel_status() ?? return .Gone
+    if is_over(status) { return .Gone }
+    let o = hermes.core.Obj.new()
+    o.text("status", status)
+    match (try c.vercel_await(hermes.core.Obj.done(move o))) {
+        .Ok(_) => .Awake,
+        .Err(no) => .Trouble { why: no.why },
+    }
+}
+
+pub fn Cloud.vercel_close(c: Cloud) needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let here = "/${encoded(c.id)}"
+    if c.keep {
+        let made = c.fetch_json(.Post, c.vercel_url("$here/snapshot"), .None, 180) ?? .Null
+        let id = hermes.core.text_or(hermes.core.at(made, "snapshot") ?? .Null, "id", "")
+        if id.len() > 0 { save_snapshot(c.store, c.task, id) }
+    }
+    // A snapshot stops it too; a second stop does no harm.
+    let _ = try c.fetch(.Post, c.vercel_url("$here/stop"), .None, 30)
+}
+
+priv fn read_snapshots(path: str) -> std.json.Value needs { std.sys.Fs } { std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? .Null }
+
+/// Remembers `id` for `task`; an empty id forgets it.
+priv fn save_snapshot(path: str, task: str, id: str) needs { std.sys.Fs } {
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(read_snapshots(path), { key, value => if key != task { o.put(key, value.clone()) } })
+    if id.len() > 0 { o.text(task, id) }
+    std.sys.Fs.write_atomic(path, hermes.core.Obj.encode(move o)) ?? ()
+}

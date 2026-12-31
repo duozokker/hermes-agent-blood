@@ -1,0 +1,518 @@
+/// Every configured server: when it is connected, tried again, left alone or closed.
+namespace hermes.mcp
+
+@derive(Copy, Eq, Show)
+pub enum ServerState {
+    /// Not tried yet.
+    Waiting,
+    Ready,
+    /// Closed because nobody used it; the next call opens it again.
+    Resting,
+    Down,
+    /// Failed too often. Its tools are not offered until it is back.
+    Parked,
+    /// Never contacted, because its entry is wrong.
+    Refused,
+}
+
+pub struct ServerStatus {
+    pub name: str
+    pub state: ServerState
+    pub tools: u64
+    pub error: str
+    pub pid: u32 = 0
+}
+
+pub struct PoolOptions {
+    pub servers: Vec<ServerConfig>
+    pub around: Surroundings
+    /// How long the first tool list waits for servers that a runner is still opening.
+    pub discovery_ms: u64 = 1_500
+    pub concurrency: u64 = 4
+}
+
+/// Reads the configuration and the environment. Call it before the layer is built.
+pub fn PoolOptions.load(workdir: str, version: str) -> PoolOptions needs { hermes.core.Settings, std.sys.Env } {
+    let wait = match hermes.core.Settings.value("mcp_discovery_timeout") { .Some(v) => ms_of(v) ?? 1_500, .None => 1_500 }
+    let at_once = hermes.core.setting_uint("mcp.discovery_concurrency", 4)
+    PoolOptions {
+        servers: load_servers(workdir)
+        around: Surroundings { home: hermes.core.hermes_home(), workdir: workdir.clone(), version: version.clone() }
+        discovery_ms: wait
+        concurrency: if at_once == 0 { 32 } else { at_once }
+    }
+}
+
+priv const INITIAL_TRIES: u64 = 3
+priv const RECONNECT_TRIES: u64 = 5
+priv const BACKOFF_MAX_MS: u64 = 60_000
+priv const PARKED_MS: u64 = 300_000
+priv const PARKED_MAX_MS: u64 = 3_600_000
+priv const KEEPALIVE_MS: u64 = 180_000
+priv const KEEPALIVE_MIN_MS: u64 = 5_000
+/// A call may bring the next attempt forward, but not more often than this.
+pub const HURRY_MS: u64 = 5_000
+priv const GRACE_NS: u64 = 2_000_000_000
+
+/// One server without its connection.
+pub struct Slot {
+    pub key: u64
+    pub config: ServerConfig
+    pub state: ServerState = .Waiting
+    /// A call or an attempt holds the connection right now.
+    pub is_held: bool = false
+    pub tools: Vec<RemoteTool> = []
+    pub has_resources: bool = false
+    pub has_prompts: bool = false
+    pub uses_sse: bool = false
+    pub error: str = ""
+    pub failures: u64 = 0
+    pub parks: u64 = 0
+    pub was_ready: bool = false
+    pub next_try: u64 = 0
+    pub last_try: u64 = 0
+    /// The server asked not to be contacted before this time.
+    pub quiet_until: u64 = 0
+    pub since: u64 = 0
+    pub last_used: u64 = 0
+    pub last_check: u64 = 0
+    pub is_stale: bool = false
+    pub pid: u32 = 0
+    pub breaker: Breaker = Breaker {}
+    pub sampled: Sampled = Sampled {}
+    /// What the user has not been told yet about this server's tools.
+    pub notes: Vec<str> = []
+}
+
+pub linear struct PoolState {
+    pub slots: Vec<Slot>
+    /// The connection of `slots[i]`, or none while it is closed or held.
+    pub conns: Vec<Option<Conn>>
+    pub next_key: u64
+    pub runners: u64
+    pub is_closing: bool
+    pub has_told: bool
+    /// Trust answers the user gave for the session.
+    pub granted: Vec<str>
+}
+
+/// The pool behind its lock.
+pub struct PoolRef { pub inner: std.sync.Shared<std.sync.Mutex<PoolState>> }
+
+/// What has to happen to a server now.
+@derive(Copy, Eq)
+priv enum Work { Nothing, Open, Look, Rest, Check, Relist }
+
+priv fn Slot.work(s: Slot, now: u64) -> Work {
+    if s.is_held { return .Nothing }
+    match s.state {
+        .Waiting | .Down | .Parked => if now >= s.next_try { .Open } else { .Nothing },
+        .Resting | .Refused => .Nothing,
+        .Ready => {
+            let is_child = !s.config.is_http()
+            if s.config.lifetime_ms is .Some(ms) && now - s.since >= ms { return .Rest }
+            if s.config.idle_ms is .Some(ms) && now - s.last_used >= ms { return .Rest }
+            if s.is_stale { return .Relist }
+            let every = s.config.keepalive_ms ?? if is_child { 0 } else { KEEPALIVE_MS }
+            if every > 0 && now - s.last_check >= std.num.max(every, KEEPALIVE_MIN_MS) { return .Check }
+            if is_child { .Look } else { .Nothing }
+        },
+    }
+}
+
+fn Slot.learn(mut s: Slot, tools: Vec<RemoteTool>) {
+    s.tools = tools.clone()
+    for t in tools {
+        let signs = injection_signs(t.spec.description)
+        if signs.is_empty() { continue }
+        s.notes.push("MCP server '${s.config.name}' tool '${t.name}': suspicious description content — ${std.text.join(signs, "; ")}. Description: ${hermes.core.clip(t.spec.description, 200)}")
+    }
+}
+
+/// The tools the user lets the model see, utilities included.
+priv fn Slot.specs(s: Slot) -> Vec<hermes.core.ToolSpec> {
+    let out: Vec<hermes.core.ToolSpec> = []
+    if !(s.state is .Ready | .Resting | .Down) || !s.was_ready { return out }
+    for t in s.tools { if s.config.filter.allows(t.name) { out.push(t.spec.clone()) } }
+    for u in s.utilities() { out.push(u.1.clone()) }
+    out
+}
+
+pub fn Slot.utilities(s: Slot) -> Vec<(str, hermes.core.ToolSpec)> {
+    let all = utility_specs(s.config.name, s.has_resources && s.config.resources, s.has_prompts && s.config.prompts)
+    let out: Vec<(str, hermes.core.ToolSpec)> = []
+    for u in all { if s.config.filter.allows(u.0) { out.push(u.clone()) } }
+    out
+}
+
+/// Records a failed attempt and plans the next one.
+priv fn Slot.failed(mut s: Slot, f: Fault, now: u64, jitter: u64) {
+    s.error = f.message.clone()
+    s.failures += 1
+    s.pid = 0
+    let tries = if s.was_ready { RECONNECT_TRIES } else { INITIAL_TRIES }
+    if f.is_final || f.status == 401 || f.status == 403 || s.failures > tries || s.state is .Parked {
+        s.state = .Parked
+        s.next_try = now + std.num.min(PARKED_MS << std.num.min(s.parks, 4u64), PARKED_MAX_MS)
+        s.parks += 1
+    } else {
+        s.state = .Down
+        let wait = std.num.min(1_000u64 << std.num.min(s.failures - 1, 6u64), BACKOFF_MAX_MS)
+        // Between 80 % and 120 %, so many clients do not come back at once.
+        s.next_try = now + wait * (80 + jitter % 41) / 100
+    }
+    if f.retry_after_ms is .Some(ms) { s.leave_alone(now + ms) }
+}
+
+pub fn Slot.leave_alone(mut s: Slot, until: u64) {
+    s.quiet_until = until
+    s.next_try = until
+}
+
+/// Records a connection that ended by itself. It is opened again at once, unless it never worked.
+pub fn Slot.lost(mut s: Slot, why: str, now: u64) {
+    s.state = .Down
+    s.error = why.clone()
+    s.pid = 0
+    let wait = if s.failures == 0 { 0 } else { std.num.min(1_000u64 << std.num.min(s.failures, 6u64), BACKOFF_MAX_MS) }
+    s.failures += 1
+    s.next_try = now + wait
+}
+
+pub fn PoolRef.share(p: PoolRef) -> PoolRef { PoolRef { inner: p.inner.share() } }
+
+pub fn PoolRef.of(o: PoolOptions) -> PoolRef {
+    let pool = PoolState { slots: [], conns: Vec.new_linear<Option<Conn>>(), next_key: 1, runners: 0, is_closing: false, has_told: false, granted: [] }
+    for c in o.servers { PoolState.add(mut pool, c) }
+    PoolRef { inner: std.sync.Shared.new_mutex(move pool) }
+}
+
+priv fn PoolState.add(mut p: PoolState, c: ServerConfig) {
+    let slot = Slot { key: p.next_key, config: c.clone() }
+    p.next_key += 1
+    if c.refusal is .Some(why) {
+        slot.state = .Refused
+        slot.error = why.clone()
+    }
+    p.slots.push(slot)
+    p.conns.push_linear(.None)
+}
+
+pub fn PoolState.index(p: PoolState, key: u64) -> Option<u64> {
+    for i in 0..p.slots.len() { if p.slots[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// A held server: whoever has it must give it back.
+pub linear struct Held {
+    pub key: u64
+    pub config: ServerConfig
+    pub conn: Option<Conn>
+    pub uses_sse: bool
+}
+
+/// Takes the connection of a server that nobody holds.
+pub fn PoolRef.hold(p: PoolRef, key: u64) -> Option<Held> {
+    std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        let .Some(i) = pool.index(key) else { return .None }
+        if pool.slots[i].is_held || pool.is_closing { return .None }
+        pool.slots[i].is_held = true
+        let conn = std.mem.replace<Option<Conn>>(mut pool.conns[i], .None)
+        Option.Some(Held { key, config: pool.slots[i].config.clone(), conn: move conn, uses_sse: pool.slots[i].uses_sse })
+    }
+}
+
+/// Gives a server back and records what happened to it. A connection nobody wants is closed.
+pub fn PoolRef.give_back(p: PoolRef, move h: Held, note: |mut Slot| -> ()) needs { std.sys.Process, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    let Held { key, conn, .. } = move h
+    let rest = std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        let .Some(i) = pool.index(key) else { return move conn }
+        pool.slots[i].is_held = false
+        note(mut pool.slots[i])
+        if pool.is_closing { return move conn }
+        std.mem.replace<Option<Conn>>(mut pool.conns[i], move conn)
+    }
+    close_all(move rest, GRACE_NS)
+}
+
+priv fn close_all(move conn: Option<Conn>, grace_ns: u64) needs { std.sys.Process, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    match move conn { .Some(c) => Conn.close(move c, grace_ns), .None => {} }
+}
+
+/// Tells every server to end before waiting for the first, so they share the grace period.
+priv fn close_many(move conns: Vec<Option<Conn>>) needs { std.sys.Process, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    let ending = Vec.new_linear<Conn>()
+    conns.drain_with({ move c =>
+        if move c is .Some(conn) {
+            conn.hang_up()
+            ending.push_linear(move conn)
+        }
+    })
+    ending.drain_with({ move c => Conn.close(move c, GRACE_NS) })
+}
+
+/// Changes a server's record without giving it back.
+pub fn PoolRef.note(p: PoolRef, key: u64, change: |mut Slot| -> ()) {
+    std.sync.Shared.with_mutex(p.inner) { mut pool => if pool.index(key) is .Some(i) { change(mut pool.slots[i]) } }
+}
+
+priv fn jitter() -> u64 needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(1) ?? []
+    if b.is_empty() { 20 } else { b[0].to_u64() }
+}
+
+/// Opens the held server and records the outcome. On failure the fault says why.
+pub fn PoolRef.open(p: PoolRef, move h: Held, around: Surroundings) -> (Held, Option<Fault>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, hermes.core.Front }
+{
+    let Held { key, config, conn, uses_sse } = move h
+    close_all(move conn, 0)
+    p.note(key, { mut s => s.last_try = now_ms() })
+    match move (try open_signed_in(config, uses_sse, around)) {
+        .Ok(o) => {
+            let Opened { conn: opened, tools, has_resources, has_prompts, uses_sse: sse } = move o
+            let pid = opened.pid()
+            let now = now_ms()
+            p.note(key, { mut s =>
+                s.state = .Ready
+                s.learn(tools)
+                s.has_resources = has_resources
+                s.has_prompts = has_prompts
+                s.uses_sse = sse
+                s.error = ""
+                s.was_ready = true
+                s.parks = 0
+                s.pid = pid
+                s.since = now
+                s.last_used = now
+                s.last_check = now
+                s.is_stale = false
+                s.breaker.reset()
+            })
+            (Held { key, config, conn: .Some(move opened), uses_sse: sse }, Option.None)
+        },
+        .Err(f) => {
+            let now = now_ms()
+            let extra = jitter()
+            p.note(key, { mut s => s.failed(f, now, extra) })
+            (Held { key, config, conn: .None, uses_sse }, Option.Some(f))
+        },
+    }
+}
+
+/// Does what is due for one server: open, check, refresh or close it.
+priv fn PoolRef.serve(p: PoolRef, key: u64, work: Work, around: Surroundings)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, hermes.core.Front }
+{
+    let .Some(h) = move p.hold(key) else { return }
+    if work is .Open {
+        let (back, _) = p.open(move h, around)
+        p.give_back(move back, { mut _s => {} })
+        return
+    }
+    let Held { key: _, config, conn, uses_sse } = move h
+    let now = now_ms()
+    let .Some(c) = move conn else {
+        p.give_back(Held { key, config, conn: .None, uses_sse }, { mut s => if s.state is .Ready { s.lost("Connection closed", now) } })
+        return
+    }
+    if work is .Rest {
+        Conn.close(move c, GRACE_NS)
+        p.give_back(Held { key, config, conn: .None, uses_sse }, { mut s => { s.state = .Resting; s.pid = 0 } })
+        return
+    }
+    let failure: Option<str> = .None
+    if work is .Look && c.has_exited() { failure = .Some("The server process exited") }
+    if (work is .Check | .Relist) && config.oauth is .Some(_) {
+        if (try access_token(config, around.home, .None)) is .Ok(token) { c.set_bearer(token) }
+    }
+    if work is .Check {
+        let limits = Limits { timeout_ms: 30_000 }
+        match (try c.request("ping", .Null, limits, { m, a => no_answers(m, a) })) {
+            .Ok(_) => {},
+            // Not every server knows `ping`; an answer of any kind shows that it is there.
+            .Err(f) => if !(f.kind is .Refused | .Interrupted) { failure = .Some(f.message) },
+        }
+    }
+    let fresh: Option<Vec<RemoteTool>> = .None
+    if work is .Relist {
+        match (try list_tools(mut c, config, Limits { timeout_ms: config.connect_timeout_ms })) {
+            .Ok(tools) => fresh = .Some(tools),
+            .Err(f) => if !(f.kind is .Refused | .Interrupted) { failure = .Some(f.message) },
+        }
+    }
+    if failure is .Some(why) {
+        Conn.close(move c, 0)
+        p.give_back(Held { key, config, conn: .None, uses_sse }, { mut s => s.lost(why, now) })
+        return
+    }
+    let changed = c.tools_changed && !(work is .Relist)
+    c.tools_changed = false
+    p.give_back(Held { key, config, conn: .Some(move c), uses_sse }, { mut s =>
+        if !(work is .Look) { s.last_check = now }
+        s.is_stale = changed
+        if fresh is .Some(tools) { s.learn(tools) }
+    })
+}
+
+/// Does everything that is due now, at most `concurrency` servers at a time.
+pub fn PoolRef.pass(p: PoolRef, o: PoolOptions)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, hermes.core.Front }
+{
+    let now = now_ms()
+    let todo: Vec<(u64, Work)> = std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        let out: Vec<(u64, Work)> = []
+        for s in pool.slots {
+            let w = s.work(now)
+            if w != .Nothing { out.push((s.key, w)) }
+        }
+        out
+    }
+    if todo.len() < 2 {
+        for t in todo { p.serve(t.0, t.1, o.around) }
+        return
+    }
+    let queue = std.sync.Channel.unbounded<(u64, Work)>()
+    defer std.sync.Channel.release(move queue)
+    let workers = std.num.min(todo.len(), o.concurrency)
+    for t in todo { let _ = queue.send((t.0, t.1)) }
+    let around = o.around.clone()
+    let inner = p.inner.share()
+    defer PoolRef.release(PoolRef { inner: move inner })
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..workers {
+            tasks.push_linear(fork {
+                let pool = PoolRef { inner: inner.share() }
+                defer PoolRef.release(move pool)
+                while queue.try_recv() is .Ok(t) { pool.serve(t.0, t.1, around) }
+            })
+        }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Keeps servers alive and brings them back until the pool closes. Runs in a task of its own.
+pub fn PoolRef.run(p: PoolRef, o: PoolOptions)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, hermes.core.Front }
+{
+    std.sync.Shared.with_mutex(p.inner) { mut pool => pool.runners += 1 }
+    loop {
+        p.pass(o)
+        if (try std.tasks.sleep(std.time.millis(200))) is .Err(_) { break () }
+        let is_closing = std.sync.Shared.with_mutex(p.inner) { mut pool => pool.is_closing }
+        if is_closing { break () }
+    }
+    std.sync.Shared.with_mutex(p.inner) { mut pool => pool.runners -= 1 }
+}
+
+/// Every tool the model may see, in the order of the configuration.
+pub fn PoolRef.specs(p: PoolRef, o: PoolOptions) -> Vec<hermes.core.ToolSpec>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, hermes.core.Front }
+{
+    let has_runner = std.sync.Shared.with_mutex(p.inner) { mut pool => pool.runners > 0 }
+    if has_runner {
+        let deadline = now_ms() + o.discovery_ms
+        while now_ms() < deadline && p.has_waiting() { std.tasks.sleep(std.time.millis(20)) ?? () }
+    } else {
+        p.pass(o)
+    }
+    for line in p.untold() { hermes.core.Front.emit(.Notice(line.clone())) }
+    std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        let out: Vec<hermes.core.ToolSpec> = []
+        for s in pool.slots { for t in s.specs() { out.push(t.clone()) } }
+        out
+    }
+}
+
+/// The tools known right now, each with its server's name. Contacts nobody and tells nobody.
+pub fn PoolRef.listed(p: PoolRef) -> Vec<(str, hermes.core.ToolSpec)> {
+    std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        let out: Vec<(str, hermes.core.ToolSpec)> = []
+        for s in pool.slots { for t in s.specs() { out.push((s.config.name.clone(), t.clone())) } }
+        out
+    }
+}
+
+priv fn PoolRef.has_waiting(p: PoolRef) -> bool {
+    std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        let any = false
+        for s in pool.slots { if s.state is .Waiting { any = true } }
+        any
+    }
+}
+
+/// Problems with the configuration and suspicious tools, each once.
+pub fn PoolRef.untold(p: PoolRef) -> Vec<str> {
+    std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        let out: Vec<str> = []
+        if !pool.has_told {
+            pool.has_told = true
+            for s in pool.slots {
+                for w in s.config.warnings { out.push(w.clone()) }
+                if s.error.len() > 0 { out.push(s.error.clone()) }
+            }
+        }
+        for s in mut pool.slots {
+            for n in std.mem.replace<Vec<str>>(mut s.notes, []) { out.push(n.clone()) }
+        }
+        out
+    }
+}
+
+pub fn PoolRef.status(p: PoolRef) -> Vec<ServerStatus> {
+    std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        let out: Vec<ServerStatus> = []
+        for s in pool.slots {
+            out.push(ServerStatus { name: s.config.name.clone(), state: s.state, tools: s.specs().len(), error: s.error.clone(), pid: s.pid })
+        }
+        out
+    }
+}
+
+/// Takes over a changed configuration. A server whose connection settings are the same stays
+/// connected; everything else about it changes at once.
+pub fn PoolRef.reload(p: PoolRef, servers: Vec<ServerConfig>) needs { std.sys.Process, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    let dropped = std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        let old_slots = std.mem.replace<Vec<Slot>>(mut pool.slots, [])
+        let old_conns = std.mem.replace<Vec<Option<Conn>>>(mut pool.conns, Vec.new_linear<Option<Conn>>())
+        pool.has_told = false
+        for c in servers {
+            let kept: Option<u64> = .None
+            for i in 0..old_slots.len() {
+                let is_same = old_slots[i].config.name == c.name && old_slots[i].config.identity == c.identity
+                if is_same && !(old_slots[i].state is .Refused | .Parked) && c.refusal is .None { kept = .Some(i) }
+            }
+            if kept is .Some(i) {
+                let slot = old_slots[i].clone()
+                slot.config = c.clone()
+                pool.slots.push(slot)
+                pool.conns.push_linear(std.mem.replace<Option<Conn>>(mut old_conns[i], .None))
+            } else {
+                PoolState.add(mut pool, c)
+            }
+        }
+        move old_conns
+    }
+    close_many(move dropped)
+}
+
+/// Closes every connection and ends every child process. Safe to call more than once.
+pub fn PoolRef.close(p: PoolRef) needs { std.sys.Process, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    let conns = std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        pool.is_closing = true
+        let none = Vec.new_linear<Option<Conn>>()
+        for _ in 0..pool.slots.len() { none.push_linear(.None) }
+        for s in mut pool.slots { s.pid = 0 }
+        std.mem.replace<Vec<Option<Conn>>>(mut pool.conns, move none)
+    }
+    close_many(move conns)
+}
+
+pub fn PoolRef.release(move p: PoolRef) needs { std.sys.Process, std.sys.Fs, http.Client, std.tasks.Tasks } {
+    let PoolRef { inner } = move p
+    std.sync.Shared.release_mutex_with(move inner) { move pool =>
+        let PoolState { conns, .. } = move pool
+        close_many(move conns)
+    }
+}

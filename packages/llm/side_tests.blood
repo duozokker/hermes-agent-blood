@@ -1,0 +1,128 @@
+namespace hermes.llm
+
+test "side calls inherit the main model but credentials stop at the origin" {
+    let main = ResolvedRoute { provider:"custom", model:"primary", mode:.ChatCompletions, route:Route { base_url:"https://one.test/v1", api_key:"fake-main" } }
+    let task = std.json.Value.parse(r#"{"base_url":"https://two.test/v1","model":"small"}"#)?
+    provide { std.sys.SystemFs, std.sys.SystemProcess, hermes.core.Settings.Of([("auxiliary.vision",task)]), std.sys.Env.Empty, std.sys.Clock.Fixed, hermes.core.Front.Silent, http.Client.Stub(.empty()), ChatWire } {
+        let plan = side_routes([main],.Null)
+        let r = plan.tasks.get("vision")?
+        assert r[0].route.api_key == "no-key-required" && r[0].model == "small"
+        let chunk = r#"{"choices":[{"delta":{"content":"title"},"finish_reason":"stop"}]}"#
+        http.ClientStubCtrl.on_post("/v1/chat/completions",200,"data: $chunk\n\ndata: [DONE]\n\n")
+        provide { Auxiliary(plan) } {
+            assert hermes.core.SideModel.ask("title_generation",[])? == "title"
+            assert hermes.core.SideModel.ask("vision",[])? == "title"
+        }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[0].url == "https://one.test/v1/chat/completions"
+        assert requests[1].url == "https://two.test/v1/chat/completions"
+        assert requests[1].headers.get("Authorization") != .Some("Bearer fake-main")
+        // A turn on this route would ask for `medium`; a side request leaves it to the server.
+        for r in requests { assert r.body is .Json(data) && !data.contains("reasoning") }
+    }
+}
+
+priv layer SideAttempts: Wire needs { std.sys.Clock } {
+    fn send(target: ResolvedRoute, req: hermes.core.ModelRequest, _on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        if req.model == "retry" && std.sys.Clock.now() < 3000000000 {
+            fail hermes.core.ModelError { kind:.ServerError,status:500,message:"fault" }
+        }
+        if req.model == "slow" { fail hermes.core.ModelError { kind:.Timeout,status:408,message:"timeout" } }
+        if req.model == "spent" && std.sys.Clock.now() < 1000000000 {
+            fail hermes.core.ModelError { kind:.Billing,status:402,message:"out of credits" }
+        }
+        hermes.core.ModelReply { message:hermes.core.Message.text(.Assistant,target.model),finish:.Stop }
+    }
+}
+
+priv fn side_test_route(model: str) -> ResolvedRoute {
+    ResolvedRoute { provider:"custom",model:model.clone(),mode:.ChatCompletions,route:Route { base_url:"https://$model.test" } }
+}
+
+test "auxiliary transient retries are bounded, skip critical timeouts, and screen compression fallback windows" {
+    for (n,want) in [("-1",0u64),("3",3u64),("9",6u64),("bad",2u64)] {
+        provide { hermes.core.Settings.Of([("auxiliary.transient_retries",.Str(n.clone()))]) } {
+            assert side_retries() == want
+        }
+    }
+    let overrides = std.json.Value.parse(r#"{"small":{"context_window":32000},"large":{"context_window":64000}}"#)?
+    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.Env.Empty,std.sys.Clock.Test,hermes.core.Settings.Of([("model_overrides.custom",overrides)]),hermes.core.Front.Silent,SideAttempts } {
+        let routes = [side_test_route("slow"),side_test_route("small"),side_test_route("large")]
+        provide { Auxiliary(side_routes(routes,.Null)) } {
+            assert hermes.core.SideModel.ask("compression",[])? == "large"
+            assert hermes.core.SideModel.ask("vision",[])? == "small"
+            assert hermes.core.SideModel.ask("title_generation",[])? == "small"
+            assert std.sys.Clock.now() == 0
+        }
+        provide { Auxiliary(side_routes([side_test_route("retry"),side_test_route("large")],.Null)) } {
+            assert hermes.core.SideModel.ask("vision",[])? == "retry"
+            assert std.sys.Clock.now() == 3000000000
+        }
+    }
+}
+
+test "auxiliary payment failures bench the affected endpoint for ten minutes across tasks" {
+    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.Env.Empty,std.sys.Clock.Test,hermes.core.Settings.None,hermes.core.Front.Silent,SideAttempts } {
+        let routes = [side_test_route("spent"),side_test_route("other")]
+        provide { Auxiliary(side_routes(routes,.Null)) } {
+            assert hermes.core.SideModel.ask("review",[])? == "other"
+            std.sys.Clock.Test.advance(std.time.seconds(599))
+            assert hermes.core.SideModel.ask("vision",[])? == "other"
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            assert hermes.core.SideModel.ask("approval",[])? == "spent"
+        }
+    }
+}
+
+test "side calls choose explicit options before task settings, then task fallbacks before main fallbacks" {
+    let cfg = std.json.Value.parse(r#"{"model":"configured","provider":"custom","base_url":"https://task.test","api_key":"task-key","fallback_chain":[{"model":"backup","provider":"deepseek","api_key":"fake-backup"}]}"#)?
+    let main = [side_test_route("primary"),side_test_route("last")]
+    provide { hermes.core.Settings.None,std.sys.Env.Empty,std.sys.Clock.Fixed } {
+        let routes = side_task(main,cfg,.Null,RouteOptions { base_url:"https://other.test",model:"explicit" })
+        assert routes.len() == 3 && routes[0].model == "explicit" && routes[0].provider == "custom"
+        assert routes[0].route.api_key == "no-key-required" && routes[1].model == "backup" && routes[2].model == "last"
+        let task = side_task(main,cfg,.Null,RouteOptions { model:"auto" })
+        assert task[0].model == "configured" && task[0].route.api_key == "task-key"
+        assert side_task(main,.Null,.Null)[0].model == "primary"
+    }
+}
+
+test "side discovery only runs without a selected main provider and a paid fallback obeys free_only" {
+    let vars = std.sys.EnvMap.from([("OPENROUTER_API_KEY","sk-or-fake"),("NOUS_API_KEY","fake-nous"),("DEEPSEEK_API_KEY","fake-deepseek")])?
+    provide { std.sys.Env.Fixed(move vars),std.sys.Clock.Fixed } {
+        provide { hermes.core.Settings.None } {
+            let r = side_routes([],.Null).main
+            assert r.len() == 1 && r[0].provider == "openrouter" && r[0].model.ends_with(":free")
+        }
+        provide { hermes.core.Settings.Of([("auxiliary.openrouter_model",.Str("paid")),("auxiliary.free_only",.Bool(true))]) } {
+            let r = side_routes([],.Null).main
+            assert r.len() == 1 && r[0].provider == "nous"
+        }
+        provide { hermes.core.Settings.Of([("model.provider",.Str("xai"))]) } {
+            assert side_routes([],.Null).main.is_empty()
+        }
+        provide { hermes.core.Settings.Of([("auxiliary.openrouter_model",.Str("paid"))]) } {
+            let r = side_routes([],.Null).main
+            assert r[0].model == "paid" && r[0].diagnostics[0].contains("PAID lane")
+        }
+    }
+}
+
+test "malformed auxiliary URLs explain how to fix the setting before any call" {
+    let cfg = std.json.Value.parse(r#"{"base_url":"http://localhost:6153export"}"#)?
+    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.Clock.Test,hermes.core.Front.Silent,SideAttempts,
+        hermes.core.Settings.Of([("auxiliary.compression",cfg)]) } {
+        let main = [side_test_route("ok")]
+        let env = std.sys.EnvMap.from([("HTTPS_PROXY","http://localhost:6153export")])?
+        let bad_proxy = provide { std.sys.Env.Fixed(move env) } { side_routes(main,.Null) }
+        provide { Auxiliary(bad_proxy) } {
+            let .Err(e) = try hermes.core.SideModel.ask("compression",[]) else { fail NotFound {} }
+            assert e.message == "Malformed proxy environment variable HTTPS_PROXY='http://localhost:6153export'. Fix or unset your proxy settings and try again."
+        }
+        let bad_base = provide { std.sys.Env.Empty } { side_routes(main,.Null) }
+        provide { Auxiliary(bad_base) } {
+            let .Err(e) = try hermes.core.SideModel.ask("compression",[]) else { fail NotFound {} }
+            assert e.message == "Malformed custom endpoint URL: 'http://localhost:6153export'. Run `hermes setup` or `hermes model` and enter a valid http(s) base URL."
+        }
+    }
+}

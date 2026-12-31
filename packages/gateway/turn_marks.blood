@@ -1,0 +1,307 @@
+namespace hermes.gateway
+
+priv const LOST: str = "⚠️ An earlier request in this chat was interrupted before Hermes finished it. It will not be run again. It may have partly run: check what it did before you send it again. The conversation is not paused, so your next message runs normally."
+priv const CUT_FIELDS: str = "resume_reason last_resume_marked_at resume_turn_started_at"
+priv const MOST_STRIKES: i64 = 3
+priv const MOST_CALLS: u64 = 8
+
+/// What the next process must know about a chat's turn. It is kept in the chat's route entry.
+pub enum TurnMark {
+    Running { token: str, source: Source },
+    /// A turn that was answered or that its user stopped owes nothing; a failed one keeps its mark.
+    Ended { token: str, settled: bool },
+    Cut { reason: str },
+}
+
+/// A chat whose turn the last process did not finish.
+pub struct Unfinished {
+    pub source: Source
+    pub reason: str
+    /// The process died in it, so what it did is unknown: the chat is told and nothing runs again.
+    pub lost: bool
+}
+
+priv fn dropped(entry: std.json.Value, keys: str) -> hermes.core.Obj {
+    let out = hermes.core.Obj.new()
+    let gone = keys.split(" ")
+    hermes.core.each_field(entry) { k, v => if !gone.contains(k) { out.put(k, v.clone()) } }
+    out
+}
+
+priv fn seconds_at(entry: std.json.Value, key: str) -> Option<f64> {
+    let .Ok(t) = try std.time.parse_rfc3339(hermes.core.text_or(entry, key, "")) else { return .None }
+    .Some(t.ns.to_f64() / 1000000000.0)
+}
+
+priv fn TurnMark.apply(mark: TurnMark, entry: std.json.Value, iso: str) -> Option<std.json.Value> {
+    match mark {
+        .Running { token, source } => {
+            let next = dropped(entry, "active_turn_token active_turn_started_at origin")
+            next.text("active_turn_token", token)
+            next.text("active_turn_started_at", iso)
+            next.put("origin", source.stored())
+            .Some(hermes.core.Obj.done(move next))
+        },
+        .Ended { token, settled } => {
+            if hermes.core.text_or(entry, "active_turn_token", "") != token { return .None }
+            let gone = "active_turn_token active_turn_started_at"
+            if settled { gone = "$gone resume_pending $CUT_FIELDS" }
+            .Some(hermes.core.Obj.done(dropped(entry, gone)))
+        },
+        .Cut { reason } => {
+            if hermes.core.flag_at(entry, "suspended") ?? false { return .None }
+            let next = dropped(entry, "resume_pending $CUT_FIELDS")
+            next.flag("resume_pending", true)
+            next.text("resume_reason", reason)
+            next.text("last_resume_marked_at", iso)
+            next.text_opt("resume_turn_started_at", hermes.core.text_at(entry, "active_turn_started_at"))
+            .Some(hermes.core.Obj.done(move next))
+        },
+    }
+}
+
+/// Best effort: a mark that cannot be written costs the reminder, not the turn.
+pub fn Profile.mark_turn(p: Profile, key: str, mark: TurnMark) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    p.write_mark(key, mark) ?? ()
+}
+
+priv fn Profile.write_mark(p: Profile, key: str, mark: TurnMark) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, bsqlite.Error, hermes.store.Error } {
+    let iso = std.time.format_rfc3339(std.sys.Clock.wall())
+    let scope_dir = std.path.resolve(std.path.join(p.home, "sessions"))?
+    let db = hermes.store.open(p.database())?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        if hermes.store.route(mut tx, scope_dir, key)? is .Some(entry) {
+            if mark.apply(entry, iso) is .Some(next) { hermes.store.save_route(mut tx, scope_dir, key, next)? }
+        }
+    })?
+}
+
+/// The source of a stored route. Upstream leaves out what it does not know or writes null.
+priv fn Profile.origin(p: Profile, entry: std.json.Value) -> Option<Source> {
+    let raw = entry.get("origin") ?? return .None
+    let known = hermes.core.Obj.new()
+    known.text("profile", p.name)
+    if hermes.core.text_at(raw, "user_id").is_none() { known.text("user_id", "") }
+    hermes.core.each_field(raw) { k, v => if !(v is .Null) && k != "profile" { known.put(k, v.clone()) } }
+    stored_source(hermes.core.Obj.done(move known))
+}
+
+/// How often in a row a chat's turn was cut off by the end of the process, and which one it was last.
+priv struct Strike { key: str, count: i64, conversation: str = "", token: str = "" }
+
+priv fn Profile.strikes_path(p: Profile) -> str { std.path.join(p.home, ".restart_failure_counts") }
+
+priv fn Profile.strikes(p: Profile) -> Vec<Strike> needs { std.sys.Fs } {
+    let raw = read_object(p.strikes_path()) ?? std.json.Value.Null
+    let marks = raw.get("_strikes") ?? std.json.Value.Null
+    let all: Vec<Strike> = []
+    hermes.core.each_field(raw) { k, v => if v.as_i64() is .Some(count) {
+        let last = hermes.core.items_at(marks, k)
+        let known = last.len() == 2
+        all.push(Strike { key: k.clone(), count, conversation: if known { last[0].as_str() ?? "" } else { "" }, token: if known { last[1].as_str() ?? "" } else { "" } })
+    } }
+    all
+}
+
+/// The chat's strike after one more cut-off turn. A new conversation starts from zero, and one turn
+/// counts once, whoever sees it first.
+priv fn struck(all: Vec<Strike>, key: str, conversation: str, token: str) -> Strike {
+    let count: i64 = 0
+    for s in all {
+        if s.key != key { continue }
+        if s.conversation.is_empty() || s.conversation == conversation {
+            if !token.is_empty() && s.token == token { return s.clone() }
+            count = s.count
+        }
+    }
+    Strike { key: key.clone(), count: count + 1, conversation: conversation.clone(), token: token.clone() }
+}
+
+priv fn Profile.save_strikes(p: Profile, all: Vec<Strike>) needs { std.sys.Fs } {
+    if all.is_empty() { std.sys.Fs.remove(p.strikes_path()) ?? (); return }
+    let out = hermes.core.Obj.new()
+    let marks = hermes.core.Obj.new()
+    for s in all {
+        out.uint(s.key, s.count.to_u64())
+        if !s.conversation.is_empty() { marks.list(s.key, [std.json.Value.Str(s.conversation.clone()), if s.token.is_empty() { std.json.Value.Null } else { .Str(s.token.clone()) }].to_vec()) }
+    }
+    out.put("_strikes", hermes.core.Obj.done(move marks))
+    write_private(p.strikes_path(), hermes.core.Obj.encode(move out)) ?? ()
+}
+
+/// Reads what the last process left behind. Chats that were cut off again and again are suspended, which
+/// gives them a new conversation with their next message.
+pub fn Profile.unfinished(p: Profile, at: f64) -> Vec<Unfinished> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let found: Vec<Unfinished> = []
+    let scope_dir = std.path.resolve(std.path.join(p.home, "sessions")) ?? return found
+    let oldest = at - std.f64.max(3600.0, 2.0 * p.agent_seconds("gateway_timeout", "HERMES_AGENT_TIMEOUT", 1800.0))
+    let window = p.agent_seconds("gateway_auto_continue_freshness", "HERMES_AUTO_CONTINUE_FRESHNESS", 3600.0)
+    let iso = std.time.format_rfc3339(std.sys.Clock.wall())
+    let strikes = p.strikes()
+    let db = hermes.store.open(p.database()) ?? return found
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT session_key,entry_json FROM gateway_routing WHERE scope=? ORDER BY updated_at", [bsqlite.OwnedVal.text(scope_dir)]) ?? return found
+    for row in rows.rows {
+        let key = row.vals[0].as_str() ?? continue
+        let entry = std.json.Value.parse(row.vals[1].as_str() ?? "") ?? continue
+        let token = hermes.core.text_or(entry, "active_turn_token", "")
+        let is_pending = hermes.core.flag_at(entry, "resume_pending") ?? false
+        if token.is_empty() && !is_pending { continue }
+        let is_suspended = hermes.core.flag_at(entry, "suspended") ?? false
+        let started = seconds_at(entry, "active_turn_started_at") ?? 0.0
+        let is_lost = !token.is_empty() && !is_suspended && started >= oldest
+        let next = dropped(entry, "active_turn_token active_turn_started_at")
+        if is_lost {
+            let strike = struck(strikes, key, hermes.core.text_or(entry, "created_at", ""), token)
+            strikes = strikes.filter({ s => s.key != key })
+            strikes.push(strike)
+            if !is_pending {
+                let mark = TurnMark.Cut { reason: "restart_interrupted" }
+                if mark.apply(entry, iso) is .Some(cut) { next = dropped(cut, "active_turn_token active_turn_started_at") }
+            }
+        }
+        if !is_suspended && strikes.any({ s => s.key == key && s.count >= MOST_STRIKES }) {
+            is_suspended = true
+            strikes = strikes.filter({ s => s.key != key })
+            next = dropped(hermes.core.Obj.done(move next), "suspended")
+            next.flag("suspended", true)
+            std.sys.Stdio.eprintln("Suspended the session $key: its turn was cut off in $MOST_STRIKES restarts in a row.")
+        }
+        hermes.store.save_route(mut db, scope_dir, key, hermes.core.Obj.done(move next)) ?? continue
+        let .Some(source) = p.origin(entry) else { continue }
+        let marked = seconds_at(entry, "last_resume_marked_at") ?? at
+        if is_lost || (is_pending && !is_suspended && (window <= 0.0 || at - marked <= window)) {
+            found.push(Unfinished { source, reason: hermes.core.text_or(entry, "resume_reason", "restart_timeout"), lost: is_lost })
+        }
+    }
+    p.save_strikes(strikes)
+    if found.any({ u => !u.lost }) && p.is_restart_loop(at) {
+        std.sys.Stdio.eprintln("Several restarts in a row cut off a turn. No interrupted turn is continued by itself this time.")
+        return found.filter({ u => u.lost })
+    }
+    found
+}
+
+/// Tells the chats of lost turns and continues the turns a planned stop cut off, each once its platform
+/// is connected and only for a sender who is still allowed in.
+pub fn Gateway.continue_turns(mut g: Gateway) needs { Adapter, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if g.unfinished.is_empty() || g.closing || g.restart { return }
+    let waiting: Vec<Unfinished> = []
+    for item in g.unfinished {
+        let s = item.source
+        let is_webhook = s.platform == "webhook"
+        if !is_webhook && !g.ready.contains(s.platform) { waiting.push(item.clone()); continue }
+        let m = Inbound { source: s.clone(), message_id: "", text: "", continues: true }
+        if item.lost { if !is_webhook { m.notice(LOST) }; continue }
+        let key = g.profile.session_key(s)
+        if !g.profile.authorized(s) || g.active.any({ a => a.key == key }) || g.pending.any({ q => g.profile.session_key(q.source) == key }) { continue }
+        m.text = recovery_note(item.reason, false, !is_webhook, g.profile.unanswered(s))
+        if g.admit(mut m, "queue") ?? false { g.pending.push(m.clone()) }
+    }
+    g.unfinished = move waiting
+}
+
+/// What the model is told when a person writes to a chat whose last turn was cut off.
+pub fn Profile.interruption_note(p: Profile, m: Inbound, entry: std.json.Value, at: f64) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if m.continues || !(hermes.core.flag_at(entry, "resume_pending") ?? false) { return "" }
+    let window = p.agent_seconds("gateway_auto_continue_freshness", "HERMES_AUTO_CONTINUE_FRESHNESS", 3600.0)
+    if window > 0.0 && at - (seconds_at(entry, "last_resume_marked_at") ?? at) > window { return "" }
+    recovery_note(hermes.core.text_or(entry, "resume_reason", "restart_timeout"), true, m.source.platform != "webhook", p.unanswered(m.source))
+}
+
+priv fn recovery_note(reason: str, has_message: bool, interactive: bool, calls: str) -> str {
+    let cause = match reason { "restart_timeout" => "a gateway restart", "shutdown_timeout" => "a gateway shutdown", _ => "a gateway interruption" }
+    let guidance = if has_message {
+        "The user's NEW message below comes first. If it asks to continue, or steers or corrects the interrupted task, carry on with that task from the preserved conversation history. If it cancels the task or asks about something else, follow the new message instead and do not resume the old task unasked."
+    } else if interactive {
+        "Review the conversation history and CONTINUE the interrupted task, answering the latest unanswered user request to completion. You may briefly mention that the session was restored, but do not stop at a restore-only acknowledgement or ask a generic question about what to do next."
+    } else {
+        "No user is present on this non-interactive platform, so do NOT emit a 'session restored' acknowledgement or ask questions. Review the conversation history and CONTINUE the interrupted task to completion."
+    }
+    let doubt = if interactive { "stop and ask the user one specific question about that step." } else { "do not retry it; report that step as unverified." }
+    "[System note: The previous turn was interrupted by $cause; the gateway is now back online. Any restart/shutdown command in the history has already run — do NOT re-execute or verify it. $guidance Do NOT re-run tool calls whose results already appear in the history — resume from the first step that has no recorded result. A tool call with no recorded result has an UNKNOWN effect: inspect current state before retrying it. If the effect cannot be verified and retrying could duplicate an external or irreversible action, $doubt$calls]"
+}
+
+/// Names the tool calls of the chat's last turn that have no result.
+priv fn Profile.unanswered(p: Profile, s: Source) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let unread = "\n\nWhether the interrupted turn made tool calls could not be read back; any action requested after the last user message may have run. Inspect state before repeating it."
+    let id = p.route(s, false) ?? return unread
+    let db = hermes.store.open(p.database(), .Reader) ?? return unread
+    defer bsqlite.Database.close(move db)
+    open_calls(hermes.store.transcript(mut db, id, .Active, 0) ?? return unread)
+}
+
+pub fn open_calls(rows: Vec<hermes.core.Message>) -> str {
+    let start: u64 = 0
+    for i in 0..rows.len() { if rows[i].role == .User { start = i + 1 } }
+    let lines: Vec<str> = []
+    for i in start..rows.len() {
+        for call in rows[i].tool_calls {
+            let is_answered = false
+            for j in i + 1..rows.len() {
+                if rows[j].role != .Tool { break }
+                if rows[j].tool_call_id == .Some(call.id.clone()) { is_answered = true }
+            }
+            if is_answered { continue }
+            let args = hermes.platforms.kit.Unit.Chars.cut(call.arguments, 300)
+            if args.len() < call.arguments.len() { args.push("…") }
+            lines.push("- ${call.name} $args (call id ${call.id})")
+        }
+    }
+    if lines.is_empty() { return "" }
+    let more = if lines.len() > MOST_CALLS { "\n- … and ${lines.len() - MOST_CALLS} more" } else { "" }
+    lines.truncate(MOST_CALLS)
+    "\n\nThese tool calls of the interrupted turn have no result in the history (outcome UNKNOWN; they may have run):\n${std.text.join(lines, "\n")}$more"
+}
+
+/// Ends the process's work: the chats are told, and every running turn is marked before anything is
+/// interrupted. Turns get `agent.restart_drain_timeout` seconds to finish; a second request ends the wait.
+pub fn Gateway.shut_down(mut g: Gateway, at: u64) needs { Adapter, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let wait = g.profile.agent_seconds("restart_drain_timeout", "HERMES_RESTART_DRAIN_TIMEOUT", 0.0)
+    if g.closing { g.cut_at = .Some(at); return }
+    g.goodbye()
+    g.closing = true
+    g.pending.clear()
+    let reason = if g.restart { "restart_timeout" } else { "shutdown_timeout" }
+    for a in g.active { if !a.stopped && !a.timed_out { g.profile.mark_turn(a.key, .Cut { reason: reason.clone() }) } }
+    g.cut_at = .Some(at + (std.f64.max(wait, 0.0) * 1000000000.0).to_u64())
+}
+
+/// Interrupts what still runs once the wait of `shut_down` is over, and counts it against its chat.
+pub fn Gateway.cut_turns(mut g: Gateway, at: u64) needs { Adapter, std.sys.Fs, std.sys.Clock } {
+    let .Some(due) = g.cut_at else { return }
+    if at < due { return }
+    g.cut_at = .None
+    let before = g.profile.strikes()
+    let after: Vec<Strike> = []
+    for i in 0..g.active.len() {
+        if g.active[i].stopped || g.active[i].timed_out { continue }
+        after.push(struck(before, g.active[i].key, g.active[i].conversation, g.active[i].id))
+        g.active[i].cut = true
+        g.active[i].interrupt(g.profile)
+    }
+    g.profile.save_strikes(after)
+}
+
+/// A finished turn breaks its chat's row of interruptions.
+pub fn Profile.forgive(p: Profile, key: str) needs { std.sys.Fs } {
+    let strikes = p.strikes()
+    if strikes.any({ s => s.key == key }) { p.save_strikes(strikes.filter({ s => s.key != key })) }
+}
+
+pub struct RestartWait { pub since: Option<u64> = .None, pub warned: u64 = 0 }
+
+/// A restart waits for running turns and interrupts none of them. The log says now and then what it waits for.
+pub fn Gateway.warn_restart(mut g: Gateway, at: u64) needs { std.sys.Stdio } {
+    if !g.restart || g.closing || g.active.is_empty() { return }
+    let .Some(since) = g.restart_wait.since else { g.restart_wait.since = .Some(at); return }
+    let every = g.profile.agent_seconds("restart_after_turn_timeout", "HERMES_RESTART_AFTER_TURN_TIMEOUT", 1800.0)
+    let waited = (at - since) / 1000000000
+    if every <= 0.0 || waited.to_f64() < every * (g.restart_wait.warned + 1).to_f64() { return }
+    g.restart_wait.warned += 1
+    let keys: Vec<str> = []
+    for a in g.active { keys.push(a.key.clone()) }
+    std.sys.Stdio.eprintln("Restart still waiting after ${waited}s; live work is NOT interrupted (only a forced restart stops it). Waiting on: ${std.text.join(keys, ", ")}")
+}

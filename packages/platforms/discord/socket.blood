@@ -1,0 +1,313 @@
+/// The gateway connection: identify, heartbeats, resume after a break, and handing events on.
+namespace hermes.platforms.discord
+
+/// How a connection ended and what follows.
+@derive(Show)
+priv enum Ending { Stopped, Resume, Fresh, Dead(hermes.platforms.kit.Fatal) }
+
+/// Discord sends a server with all its channels in one message.
+priv const MAX_EVENT: u64 = 67_108_864
+/// How long one read waits, and so how late a stop or a held message can be.
+priv const TICK_MS: u64 = 100
+
+/// Everything that is not privileged, and the message text.
+priv const BASE_INTENTS: [u64; 19] = [0, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 20, 21, 24, 25]
+priv const MEMBERS_INTENT: u64 = 1
+
+/// Names in the allowlist and roles can only be looked up with the member list.
+pub fn Config.needs_members(c: Config) -> bool { !c.allowed_roles.is_empty() || !c.account_names().is_empty() }
+
+pub fn Config.account_names(c: Config) -> Vec<str> { c.allowed_users.filter({ u => u != "*" && !is_digits(u) }) }
+
+pub fn Config.intents(c: Config) -> u64 {
+    let bits: u64 = if c.needs_members() { 1 << MEMBERS_INTENT } else { 0 }
+    for i in BASE_INTENTS { bits += 1 << i }
+    bits
+}
+
+priv fn dead(code: str, message: str, retryable: bool) -> hermes.platforms.kit.Fatal {
+    hermes.platforms.kit.Fatal { code: code.clone(), message: message.clone(), retryable }
+}
+
+priv fn bad_token(reason: str) -> hermes.platforms.kit.Fatal {
+    dead("discord_auth_error", "Discord bot token rejected: $reason. The token is invalid or was revoked — regenerate it in the Discord Developer Portal and update DISCORD_BOT_TOKEN.", false)
+}
+
+priv fn missing_intents(c: Config) -> hermes.platforms.kit.Fatal {
+    let text = "Discord rejected the connection because privileged Gateway Intents are not enabled for this bot in the Developer Portal.\nHermes is requesting:\n  - Message Content Intent (required to read message text)\n"
+    if c.needs_members() { text.push("  - Server Members Intent (required for username allowlists and/or DISCORD_ALLOWED_ROLES)\n") }
+    text.push("Fix: https://discord.com/developers/applications → your application → Bot → Privileged Gateway Intents → enable the intent(s) listed above → Save Changes, then restart the gateway.\nDocs: https://hermes-agent.nousresearch.com/docs/user-guide/messaging/discord")
+    dead("discord_intents_required", text, false)
+}
+
+priv fn failed_start(reason: str) -> hermes.platforms.kit.Fatal { dead("discord_connect_error", "Discord startup failed: $reason", true) }
+priv fn not_ready() -> hermes.platforms.kit.Fatal { dead("discord_connect_timeout", "Timed out waiting for the Discord gateway to become ready", true) }
+
+/// What a close code asks for.
+priv fn after_close(c: Config, code: u16, reason: str) -> Ending {
+    match code {
+        4004 => .Dead(bad_token("Improper token has been passed")),
+        4013 | 4014 => .Dead(missing_intents(c)),
+        4010 | 4011 | 4012 => .Dead(failed_start("the gateway closed the connection with code $code $reason")),
+        // The session is gone with these: a normal close, a bad sequence, a timeout.
+        1000 | 1001 | 4007 | 4009 => .Fresh,
+        _ => .Resume,
+    }
+}
+
+/// The state of one connection's heart.
+pub struct Pulse {
+    /// `0` until the server said hello.
+    every_ms: u64 = 0
+    next_ms: u64 = 0
+    beat_ms: u64 = 0
+    ack_ms: u64 = 0
+    is_waiting: bool = false
+    event_ms: u64 = 0
+    probe_ms: u64 = 0
+    strikes: u64 = 0
+}
+
+/// Why the connection looks dead although it is open, or `.None`.
+pub fn Pulse.trouble(p: Pulse, l: Liveness, now: u64) -> Option<str> {
+    if now > p.ack_ms + l.ack_max_age_ms { return .Some("ack_stale") }
+    if !p.is_waiting && p.ack_ms > p.beat_ms + l.max_latency_ms { return .Some("latency_exceeded") }
+    if l.max_silence_ms > 0 && now > p.event_ms + l.max_silence_ms { return .Some("event_silence") }
+    .None
+}
+
+/// Takes a sample when one is due. Answers the reason once enough of them in a row were bad.
+pub fn Pulse.probe(mut p: Pulse, l: Liveness, now: u64) -> Option<str> {
+    if l.interval_ms == 0 || l.threshold == 0 || l.ack_max_age_ms == 0 || l.max_latency_ms == 0 || now < p.probe_ms { return .None }
+    p.probe_ms = now + l.interval_ms
+    let .Some(reason) = p.trouble(l, now) else { p.strikes = 0; return .None }
+    p.strikes += 1
+    if p.strikes >= l.threshold { .Some(reason) } else { .None }
+}
+
+priv fn envelope(op: u64, move data: std.json.Value) -> str { object([("op", number(op)), ("d", data)]).encode() }
+
+priv fn identify(c: Config) -> str {
+    let about = object([("os", .Str("linux")), ("browser", .Str("hermes")), ("device", .Str("hermes"))])
+    envelope(2, object([("token", .Str(c.token.clone())), ("intents", number(c.intents())), ("properties", about), ("large_threshold", number(250))]))
+}
+
+priv fn resume(c: Config, session: Session) -> str {
+    envelope(6, object([("token", .Str(c.token.clone())), ("session_id", .Str(session.id.clone())), ("seq", opt_number(session.seq))]))
+}
+
+priv fn opt_number(n: Option<u64>) -> std.json.Value { match n { .Some(v) => number(v), .None => .Null } }
+
+priv fn heartbeat(s: std.sync.Shared<std.sync.Mutex<State>>) -> str {
+    envelope(1, opt_number(std.sync.Shared.with_mutex(s, { st => match st.session { .Some(x) => x.seq, .None => Option<u64>.None } })))
+}
+
+/// `connect` puts the version on the address itself: Discord names a bare host.
+priv fn gateway_address(url: str) -> str {
+    let base = if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
+    "$base/?v=10&encoding=json"
+}
+
+/// Runs one connection until it ends. `give_up_ms` is when an unready connection is dropped.
+priv fn converse(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>, mut conn: hermes.socket.Connection, mut announced: bool, mut is_ready: bool, give_up_ms: u64) -> Ending
+    needs { hermes.platforms.kit.Inbox, hermes.socket.Sockets, std.sys.Clock }
+{
+    let start = now_ms()
+    let p = Pulse { ack_ms: start, event_ms: start, probe_ms: start + c.liveness.interval_ms }
+    loop {
+        if std.sync.Shared.with_mutex(s, { st => st.is_stopped }) { return .Stopped }
+        hand_over_due(s, false)
+        let now = now_ms()
+        if !is_ready && give_up_ms > 0 && now >= give_up_ms { return if announced { .Resume } else { .Dead(not_ready()) } }
+        if is_ready { if p.probe(c.liveness, now) is .Some(reason) { return .Dead(dead("discord_websocket_health_stale", "Discord Gateway WebSocket health check failed: $reason", true)) } }
+        if p.every_ms > 0 && now >= p.next_ms {
+            // No answer to the last heartbeat: the line is dead even if it still looks open.
+            if p.is_waiting { return .Resume }
+            if (try hermes.socket.Sockets.send(mut conn, heartbeat(s))) is .Err(_) { return .Resume }
+            p.beat_ms = now
+            p.is_waiting = true
+            p.next_ms = now + p.every_ms
+        }
+        let text = match move (try hermes.socket.Sockets.next(mut conn, TICK_MS)) {
+            .Ok(.Text(t)) => t,
+            .Ok(.Closed { code, reason }) => return after_close(c, code, reason),
+            .Ok(_) => continue,
+            .Err(_) => return .Resume,
+        }
+        let payload = (try std.json.Value.parse(text)).ok() ?? .Null
+        let data = part(payload, "d")
+        let at = now_ms()
+        match hermes.core.uint_at(payload, "op") ?? 99 {
+            0 => {
+                p.event_ms = at
+                if hermes.core.uint_at(payload, "s") is .Some(n) {
+                    std.sync.Shared.with_mutex(s, { mut st => if st.session is .Some(x) { st.session = .Some(Session { id: x.id.clone(), url: x.url.clone(), seq: .Some(n) }) } })
+                }
+                let name = text_of(payload, "t")
+                if take_event(c, s, bell, name, data) {
+                    is_ready = true
+                    if !announced {
+                        announced = true
+                        let account = std.sync.Shared.with_mutex(s, { st => st.me_name.clone() })
+                        hermes.platforms.kit.Inbox.receive(.Connected { account })
+                    }
+                }
+            },
+            // Asked for one out of turn. The answer to the last one may still be on its way.
+            1 => if (try hermes.socket.Sockets.send(mut conn, heartbeat(s))) is .Err(_) { return .Resume },
+            7 => return .Resume,
+            9 => return if data == .Bool(true) { .Resume } else { .Fresh },
+            10 => {
+                p.every_ms = hermes.core.uint_at(data, "heartbeat_interval") ?? 41_250
+                let session = std.sync.Shared.with_mutex(s, { st => st.session.clone() })
+                let greeting = match session { .Some(x) => resume(c, x), .None => identify(c) }
+                if (try hermes.socket.Sockets.send(mut conn, greeting)) is .Err(_) { return .Resume }
+            },
+            11 => { p.ack_ms = at; p.is_waiting = false },
+            _ => {},
+        }
+    }
+}
+
+/// Gives the merged messages whose wait is over to the gateway.
+priv fn hand_over_due(s: std.sync.Shared<std.sync.Mutex<State>>, flush: bool) needs { hermes.platforms.kit.Inbox, std.sys.Clock } {
+    let now = now_ms()
+    for m in std.sync.Shared.with_mutex(s, { mut st => st.expire_cards(now); st.batch.take(now, flush) }) { hermes.platforms.kit.Inbox.receive(.Message { message: m.clone() }) }
+}
+
+/// Notes what an event says about servers and channels, and queues what needs work. True when the
+/// connection is ready now.
+priv fn take_event(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>, name: str, data: std.json.Value) -> bool needs { std.sys.Clock } {
+    let now = now_ms()
+    let works = std.sync.Shared.with_mutex(s, { mut st => st.take_event(c, name, data, now) })
+    if works { let _ = bell.try_send(true) }
+    name == "READY" || name == "RESUMED"
+}
+
+/// Takes in one event. True when there is something for a worker.
+pub fn State.take_event(mut s: State, c: Config, name: str, data: std.json.Value, now: u64) -> bool {
+    let id = text_of(data, "id")
+    match name {
+        "READY" => {
+            let me = part(data, "user")
+            s.me = text_of(me, "id")
+            s.me_name = text_of(me, "username")
+            s.app_id = text_of(part(data, "application"), "id")
+            s.session = .Some(Session { id: text_of(data, "session_id"), url: text_of(data, "resume_gateway_url"), seq: .Some(1) })
+            s.guild_ids = hermes.core.items_at(data, "guilds").map({ g => text_of(g, "id") })
+            s.is_set_up = c.account_names().is_empty()
+            s.push("setup", "SETUP", .Null)
+            if !s.queue.any({ w => w.kind == "SYNC" }) { s.push("sync", "SYNC", .Null) }
+            if c.recovery is .Some(_) && !s.queue.any({ w => w.kind == "RECOVER" }) { s.push("recover", "RECOVER", .Null) }
+            return true
+        },
+        "GUILD_CREATE" | "GUILD_UPDATE" => s.add_guild(data),
+        "GUILD_DELETE" => if !is_set(data, "unavailable") { let _ = s.guilds.remove(id) },
+        "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" | "THREAD_UPDATE" => s.add_channel(read_channel(data, "")),
+        "CHANNEL_DELETE" | "THREAD_DELETE" => { let _ = s.channels.remove(id) },
+        "THREAD_LIST_SYNC" => for t in hermes.core.items_at(data, "threads") { s.add_channel(read_channel(t, text_of(data, "guild_id"))) },
+        "MESSAGE_CREATE" => {
+            // After a resume Discord sends again what it is not sure we got.
+            if s.seen.repeats(id, now) || text_of(part(data, "author"), "id") == s.me { return false }
+            s.push(text_of(data, "channel_id"), name, data)
+            return true
+        },
+        "INTERACTION_CREATE" => {
+            if s.seen.repeats(id, now) { return false }
+            s.push("press $id", name, data)
+            return true
+        },
+        _ => {},
+    }
+    false
+}
+
+pub fn State.push(mut s: State, lane: str, kind: str, body: std.json.Value) { s.queue.push(Work { lane: lane.clone(), kind: kind.clone(), body: body.clone() }) }
+
+/// The oldest work whose lane is free. Messages wait until the allowlist's names are known.
+pub fn State.take_work(mut s: State) -> Option<Work> {
+    for i in 0..s.queue.len() {
+        let w = s.queue[i].clone()
+        if s.busy.contains(w.lane) || (!s.is_set_up && w.kind != "SETUP") { continue }
+        let rest = s.queue[0..i].to_vec()
+        for j in i + 1..s.queue.len() { rest.push(s.queue[j].clone()) }
+        s.queue = rest
+        s.busy.push(w.lane.clone())
+        return .Some(w)
+    }
+    .None
+}
+
+/// Checks the token and answers where the gateway is.
+priv fn log_in(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { http.Client, std.sys.Random, std.tasks.Tasks } fails { ApiError } {
+    let me = c.get("/users/@me")?
+    std.sync.Shared.with_mutex(s, { mut st => st.me = text_of(me, "id"); st.me_name = text_of(me, "username") })
+    let url = text_of(c.get("/gateway")?, "url")
+    if url.is_empty() { fail api_error(0, .Unknown, "Discord named no gateway") }
+    url
+}
+
+/// Keeps a connection up until `stop`. Fails with what only the user or a new start can mend.
+priv fn stay_connected(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>)
+    needs { hermes.platforms.kit.Inbox, http.Client, hermes.socket.Sockets, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { hermes.platforms.kit.Fatal }
+{
+    if c.token.is_empty() { fail dead("missing_credentials", "No bot token configured", false) }
+    let started = now_ms()
+    let give_up = if c.connect_timeout_ms == 0 { 0 } else { started + c.connect_timeout_ms }
+    let address = ""
+    let announced = false
+    let failures: u64 = 0
+    // Plain connections are for a server on this machine.
+    let is_local = c.api_url.starts_with("http://")
+    loop {
+        if std.sync.Shared.with_mutex(s, { st => st.is_stopped }) { return }
+        if !announced && give_up > 0 && now_ms() >= give_up { fail not_ready() }
+        if failures > 0 {
+            let shift = if failures > 6 { 6 } else { failures - 1 }
+            if !rest(s, c.second_ms << shift) { return }
+        }
+        failures += 1
+        if address.is_empty() {
+            match (try log_in(c, s)) {
+                .Ok(url) => address = url,
+                .Err(e) => {
+                    if e.status == 401 { fail bad_token("Improper token has been passed") }
+                    if e.error.kind == .Transient || e.error.kind == .Uncertain && e.status == 0 || e.error.kind == .RateLimited { continue }
+                    fail failed_start(e.error.message)
+                },
+            }
+        }
+        let session = std.sync.Shared.with_mutex(s, { st => st.session.clone() })
+        let url = match session { .Some(x) => if x.url.is_empty() || failures > 3 { address.clone() } else { x.url.clone() }, .None => address.clone() }
+        let conn = match move (try hermes.socket.Sockets.open(hermes.socket.Dial { url: gateway_address(url), local: is_local, max_bytes: MAX_EVENT })) { .Ok(x) => move x, .Err(_) => continue }
+        let is_ready = false
+        let patience = now_ms() + (if c.connect_timeout_ms == 0 { 60_000 } else { c.connect_timeout_ms })
+        let ending = converse(c, s, bell, mut conn, mut announced, mut is_ready, if announced { patience } else { give_up })
+        // Discord ends the session after a normal goodbye; after this code it can be resumed.
+        hermes.socket.Sockets.close(move conn, 4000)
+        if is_ready { failures = 0 }
+        match ending {
+            .Stopped => return,
+            .Dead(f) => fail f.clone(),
+            .Resume => {},
+            .Fresh => {
+                std.sync.Shared.with_mutex(s, { mut st => st.session = .None })
+                // Discord wants a pause of one to five seconds before the next identify.
+                failures += 1
+            },
+        }
+    }
+}
+
+/// Sleeps in short steps, so that a stop is not kept waiting. False when it is time to end.
+priv fn rest(s: std.sync.Shared<std.sync.Mutex<State>>, ms: u64) -> bool needs { hermes.platforms.kit.Inbox, std.sys.Clock, std.tasks.Tasks } {
+    let until = now_ms() + ms
+    loop {
+        if std.sync.Shared.with_mutex(s, { st => st.is_stopped }) { return false }
+        hand_over_due(s, false)
+        let now = now_ms()
+        if now >= until { return true }
+        if !pause(if until - now < TICK_MS { until - now } else { TICK_MS }) { return false }
+    }
+}

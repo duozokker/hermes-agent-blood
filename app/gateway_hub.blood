@@ -1,0 +1,325 @@
+namespace hermes
+
+struct GatewayBus {
+    incoming: Vec<hermes.gateway.Input> = []
+    outgoing: Vec<PendingSend> = []
+    receipts: Map<u64, hermes.gateway.Receipt> = Map.new()
+    active: Vec<str> = []
+    serial: u64 = 0
+    shutdown: bool = false
+    /// Requests to end, and how many of them the run loop has seen. The second one cuts the wait for running turns short.
+    ends: u64 = 0
+    ends_seen: u64 = 0
+    stopped: bool = false
+    /// Platforms whose server has greeted this process since their last failure.
+    greeted: Vec<str> = []
+}
+
+priv struct PendingSend {
+    platform: str
+    serial: u64
+    action: Dispatch
+}
+enum Dispatch { Send { output: hermes.gateway.Output }, Settle { press: hermes.platforms.kit.Press } }
+
+fn deliver(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, platform: str, action: Dispatch) -> hermes.gateway.Receipt needs { std.sys.Clock } {
+    let id = std.sync.Shared.with_mutex(bus) { mut b =>
+        if b.stopped || !b.active.contains(platform) { return 0u64 }
+        b.serial += 1
+        b.outgoing.push(PendingSend { platform: platform.clone(), serial: b.serial, action: action.clone() })
+        b.serial
+    }
+    if id == 0 { return .Refused }
+    loop {
+        let reply = std.sync.Shared.with_mutex(bus) { mut b =>
+            if b.receipts.lookup(id) is .Some(r) { let found = r.clone(); let _ = b.receipts.remove(id); return Option.Some(found) }
+            if b.stopped || !b.active.contains(platform) { return Option.Some(hermes.gateway.Receipt.Refused) }
+            Option.None
+        }
+        if reply is .Some(result) { return result.clone() }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Marks a platform as greeted when its adapter reports the connection.
+priv layer Greeting(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>): hermes.platforms.kit.InboxReader
+    needs { hermes.platforms.kit.InboxReader, hermes.platforms.kit.Adapter } {
+    fn next(timeout_ms: u64) -> Option<hermes.platforms.kit.Event> {
+        let event = hermes.platforms.kit.InboxReader.next(timeout_ms)
+        if event is .Some(.Connected(_)) {
+            let platform = hermes.platforms.kit.Adapter.info().name
+            std.sync.Shared.with_mutex(bus) { mut b => if !b.greeted.contains(platform) { b.greeted.push(platform.clone()) } }
+        }
+        event
+    }
+}
+
+/// Seconds before a lost platform is tried again. The first look after a working connection comes soon.
+fn reconnect_wait(attempt: u64) -> u64 {
+    match attempt { 0 => 10, 1 => 30, 2 => 60, 3 => 120, 4 => 240, _ => 300 }
+}
+
+priv fn pump(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, platform: str) -> Result<(), hermes.platforms.kit.Fatal>
+    needs { hermes.gateway.Inbox, hermes.gateway.Adapter, hermes.platforms.kit.Adapter, std.tasks.Tasks, std.sys.Clock } {
+    std.sync.Shared.with_mutex(bus) { mut b => b.active.push(platform.clone()) }
+    let ended = scope {
+        let listener = fork { try hermes.platforms.kit.Adapter.listen() }
+        while !std.sync.Shared.with_mutex(bus, { mut b => b.stopped }) {
+            let item = hermes.gateway.Inbox.next(15)
+            if !(item is .Tick) { std.sync.Shared.with_mutex(bus) { mut b => b.incoming.push(item.clone()) } }
+            let request = std.sync.Shared.with_mutex(bus) { mut b =>
+                for i in 0..b.outgoing.len() {
+                    if b.outgoing[i].platform == platform { return (try b.outgoing.remove(i)).ok() }
+                }
+                Option.None
+            }
+            if request is .Some(req) {
+                let receipt: hermes.gateway.Receipt = match req.action {
+                    .Send(output) => hermes.gateway.Adapter.send(output),
+                    .Settle(press) => { hermes.gateway.Adapter.settle(press); .Sent("") },
+                }
+                std.sync.Shared.with_mutex(bus) { mut b => b.receipts.insert(req.serial, receipt.clone()) }
+            }
+            if listener.is_finished() { break }
+        }
+        hermes.gateway.Inbox.stop()
+        listener.join_ok()
+    }
+    std.sync.Shared.with_mutex(bus) { mut b =>
+        b.active = b.active.filter { n => n != platform }
+        b.outgoing = b.outgoing.filter { r => r.platform != platform }
+    }
+    ended
+}
+
+/// Runs one platform until the gateway stops. A failure that may pass is tried again for as long as it takes.
+priv fn listen_platform(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>)
+    needs { hermes.platforms.kit.InboxReader, hermes.platforms.kit.Adapter, std.tasks.Tasks, std.sys.Random, std.sys.Stdio, std.sys.Clock } {
+    let platform = hermes.platforms.kit.Adapter.info().name
+    let attempt: u64 = 0
+    provide { Greeting(bus), hermes.gateway.Platform(p.name) } {
+        loop {
+            let .Err(e) = pump(bus, platform) else { return }
+            let greeted = std.sync.Shared.with_mutex(bus) { mut b =>
+                let seen = b.greeted.contains(platform)
+                b.greeted = b.greeted.filter { n => n != platform }
+                seen
+            }
+            if !e.retryable { std.sys.Stdio.eprintln("$platform: ${e.message}"); return }
+            attempt = if greeted { 0 } else { attempt + 1 }
+            let wait = reconnect_wait(attempt)
+            std.sys.Stdio.eprintln("$platform: ${e.message}. Trying again in $wait s.")
+            let since = gateway_ms()
+            while gateway_ms() - since < wait * 1000 {
+                if std.sync.Shared.with_mutex(bus, { mut b => b.stopped }) { return }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+        }
+    }
+}
+
+priv layer ChannelWarnings: std.Log needs { std.Log, std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level.severity() >= std.log.Level.Warn.severity() }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        if level.severity() >= std.log.Level.Warn.severity() { std.sys.Stdio.eprintln(msg) }
+    }
+    ..
+}
+
+/// Who is really connected; the Teams receiver filters on it before it reads a byte.
+layer SocketPeer: hermes.platforms.teams.GraphPeer needs { std.os.Libc } {
+    fn address(fd: std.os.Fd) -> Option<u32> { (try std.os.peer_addr(fd)).ok() }
+}
+
+/// A cached LINE answer goes only to someone the gateway admits right now.
+layer AdmittedPostbacks: hermes.platforms.line.Postbacks needs { hermes.platforms.kit.Access } {
+    fn allowed(source: hermes.platforms.kit.Source) -> bool { hermes.platforms.kit.Access.admits(source) ?? false }
+}
+
+priv fn configured_api(name: str, local: str) -> ChannelApi
+    needs { std.sys.Env, std.sys.Fs, hermes.core.Settings, http.HostLookup } {
+    let url = match name {
+        "signal" => "${hermes.platforms.signal.Config.load().http_url}/api/v1/",
+        "bluebubbles" => "${hermes.platforms.bluebubbles.load().server}/api/v1/",
+        "mattermost" => "${hermes.platforms.mattermost.Config.load().url}/api/v4/",
+        "ntfy" => hermes.platforms.kit.text_option(name, "server", "NTFY_SERVER_URL"),
+        "telegram" => {
+            if hermes.platforms.kit.text_option(name, "base_url").is_empty() { return ChannelApi { platform: name.clone() } }
+            hermes.platforms.telegram.Config.load().base_url.replace("{token}", "")
+        },
+        // Both also fetch links that people write, so a server on the internet gets no private address.
+        "matrix" => {
+            let c = hermes.platforms.matrix.Config.load([])
+            if c.is_public() { return ChannelApi { platform: name.clone() } }
+            "${c.homeserver}/_matrix/"
+        },
+        "buzz" => {
+            let c = hermes.platforms.buzz.Config.load()
+            if c.is_public() { return ChannelApi { platform: name.clone() } }
+            "${c.relay_url.replace("wss://", "https://").replace("ws://", "http://")}/"
+        },
+        _ => local.clone(),
+    }
+    channel_api(name, url)
+}
+
+/// Commands of this installation that are not built in: skills, by name and description.
+priv fn skill_menu(p: hermes.gateway.Profile, platform: str) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env, hermes.core.Settings } {
+    let profile = hermes.skills.profile(hermes.core.ToolContext { session_id: "", call_id: "", workdir: p.home.clone(), platform: platform.clone() })
+    profile.home = p.home.clone()
+    let skills = hermes.skills.commands(profile)
+    let out: Vec<(str, str)> = []
+    for key in skills.keys_view() {
+        if hermes.cli.resolve(hermes.cli.registry(), key).is_none() { out.push((key.clone(), skills.get(key) ?? "")) }
+    }
+    out
+}
+
+priv fn gateway_words() -> Vec<str> needs { hermes.core.Settings } {
+    let commands: Vec<str> = []
+    for item in hermes.cli.registry() { if item.available(true) { commands.push(item.name.clone()) } }
+    commands
+}
+
+priv fn channel(name: str, p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, plugins: [(str, str)]) needs {
+    std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll,
+    hermes.core.Settings, hermes.core.Front, std.sys.Dns, std.sys.TlsRoots, tls.Tls, hermes.platforms.stream.Streams, hermes.platforms.webhook.Rsa, hermes.platforms.google_chat.Credentials,
+    hermes.platforms.mattermost.Downloads, hermes.platforms.teams.GraphPeer, hermes.net.Targets, hermes.platforms.slack.Actions,
+} {
+    let env = hermes.gateway.profile_env(p.env) ?? return
+    let api = hermes.core.text_or(p.extra(name), "api", "")
+    let loopback = api.strip_prefix("http://127.0.0.1:") ?? ""
+    let is_local = (name == "slack" || name == "discord") && (loopback.parse_u64() ?? 0) > 0 && (loopback.parse_u64() ?? 0) <= 65535
+    let endpoint = provide { std.sys.Env.Fixed(env.clone()), http.DnsLookup } {
+        configured_api(name, if is_local { api.clone() } else { "" })
+    }
+    let private = endpoint.base.is_some()
+    provide {
+        std.Log.Null, ChannelWarnings, http.DnsLookup, hermes.net.GuardedLookup(false), ApiLookup(endpoint),
+        hermes.socket.Sockets.Live,
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: private, allow_private_ips: private }), ChannelHttp(endpoint),
+        std.sys.Env.Fixed(move env), hermes.gateway.Intake(p), hermes.platforms.kit.Inbox.Queue, hermes.platforms.webhook.State.Local,
+        hermes.platforms.webhook.State.Persistent("${p.home}/gateway-$name.json"),
+    } {
+        match name {
+            "msgraph_webhook" => {
+                replay_graph(p)
+                provide { GatewayGraph(p), hermes.platforms.teams.Graph(hermes.platforms.teams.load_graph()) } { listen_platform(p, bus) }
+            },
+            "a2a" => provide { hermes.net.GuardedLookup(false), hermes.core.CommandGuard.AskUnlessReadOnly, hermes.platforms.a2a.Profiles.None, hermes.platforms.a2a.State.Local, hermes.platforms.a2a.A2A(a2a_config(p)) } { listen_platform(p, bus) },
+            "webhook" => listen_hooks(p, bus),
+            "slack" => {
+                let config = hermes.platforms.slack.Config.load(gateway_words())
+                if is_local { config.api = api.clone() }
+                provide { hermes.platforms.slack.Reactions.Off, hermes.platforms.slack.Slack(config) } { listen_platform(p, bus) }
+            },
+            "discord" => {
+                let config = hermes.platforms.discord.Config.load()
+                for item in hermes.cli.registry() {
+                    if item.available(true) { config.commands.push(hermes.platforms.discord.Listed { name: item.name.clone(), description: item.description.clone(), hint: item.args_hint.clone() }) }
+                }
+                for row in skill_menu(p, name) { config.skills.push(hermes.platforms.discord.Listed { name: row.0.clone(), description: row.1.clone() }) }
+                if is_local { config.api_url = api.clone() }
+                provide { hermes.platforms.discord.Discord(config) } { listen_platform(p, bus) }
+            },
+            "mattermost" => provide { hermes.platforms.mattermost.Mattermost(hermes.platforms.mattermost.Config.load()) } { listen_platform(p, bus) },
+            "telegram" => {
+                let config = hermes.platforms.telegram.Config.load()
+                for item in hermes.cli.registry() {
+                    if item.available(true) { config.commands.push(hermes.platforms.telegram.MenuItem { name: item.name.clone(), description: item.description.clone(), is_core: true }) }
+                }
+                for rows in [plugins.to_vec(), skill_menu(p, name)] {
+                    for row in rows { config.commands.push(hermes.platforms.telegram.MenuItem { name: row.0.clone(), description: row.1.clone() }) }
+                }
+                // The other addresses of the Bot API go through the same check as any resolved one.
+                provide {
+                    hermes.platforms.telegram.FallbackHosts(hermes.platforms.telegram.load_fallback_ips()),
+                    http.Client.Reactor(http.ClientReactorConfig { allow_http: private, allow_private_ips: private }), ChannelHttp(endpoint),
+                    hermes.platforms.telegram.Telegram(config),
+                } { listen_platform(p, bus) }
+            },
+            "matrix" => provide { hermes.platforms.matrix.Matrix(hermes.platforms.matrix.Config.load(gateway_words())) } { listen_platform(p, bus) },
+            "buzz" => {
+                let config = hermes.platforms.buzz.Config.load()
+                provide { hermes.platforms.buzz.Cli.Live(config), hermes.platforms.buzz.Buzz(config) } { listen_platform(p, bus) }
+            },
+            "email" => {
+                let c = hermes.platforms.email.Config.load()
+                if !c.imap.verify || !c.smtp.verify {
+                    std.sys.Stdio.eprintln("[Email] Disabling TLS verification is not supported. Certificates will be verified.")
+                    c.imap.verify = true
+                    c.smtp.verify = true
+                }
+                provide { hermes.platforms.email.Email(c) } { listen_platform(p, bus) }
+            },
+            "irc" => provide { hermes.platforms.irc.Irc(hermes.platforms.irc.Config.load(), "${p.home}/locks") } { listen_platform(p, bus) },
+            "signal" => provide { hermes.platforms.signal.Signal(hermes.platforms.signal.Config.load()) } { listen_platform(p, bus) },
+            "ntfy" => provide { hermes.platforms.ntfy.Ntfy(hermes.platforms.ntfy.Config.load()) } { listen_platform(p, bus) },
+            "whatsapp" => {
+                let c = hermes.platforms.whatsapp.Config.load()
+                let bridge = provide { http.LiteralLookup } { channel_api(name, "http://127.0.0.1:${c.port}/") }
+                provide {
+                    ApiLookup(bridge), http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
+                    ChannelHttp(bridge), hermes.platforms.whatsapp.WhatsApp(c),
+                } { listen_platform(p, bus) }
+            },
+            "photon" => {
+                let c = hermes.platforms.photon.Config.load()
+                let bridge = provide { http.LiteralLookup } { channel_api(name, "http://127.0.0.1:${c.port}/") }
+                provide {
+                    ApiLookup(bridge), http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
+                    ChannelHttp(bridge), hermes.platforms.photon.Photon(c),
+                } { listen_platform(p, bus) }
+            },
+            "whatsapp_cloud" => provide { hermes.platforms.whatsapp_cloud.WhatsAppCloud(hermes.platforms.whatsapp_cloud.load()) } { listen_platform(p, bus) },
+            "line" => provide { AdmittedPostbacks, hermes.platforms.line.Line(hermes.platforms.line.load()) } { listen_platform(p, bus) },
+            "bluebubbles" => provide { hermes.platforms.bluebubbles.BlueBubbles(hermes.platforms.bluebubbles.load()) } { listen_platform(p, bus) },
+            "teams" => provide { hermes.platforms.teams.Teams(hermes.platforms.teams.load()) } { listen_platform(p, bus) },
+            "google_chat" => provide { hermes.platforms.google_chat.GoogleChat(hermes.platforms.google_chat.load()) } { listen_platform(p, bus) },
+            _ => (),
+        }
+    }
+}
+
+layer GatewayHub(p: hermes.gateway.Profile, names: Vec<str>, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, plugins: Vec<(str, str)>): hermes.gateway.Adapter, hermes.gateway.Inbox needs {
+    std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll,
+    hermes.core.Settings, hermes.core.Front, std.sys.Dns, std.sys.TlsRoots, tls.Tls, hermes.platforms.stream.Streams, hermes.platforms.webhook.Rsa, hermes.platforms.google_chat.Credentials,
+    hermes.platforms.mattermost.Downloads, hermes.platforms.teams.GraphPeer, hermes.net.Targets, hermes.platforms.slack.Actions,
+} {
+    fn live() -> bool { true }
+    fn channels() -> Vec<str> { std.sync.Shared.with_mutex(bus) { mut b => b.active.clone() } }
+    fn splits() -> bool { true }
+    fn listen() -> bool {
+        let pending = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move pending)
+        scope {
+            let jobs: Vec<std.tasks.Task<(), std.sync.ChannelClosed>> = []
+            for name in names {
+                let _ = pending.send(name.clone())
+                jobs.push(fork { channel(pending.recv()?, p, bus, plugins) })
+            }
+            Vec.drain_with(move jobs) { move job => let _ = job.join() }
+        }
+        std.sync.Shared.with_mutex(bus, { mut b => b.stopped || b.shutdown })
+    }
+    fn next(timeout_ms: u64) -> hermes.gateway.Input {
+        let start = gateway_ms()
+        loop {
+            let input = std.sync.Shared.with_mutex(bus) { mut b =>
+                if b.ends > b.ends_seen { b.ends_seen += 1; return hermes.gateway.Input.Shutdown }
+                if b.shutdown { return hermes.gateway.Input.Tick }
+                b.incoming.remove(0) ?? hermes.gateway.Input.Tick
+            }
+            if !(input is .Tick) || gateway_ms() - start >= timeout_ms { return input }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+    fn stop() { std.sync.Shared.with_mutex(bus) { mut b => b.stopped = true } }
+    fn send(output: hermes.gateway.Output) -> hermes.gateway.Receipt {
+        if output.source.platform == "webhook" { return reply_hook(p, bus, output) }
+        deliver(bus, output.source.platform, Dispatch.Send(output.clone()))
+    }
+    fn settle(press: hermes.platforms.kit.Press) {
+        let _ = deliver(bus, press.source.platform, Dispatch.Settle(press.clone()))
+    }
+}

@@ -1,0 +1,328 @@
+/// Connects the app to a terminal and a session host. Host calls run in two lanes beside the UI: one for
+/// calls that may take long, one for the rest, so that stopping a turn never waits.
+namespace hermes.tui
+
+pub struct Args {
+    pub start: Start = .New
+    /// Sent as soon as the first session is open.
+    pub prompt: str = ""
+    /// The path of an image that goes with it.
+    pub image: str = ""
+}
+
+/// How the UI ended. `code` 42 asks the caller to update Hermes.
+pub struct Left {
+    pub code: i32
+    pub session: str = ""
+}
+
+priv enum Msg {
+    Event { event: hermes.core.HostEvent },
+    Reply { reply: Reply },
+    Gone,
+}
+
+/// Why the terminal loop has to end, or start again.
+priv enum Next { Stay, Again, Edit { text: str }, Hermes { args: Vec<str> }, Quit { code: i32 } }
+
+priv struct Screen {
+    app: App
+    next: Next = .Stay
+    /// The last frame, painted again while nothing changes.
+    lines: Vec<Line> = []
+    stale: bool = true
+    painted: u64 = 0
+    mouse: bool = true
+    history_file: str
+    journal: Journal
+    worn: Worn = Worn {}
+}
+
+priv const TICK_MS: u64 = 80
+
+pub fn run(args: Args) -> Left needs {
+    hermes.core.SessionHost, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup
+    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
+} {
+    if !std.sys.Stdio.is_tty(0) {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("hermes-tui: no TTY\n"))
+        return Left { code: 0 }
+    }
+    let home = env("HOME")
+    let base = env("HERMES_HOME")
+    if base == "" { base = "$home/.hermes" }
+    let history_file = "$base/.hermes_history"
+    let now = unix_ms()
+    let ground = host_ground()
+    let look_file = "$base/tui-theme-boot.json"
+    let look = recall_look(try { std.sys.Fs.read_text(look_file)? } catch { _ => "" }, mut ground)
+    let set = Settings {
+        theme: look ?? from_skin(.Null, ground.light(), ground.seen, ground.limited), home, mouse: boot_mouse(), zone: try { std.sys.Clock.zone_offset(std.sys.Clock.wall())? } catch { _ => 0 }
+    }
+    let journal = Journal.new(std.sys.Fs.resolve(base) ?? base)
+    let s = Screen { app: App.new(set, 80, 24, now), history_file: history_file.clone(), journal, worn: Worn { file: look_file } }
+    s.app.ground = ground
+    s.app.tag = try { part(std.Uuid.v4()?.text(), 0, 24) } catch { std.os.Errno { .. } => "" }
+    s.app.composer.history = read_history(try { std.sys.Fs.read_text(history_file)? } catch { _ => "" })
+    s.app.launch = read_launch()
+    if args.prompt != "" { s.app.launch.prompt = args.prompt.clone() }
+    if args.image != "" { s.app.launch.image = args.image.clone() }
+    let start = args.start.clone()
+    if start is .New { if s.app.launch.resume != "" { start = .Resume { id: s.app.launch.resume.clone() } } }
+    s.app.wheel = host_wheel()
+    s.app.start(start)
+
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let inbox = std.sync.Channel.new<Msg>(1024)
+    defer std.sync.Channel.release(move inbox)
+    let quick = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move quick)
+    let slow = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move slow)
+    let code = 0
+    scope {
+        let events = fork {
+            while hermes.core.SessionHost.next() is .Some(event) {
+                if inbox.send(.Event { event: event.clone() }).is_err() { break }
+                let _ = waker.wake()
+            }
+            let _ = inbox.send(.Gone)
+            let _ = waker.wake()
+        }
+        let answers = fork { work(quick, inbox, waker) }
+        let long = fork { work(slow, inbox, waker) }
+        code = screen_loop(mut s, wake, inbox, quick, slow)
+        s.worn.keep(s.app, true)
+        write_text(s.worn.off())
+        hermes.core.SessionHost.close()
+        std.sync.Channel.close(quick)
+        std.sync.Channel.close(slow)
+        std.sync.Channel.close(inbox)
+        std.tasks.Task.join(move events)
+        std.tasks.Task.join(move answers)
+        std.tasks.Task.join(move long)
+    }
+    Left { code, session: s.app.session() }
+}
+
+/// Runs the calls of one lane in order until the lane closes.
+priv fn work(jobs: std.sync.Channel<Job>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { hermes.core.SessionHost, terminal.TermWakeSys } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        if inbox.send(.Reply { reply: perform(job) }).is_err() { return }
+        let _ = waker.wake()
+    }
+}
+
+/// The terminal is given back and taken again to run an editor, to change mouse reporting and to repaint.
+priv fn screen_loop(mut s: Screen, wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, quick: std.sync.Channel<Job>,
+    slow: std.sync.Channel<Job>) -> i32 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys
+} {
+    loop {
+        s.next = .Stay
+        s.stale = true
+        s.mouse = s.app.set.mouse
+        let config = tui.RunConfig { title: "Hermes", mouse: s.mouse, tick_ms: TICK_MS }
+        let mode = if s.app.set.theme.light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+        let rt = tui.Runtime.new<Msg>(80, 24, mode, host_caps(), config)
+        let status = tui.run(mut rt, mut s, config, wake, inbox,
+            { mut s, mut v => draw(mut s, mut v, quick, slow) },
+            { mut s, move m => {
+                s.app.now = unix_ms()
+                match m {
+                    .Event(e) => s.app.event(e),
+                    .Reply(r) => s.app.reply(r),
+                    .Gone => s.app.host_gone(),
+                }
+                act(mut s, quick, slow)
+            } },
+            { mut s, ev, rx => {
+                s.app.now = unix_ms()
+                input(mut s, ev, rx)
+                act(mut s, quick, slow)
+            } })
+        match s.next {
+            .Stay => return status,
+            .Quit(code) => return code,
+            .Again => {},
+            .Edit(text) => if edit(text) is .Some(edited) { s.app.edited(edited) },
+            .Hermes(args) => {
+                let (code, trouble) = run_hermes(args)
+                s.app.setup_ended(code, trouble)
+            },
+        }
+        let _ = act(mut s, quick, slow)
+    }
+}
+
+priv fn draw(mut s: Screen, mut v: tui.View<Msg>, quick: std.sync.Channel<Job>, slow: std.sync.Channel<Job>)
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let now = unix_ms()
+    let (cols, rows) = (v.width().to_u64(), v.height().to_u64())
+    if cols != s.app.cols || rows != s.app.rows {
+        s.app.resized(cols, rows)
+        s.stale = true
+    }
+    s.app.tick(now)
+    if s.app.effects.len() > 0 {
+        let _ = act(mut s, quick, slow)
+        s.stale = true
+    }
+    s.worn.ask_system(mut s.app, std.os.macos())
+    write_text(s.worn.follow(s.app))
+    s.worn.keep(s.app, false)
+    if s.stale || s.app.moving() || now / 1000 != s.painted / 1000 {
+        s.lines = s.app.frame()
+        s.painted = now
+        s.stale = false
+    }
+    v.col { mut v => for l in s.lines { paint(mut v, l) } }
+}
+
+priv fn paint(mut v: tui.View<Msg>, l: Line) {
+    v.rich { mut v =>
+        for x in l.segs {
+            let style = tui.Style { foreground: packed(x.ink.fg), background: packed(x.ink.bg), attributes: x.ink.attrs }
+            if x.url == "" { v.span(x.text, style) } else { v.link_span(x.text, x.url, style) }
+        }
+    }
+}
+
+priv fn packed(c: u32) -> ui.tokens.PackedColor { if c == PLAIN { ui.tokens.PackedColor.default() } else { ui.tokens.PackedColor.hex(c) } }
+
+priv fn input(mut s: Screen, ev: terminal.Event, rx: [u8]) needs { std.sys.Stdio } {
+    match ev {
+        .Key { code, mods, kind, .. } => if kind != terminal.KEY_RELEASE { s.app.key(code, mods) },
+        .Paste(span) => s.app.paste(std.text.from_utf8_lossy(rx[span.off.to_u64()..(span.off + span.len).to_u64()])),
+        .Mouse { kind, button, col, row, mods, .. } => {
+            let (c, r) = (col.to_u64(), row.to_u64())
+            if kind == terminal.MOUSE_SCROLL_UP { s.app.wheel(true, mods) }
+            else if kind == terminal.MOUSE_SCROLL_DOWN { s.app.wheel(false, mods) }
+            else if kind == terminal.MOUSE_PRESS && button == 0 { s.app.press(c, r) }
+            else if kind == terminal.MOUSE_DRAG && button == 0 { s.app.drag(c, r) }
+            else if kind == terminal.MOUSE_RELEASE { s.app.release() }
+        },
+        .TermVersion { kind, .. } => if kind is .XTermJs { s.app.wheel.xterm_js = true },
+        // A terminal with a see-through background says black. The colour of its text tells more.
+        .Background { rgb: .Some(rgb), .. } => {
+            s.app.heard_background(rgb)
+            if rgb == 0 { write_text("\x1b]10;?\x1b\\") }
+        },
+        .Foreground { rgb } => s.app.heard_text(rgb),
+        // The terminal may have changed its colours while nobody looked.
+        .Focus { gained } => if gained { write_text("\x1b]11;?\x1b\\") },
+        _ => {},
+    }
+}
+
+/// Carries out what the app asked for.
+priv fn act(mut s: Screen, quick: std.sync.Channel<Job>, slow: std.sync.Channel<Job>) -> tui.Action
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    s.stale = true
+    // On disk before it leaves.
+    keep_unsent(mut s)
+    for e in s.app.take_effects() {
+        match e {
+            .Host(job) => { let _ = if job.slow() { slow.send(job.clone()) } else { quick.send(job.clone()) } },
+            .Copy(text) => {
+                let out = std.bytes.Bytes.new()
+                let bytes = std.bytes.of_str(text)
+                if terminal.write_clipboard_target(mut out, .Clipboard, bytes, terminal.caps_from_env().mux) { write_raw(out) }
+            },
+            .Bell => {
+                let out = std.bytes.Bytes.new()
+                out.push_byte(7)
+                write_raw(out)
+            },
+            .WindowTitle(text) => {
+                let out = std.bytes.Bytes.new()
+                terminal.write_title(mut out, text)
+                write_raw(out)
+            },
+            .Recall(session) => {
+                let (items, bad) = s.journal.load(session)
+                s.app.recalled(session, items, bad)
+                keep_unsent(mut s)
+            },
+            .SetUpTerminal(which) => {
+                let (said, restart) = set_up_terminal(which, std.os.macos())
+                s.app.say(said)
+                if restart { s.app.say("restart the IDE terminal for the new keybindings to take effect") }
+            },
+            .Browse(url) => if !open_url(url) { s.app.not_browsed() },
+            .SavePrompt(text) => { let _ = try remember_prompt(s.history_file, text) },
+            .Edit(text) => s.next = .Edit { text: text.clone() },
+            .RunHermes(args) => s.next = .Hermes { args: args.clone() },
+            .Repaint => s.next = .Again,
+            .Quit(code) => s.next = .Quit { code },
+        }
+    }
+    if s.next is .Stay && s.mouse != s.app.set.mouse { s.next = .Again }
+    if s.next is .Stay { .Redraw } else { .Quit }
+}
+
+priv fn keep_unsent(mut s: Screen) needs { std.sys.Fs } {
+    let trouble = s.journal.sync(s.app.unsent())
+    if trouble != "" { s.app.say(trouble) }
+}
+
+/// Sequences that move no cell and may stand between two frames.
+priv fn write_raw(out: std.bytes.Bytes) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(out.view_of()) }
+
+priv fn write_text(text: str) needs { std.sys.Stdio } { if text != "" { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text)) } }
+
+/// Opens `text` in the user's editor. `.None` when the editor failed or left nothing.
+priv fn edit(text: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tmp = env("TMPDIR")
+    let dir = "${if tmp == "" { "/tmp" } else { tmp }}/hermes-${unix_ms()}"
+    let file = "$dir/prompt.md"
+    let done = try {
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        std.sys.write_text(file, text)?
+        let argv = editor()
+        argv.push(file.clone())
+        let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions {
+            stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true
+        })?
+        if child.wait()? is .Code(0) { std.sys.Fs.read_text(file)?.trim_end() } else { "" }
+    } catch { _ => "" }
+    let _ = try std.sys.Fs.remove(file)
+    let _ = try std.sys.Fs.remove(dir)
+    if done == "" { .None } else { .Some(done) }
+}
+
+/// The exit code, and why it did not run.
+priv fn run_hermes(args: Vec<str>) -> (i32, str) needs { std.sys.Env, std.sys.Process } {
+    let own = env("HERMES_BIN").trim()
+    let argv: Vec<str> = [if own == "" { "hermes" } else { own }]
+    for x in args { argv.push(x.clone()) }
+    try {
+        let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions {
+            stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true
+        })?
+        match child.wait()? {
+            .Code { code } => (code.to_i32(), ""),
+            .Signal { number } => (128 + number.to_i32(), ""),
+            .Unknown => (1, ""),
+        }
+    } catch { _ => (1, "cannot run ${argv[0]}") }
+}
+
+priv const EDITORS: [str; 5] = ["editor", "nano", "pico", "vi", "emacs"]
+
+priv fn editor() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let own = std.sys.Env.var("VISUAL") ?? env("EDITOR")
+    for w in own.split(" ") { if w.trim() != "" { out.push(w.trim()) } }
+    if out.len() > 0 { return out }
+    for name in EDITORS { for dir in env("PATH").split(":") {
+        if dir != "" && (std.sys.Fs.exists("$dir/$name") ?? false) { return ["$dir/$name"] }
+    } }
+    ["vi"]
+}
+
+priv fn unix_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }

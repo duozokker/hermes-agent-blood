@@ -1,0 +1,341 @@
+/// The API server: `/v1/...` for OpenAI clients and `/api/...` for session clients.
+///
+/// `ApiSite.read` and `open_api` first, then `HubStage` around the app's turns, then `serve_api`.
+namespace hermes.server
+
+/// Every route upstream has, in its order. The ones without a handler say so.
+priv const API_ROUTES: str = """
+    GET /health
+    GET /v1/health
+    GET /health/detailed
+    GET /v1/models
+    GET /v1/capabilities
+    POST /v1/chat/completions
+    POST /v1/responses
+    GET /v1/responses/{response_id}
+    DELETE /v1/responses/{response_id}
+    GET /api/sessions
+    POST /api/sessions
+    GET /api/sessions/{session_id}
+    PATCH /api/sessions/{session_id}
+    DELETE /api/sessions/{session_id}
+    GET /api/sessions/{session_id}/messages
+    GET /api/sessions/{session_id}/messages/{message_id}
+    POST /api/sessions/{session_id}/fork
+    POST /api/sessions/{session_id}/chat
+    POST /api/sessions/{session_id}/chat/stream
+    POST /api/sessions/{session_id}/model
+    POST /v1/runs
+    GET /v1/runs/{run_id}
+    GET /v1/runs/{run_id}/events
+    POST /v1/runs/{run_id}/approval
+    POST /v1/runs/{run_id}/clarify
+    POST /v1/runs/{run_id}/steer
+    POST /v1/runs/{run_id}/stop
+    POST /v1/runs/{run_id}/cancel
+    POST /v1/runs/{run_id}/resolve-unknown
+    GET /api/jobs
+    POST /api/jobs
+    GET /api/jobs/{job_id}
+    PATCH /api/jobs/{job_id}
+    DELETE /api/jobs/{job_id}
+    POST /api/jobs/{job_id}/pause
+    POST /api/jobs/{job_id}/resume
+    POST /api/jobs/{job_id}/run
+    GET /api/model/options
+    GET /v1/skills
+    GET /v1/toolsets
+    POST /api/cron/fire
+    POST /api/platforms/{platform}/events
+    """
+
+/// What `/v1/capabilities` promises: only what works here. The order is upstream's.
+priv const FEATURES: str = """
+    chat_completions=true chat_completions_streaming=true responses_api=true responses_streaming=true run_submission=true
+    runs_idempotency run_status=true run_events_sse=true run_stop=true run_steer=true run_approval_response=true
+    tool_progress_events=true approval_events=true session_resources=true model_options=false session_chat=true
+    session_chat_streaming=true session_fork=true session_model_lock=true reasoning_streaming=true admin_config_rw=false
+    jobs_admin=false memory_write_api=false skills_api=false audio_api=false realtime_voice=false
+    session_continuity_header=X-Hermes-Session-Id session_key_header=X-Hermes-Session-Key run_unknown_resolution=false
+    run_cancel=true run_if_busy=false
+    """
+priv const ENDPOINTS: str = """
+    health GET /health
+    health_detailed GET /health/detailed
+    models GET /v1/models
+    chat_completions POST /v1/chat/completions
+    responses POST /v1/responses
+    runs POST /v1/runs
+    run_status GET /v1/runs/{run_id}
+    run_events GET /v1/runs/{run_id}/events
+    run_approval POST /v1/runs/{run_id}/approval
+    run_steer POST /v1/runs/{run_id}/steer
+    run_stop POST /v1/runs/{run_id}/stop
+    run_cancel POST /v1/runs/{run_id}/cancel
+    sessions GET /api/sessions
+    session_create POST /api/sessions
+    session GET /api/sessions/{session_id}
+    session_update PATCH /api/sessions/{session_id}
+    session_delete DELETE /api/sessions/{session_id}
+    session_messages GET /api/sessions/{session_id}/messages
+    session_fork POST /api/sessions/{session_id}/fork
+    session_chat POST /api/sessions/{session_id}/chat
+    session_chat_stream POST /api/sessions/{session_id}/chat/stream
+    session_model_lock POST /api/sessions/{session_id}/model
+    """
+
+/// Connections that may be open at once, streams included.
+priv const MAX_CONNECTIONS: u64 = 512
+/// Handlers that are not turns, such as lists and lookups.
+priv const SPARE_WORKERS: u64 = 4
+
+/// Splits a route table into methods and patterns.
+priv fn route_lines(table: str) -> Vec<(http.Method, str)> {
+    let out: Vec<(http.Method, str)> = []
+    for line in table.split("\n") {
+        let t = line.trim()
+        let .Ok(gap) = try t.find(" ") else { continue }
+        let method: http.Method = match t[0..gap] {
+            "GET" => .Get,
+            "POST" => .Post,
+            "PUT" => .Put,
+            "PATCH" => .Patch,
+            _ => .Delete,
+        }
+        out.push((method, t[gap + 1..t.len()].clone()))
+    }
+    out
+}
+
+priv layer ApiExchange(site: ApiSite, hub: Hub): http.Exchange needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let id: u32 = 0
+        for (method, pattern) in route_lines(API_ROUTES) {
+            b.add_with_plan(method, pattern, id, .Worker {})?
+            id += 1
+        }
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let pattern = req.route_pattern() ?? ""
+        match check_api(site, req, pattern.is_empty() || pattern == "/health" || pattern == "/v1/health") {
+            .Some(answer) => .Reply(cors_reply(site, req, move answer)),
+            .None => .Proceed,
+        }
+    }
+
+    /// Only requests no route takes come here.
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.Response.text(meta.match_status, if meta.match_status == 405 { "405: Method Not Allowed" } else { "404: Not Found" }))
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) { secure(mut head) }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        hub.pull(flight.raw(), mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { hub.leave(meta.request_id) }
+}
+
+priv fn cors_reply(site: ApiSite, req: http.Request, move answer: http.Response) -> http.Response {
+    for (name, value) in cors_headers(site, req.header("Origin") ?? "") { answer = answer.with_header(name, value) }
+    answer
+}
+
+priv layer ApiHandler(site: ApiSite, hub: Hub): http.WorkerHandler
+    needs {
+        hermes.core.Turns, hermes.core.Journal, hermes.core.CommandGuard, hermes.core.Settings, Shelf
+        std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process
+    }
+{
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let outcome: http.Outcome = match (try api_answer(site, hub, meta, req)) {
+            .Ok(o) => move o,
+            .Err(e) => .Reply(e.response),
+        }
+        with_cors(site, req, move outcome)
+    }
+}
+
+priv fn api_answer(site: ApiSite, hub: Hub, meta: http.RequestMeta, req: http.Request) -> http.Outcome
+    needs {
+        hermes.core.Turns, hermes.core.Journal, hermes.core.CommandGuard, hermes.core.Settings, Shelf
+        std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process
+    }
+    fails { Refused }
+{
+    if req.body_bytes().len() > MAX_BODY { fail refuse(413, "Request body too large.", "body_too_large") }
+    let route = "${req.method().name()} ${req.route_pattern() ?? ""}"
+    match route {
+        "GET /health" | "GET /v1/health" => .Reply(health(site)),
+        "GET /health/detailed" => .Reply(detailed_health(site, hub)),
+        "GET /v1/capabilities" => .Reply(capabilities(site)),
+        "GET /v1/models" => .Reply(models(site)),
+        "POST /v1/chat/completions" => chat_completions(site, hub, meta, req)?,
+        "POST /v1/responses" => create_response(site, hub, meta, req)?,
+        "GET /v1/responses/{response_id}" => .Reply(read_response(req.param(0) ?? "")?),
+        "DELETE /v1/responses/{response_id}" => .Reply(delete_response(req.param(0) ?? "")?),
+        "POST /api/sessions/{session_id}/chat" => session_chat(site, hub, meta, req, false)?,
+        "POST /api/sessions/{session_id}/chat/stream" => session_chat(site, hub, meta, req, true)?,
+        r if r.contains(" /v1/runs") => run_answer(site, hub, r, meta, req)?,
+        r if r.contains(" /api/jobs") => .Reply(job_answer(site, hub, r, req)?),
+        r if r.contains(" /api/sessions") => .Reply(session_answer(site, hub, r, req)?),
+        other => .Reply(not_ported(other)),
+    }
+}
+
+priv fn health(site: ApiSite) -> http.Response {
+    let o = hermes.core.Obj.new()
+    o.text("status", "ok")
+    o.text("platform", "hermes-agent")
+    o.text("version", site.version)
+    json_reply(200, hermes.core.Obj.done(move o))
+}
+
+/// How this server stands. What the gateway around it does is not known here, so those fields say so.
+priv fn detailed_health(site: ApiSite, hub: Hub) -> http.Response needs { std.sys.Process } {
+    let running = hub.running()
+    let state = if hub.is_draining() { "draining" } else { "running" }
+    let server = hermes.core.Obj.new()
+    server.text("state", "connected")
+    let platforms = hermes.core.Obj.new()
+    platforms.put("api_server", hermes.core.Obj.done(move server))
+    let o = hermes.core.Obj.new()
+    o.text("status", "ok")
+    o.text("platform", "hermes-agent")
+    o.text("version", site.version)
+    o.text("gateway_state", state)
+    o.put("platforms", hermes.core.Obj.done(move platforms))
+    o.uint("active_agents", running)
+    o.flag("gateway_busy", running > 0)
+    o.flag("gateway_drainable", state == "running")
+    o.null("exit_reason")
+    o.null("updated_at")
+    o.uint("pid", std.sys.Process.pid().to_u64())
+    json_reply(200, hermes.core.Obj.done(move o))
+}
+
+priv fn capabilities(site: ApiSite) -> http.Response {
+    let features = hermes.core.Obj.new()
+    for entry in FEATURES.split_whitespace() {
+        let parts = entry.split("=")
+        if parts.len() == 1 {
+            let kept = hermes.core.Obj.new()
+            kept.flag("supported", true)
+            kept.flag("durable", false)
+            kept.uint("retention_seconds", STATE_SECONDS.to_u64())
+            features.put(parts[0], hermes.core.Obj.done(move kept))
+        } else if is_one_of(parts[1], ["true", "false"]) { features.flag(parts[0], parts[1] == "true") } else { features.text(parts[0], parts[1]) }
+    }
+    features.flag("cors", !site.origins.is_empty())
+    let endpoints = hermes.core.Obj.new()
+    for line in ENDPOINTS.split("\n") {
+        let parts = line.split_whitespace()
+        if parts.len() != 3 { continue }
+        let e = hermes.core.Obj.new()
+        e.text("method", parts[1])
+        e.text("path", parts[2])
+        endpoints.put(parts[0], hermes.core.Obj.done(move e))
+    }
+    let auth = hermes.core.Obj.new()
+    auth.text("type", "bearer")
+    auth.flag("required", true)
+    let runtime = hermes.core.Obj.new()
+    runtime.text("mode", "server_agent")
+    runtime.text("tool_execution", "server")
+    runtime.flag("split_runtime", false)
+    runtime.text("description", "The API server runs the agent on its own machine; tools run there too.")
+    let o = hermes.core.Obj.new()
+    o.text("object", "hermes.api_server.capabilities")
+    o.text("platform", "hermes-agent")
+    o.text("model", site.model)
+    o.put("auth", hermes.core.Obj.done(move auth))
+    o.put("runtime", hermes.core.Obj.done(move runtime))
+    o.put("features", hermes.core.Obj.done(move features))
+    o.put("endpoints", hermes.core.Obj.done(move endpoints))
+    json_reply(200, hermes.core.Obj.done(move o))
+}
+
+priv fn model_entry(id: str, created: u64, root: str, parent: str) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("id", id)
+    o.text("object", "model")
+    o.uint("created", created)
+    o.text("owned_by", "hermes")
+    o.list("permission", [])
+    o.text("root", root)
+    if parent.is_empty() { o.null("parent") } else { o.text("parent", parent) }
+    hermes.core.Obj.done(move o)
+}
+
+/// The agent's own name and the configured aliases, never what is behind them.
+priv fn models(site: ApiSite) -> http.Response needs { std.sys.Clock } {
+    let now = unix_seconds()
+    let data: Vec<std.json.Value> = [model_entry(site.model, now, site.model, "")]
+    hermes.core.each_field(site.routes) { alias, _route => data.push(model_entry(alias, now, alias, site.model)) }
+    let o = hermes.core.Obj.new()
+    o.text("object", "list")
+    o.list("data", move data)
+    json_reply(200, hermes.core.Obj.done(move o))
+}
+
+/// Binds the listener. The hub goes to `HubStage` and both to `serve_api`.
+pub fn open_api(site: ApiSite) -> (http.BoundServer, Hub) needs { std.sys.Net, std.sys.Clock } fails { SiteError } {
+    site.check()?
+    let addr = bind_address(site.host)?
+    let config = http.Config {
+        max_body: 1 << 40, max_chunked_wire: MAX_BODY + MAX_BODY / 4, max_head: 65_536, max_headers: 100
+        idle_ms: 75_000
+    }
+    let (server, handle) = bind_patiently(http.ServerConfig { addr, port: site.port, max_conns: MAX_CONNECTIONS, config, tick_ms: .Some(1000) }, 5) catch {
+        e => fail SiteError { code: "api_server_port_in_use", message: "Cannot listen on ${site.host}:${site.port}: $e" },
+    }
+    (move server, Hub.new(move handle))
+}
+
+/// Binds, trying again for a moment: a server that just stopped may still hold the port.
+priv fn bind_patiently(config: http.ServerConfig, tries: u64) -> (http.BoundServer, http.ServerHandle)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    match (try http.BoundServer.bind(config.clone())) {
+        .Ok(pair) => move pair,
+        .Err(e) => {
+            if tries < 2 { fail e }
+            std.sys.Clock.sleep(std.time.millis(500))
+            bind_patiently(config, tries - 1)?
+        },
+    }
+}
+
+/// Serves until `Hub.close`.
+pub fn serve_api(site: ApiSite, move server: http.BoundServer, hub: Hub)
+    needs {
+        hermes.core.Turns, hermes.core.Journal, hermes.core.CommandGuard, hermes.core.Settings, Shelf
+        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks
+    }
+    fails { SiteError }
+{
+    let limit = http.WorkerPool.max_workers()
+    let wanted = (if site.max_runs == 0 { limit } else { site.max_runs }) + SPARE_WORKERS
+    let config = http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: MAX_CONNECTIONS }, workers: std.num.min(limit, wanted) }
+    let pool = http.WorkerPool.new(config) catch { _ => { server.close(); fail SiteError { code: "api_server_stopped", message: "This machine cannot run $wanted request workers." } } }
+    defer pool.release()
+    let fault: str = provide { http.SseHub.None, ApiHandler(site, hub) } {
+        scope {
+            let turns = fork { hub.serve() }
+            let workers = fork { pool.run() }
+            let ended: str = provide { http.WorkerLane.FromPool(pool) } {
+                provide { ApiExchange(site, hub), http.Ticker.None, http.PipeLane.None } {
+                    try { server.run()?; "" } catch { std.sys.IoError { kind, .. } => "$kind", _ => "two routes conflict" }
+                }
+            }
+            pool.close()
+            hub.close()
+            workers.join_ok()
+            turns.join_ok()
+            ended
+        }
+    }
+    if !fault.is_empty() { fail SiteError { code: "api_server_stopped", message: "The API server stopped: $fault" } }
+}

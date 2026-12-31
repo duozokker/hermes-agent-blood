@@ -1,0 +1,163 @@
+namespace hermes.rooms
+
+/// The store owns sequence allocation. Read the immutable receipt before committing
+/// so a later driver or read failure cannot turn a successful Send into a refusal.
+pub fn record(mut tx:bsqlite.Database,id:str,ev:hermes.store.RoomEvent) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error,hermes.store.Error} {
+    let room=state(mut tx,id)?
+    if field(room,"authority_gateway_id")!=ev.gateway || number(room,"authority_epoch").to_i64()!=ev.epoch {fail hermes.store.Error.Invalid("stale hosted room authority")}
+    let seq=hermes.store.append_event_tx(mut tx,id,ev)?
+    let rows=tx.query_params("SELECT created_at,actor_json,payload_json FROM hosted_room_events WHERE room_id=? AND seq=?",[bsqlite.OwnedVal.text(id),.Int(seq)])?
+    if rows.is_empty() {fail hermes.store.Error.Invalid("Missing room event")}
+    let row=rows.rows[0].vals
+    let o=hermes.core.Obj.new()
+    o.int("seq",seq)
+    o.text("room_id",id)
+    o.text("event_id",ev.id.trim())
+    o.text("kind",ev.kind)
+    o.put("actor",std.json.Value.parse(row[1].as_str() ?? "") ?? fail hermes.store.Error.Invalid("Invalid actor"))
+    o.int("authority_epoch",ev.epoch)
+    o.put("payload",std.json.Value.parse(row[2].as_str() ?? "") ?? fail hermes.store.Error.Invalid("Invalid payload"))
+    o.float("created_at",hermes.store.real(row[0]))
+    o.flag("idempotent",seq<=number(room,"latest_seq").to_i64())
+    hermes.core.Obj.done(move o)
+}
+
+priv fn check_seats(proposed:Vec<std.json.Value>,previous:Vec<std.json.Value>,current:bool) fails {hermes.store.Error} {
+    for old in previous {
+        for m in proposed {
+            let id=field(m,"member_id")
+            let same=field(old,"member_id")==id
+            if !same && std.text.ascii_lower_str(field(m,"handle"))==std.text.ascii_lower_str(field(old,"handle")) {
+                fail hermes.store.Error.Invalid("A former member's handle cannot be reused for a different Bot.")
+            }
+            if std.text.ascii_lower_str(field(old,"member_id"))!=std.text.ascii_lower_str(id) {continue}
+            if !same || field(old,"profile")!=field(m,"profile") || field(old,"handle")!=field(m,"handle") ||
+                (current && field(old,"display_name")!=field(m,"display_name")) {
+                fail hermes.store.Error.Invalid(if current {"Existing member identities must be kept unchanged."} else {"A former member's identity cannot be reused for a different Bot."})
+            }
+        }
+    }
+}
+
+pub fn edit_room(mut tx:bsqlite.Database,c:Config,id:str,p:std.json.Value,rename:bool) -> std.json.Value
+    needs {std.sys.Clock,std.sys.Fs} fails {bsqlite.Error,hermes.store.Error} {
+    let room=state(mut tx,id)?
+    if field(room,"authority_gateway_id")!=c.gateway {fail hermes.store.Error.Invalid("stale hosted room authority")}
+    let ev=hermes.store.RoomEvent {gateway:c.gateway.clone(),epoch:number(room,"authority_epoch").to_i64(),id:key(p,"event_id")?,
+        actor:actor("system","room-control"),kind:if rename {"room.renamed"} else {"room.members_changed"},payload:.Null}
+    let body=hermes.core.Obj.new()
+    let label=field(p,"name").trim()
+    let encoded=""
+    if rename {
+        if label.is_empty() || std.text.char_count(label)>200 {fail hermes.store.Error.Invalid("invalid room name")}
+        body.text("name",label)
+    } else {
+        let proposed=roster(p,c.profiles)?
+        let expected=number(p,"expected_revision")
+        let prior=tx.query_params("SELECT kind,payload_json FROM hosted_room_events WHERE room_id=? AND event_id=?",[bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(ev.id)])?
+        encoded=hermes.store.ascii_json(hermes.core.list(proposed.clone()))
+        if !prior.is_empty() {
+            let old=std.json.Value.parse(prior.rows[0].vals[1].as_str() ?? "") ?? .Null
+            if prior.rows[0].vals[0].as_str()!=.Some(ev.kind.clone()) || number(old,"expected_revision")!=expected ||
+                hermes.store.ascii_json(hermes.core.at(old,"members") ?? .Null)!=encoded {
+                fail hermes.store.Error.Invalid("event_id already exists with different immutable content")
+            }
+            return hermes.store.replace_field(room,"idempotent",.Some(.Bool(true)))
+        }
+        if number(room,"revision")!=expected {fail hermes.store.Error.Invalid("This Group Chat changed. Reopen Manage members and try again.")}
+        let previous=hermes.core.at(room,"members") ?? .Null
+        if hermes.store.ascii_json(previous)==encoded {return room.clone()}
+        if busy(mut tx,id)? {fail hermes.store.Error.Invalid("Finish the current Group Chat work before editing members.")}
+        check_seats(proposed,hermes.core.items_at(room,"members"),true)?
+        let history=tx.query_params("SELECT kind,payload_json FROM hosted_room_events WHERE room_id=? AND kind IN ('room.members_changed','room.context_set') ORDER BY seq DESC",[bsqlite.OwnedVal.text(id)])?
+        let seen=false
+        for row in history.rows {
+            let payload=std.json.Value.parse(row.vals[1].as_str() ?? "") ?? fail hermes.store.Error.Invalid("Invalid payload")
+            if row.vals[0].as_str()==.Some("room.members_changed") {check_seats(proposed,hermes.core.items_at(payload,"previous_members"),false)?}
+            else if !seen {
+                seen=true
+                if field(payload,"routing")=="lead" && !proposed.any({m=>field(m,"member_id")==field(payload,"lead_member_id")}) {
+                    fail hermes.store.Error.Invalid("Change the room's lead before removing it.")
+                }
+            }
+        }
+        body.put("previous_members",previous.clone())
+        body.list("members",move proposed)
+        body.uint("expected_revision",expected)
+    }
+    ev.payload=hermes.core.Obj.done(move body)
+    let event=record(mut tx,id,ev)?
+    let replay=hermes.core.flag_at(event,"idempotent")==.Some(true)
+    if !replay {
+        let column=if rename {"name"} else {"members_json"}
+        let value=if rename {label.clone()} else {encoded.clone()}
+        let _=tx.exec_params("UPDATE hosted_rooms SET $column=?,revision=revision+1 WHERE room_id=?",[bsqlite.OwnedVal.text(value),bsqlite.OwnedVal.text(id)])?
+    }
+    let result=hermes.store.replace_field(state(mut tx,id)?,"idempotent",.Some(.Bool(replay)))
+    if rename {hermes.store.replace_field(result,"event",.Some(event.clone()))} else {result}
+}
+
+pub fn stop_tasks(mut tx:bsqlite.Database,id:str,ev:hermes.store.RoomEvent) -> i64
+    needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error,hermes.store.Error} {
+    let seq=number(record(mut tx,id,ev)?,"seq").to_i64()
+    if tx.query("SELECT name FROM sqlite_master WHERE name='hosted_room_driver_tasks'")?.is_empty() {return 0}
+    let members=hermes.core.items_at(state(mut tx,id)?,"members")
+    let affected=tx.query_params("""
+        SELECT task_id,status,payload_json FROM hosted_room_driver_tasks
+        WHERE room_id=? AND source_event_seq<? AND status IN ('queued','running','indeterminate','deferred','stopping')
+        """,[bsqlite.OwnedVal.text(id),.Int(seq)])?
+    let count:i64=0
+    for row in affected.rows {
+        let v=row.vals
+        let payload=std.json.Value.parse(v[2].as_str() ?? "") ?? .Null
+        let member=field(payload,"target_member_id")
+        let peer=v[1].as_str()!=.Some("queued") && members.any({m=>
+            field(m,"member_id")==member && field(hermes.core.at(m,"target") ?? .Null,"kind")=="peer"
+        })
+        let status=if peer {"deferred"} else {"cancelled"}
+        let _=tx.exec_params("""
+            UPDATE hosted_room_driver_tasks SET status=?1,cancel_generation=cancel_generation+1,
+                cancel_id=?2,terminal_at=CASE WHEN ?1='cancelled' THEN ?3 ELSE NULL END,updated_at=?3
+            WHERE room_id=?4 AND task_id=?5
+            """,[bsqlite.OwnedVal.text(status),bsqlite.OwnedVal.text(field(ev.payload,"cancel_id")),.Real(hermes.store.now()),bsqlite.OwnedVal.text(id),v[0].clone()])?
+        if !peer {count+=1}
+    }
+    count
+}
+
+pub fn stop_event(c:Config,epoch:i64,cancel:str) -> hermes.store.RoomEvent fails {hermes.store.Error} {
+    let value=hermes.store.room_key(cancel,"cancel_id")?
+    let body=hermes.core.Obj.new()
+    body.text("cancel_id",value)
+    hermes.store.RoomEvent {gateway:c.gateway.clone(),epoch,id:"room-stop:${hermes.core.clip(digest(value),32)}",
+        kind:"room.stop_requested",actor:actor("gateway",c.gateway),payload:hermes.core.Obj.done(move body)}
+}
+
+pub fn disband(mut tx:bsqlite.Database,c:Config,id:str,p:std.json.Value) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error,hermes.store.Error} {
+    let retired=tx.query_params("SELECT retired_at FROM hosted_room_retired_ids WHERE room_id=?",[bsqlite.OwnedVal.text(id)])?
+    let o=hermes.core.Obj.new()
+    o.text("room_id",id)
+    o.flag("idempotent",!retired.is_empty())
+    if !retired.is_empty() {
+        o.float("disbanded_at",hermes.store.real(retired.rows[0].vals[0]))
+        if tx.query_params("SELECT 1 FROM hosted_rooms WHERE room_id=?",[bsqlite.OwnedVal.text(id)])?.is_empty() {o.flag("history_expired",true)}
+        return hermes.core.Obj.done(move o)
+    }
+    let room=state(mut tx,id)?
+    if field(room,"authority_gateway_id")!=c.gateway {fail hermes.store.Error.Invalid("This Group Chat is managed by another gateway.")}
+    let epoch=number(room,"authority_epoch").to_i64()
+    let _=stop_tasks(mut tx,id,stop_event(c,epoch,hermes.core.text_or(p,"cancel_id","room-disbanded"))?)?
+    if busy(mut tx,id)? {fail hermes.store.Error.Invalid("session_busy")}
+    let payload=hermes.core.Obj.new()
+    payload.text("room_id",id)
+    let event=record(mut tx,id,hermes.store.RoomEvent {gateway:c.gateway.clone(),epoch,id:"system:room-disbanded",kind:"room.disbanded",actor:actor("system","room-control"),payload:hermes.core.Obj.done(move payload)})?
+    let now=hermes.store.now()
+    let _=tx.exec_params("UPDATE hosted_rooms SET disbanded_at=?,revision=revision+1 WHERE room_id=?",[bsqlite.OwnedVal.Real(now),bsqlite.OwnedVal.text(id)])?
+    let _=tx.exec_params("INSERT INTO hosted_room_retired_ids(room_id,retired_at) VALUES(?,?)",[bsqlite.OwnedVal.text(id),.Real(now)])?
+    let _=hermes.store.prune_disbanded_tx(mut tx,.Some(now))?
+    o.float("disbanded_at",now)
+    o.put("event",move event)
+    hermes.core.Obj.done(move o)
+}

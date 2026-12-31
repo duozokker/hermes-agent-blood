@@ -1,0 +1,259 @@
+/// Sending and editing: markup, splitting, replies, topics, and the Bot API's pace.
+namespace hermes.platforms.telegram
+
+priv const LIMIT: u64 = 4_096
+/// A flood wait up to this long is slept here; a longer one goes back to the caller.
+priv const SHORT_FLOOD_MS: u64 = 5_000
+/// A longer wait is remembered only this long: the gateway tries again later by its own clock.
+priv const LONGEST_FLOOD_MS: u64 = 300_000
+
+/// Where a message goes. A topic or a quoted message that is gone drops out for the parts after it.
+priv struct Route { chat_id: str, thread: Option<str>, reply_to: Option<str>, is_private: bool, is_silent: bool }
+
+fn Config.route(c: Config, to: hermes.platforms.kit.Target) -> Route {
+    Route {
+        chat_id: to.chat_id.clone(),
+        // "General" has a number, but sending refuses it.
+        thread: if to.thread_id == .Some("1") { .None } else { to.thread_id.clone() },
+        reply_to: if c.reply_to_mode == .Off { .None } else { to.reply_to.clone() },
+        is_private: to.chat_type == .Dm, is_silent: !to.notify && !c.notify_all,
+    }
+}
+
+/// One message to send. `text` is MarkdownV2 while `is_marked`.
+priv struct Post {
+    method: str
+    /// `text` or `caption`, or nothing for methods without words.
+    text_field: str = "text"
+    text: str = ""
+    is_marked: bool = true
+    fields: Vec<(str, std.json.Value)> = []
+    files: Vec<Upload> = []
+}
+
+priv fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value { hermes.core.Obj.done(as_obj(fields)) }
+
+fn Post.params(p: Post, c: Config, r: Route) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = [("chat_id", id_value(r.chat_id))]
+    if !p.text.is_empty() {
+        out.push((p.text_field.clone(), .Str(p.text.clone())))
+        if p.is_marked { out.push(("parse_mode", .Str("MarkdownV2"))) }
+    }
+    if r.thread is .Some(t) { out.push(("message_thread_id", id_value(t))) }
+    if r.reply_to is .Some(id) { out.push(("reply_parameters", object([("message_id", id_value(id))]))) }
+    if r.is_silent { out.push(("disable_notification", .Bool(true))) }
+    if c.disable_link_previews && p.text_field == "text" { out.push(("link_preview_options", object([("is_disabled", .Bool(true))]))) }
+    for f in p.fields { out.push((f.0.clone(), f.1.clone())) }
+    out
+}
+
+priv fn says(e: ApiError, words: str) -> bool { std.text.ascii_lower_str(e.error.message).contains(words) }
+
+/// Waits for the chat's turn. Sends and edits of one chat share it, so sends also keep their order.
+priv fn wait_turn(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, chat_id: str) needs { std.sys.Clock, std.tasks.Tasks } {
+    let now = now_ms()
+    let wait = std.sync.Shared.with_mutex(s, { mut st =>
+        let left = st.slots.left(chat_id, now)
+        st.slots.set(chat_id, now + left + c.slot_ms, now)
+        left
+    })
+    let _ = pause(wait)
+}
+
+priv fn note_flood(s: std.sync.Shared<std.sync.Mutex<State>>, chat_id: str, wait_ms: u64) needs { std.sys.Clock, std.sys.Fs } {
+    let now = now_ms()
+    let window = if wait_ms > LONGEST_FLOOD_MS { LONGEST_FLOOD_MS } else { wait_ms }
+    std.sync.Shared.with_mutex(s, { mut st => st.floods.set(chat_id, now + window, now); save_floods(st) })
+}
+
+priv fn flood_left(s: std.sync.Shared<std.sync.Mutex<State>>, chat_id: str) -> u64 needs { std.sys.Clock } {
+    let now = now_ms()
+    std.sync.Shared.with_mutex(s, { st => st.floods.left(chat_id, now) })
+}
+
+/// Sends one message and answers Telegram's result. A constraint that Telegram refuses is dropped, one
+/// at a time: the markup, the topic (after a second look), the quoted message. Only a request that
+/// certainly did not leave, or one refused with a short wait, is repeated, twice at most.
+priv fn post(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, mut r: Route, p: Post) -> std.json.Value
+    needs { hermes.platforms.kit.Access, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { ApiError }
+{
+    let message = p.clone()
+    let looked_twice = false
+    let tries: u64 = 0
+    loop {
+        wait_turn(c, s, r.chat_id)
+        let params = message.params(c, r)
+        let result: Result<std.json.Value, ApiError> = if message.files.is_empty() {
+            try c.call(message.method, as_obj(params))
+        } else {
+            try call_with_files(c, message.method, params, message.files)
+        }
+        let e = match result { .Ok(v) => return v.clone(), .Err(e) => e.clone() }
+        if e.error.kind == .BadFormat && message.is_marked {
+            message.text = to_plain(message.text)
+            message.is_marked = false
+        } else if says(e, "thread not found") && r.thread is .Some(_) {
+            if looked_twice {
+                if r.is_private { hermes.platforms.kit.Access.topic_gone(r.chat_id, r.thread ?? "") }
+                r.thread = .None
+                if r.is_private { r.reply_to = .None }
+            }
+            looked_twice = true
+        } else if (says(e, "replied not found") || says(e, "to reply not found")) && r.reply_to is .Some(_) {
+            r.reply_to = .None
+        } else if e.error.kind == .Transient && tries < 2 {
+            if !pause(c.second_ms << tries) { fail e }
+            tries += 1
+        } else if e.error.kind == .RateLimited {
+            let wait = e.error.retry_after_ms ?? 1_000
+            if wait > SHORT_FLOOD_MS || tries >= 2 { note_flood(s, r.chat_id, wait); fail e }
+            if !pause(wait) { fail e }
+            tries += 1
+        } else { fail e }
+    }
+}
+
+priv fn as_obj(fields: Vec<(str, std.json.Value)>) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    for f in fields { o.put(f.0, f.1.clone()) }
+    move o
+}
+
+/// Nothing a person could see: spaces, zero-width and direction marks only.
+priv fn is_invisible(text: str) -> bool {
+    for ch in text.chars() {
+        let n: u32 = ch
+        let is_space = n == 0x20 || (n >= 9 && n <= 13) || n == 0xA0 || n == 0x3000
+        let is_mark = n == 0xAD || n == 0x180E || (n >= 0x2000 && n <= 0x200F) || (n >= 0x2028 && n <= 0x202F) || (n >= 0x205F && n <= 0x2069) || n == 0xFEFF
+        if !is_space && !is_mark { return false }
+    }
+    true
+}
+
+/// Model Markdown as MarkdownV2 messages. Escapes make text longer, so the split is redone smaller
+/// until every part fits.
+pub fn to_parts(text: str) -> Vec<str> {
+    loop (limit: u64 = LIMIT) {
+        let parts = hermes.platforms.kit.chunk(text, limit, .Utf16).map({ p => to_markdown_v2(p) })
+        if limit < 512 || parts.all({ p => hermes.platforms.kit.Unit.Utf16.count(p) <= LIMIT }) { return parts }
+        continue(limit * 4 / 5)
+    }
+}
+
+priv fn failed(e: ApiError, sent: Vec<str>, rest: [str]) -> hermes.platforms.kit.SendError {
+    // A part that may have arrived is not "not delivered": it stays out of what is left to send.
+    let left = if e.error.kind == .Uncertain && rest.len() > 0 { rest[1..rest.len()].to_vec() } else { rest.to_vec() }
+    hermes.platforms.kit.SendError { kind: e.error.kind, message: e.error.message.clone(), retry_after_ms: e.error.retry_after_ms, sent: sent.clone(), rest: left }
+}
+
+/// Sends converted parts in order. `buttons` go under the last one.
+priv fn send_all(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, mut r: Route, parts: [str], sent: Vec<str>, buttons: Option<std.json.Value> = .None) -> hermes.platforms.kit.Sent
+    needs { hermes.platforms.kit.Access, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { hermes.platforms.kit.SendError }
+{
+    let ids = sent.clone()
+    for i in 0..parts.len() {
+        let left = flood_left(s, r.chat_id)
+        if left > 0 && buttons is .None { fail failed(api_error(429, .RateLimited, "Too Many Requests: retry later", .Some(left)), ids, parts[i..parts.len()]) }
+        let fields: Vec<(str, std.json.Value)> = []
+        if buttons is .Some(b) && i + 1 == parts.len() { fields.push(("reply_markup", b.clone())) }
+        match (try post(c, s, mut r, Post { method: "sendMessage", text: parts[i].clone(), fields })) {
+            .Ok(message) => ids.push(id_at(message, "message_id")),
+            .Err(e) => fail failed(e, ids, parts[i..parts.len()]),
+        }
+        if c.reply_to_mode == .First { r.reply_to = .None }
+    }
+    hermes.platforms.kit.Sent { ids }
+}
+
+/// Edits one message, once more without markup when Telegram refuses it. "Not modified" is fine.
+priv fn edit_one(c: Config, r: Route, id: str, text: str, markup: Option<std.json.Value> = .None) needs { http.Client, std.tasks.Tasks } fails { ApiError } {
+    let marked = true
+    let waited = false
+    loop {
+        let params: Vec<(str, std.json.Value)> = [("chat_id", id_value(r.chat_id)), ("message_id", id_value(id)), ("text", .Str(if marked { text.clone() } else { to_plain(text) }))]
+        if marked { params.push(("parse_mode", .Str("MarkdownV2"))) }
+        if c.disable_link_previews { params.push(("link_preview_options", object([("is_disabled", .Bool(true))]))) }
+        if markup is .Some(m) { params.push(("reply_markup", m.clone())) }
+        let e = match (try c.call("editMessageText", as_obj(params))) { .Ok(_) => return, .Err(e) => e.clone() }
+        if says(e, "not modified") { return }
+        let wait = e.error.retry_after_ms ?? 0
+        if e.error.kind == .BadFormat && marked { marked = false }
+        else if e.error.kind == .RateLimited && wait <= SHORT_FLOOD_MS && !waited && pause(wait) { waited = true }
+        else { fail e }
+    }
+}
+
+/// Shows `text` in a message that is already there. While the answer still grows, an edit is skipped
+/// when the chat's turn is not free, and a text that is too long shows its beginning: a split here
+/// would start over with every new word. The final edit shows everything.
+priv fn edit_text(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, to: hermes.platforms.kit.Target, id: str, text: str, is_final: bool) -> hermes.platforms.kit.Sent
+    needs { hermes.platforms.kit.Access, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { hermes.platforms.kit.SendError }
+{
+    let only = hermes.platforms.kit.Sent { ids: [id.clone()] }
+    if is_invisible(text) { return only }
+    let r = c.route(to)
+    let parts = to_parts(text)
+    let key = "${to.chat_id}:$id"
+    let now = now_ms()
+    if !is_final {
+        let is_cut = parts.len() > 1
+        let skip = std.sync.Shared.with_mutex(s, { mut st =>
+            let is_shown = is_cut && (st.previews.get(key) ?? "") == parts[0]
+            let is_late = is_shown || st.floods.left(to.chat_id, now) > 0 || (!is_cut && st.slots.left(to.chat_id, now) > 0)
+            if !is_late {
+                st.slots.set(to.chat_id, now + c.slot_ms, now)
+                st.previews.set(key, if is_cut { parts[0] } else { "" })
+            }
+            is_late
+        })
+        if skip { return only }
+        if (try edit_one(c, r, id, parts[0])) is .Err(e) { fail failed(e, [], []) }
+        return only
+    }
+    // Telegram makes no rich message of an ordinary one in a private topic, so a new one takes its place.
+    let replaces = r.is_private && r.thread is .Some(_)
+    if send_rich(c, s, mut r, if replaces { "" } else { id }, text)? is .Some(sent) {
+        if replaces { let _ = try c.call("deleteMessage", as_obj([("chat_id", id_value(r.chat_id)), ("message_id", id_value(id))])) }
+        return sent
+    }
+    std.sync.Shared.with_mutex(s, { mut st => st.slots.set(to.chat_id, now_ms() + c.slot_ms, now) })
+    if (try edit_one(c, r, id, parts[0])) is .Err(e) { fail failed(e, [], []) }
+    if parts.len() == 1 { return only }
+    // The rest hangs below the edited message, so the answer reads as one.
+    let below = Route { chat_id: r.chat_id.clone(), thread: r.thread.clone(), reply_to: .Some(id.clone()), is_private: r.is_private, is_silent: r.is_silent }
+    send_all(c, s, mut below, parts[1..parts.len()], only.ids)?
+}
+
+/// Shows a growing answer as a draft, which only private chats have. A text that is too long shows its
+/// beginning, and one that Telegram cannot read as Markdown is shown as it is.
+priv fn send_draft(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, to: hermes.platforms.kit.Target, draft_id: u64, text: str)
+    needs { http.Client, std.sys.Clock, std.sys.Fs }
+    fails { hermes.platforms.kit.SendError }
+{
+    if to.chat_type != .Dm { fail hermes.platforms.kit.SendError.unsupported("Drafts in a group") }
+    let r = c.route(to)
+    // An answer that ends as a rich message grows as the model's own text: bullets would turn into a table.
+    let marked = !c.plain_drafts && !(c.rich_messages && !c.rich_drafts && needs_rich(text))
+    let is_first = true
+    loop {
+        let now = now_ms()
+        let wait = std.sync.Shared.with_mutex(s, { mut st => let flood = st.floods.left(r.chat_id, now); if flood > 0 { flood } else { claim_action(mut st, r.chat_id, now) } })
+        if wait == 0 && is_first {
+            is_first = false
+            if draft_rich(c, s, r, draft_id, text) { return }
+            if c.rich_drafts && c.rich_messages { continue }
+        }
+        if wait > 0 { fail hermes.platforms.kit.SendError { kind: .RateLimited, message: "Too many drafts", retry_after_ms: .Some(wait) } }
+        let params: Vec<(str, std.json.Value)> = [("chat_id", id_value(r.chat_id)), ("draft_id", std.json.Value.from_u64(draft_id))]
+        params.push(("text", .Str(if marked { to_parts(text)[0].clone() } else { hermes.platforms.kit.Unit.Utf16.cut(text, LIMIT) })))
+        if marked { params.push(("parse_mode", .Str("MarkdownV2"))) }
+        if r.thread is .Some(t) { params.push(("message_thread_id", id_value(t))) }
+        let e = match (try c.call("sendMessageDraft", as_obj(params))) { .Ok(_) => return, .Err(e) => e.clone() }
+        if e.error.kind == .RateLimited { note_flood(s, r.chat_id, e.error.retry_after_ms ?? 1_000) }
+        if e.error.kind != .BadFormat || !marked { fail e.error.clone() }
+        marked = false
+    }
+}

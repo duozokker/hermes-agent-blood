@@ -1,0 +1,144 @@
+/// The two voice sockets of a desktop client: its microphone in with words out while it speaks, and a reply
+/// in as it is written with its sound out. The web server checks the caller, opens the socket and answers
+/// `Caller` for it; it closes the socket when the function returns.
+namespace hermes.voice
+
+pub enum FromCaller {
+    Text { text: str },
+    Sound { data: Vec<u8> },
+    /// Nothing came in time.
+    Quiet,
+    /// The socket is closed.
+    Gone,
+}
+
+pub shareable service Caller {
+    fn next(wait_ms: u64) -> FromCaller;
+    fn text(message: str);
+    fn sound(data: Vec<u8>);
+}
+
+priv fn send_event(kind: str, fields: Vec<(str, str)>) needs { Caller } {
+    let o = hermes.core.Obj.new()
+    o.text("type", kind)
+    for f in fields { o.text(f.0, f.1) }
+    Caller.text(hermes.core.Obj.encode(move o))
+}
+
+/// The caller already asked for live words, so `stt.streaming` does not decide again.
+priv layer LiveWords: hermes.core.Settings needs { hermes.core.Settings } {
+    fn value(path: str) -> Option<std.json.Value> {
+        if path == "stt.streaming" { return .Some(.Bool(true)) }
+        hermes.core.Settings.value(path)
+    }
+    ..
+}
+
+/// `/api/audio/transcribe-stream`. The caller sends `{"sample_rate": N}`, sound as signed 16 bit mono, then
+/// `{"eos": true}`; it reads `partial`, then `final` or `error`. After an error it uploads its recording.
+/// `preview` asks a provider without a live connection for passing words, which is not ported yet.
+pub fn transcribe_stream(conversation: bool, preview: bool)
+    needs {
+        Caller, hermes.core.Settings, hermes.web.Profile, http.Client, hermes.socket.Sockets
+        std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock
+    }
+{
+    if preview || !can_stream(conversation) { send_event("error", [("message", "no live STT for the configured provider")]); return }
+    let .Text { text } = Caller.next(30_000) else { return }
+    let hz = hermes.core.uint_at(std.json.Value.parse(text) ?? .Null, "sample_rate") ?? 0
+    if hz < 8_000 || hz > 48_000 { return }
+    let rate = Rate.new(hz.to_u32(), MIC_RATE)
+    let ended = false
+    let prompt = hermes.core.setting_text("stt.prompt", "").trim()
+    let result = provide { LiveWords } {
+        hermes.web.stream_transcribe("", prompt, || match Caller.next(100) {
+            .Sound { data } => .Some(bytes_of(rate.convert(samples_of(data.view_of())))),
+            .Quiet => .Some([]),
+            .Gone => .None,
+            .Text { text } => {
+                ended = hermes.core.flag_at(std.json.Value.parse(text) ?? .Null, "eos") ?? false
+                if ended { .None } else { .Some([]) }
+            },
+        }, |words| send_event("partial", [("text", words.clone())]))
+    }
+    if !ended { return }
+    if hermes.core.flag_at(result, "success") ?? false {
+        send_event("final", [("transcript", hermes.web.field(result, "transcript")), ("provider", hermes.web.field(result, "provider"))])
+    } else { send_event("error", [("message", "transcription failed")]) }
+}
+
+/// Synthesised sound as mono samples and their rate.
+priv fn samples_from(ext: str, sound: Vec<u8>) -> (Vec<i16>, u32)
+    needs { hermes.core.Settings, hermes.web.Profile, std.sys.Fs, std.sys.Process, std.sys.Random } fails { AudioReply }
+{
+    let file = if ext == "wav" { sound.clone() } else { hermes.web.convert_audio(sound, "wav", false) catch { e => fail http_error(400, e.message) } }
+    let clip = audio.decode_wav_mono(file.view_of()) ?? fail http_error(500, "TTS audio decode failed")
+    let out: Vec<i16> = []
+    for s in clip.samples { out.push((std.num.clamp(s, -1.0f32, 1.0f32) * 32767.0f32).to_i32().to_i16()) }
+    (out, clip.sample_rate)
+}
+
+/// `/api/audio/speak-stream`. The caller sends `{"text": …}` as the reply is written, then `{"done": true}`,
+/// or `{"stop": true}` when the user talks over it. It gets `start` with the rate, sound as signed 16 bit
+/// mono, and `end`; `fallback` with the reason when nothing could be spoken.
+pub fn speak_stream()
+    needs {
+        Caller, hermes.core.Settings, hermes.web.Profile, http.Client, hermes.socket.Sockets
+        std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock
+    }
+{
+    let cutter = sentences_of()
+    let ready: Vec<str> = []
+    let done = false
+    let quiet: u64 = 0
+    let played: u32 = 0
+    loop {
+        match Caller.next(if done || !ready.is_empty() { 0 } else { 500 }) {
+            .Text { text } => {
+                let frame = std.json.Value.parse(text) ?? return
+                quiet = 0
+                for s in cutter.feed(hermes.web.field(frame, "text")) { ready.push(s.clone()) }
+                if hermes.core.flag_at(frame, "stop") ?? false { return }
+                if hermes.core.flag_at(frame, "done") ?? false {
+                    done = true
+                    if cutter.flush() is .Some(s) { ready.push(s) }
+                }
+                continue
+            },
+            .Sound { .. } | .Gone => return,
+            .Quiet => (),
+        }
+        if ready.is_empty() {
+            if done { break }
+            // While the agent runs a tool no text comes: what it said before must not wait for the end.
+            quiet += 1
+            if cutter.rests(quiet >= 4) && cutter.flush() is .Some(s) { ready.push(s) }
+            continue
+        }
+        let words = script(ready[0])
+        ready.drop_front(1)
+        if words.is_empty() { continue }
+        let failure: Option<AudioReply> = .None
+        match (try synthesise(words)) {
+            .Err(e) => { failure = .Some(e.clone()) },
+            .Ok(made) => match (try samples_from(made.0, made.1)) {
+                .Err(e) => { failure = .Some(e.clone()) },
+                .Ok(sound) => {
+                    if played == 0 { played = sound.1; start_event(played) }
+                    let rate = Rate.new(sound.1, played)
+                    Caller.sound(bytes_of(rate.convert(sound.0)))
+                },
+            },
+        }
+        if failure is .Some(e) {
+            if played == 0 { send_event("fallback", [("error", hermes.web.field(e.body, "detail"))]); return }
+            break
+        }
+    }
+    if played == 0 { start_event(24_000) }
+    send_event("end", [])
+}
+
+priv fn start_event(rate: u32) needs { Caller } {
+    Caller.text(object([("type", .Str("start")), ("sample_rate", number_value(rate.to_u64())), ("channels", number_value(1))]).encode())
+}

@@ -1,0 +1,196 @@
+namespace hermes.web
+
+/// Microphone input is signed little-endian 16 kHz mono. Keep the final sample
+/// and fractional phase so chunk boundaries are inaudible at 24 kHz.
+@derive(Copy)
+priv struct Resampler { last: Option<i32> = .None, phase: i32 = 0 }
+
+priv fn resample(mut state: Resampler, pcm: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..pcm.len()/2 {
+        let sample = std.bytes.load_i16_le(pcm,2*i).to_i32()
+        if state.last is .Some(prev) {
+            while state.phase<3 {
+                let v = (prev*(3-state.phase)+sample*state.phase)/3
+                out.push_u16_le(((v+65536)%65536).to_u16())
+                state.phase += 2
+            }
+            state.phase -= 3
+        }
+        state.last = .Some(sample)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn voice_dial(base_url: str, suffix: str, key: str, eleven: bool) -> hermes.socket.Dial fails { Failure } {
+    let root = base_url.trim()
+    while root.ends_with("/") { root = root[0..root.len()-1].clone() }
+    let rest = std.text.strip_prefix(root,"https://") ?? fail Failure { message: "Realtime voice requires HTTPS" }
+    let headers: Vec<(str,str)> = if eleven { [("xi-api-key",key.clone())] } else { [("Authorization","Bearer $key")] }
+    hermes.socket.Dial { url: "wss://$rest$suffix", headers, connect_ms: 10_000 }
+}
+
+priv fn stt_dial(v: str, lang: str) -> hermes.socket.Dial needs { Profile, hermes.core.Settings } fails { Failure } {
+    let key = audio_key("stt",v)?
+    let (url,path) = match v {
+        "openai" => (base("STT_OPENAI_BASE_URL","https://api.openai.com/v1"),"/realtime?intent=transcription"),
+        "xai" => {
+            let model = hermes.core.setting_text("stt.xai.model","grok-voice-transcribe-2.0")
+            if model=="grok-stt" || model.is_empty() { model = "grok-voice-transcribe-2.0" }
+            let query = "/stt?sample_rate=16000&encoding=pcm&interim_results=true&model=${encoded(model)}"
+            if !lang.is_empty() { query.push("&language=${encoded(lang)}") }
+            (base("XAI_STT_BASE_URL","https://api.x.ai/v1"),query)
+        },
+        "elevenlabs" => {
+            let query = "/speech-to-text/realtime?model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=vad"
+            if !lang.is_empty() { query.push("&language_code=${encoded(lang)}") }
+            ("https://api.elevenlabs.io/v1",query)
+        },
+        _ => fail Failure { message: "No streaming STT provider" },
+    }
+    voice_dial(hermes.core.setting_text("stt.$v.base_url",url),path,key,v=="elevenlabs")?
+}
+
+priv fn start_openai(lang: str, prompt: str) -> str needs { hermes.core.Settings } {
+    let model = hermes.core.setting_text("stt.openai.streaming_model","gpt-live-transcribe")
+    let options = hermes.core.Obj.new()
+    options.text("model",model)
+    if !lang.is_empty() {
+        if model=="gpt-live-transcribe" { options.list("languages",[.Str(lang.clone())]) }
+        else { options.text("language",lang) }
+    }
+    if !prompt.is_empty() { options.text("prompt",prompt) }
+    let value = hermes.core.Obj.encode(move options)
+    let session = r#"{"type":"session.update","session":{"type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":"#
+    session.push(value)
+    session.push(r#","turn_detection":null}}}}"#)
+    session
+}
+
+priv struct Words {
+    committed: str = ""
+    chunks: str = ""
+    partial: str = ""
+}
+
+priv fn append_words(mut s: str, part: str) {
+    if part.is_empty() { return }
+    if !s.is_empty() { s.push(" ") }
+    s.push(part)
+}
+
+priv fn update(mut w: Words, event: std.json.Value, ending: bool) -> bool fails { Failure } {
+    let kind = hermes.core.text_or(event,"type",field(event,"message_type"))
+    let text = field(event,"text").trim()
+    if kind.ends_with("input_audio_transcription.delta") { w.partial.push(field(event,"delta")) }
+    else if kind.ends_with("input_audio_transcription.completed") {
+        w.partial = hermes.core.text_or(event,"transcript",w.partial)
+        return true
+    } else if kind=="transcript.partial" && (hermes.core.flag_at(event,"speech_final") ?? false) {
+        append_words(mut w.committed,text)
+        w.chunks = ""
+        w.partial = ""
+    } else if kind=="transcript.partial" && (hermes.core.flag_at(event,"is_final") ?? false) {
+        append_words(mut w.chunks,text)
+        w.partial = ""
+    } else if kind=="partial_transcript" || kind=="transcript.partial" { w.partial = text.clone() }
+    else if kind=="committed_transcript" {
+        append_words(mut w.committed,text)
+        w.partial = ""
+        return ending
+    } else if kind=="transcript.done" || ending && (kind=="insufficient_audio_activity" || kind=="commit_throttled") { return true }
+    else if kind=="error" || !child(event,"error").is_null() {
+        if field(child(event,"error"),"message").contains("buffer too small") { w.partial = ""; return true }
+        fail Failure { message: "Streaming transcription failed" }
+    }
+    false
+}
+
+pub fn voice_event(mut socket: hermes.socket.Connection, wait_ms: u64) -> std.json.Value
+    needs { hermes.socket.Sockets } fails { Failure }
+{
+    let bad = Failure { message: "Realtime voice connection closed" }
+    match (hermes.socket.Sockets.next(mut socket,wait_ms) ?? fail bad) {
+        .Quiet => .Null,
+        .Text(text) => std.json.Value.parse(text) ?? fail bad,
+        _ => fail bad,
+    }
+}
+
+pub fn voice_send(mut socket: hermes.socket.Connection, payload: str) needs { hermes.socket.Sockets } fails { Failure } {
+    hermes.socket.Sockets.send(mut socket,payload) ?? fail Failure { message: "Realtime voice connection closed" }
+}
+
+priv fn live(v: str, prompt: str, read: () -> Option<Vec<u8>>, on_partial: str -> ())
+    -> str needs { hermes.socket.Sockets, Profile, hermes.core.Settings, std.sys.Clock } fails { Failure }
+{
+    let lang_key = if v=="elevenlabs" { "language_code" } else { "language" }
+    let lang = hermes.core.setting_text("stt.$v.$lang_key",hermes.core.setting_text("stt.language","en"))
+    let dial = stt_dial(v,lang)?
+    let bad = Failure { message: "Streaming transcription failed" }
+    let socket = hermes.socket.Sockets.open(dial) ?? fail bad
+    defer hermes.socket.Sockets.close(move socket, 1000)
+    if v=="openai" { voice_send(mut socket,start_openai(lang,prompt))? }
+    if v=="xai" && field(voice_event(mut socket,10_000)?,"type")!="transcript.created" { fail bad }
+    let words = Words {}
+    let previous = ""
+    let resampler = Resampler {}
+    let deadline: u64 = 0
+    let sent = false
+    loop {
+        if deadline==0 {
+            let chunk = read()
+            let commit = chunk.is_none()
+            if commit {
+                if !sent { return "" }
+                deadline = std.sys.Clock.now()+20_000_000_000
+            }
+            let data = chunk ?? []
+            if !data.is_empty() || commit {
+                if v=="xai" {
+                    if commit { voice_send(mut socket,r#"{"type":"audio.done"}"#)? }
+                    else { hermes.socket.Sockets.send_binary(mut socket,data) ?? fail bad }
+                } else if v=="elevenlabs" {
+                    let audio = std.enc.base64_str(data,.Standard)
+                    voice_send(mut socket,"{\"message_type\":\"input_audio_chunk\",\"audio_base_64\":\"$audio\",\"commit\":$commit,\"sample_rate\":16000}")?
+                } else if commit { voice_send(mut socket,r#"{"type":"input_audio_buffer.commit"}"#)? }
+                else {
+                    let pcm = resample(mut resampler,data)
+                    if pcm.is_empty() { continue }
+                    let audio = std.enc.base64_str(pcm,.Standard)
+                    voice_send(mut socket,"{\"type\":\"input_audio_buffer.append\",\"audio\":\"$audio\"}")?
+                }
+                sent = true
+            }
+        }
+        let now = std.sys.Clock.now()
+        if deadline>0 && now>=deadline { fail bad }
+        let wait = if deadline==0 { 1 } else { (deadline-now)/1_000_000+1 }
+        let event = voice_event(mut socket,wait)?
+        if event.is_null() { continue }
+        let done = update(mut words,event,deadline>0)?
+        let full = words.committed.clone()
+        append_words(mut full,words.chunks)
+        append_words(mut full,words.partial)
+        if full!=previous { on_partial(full); previous = full.clone() }
+        if done { return full.trim() }
+    }
+}
+
+/// The recorder supplies chunks until EOF and retains a file for the REST fallback.
+pub fn stream_transcribe(path: str, prompt: str, read: () -> Option<Vec<u8>>, on_partial: str -> ())
+    -> std.json.Value needs { hermes.socket.Sockets, Profile, hermes.core.Settings, std.sys.Clock, http.Client, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    let provider = selection("stt","local")
+    let enabled = hermes.core.setting_flag("stt.streaming",false) || hermes.core.setting_text("voice.streaming_stt","auto")=="on"
+    if enabled && hermes.core.setting_flag("stt.enabled",true) && (provider=="openai" || provider=="xai" || provider=="elevenlabs") {
+        if (try live(provider,prompt,read,on_partial)) is .Ok(text) {
+            let result = hermes.core.Obj.new()
+            result.flag("success",true)
+            result.text("transcript",text)
+            result.text("provider",provider)
+            return hermes.core.Obj.done(move result)
+        }
+    }
+    transcribe(path)
+}

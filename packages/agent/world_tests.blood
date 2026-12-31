@@ -1,0 +1,226 @@
+/// The scripted world the turn tests run in: a model that follows a list, tools that act on the turn,
+/// a front that records what the user sees, and a journal and compactor that remember their calls.
+namespace hermes.agent
+
+priv enum Step {
+    Say { text: str },
+    /// Text, a finish reason and tool calls as they are.
+    Raw { reply: hermes.core.ModelReply },
+    Fail { error: hermes.core.ModelError },
+    /// Streams this text and then loses the connection.
+    Lose { shown: str },
+    /// The user presses stop while this text streams in.
+    StopAt { shown: str },
+    /// The user presses stop while the model has not sent a byte, and it never will.
+    Silent,
+}
+
+priv struct World {
+    steps: Vec<Step>
+    requests: Vec<hermes.core.ModelRequest> = []
+    lines: Vec<str> = []
+    journal: Vec<hermes.core.Message> = []
+    /// Rows taken out of what the model sees, newest first.
+    hidden: Vec<hermes.core.Message> = []
+    ran: Vec<str> = []
+    steer: Vec<str> = []
+    stop: bool = false
+    running: u64 = 0
+    most_running: u64 = 0
+    settings: Vec<(str, std.json.Value)> = []
+    /// What the front answers when the turn wants to end, and what it was asked with.
+    checks: Vec<str> = []
+    endings: Vec<hermes.core.Ending> = []
+    /// What the compactor answers when the provider refused a request.
+    shrunk: hermes.core.Shrunk = .Off
+    shrinks: Vec<hermes.core.ShrinkRequest> = []
+    /// Rows in the journal when the first tool ran.
+    saved_before_tool: Option<u64> = .None
+}
+
+priv fn model_error(kind: hermes.core.ModelErrorKind, message: str) -> hermes.core.ModelError {
+    hermes.core.ModelError { kind, message: message.clone() }
+}
+
+priv layer ScriptModel(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.Model needs { Naps } {
+    fn send(req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        let next = std.sync.Shared.with_mutex(w) { mut s =>
+            s.requests.push(req.clone())
+            (try s.steps.remove(0)).ok()
+        }
+        let .Some(step) = next else { fail model_error(.BadRequest, "script ran out") }
+        match step {
+            .Say(text) => {
+                let _ = on(.Text(text.clone()))
+                reply_with_text(text)
+            },
+            .Raw(reply) => {
+                if reply.message.plain().len() > 0 { let _ = on(.Text(reply.message.plain())) }
+                reply.clone()
+            },
+            .Fail(error) => fail error.clone(),
+            .Lose(shown) => {
+                let _ = on(.Text(shown.clone()))
+                fail model_error(.Network, "connection lost")
+            },
+            .StopAt(shown) => {
+                std.sync.Shared.with_mutex(w) { mut s => s.stop = true }
+                let _ = on(.Text(shown.clone()))
+                fail model_error(.Cancelled, "stopped")
+            },
+            .Silent => {
+                std.sync.Shared.with_mutex(w) { mut s => s.stop = true }
+                while Naps.nap() {}
+                fail model_error(.Network, "the wait was cut")
+            },
+        }
+    }
+}
+
+/// A pause inside a tool; false once the task is cancelled.
+priv shareable service Naps { fn nap() -> bool; }
+priv layer NoNaps: Naps { fn nap() -> bool { true } }
+priv layer RealNaps: Naps needs { std.tasks.Tasks } {
+    fn nap() -> bool { (try std.tasks.sleep(std.time.millis(1))) is .Ok(_) }
+}
+
+priv layer Lab(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.Tools needs { Naps } {
+    fn specs() -> Vec<hermes.core.ToolSpec> {
+        let out: Vec<hermes.core.ToolSpec> = []
+        for name in ["echo", "read_file", "stopper", "steered", "sleeper", "memory", "broken", "execute_code", "write_file"] {
+            out.push(hermes.core.ToolSpec { name: name.clone(), description: "", parameters: .Null })
+        }
+        out
+    }
+    fn call(name: str, args: std.json.Value, ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput {
+        std.sync.Shared.with_mutex(w) { mut s =>
+            s.ran.push(ctx.call_id.clone())
+            if s.saved_before_tool is .None { s.saved_before_tool = .Some(s.journal.len()) }
+            s.running += 1
+            if s.running > s.most_running { s.most_running = s.running }
+            if name == "stopper" { s.stop = true }
+            if name == "steered" { s.steer.push("use the other file") }
+        }
+        if name == "read_file" {
+            // Waits a moment for a sibling, so that calls that overlap are seen to overlap.
+            for _ in 0..200 {
+                let met = std.sync.Shared.with_mutex(w) { mut s => s.most_running >= 2 }
+                if met || !Naps.nap() { break }
+            }
+        }
+        if name == "sleeper" {
+            std.sync.Shared.with_mutex(w) { mut s => s.stop = true }
+            for _ in 0..20_000 { if !Naps.nap() { break } }
+        }
+        std.sync.Shared.with_mutex(w) { mut s => s.running -= 1 }
+        if name == "broken" { return hermes.core.ToolOutput.error("no") }
+        let o = hermes.core.Obj.new()
+        if name == "write_file" && hermes.core.text_at(args, "path") is .Some(path) {
+            if path == "denied.py" { return hermes.core.ToolOutput.error("denied") }
+            o.int("bytes_written", 3)
+            o.text("resolved_path", "/work/$path")
+        }
+        o.text(name, hermes.core.text_or(args, "say", "?"))
+        hermes.core.ToolOutput.ok(move o)
+    }
+}
+
+priv layer Watcher(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.Front {
+    fn emit(event: hermes.core.Event) {
+        match event {
+            .Notice(value) => std.sync.Shared.with_mutex(w) { mut s => s.lines.push(value.clone()) },
+            .Status(value) => std.sync.Shared.with_mutex(w) { mut s => s.lines.push(value.clone()) },
+            _ => {},
+        }
+    }
+    fn approve(_command: str, _rule: str, _why: str) -> hermes.core.Approval { .Deny }
+    fn stopped() -> bool { std.sync.Shared.with_mutex(w) { mut s => s.stop } }
+    fn before_end(ending: hermes.core.Ending) -> Option<str> {
+        std.sync.Shared.with_mutex(w) { mut s =>
+            s.endings.push(ending.clone())
+            (try s.checks.remove(0)).ok()
+        }
+    }
+    fn take_steer() -> Option<str> { std.sync.Shared.with_mutex(w) { mut s => (try s.steer.remove(0)).ok() } }
+}
+
+priv layer Diary(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.Journal {
+    fn append(_session_id: str, message: hermes.core.Message, _usage: Option<hermes.core.Usage>) {
+        std.sync.Shared.with_mutex(w) { mut s => s.journal.push(message.clone()) }
+    }
+    fn load(_session_id: str) -> Vec<hermes.core.Message> fails { hermes.core.JournalError } { [] }
+    fn hide_last(_session_id: str, rows: u64) {
+        std.sync.Shared.with_mutex(w) { mut s =>
+            for _ in 0..rows { s.hidden.push((try s.journal.pop()).ok() ?? break) }
+        }
+    }
+}
+
+priv layer Shrinker(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.Compactor {
+    fn shrink(req: hermes.core.ShrinkRequest) -> hermes.core.Shrunk {
+        std.sync.Shared.with_mutex(w) { mut s => s.shrinks.push(req.clone()) }
+        if req.cause == .Routine { return .NotNeeded }
+        std.sync.Shared.with_mutex(w) { mut s => s.shrunk.clone() }
+    }
+}
+
+priv layer Knobs(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.Settings {
+    fn value(path: str) -> Option<std.json.Value> {
+        std.sync.Shared.with_mutex(w) { mut s =>
+            let found: Option<std.json.Value> = .None
+            for v in s.settings { if v.0 == path { found = .Some(v.1.clone()) } }
+            found
+        }
+    }
+}
+
+/// What a test looks at afterwards.
+priv struct Seen { result: TurnResult, history: Vec<hermes.core.Message>, world: World }
+
+/// Plays one turn against the script, tools inline and no time passing.
+priv fn play(world: World, options: TurnOptions) -> Seen {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, NoNaps } { act(world, options) }
+}
+
+priv fn act(world: World, options: TurnOptions) -> Seen needs { std.tasks.Tasks, std.sys.Clock, Naps } {
+    let w = std.sync.Shared.new_mutex(world.clone())
+    defer std.sync.Shared.release_mutex(move w)
+    let history: Vec<hermes.core.Message> = [hermes.core.Message.text(.System, "be brief")]
+    let result = provide {
+        std.sys.Random.Fixed, std.sys.Fs.Empty, ScriptModel(w), Lab(w), Watcher(w), Diary(w), Shrinker(w), Knobs(w), hermes.core.Children.None
+        hermes.core.CommandGuard.AskUnlessReadOnly, Subagents.None,
+    } { take_turn(mut history, "go", options) }
+    let after = std.sync.Shared.with_mutex(w) { mut s => s.clone() }
+    Seen { result, history, world: after }
+}
+
+priv fn call(id: str, name: str, arguments: str) -> hermes.core.ToolCall {
+    hermes.core.ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone() }
+}
+
+priv fn calling(calls: Vec<hermes.core.ToolCall>, said: str = "") -> Step {
+    let message = hermes.core.Message.text(.Assistant, said)
+    message.tool_calls = calls.clone()
+    .Raw(hermes.core.ModelReply { message, finish: .ToolCalls, usage: .{ input: 10, output: 2 } })
+}
+
+priv fn ending(text: str, finish: hermes.core.Finish) -> Step {
+    .Raw(hermes.core.ModelReply { message: hermes.core.Message.text(.Assistant, text), finish, usage: .{ input: 10, output: 2 } })
+}
+
+priv fn plain(options: str = "m") -> TurnOptions { TurnOptions { model: options.clone() } }
+
+/// The user row is saved first, every row once, and what the model saw never changes behind it.
+priv fn is_sound(s: Seen) -> bool {
+    if s.world.journal.len() != s.history.len() - 1 { return false }
+    for i in 0..s.world.journal.len() {
+        if s.world.journal[i].plain() != s.history[i + 1].plain() || s.world.journal[i].role != s.history[i + 1].role { return false }
+    }
+    for r in s.world.requests { if r.messages[0].plain() != "be brief" { return false } }
+    s.world.journal[0].plain() == "go"
+}
+
+priv fn saw_line(s: Seen, part: str) -> bool {
+    for l in s.world.lines { if l.contains(part) { return true } }
+    false
+}

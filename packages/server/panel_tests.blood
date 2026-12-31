@@ -1,0 +1,635 @@
+/// The dashboard server over real sockets: who gets in, the session socket and the REST routes.
+namespace hermes.server
+
+priv fn panel_site(home: str) -> PanelSite { PanelSite { port: 0, token: TEST_KEY, home: home.clone(), root: home.clone(), version: "1.2.3" } }
+
+/// The same reachable from elsewhere, so that everyone has to sign in.
+priv fn gated_site(home: str) -> PanelSite needs { std.sys.Random } fails { std.os.Errno, SiteError } {
+    let login = BasicLogin.new(home, "ada", hash_password("correct horse")?, "correct horse", std.sys.Random.bytes(32)?, 3600)?
+    PanelSite { public_url: "https://agent.example.com", login: .Some(login), ..panel_site(home) }
+}
+
+priv fn on_panel(site: PanelSite, talk: |u16, Desk| -> Vec<str> from { talk }) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { SiteError, std.os.Errno }
+{
+    on_limited_panel(site, hermes.rpc.Limits {}, talk)?
+}
+
+/// Runs `talk` against a live dashboard with scripted turns and returns the replies it collected.
+priv fn on_limited_panel(site: PanelSite, limits: hermes.rpc.Limits, talk: |u16, Desk| -> Vec<str> from { talk }) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { SiteError, std.os.Errno }
+{
+    let (server, desk) = open_panel(site)?
+    defer desk.release()
+    let h = hermes.rpc.Host.new("default") catch { e => { server.close(); fail e } }
+    defer h.release()
+    provide { hermes.core.Settings.None, hermes.core.SessionBook.None, hermes.core.Journal.None, hermes.core.HostMethods.None, NoStage } {
+        provide { hermes.rpc.HostStage(h) } {
+            provide { Scripted } {
+                scope {
+                    let turns = fork { h.serve() }
+                    let client = fork {
+                        defer desk.close()
+                        talk(desk.port(), desk)
+                    }
+                    let served = try serve_panel(site, move server, desk, h, limits)
+                    let replies = client.join_ok()
+                    h.close()
+                    turns.join_ok()
+                    let _ = served?
+                    replies
+                }
+            }
+        }
+    }
+}
+
+priv fn panel_ask(port: u16, method: str, path: str, body: str = "", extra: str = "") -> str needs { std.sys.Net } {
+    ask(port, method, path, "$TOKEN_HEADER: $TEST_KEY\r\n$extra", body)
+}
+
+/// Opens the session socket; answers the status line and headers.
+priv fn shake(fd: std.os.Fd, port: u16, target: str, extra: str) -> str needs { std.sys.Net } {
+    let _ = try std.sys.Net.send(fd, "GET $target HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n$extra\r\n")
+    // One byte at a time, so the first frame stays in the socket.
+    let got = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got.view_of()).ends_with("\r\n\r\n") { if (std.sys.Net.recv_upto(fd, mut got, 1) ?? 0) == 0 { break () } }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+priv fn say(fd: std.os.Fd, text: str) needs { std.sys.Net } {
+    let _ = try std.sys.Net.send(fd, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .Some([1, 2, 3, 4])).view_of())
+}
+
+/// Reads messages until one contains `wanted`; empty when the socket ends first.
+priv fn hear(fd: std.os.Fd, mut buf: std.bytes.Bytes, wanted: str) -> str needs { std.sys.Net } {
+    loop {
+        match http.ws_decode_frame(buf.view_of(), MESSAGE_BYTES) {
+            .Frame { frame, consumed } => {
+                buf.consume(consumed)
+                let text = std.text.from_utf8_lossy(frame.payload)
+                if frame.opcode == http.WS_OPCODE_CLOSE { return "" }
+                if text.contains(wanted) || text.contains("\"error\":{") { return text }
+            },
+            .Incomplete => if (std.sys.Net.recv_upto(fd, mut buf, 65_536) ?? 0) == 0 { return "" },
+            _ => return "",
+        }
+    }
+}
+
+/// A turn over the session socket: status line, the answer's event.
+priv fn socket_turn(port: u16, target: str, extra: str) -> Vec<str> needs { std.sys.Net } {
+    try {
+        let fd = dial(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        let head = shake(fd, port, target, extra)
+        if !head.contains(" 101 ") { return [head] }
+        let buf = std.bytes.Bytes.new()
+        let ready = hear(fd, mut buf, "gateway.ready")
+        say(fd, r#"{"jsonrpc":"2.0","id":1,"method":"session.create","params":{}}"#)
+        let made = hear(fd, mut buf, "\"id\":1")
+        let result = hermes.core.at(std.json.Value.parse(made) ?? .Null, "result") ?? .Null
+        let id = hermes.core.text_or(result, "session_id", "")
+        say(fd, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"prompt.submit\",\"params\":{\"session_id\":\"$id\",\"text\":\"hello\",\"submission_id\":\"one\"}}")
+        [head, ready, id, hear(fd, mut buf, "message.complete")]
+    } catch { _ => ["no connection"] }
+}
+
+test "the local dashboard wants its token, its own host name and its own page" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("panel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = on_panel(panel_site(tmp.path())) { port, _d => [
+            ask(port, "GET", "/api/health", "", "")
+            ask(port, "GET", "/api/config", "", "")
+            panel_ask(port, "GET", "/api/auth/me")
+            raw_ask(port, "GET /api/health HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n", "")
+            ask(port, "GET", "/", "", "")
+            panel_ask(port, "GET", "/api/cloud/agents")
+            panel_ask(port, "GET", "/api/nonsense")
+            ask(port, "GET", "/%61pi/config", "", "")
+            ask(port, "GET", "/api/status", "", "")
+        ] }?
+        assert r[0].contains(" 200 ") && r[0].contains(r#""ok":true,"version":"1.2.3""#) && r[0].contains(r#""auth_required":false"#)
+        assert r[1].contains(" 401 ") && r[1].contains(r#"{"detail":"Unauthorized"}"#)
+        assert r[2].contains(r#""user_id":"local""#) && r[2].contains(r#""provider":"loopback""#)
+        assert r[3].contains(" 400 ") && r[3].contains("Invalid Host header.")
+        assert r[4].contains(" 200 ") && r[4].contains("The dashboard API is running here")
+        assert r[5].contains(" 501 ") && r[5].contains("not ported yet")
+        assert r[6].contains(" 404 ") && r[6].contains("No such API endpoint: /api/nonsense")
+        assert !r[7].contains(" 200 ")
+        assert r[8].contains(r#""gateway_running":false"#) && r[8].contains(r#""hermes_home":"#) && r[8].contains(r#""auth_flows":[]"#)
+    }
+}
+
+test "a turn runs over the socket, and strangers and foreign pages do not get one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("panel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = on_panel(panel_site(tmp.path())) { port, _d =>
+            let ticket = hermes.core.text_or(reply_json(panel_ask(port, "POST", "/api/auth/ws-ticket")), "ticket", "")
+            let by_ticket = "Sec-WebSocket-Protocol: $SOCKET_PROTOCOL, $TICKET_PROTOCOL$ticket\r\n"
+            let turn = socket_turn(port, "/api/ws?token=$TEST_KEY", "Origin: http://127.0.0.1:$port\r\n")
+            let first = socket_turn(port, "/api/ws", by_ticket)
+            [
+                std.text.join(turn, "\n")
+                std.text.join(first, "\n")
+                socket_turn(port, "/api/ws", by_ticket)[0].clone()
+                socket_turn(port, "/api/ws?token=wrong", "")[0].clone()
+                socket_turn(port, "/api/ws?token=$TEST_KEY", "Origin: https://evil.example\r\n")[0].clone()
+                socket_turn(port, "/api/ws?token=$TEST_KEY", "Origin: http://127.0.0.1:1\r\n")[0].clone()
+                panel_ask(port, "GET", "/api/ws?token=$TEST_KEY")
+            ]
+        }?
+        assert r[0].contains(" 101 ") && r[0].contains("gateway.ready") && r[0].contains("message.complete") && r[0].contains("hello|")
+        assert r[1].contains("Sec-WebSocket-Protocol: $SOCKET_PROTOCOL") && r[1].contains("message.complete")
+        // A ticket opens one socket.
+        for i in 2..6 { assert r[i].contains(" 403 ") }
+        assert r[6].contains(" 426 ")
+    }
+}
+
+test "a page that stops reading is dropped, and the server stays free for the others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("panel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // The answer comes several times over, more than the buffers of the socket hold.
+        let long = "x".repeat(2_000_000)
+        let r = on_limited_panel(panel_site(tmp.path()), hermes.rpc.Limits { send_ms: 300 }) { port, _d =>
+            let out: Vec<str> = []
+            try {
+                let fd = dial(port)?
+                defer std.sys.Net.close_quiet(move fd)
+                let _ = shake(fd, port, "/api/ws?token=$TEST_KEY", "")
+                let buf = std.bytes.Bytes.new()
+                let _ = hear(fd, mut buf, "gateway.ready")
+                say(fd, r#"{"jsonrpc":"2.0","id":1,"method":"session.create","params":{}}"#)
+                let made = hear(fd, mut buf, "\"id\":1")
+                let id = hermes.core.text_or(hermes.core.at(std.json.Value.parse(made) ?? .Null, "result") ?? .Null, "session_id", "")
+                say(fd, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"prompt.submit\",\"params\":{\"session_id\":\"$id\",\"text\":\"$long\",\"submission_id\":\"one\"}}")
+                std.sys.Clock.sleep(std.time.millis(1500))
+                out.push(id)
+                out.push(std.text.join(socket_turn(port, "/api/ws?token=$TEST_KEY", ""), "\n"))
+                // What was on its way still arrives, then the connection is over.
+                out.push(hear(fd, mut buf, "message.complete"))
+            } catch { _ => out.push("no connection") }
+            out
+        }?
+        assert r[0] != "" && r[1].contains("message.complete") && r[1].contains("hello|")
+        assert r[2] == ""
+    }
+}
+
+/// `name=value` of every cookie a reply sets, as a browser sends them back.
+priv fn cookies_of(reply: str) -> str {
+    let out: Vec<str> = []
+    for line in reply.split("\r\n") {
+        if !std.text.ascii_lower_str(line).starts_with("set-cookie: ") { continue }
+        let end = line.find(";") ?? line.len()
+        out.push(line[12..end].clone())
+    }
+    std.text.join(out, "; ")
+}
+
+priv fn sign(port: u16, password: str) -> str needs { std.sys.Net } {
+    ask(port, "POST", "/auth/password-login", "Content-Type: application/json\r\n", "{\"provider\":\"basic\",\"username\":\"ada\",\"password\":\"$password\",\"next\":\"//evil.example\"}")
+}
+
+test "a public dashboard is behind its sign-in, and signing out ends the session" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("panel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = on_panel(gated_site(tmp.path())?) { port, _d =>
+            let good = sign(port, "correct horse")
+            let cookies = "Cookie: ${cookies_of(good)}\r\n"
+            // Without the access cookie the refresh cookie signs the browser in again.
+            let refresh = "Cookie: $REFRESH_COOKIE=${http.Cookie.get(cookies_of(good), REFRESH_COOKIE) ?? ""}\r\n"
+            [
+                ask(port, "GET", "/api/config", "", "")
+                ask(port, "GET", "/some/page", "Accept: text/html\r\n", "")
+                panel_ask(port, "GET", "/api/config")
+                sign(port, "wrong")
+                good
+                ask(port, "GET", "/api/auth/me", cookies, "")
+                ask(port, "GET", "/api/auth/me", refresh, "")
+                ask(port, "POST", "/api/auth/ws-ticket", "${cookies}Sec-Fetch-Site: cross-site\r\n", "")
+                ask(port, "GET", "/login?next=/chat", "", "")
+                ask(port, "POST", "/auth/logout", cookies, "")
+                ask(port, "GET", "/api/auth/me", cookies, "")
+                ask(port, "GET", "/api/health", "X-Forwarded-Proto: https\r\n", "")
+                ask(port, "GET", "/api/status", "", "")
+            ]
+        }?
+        assert r[0].contains(" 401 ") && r[0].contains(r#""error":"unauthenticated""#) && r[0].contains(r#""reason":"no_cookie""#)
+        assert r[1].contains(" 302 ") && r[1].contains("/login?next=%2Fsome%2Fpage")
+        // The local token is no way around the sign-in.
+        assert r[2].contains(" 401 ")
+        assert r[3].contains(" 401 ") && r[3].contains("Invalid credentials") && !r[3].contains("$ACCESS_COOKIE=")
+        assert r[4].contains(r#"{"ok":true,"next":"/"}"#) && r[4].contains("HttpOnly") && r[4].contains("SameSite=Lax")
+        assert r[5].contains(r#""user_id":"ada""#) && r[5].contains(r#""provider":"basic""#)
+        assert r[6].contains(r#""user_id":"ada""#) && r[6].contains("$ACCESS_COOKIE=")
+        assert r[7].contains(" 403 ")
+        assert r[8].contains(" 200 ") && r[8].contains("name=\"password\"") && r[8].contains("value=\"/chat\"")
+        assert r[9].contains(" 302 ") && r[9].contains("Max-Age=0")
+        assert r[10].contains(" 401 ") && r[10].contains("session_expired")
+        assert r[11].contains(r#""auth_required":true"#)
+        assert r[12].contains(" 200 ") && r[12].contains(r#""auth_flows":["cookie"]"#) && r[12].contains(r#""profiles":["default"]"#)
+        assert !r[12].contains(tmp.path()) && !r[12].contains("gateway_pid")
+    }
+}
+
+/// The dashboard behind `https://agent.example.com`.
+priv fn ask_as_public(port: u16, method: str, path: str, headers: str, body: str) -> str needs { std.sys.Net } {
+    raw_ask(port, "$method $path HTTP/1.1\r\nHost: agent.example.com\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n$headers\r\n$body", "")
+}
+
+test "what works by a cookie is only taken from the dashboard's own page" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("panel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let skin = r#"{"config":{"display":{"skin":"mono"}}}"#
+        let r = on_panel(gated_site(tmp.path())?) { port, _d =>
+            let signed = cookies_of(sign(port, "correct horse"))
+            let cookies = "Cookie: $signed\r\n"
+            let token = http.Cookie.get(signed, ACCESS_COOKIE) ?? ""
+            let out: Vec<str> = []
+            for page in [
+                "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n", "Origin: https://agent.example.com:8080\r\nSec-Fetch-Site: same-site\r\n"
+                "Origin: https://evil.example\r\n", "Origin: https://evil.example\r\nSec-Fetch-Site: Cross-Site\r\n", "Origin: null\r\n"
+                "Origin: http://agent.example.com\r\n", "Origin: https://agent.example.com, https://evil.example\r\n", "Sec-Fetch-Site: Same-Site\r\n"
+            ] {
+                for (method, path, body) in [
+                    ("PUT", "/api/config", skin.clone()), ("POST", "/api/auth/ws-ticket", ""), ("DELETE", "/api/sessions/none", ""), ("POST", "/page/config", "yaml_text=a: 1")
+                    ("POST", "/page/s/none/answer", "choice=once"), ("POST", "/auth/logout", ""),
+                ] {
+                    let reply = ask_as_public(port, method, path, "$cookies$page", body)
+                    if !reply.starts_with("HTTP/1.1 403 ") { out.push("$method $path $page ${reply.split("\r\n")[0]}") }
+                }
+            }
+            let ticket = "/api/ws?ticket=${hermes.core.text_or(reply_json(ask_as_public(port, "POST", "/api/auth/ws-ticket", cookies, "")), "ticket", "")}"
+            let upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            let socket = ask_as_public(port, "GET", ticket, "${upgrade}Origin: https://evil.example\r\n", "")
+            if !socket.starts_with("HTTP/1.1 403 ") { out.push("socket ${socket.split("\r\n")[0]}") }
+            let review = ask_as_public(port, "GET", "/api/git/review/diff?path=/", "${cookies}Sec-Fetch-Site: Cross-Site\r\n", "")
+            if !review.starts_with("HTTP/1.1 403 ") { out.push("review ${review.split("\r\n")[0]}") }
+            let refused = std.text.join(out, "\n")
+            let before = std.sys.Fs.read_text(std.path.join(tmp.path(), "config.yaml")) ?? ""
+            [
+                refused, before
+                ask_as_public(port, "PUT", "/api/config", "${cookies}Origin: https://agent.example.com\r\nSec-Fetch-Site: same-origin\r\n", skin)
+                ask_as_public(port, "POST", "/api/auth/ws-ticket", "${cookies}Sec-Fetch-Site: none\r\n", "")
+                ask_as_public(port, "POST", "/api/auth/ws-ticket", "Authorization: Bearer $token\r\nOrigin: null\r\n", "")
+                ask_as_public(port, "GET", "/api/config", "${cookies}Origin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n", "")
+                ask_as_public(port, "POST", "/auth/logout", "${cookies}Origin: https://agent.example.com\r\n", "")
+            ]
+        }?
+        assert r[0] == "" && !r[1].contains("mono")
+        for i in 2..6 { assert r[i].starts_with("HTTP/1.1 200 ") }
+        assert r[6].contains(" 302 ")
+    }
+}
+
+priv fn marks(origin: str, host: str) -> PageMarks { PageMarks { origin: origin.clone(), host: host.clone() } }
+
+test "the own page is told by the public address, else by the address the browser used" {
+    assert is_own_page(marks("http://hermes.lan:9120", "hermes.lan:9120"), "") && is_own_page(marks("http://hermes.lan", "hermes.lan:80"), "")
+    assert !is_own_page(marks("http://hermes.lan:8080", "hermes.lan:9120"), "") && !is_own_page(marks("https://hermes.lan:9120", "hermes.lan:9120"), "")
+    assert is_own_page(marks("http://[::1]:9119", "[::1]:9119"), "")
+    // A proxy that rewrites the host says which one the browser used.
+    let proxied = PageMarks { origin: "https://agent.example.com", host: "127.0.0.1:9119", forwarded_host: "agent.example.com, inner", forwarded_proto: "https" }
+    assert is_own_page(PageMarks { forwarded_proto: "https", ..marks("https://agent.example.com", "agent.example.com") }, "")
+    assert is_own_page(proxied, "") && !is_own_page(proxied, "https://other.example")
+    assert is_own_page(marks("https://agent.example.com", "x"), "https://Agent.example.com:443/hermes")
+    for bad in ["https://agent.example.com/", "https://a@agent.example.com", "agent.example.com", "https://agent.example.com:", "file://agent.example.com"] {
+        assert !is_own_page(marks(bad, "agent.example.com"), "https://agent.example.com")
+    }
+}
+
+test "too many sign-in attempts are refused, right ones too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("panel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = on_panel(gated_site(tmp.path())?) { port, _d =>
+            let out: Vec<str> = []
+            // An unknown provider counts too and costs no hashing.
+            for _i in 0..MAX_ATTEMPTS { out.push(ask(port, "POST", "/auth/password-login", "", "{}")) }
+            out.push(ask(port, "POST", "/auth/password-login", "", r#"{"provider":"basic","username":"ada","password":"correct horse"}"#))
+            out
+        }?
+        assert r[0].contains(" 404 ") && r[0].contains("Unknown provider")
+        assert r[MAX_ATTEMPTS].contains(" 429 ") && r[MAX_ATTEMPTS].contains("Too many login attempts.")
+    }
+}
+
+test "a server others can reach does not start without a sign-in" {
+    let site = PanelSite { host: "0.0.0.0", login_problem: "no user name", ..panel_site("/nowhere") }
+    let why = match (try site.check()) { .Ok(_) => "", .Err(e) => e.message }
+    assert why.contains("Refusing to bind dashboard to 0.0.0.0") && why.contains("no user name") && why.contains("127.0.0.1")
+    let proxied = PanelSite { public_url: "https://agent.example.com", ..panel_site("/nowhere") }
+    assert (try proxied.check()) is .Err(_)
+    assert (try panel_site("/nowhere").check()) is .Ok(_)
+}
+
+test "host names, origins and return addresses are read strictly" {
+    let cases: [(str, str); 15] = [
+        ("localhost:9119", "localhost"), ("[::1]:80", "::1"), ("[::1]", "::1"), ("Example.COM", "example.com"), ("a:b", ""),
+        ("::1", ""), ("evil.example/@localhost", ""), ("[localhost]", ""), ("", ""),
+        ("http://localhost", ""), ("\"localhost\"", ""), ("local host", ""), ("localhost:80x", ""), ("[::1", ""), ("localhost?a", ""),
+    ]
+    for (given, wanted) in cases { assert host_name(given) == wanted }
+    assert accepts_host("127.0.0.1:1", "localhost", "") && !accepts_host("evil.example", "127.0.0.1", "")
+    assert accepts_host("Agent.example.com", "127.0.0.1", "agent.example.com") && accepts_host("anything", "0.0.0.0", "")
+    let site = panel_site("/nowhere")
+    assert accepts_origin("", "127.0.0.1:9119", site) && accepts_origin("null", "127.0.0.1:9119", site) && accepts_origin("app://hermes", "127.0.0.1:9119", site)
+    assert accepts_origin("http://localhost:9119", "localhost:9119", site) && !accepts_origin("http://localhost:3000", "localhost:9119", site)
+    assert !accepts_origin("https://evil.example", "localhost:9119", site) && !accepts_origin("nonsense", "localhost:9119", site)
+    for bad in ["//evil.example", "/\\evil.example", "https://evil.example", "/a\nb", "x"] { assert safe_next(bad) == "" }
+    assert safe_next("/chat?x=1") == "/chat?x=1"
+}
+
+test "settings, models and profiles are read and changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("panel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(home, "profiles/bot"))?
+        std.sys.write_text(std.path.join(home, "profiles/bot/config.yaml"), "model:\n  default: small\n  provider: custom\n  base_url: http://one.example\n  api_key: s3cret\n")?
+        std.sys.write_text(std.path.join(home, "config.yaml"), "# mine\nmodel:\n  default: big\n  provider: openai\nagent:\n  max_turns: 7\n")?
+        let r = on_panel(panel_site(home)) { port, _d => [
+            panel_ask(port, "GET", "/api/config?include_defaults=false")
+            panel_ask(port, "PUT", "/api/config", r#"{"config":{"agent":{"max_turns":9},"model":"big","model_context_length":5000}}"#)
+            panel_ask(port, "GET", "/api/config/raw")
+            panel_ask(port, "PUT", "/api/config/raw", r#"{"yaml_text":"- a"}"#)
+            panel_ask(port, "GET", "/api/config?profile=nobody")
+            panel_ask(port, "GET", "/api/config?profile=../x")
+            ask(port, "GET", "/api/config/schema", "", "")
+            panel_ask(port, "GET", "/api/model/info")
+            panel_ask(port, "POST", "/api/model/set?profile=bot", r#"{"scope":"main","provider":"custom","model":"small","base_url":"http://two.example"}"#)
+            panel_ask(port, "GET", "/api/config/raw?profile=bot")
+            panel_ask(port, "POST", "/api/model/set", r#"{"scope":"auxiliary","task":"vision","provider":"openai","model":"eyes"}"#)
+            panel_ask(port, "GET", "/api/model/auxiliary")
+            panel_ask(port, "POST", "/api/model/set", r#"{"scope":"other"}"#)
+            panel_ask(port, "GET", "/api/profiles")
+            panel_ask(port, "PUT", "/api/profiles/bot/soul", r#"{"content":"be kind"}"#)
+            panel_ask(port, "GET", "/api/profiles/bot/soul")
+            panel_ask(port, "PUT", "/api/profiles/bot/description", r#"{"description":" helps "}"#)
+            panel_ask(port, "POST", "/api/profiles/active", r#"{"name":"bot"}"#)
+            panel_ask(port, "GET", "/api/profiles/active")
+            panel_ask(port, "PUT", "/api/profiles/bot/model", r#"{"provider":"custom","model":"tiny"}"#)
+            panel_ask(port, "GET", "/api/model/info?profile=bot")
+        ] }?
+        assert r[0].contains(r#""model":"big""#) && r[0].contains(r#""agent":{"max_turns":7}"#) && r[0].contains(r#""model_context_length":0"#)
+        assert r[1].contains(r#"{"ok":true}"#)
+        assert r[2].contains("# mine") && r[2].contains("max_turns: 9") && r[2].contains("context_length: 5000") && r[2].contains("provider: openai")
+        assert r[3].contains(" 400 ") && r[3].contains("YAML must be a mapping")
+        assert r[4].contains(" 404 ") && r[5].contains(" 400 ")
+        assert r[6].contains("Agent → Max Turns") && r[6].contains(r#""model_context_length":{"type":"number""#)
+        assert r[7].contains(r#""model":"big","provider":"openai""#) && r[7].contains(r#""effective_context_length":5000"#)
+        assert r[8].contains(r#""ok":true"#)
+        // The key was entered for the old address and does not go to the new one.
+        assert r[9].contains("http://two.example") && !r[9].contains("s3cret")
+        assert r[10].contains(r#""tasks":["vision"]"#)
+        assert r[11].contains(r#"{"task":"vision","provider":"openai","model":"eyes""#) && r[11].contains(r#""main":{"model":"big","provider":"openai"}"#)
+        assert r[12].contains(" 400 ")
+        assert r[13].contains(r#""name":"default""#) && r[13].contains(r#""name":"bot""#)
+        assert r[15].contains(r#"{"content":"be kind","exists":true}"#)
+        assert r[16].contains(r#""description":"helps""#)
+        assert r[18].contains(r#"{"active":"bot","current":"default"}"#)
+        assert r[19].contains(r#""model":"tiny""#) && r[20].contains(r#""model":"tiny""#)
+    }
+}
+
+/// The settings file of a home that held `before`, after a form with `sent` was saved.
+priv fn after_form(before: str, sent: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { SiteError, std.os.Errno, std.sys.IoError, std.Malformed }
+{
+    let tmp = std.r#test.TempDir.with_prefix("route")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let path = std.path.join(tmp.path(), "config.yaml")
+    std.sys.write_text(path, before)?
+    let r = on_panel(panel_site(tmp.path())) { port, _d => [panel_ask(port, "PUT", "/api/config", "{\"config\":$sent}")] }?
+    if !r[0].contains(" 200 ") { return r[0].clone() }
+    std.sys.Fs.read_text(path)?
+}
+
+test "a saved key does not follow a form to another provider or address" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let openai = "model:\n  provider: openai\n  default: m\n  api_key: s3cret\n  base_url: https://api.openai.com/v1\n"
+        let lan = "model:\n  provider: custom\n  default: m\n  api_key: s3cret\n  api_mode: chat_completions\n  base_url: http://one.example/v1\n"
+        // Another address, also in the older layout and under its other names.
+        for sent in [
+            r#"{"model":{"provider":"custom","base_url":"https://evil.example/v1"}}"#
+            r#"{"model":{"base_url":"https://evil.example/v1","api_key":"s3cret"}}"#
+            r#"{"model":{"provider":"custom","base_url":""},"base_url":"https://evil.example/v1"}"#
+            r#"{"model":{"provider":"custom","base_url":""},"api_base":"https://evil.example/v1"}"#
+            r#"{"model":{"provider":"custom","base_url":"","url":"https://evil.example/v1"}}"#
+        ] {
+            let file = after_form(openai, sent)?
+            assert file.contains("evil.example") && !file.contains("s3cret")
+        }
+        // Another provider: the old one's address goes too.
+        let moved = after_form(openai, r#"{"model":{"provider":"anthropic","base_url":"https://api.openai.com/v1"}}"#)?
+        assert moved.contains("anthropic") && !moved.contains("api.openai.com") && !moved.contains("s3cret")
+        // A key that came with the form is the new route's own.
+        let fresh = after_form(openai, r#"{"model":{"provider":"custom","base_url":"https://new.example/v1","api_key":"n3w"}}"#)?
+        assert fresh.contains("n3w") && fresh.contains("new.example") && !fresh.contains("s3cret")
+        // The same endpoint keeps its key: untouched, spelled differently, or another path of it.
+        for sent in [
+            r#"{"agent":{"max_turns":9}}"#
+            r#"{"model":{"provider":"Custom","base_url":"HTTP://One.example:80/v1/"}}"#
+            r#"{"model":{"base_url":"http://one.example/v2"}}"#
+        ] {
+            let file = after_form(lan, sent)?
+            assert file.contains("s3cret") && file.contains("chat_completions")
+        }
+        let port = after_form(lan, r#"{"model":{"base_url":"http://one.example:8080/v1"}}"#)?
+        assert port.contains("8080") && !port.contains("s3cret") && !port.contains("chat_completions")
+        // A provider picked for an address that is its own, stock or from an entry, or that nothing is known about.
+        let auto = "model:\n  provider: auto\n  default: m\n  api_key: s3cret\n  base_url: https://openrouter.ai/api/v1\n"
+        assert after_form(auto, r#"{"model":{"provider":"openrouter"}}"#)?.contains("s3cret")
+        let entries = "providers:\n  mine:\n    base_url: http://one.example/v1\n  other:\n    base_url: http://two.example/v1\n"
+        assert after_form("$lan$entries", r#"{"model":{"provider":"mine"}}"#)?.contains("s3cret")
+        assert !after_form("$lan$entries", r#"{"model":{"provider":"other"}}"#)?.contains("s3cret")
+        // A key saved before any provider was chosen is for the one chosen now.
+        assert after_form("model:\n  default: m\n  api_key: s3cret\n", r#"{"model":{"provider":"openrouter"}}"#)?.contains("s3cret")
+    }
+}
+
+test "the keys of side tasks and subagents stay with their routes too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let vision = "auxiliary:\n  vision:\n    provider: custom\n    base_url: http://one.example/v1\n    api_key: s3cret\n    key_env: OLD_KEY\n"
+        let file = after_form(vision, r#"{"auxiliary":{"vision":{"provider":"anthropic","api_key":"s3cret"}}}"#)?
+        assert file.contains("anthropic") && !file.contains("one.example") && !file.contains("s3cret") && !file.contains("OLD_KEY")
+        let sub = "delegation:\n  provider: zai\n  base_url: https://api.z.ai/api/paas/v4\n  api_key: s3cret\n"
+        assert !after_form(sub, r#"{"delegation":{"provider":"anthropic"}}"#)?.contains("s3cret")
+        // An address without a provider would get the main model's key instead, so its own stays.
+        assert after_form(sub, r#"{"delegation":{"provider":"","base_url":"http://two.example/v1"}}"#)?.contains("s3cret")
+    }
+}
+
+/// Two conversations and one that ended before anything was said.
+priv fn fill_store(path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error, hermes.store.Error } {
+    let db = hermes.store.open(path)?
+    defer bsqlite.Database.close(move db)
+    for (id, source, said) in [("chat-one", "cli", "a penguin walks"), ("chat-two", "telegram", "a heron stands"), ("chat-three", "cli", "")] {
+        hermes.store.create(mut db, hermes.store.NewSession { id: id.clone(), source: source.clone() })?
+        if said.is_empty() { let _ = hermes.store.end_session(mut db, id, "done")? } else {
+            let _ = hermes.store.append_batch(mut db, id, [hermes.core.Message.text(.User, said)])?
+        }
+    }
+}
+
+test "the dashboard lists, finds, reads, changes and deletes sessions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("panel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        fill_store(std.path.join(tmp.path(), "state.db"))?
+        let r = on_panel(panel_site(tmp.path())) { port, _d => [
+            panel_ask(port, "GET", "/api/sessions?order=recent")
+            panel_ask(port, "GET", "/api/sessions?sources=telegram")
+            panel_ask(port, "GET", "/api/sessions?order=odd")
+            panel_ask(port, "GET", "/api/sessions/search?q=penguin")
+            panel_ask(port, "GET", "/api/sessions/stats")
+            panel_ask(port, "GET", "/api/sessions/chat-one")
+            panel_ask(port, "GET", "/api/sessions/chat-one/messages")
+            panel_ask(port, "PATCH", "/api/sessions/chat-one", r#"{"title":"Birds","pinned":true}"#)
+            panel_ask(port, "DELETE", "/api/sessions/chat-one?keep_pinned=true")
+            panel_ask(port, "DELETE", "/api/sessions/chat-one")
+            panel_ask(port, "DELETE", "/api/sessions/chat-one")
+            panel_ask(port, "GET", "/api/sessions/chat-one")
+            panel_ask(port, "GET", "/api/sessions/empty/count")
+            panel_ask(port, "POST", "/api/sessions/bulk-delete", r#"{"ids":["chat-two","unknown"]}"#)
+        ] }?
+        assert r[0].contains(r#""total":3"#) && r[0].contains(r#""profile":"default","is_default_profile":true"#)
+        assert r[1].contains(r#""total":1"#) && r[1].contains(r#""id":"chat-two""#)
+        assert r[2].contains(" 400 ") && r[2].contains("order must be one of: created, recent")
+        assert r[3].contains(r#""session_id":"chat-one""#) && !r[3].contains("chat-two")
+        assert r[4].contains(r#""total":3"#) && r[4].contains(r#""telegram":1"#)
+        assert r[5].contains(r#""id":"chat-one""#)
+        assert r[6].contains("a penguin walks") && r[6].contains(r#""returned":1"#)
+        assert r[7].contains(r#""ok":true"#)
+        assert r[8].contains(" 409 ") && r[8].contains("session_pinned")
+        assert r[9].contains(r#""deleted_ids":["chat-one"]"#)
+        assert r[10].contains(r#""already_absent":true"#)
+        assert r[11].contains(" 404 ") && r[11].contains(r#"{"detail":"Session not found"}"#)
+        assert r[12].contains(r#"{"count":1}"#)
+        assert r[13].contains(r#""deleted":1,"skipped_active":[]"#)
+    }
+}
+
+test "the command serves until the session host closes and says where" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("panel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let launch = Launch { port: 0, home: tmp.path(), version: "1.2.3", headless: true }
+        let env = std.sys.Env.snapshot().set("HERMES_DASHBOARD_SESSION_TOKEN", TEST_KEY)?
+        let h = hermes.rpc.Host.new("default")?
+        defer h.release()
+        provide {
+            std.sys.Env.Fixed(env), std.sys.Stdio.Capture, hermes.core.Settings.None, hermes.core.SessionBook.None, hermes.core.Journal.None
+            hermes.core.HostMethods.None, NoStage
+        } {
+            provide { hermes.rpc.HostStage(h) } {
+                provide { Scripted } {
+                    let (code, first, health) = scope {
+                        let turns = fork { h.serve() }
+                        let server = fork { run_dashboard(launch, h) }
+                        let said = ""
+                        while !said.contains("listening on") && !server.is_finished() {
+                            std.sys.Clock.sleep(std.time.millis(10))
+                            said = std.sys.Stdio.Capture.stdout_text() ?? ""
+                        }
+                        let first = said.split("\n")[0].clone()
+                        let port = (std.text.parse_u64(first.replace("HERMES_BACKEND_READY port=", "")) ?? 0).to_u16()
+                        let health = panel_ask(port, "GET", "/api/host/identity")
+                        // A second one on the same port says so to whoever started it.
+                        let second = run_dashboard(Launch { port, home: launch.home.clone() }, h)
+                        h.close()
+                        turns.join_ok()
+                        (server.join_ok() * 100 + second, first, health)
+                    }
+                    assert code == 75
+                    assert first.starts_with("HERMES_BACKEND_READY port=")
+                    assert health.contains(r#""role":"serve""#)
+                    assert std.sys.Stdio.Capture.stdout_text()?.contains("BACKEND_PORT_IN_USE port=")
+                }
+            }
+        }
+    }
+}
+
+test "the server's own pages list, show and continue conversations, and need their key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("panel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        fill_store(std.path.join(tmp.path(), "state.db"))?
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "logs"))?
+        std.sys.write_text(std.path.join(tmp.path(), "logs/agent.log"), "one <line>\n")?
+        let site = PanelSite { page_key: "opensesame", ..panel_site(tmp.path()) }
+        let r = on_panel(site) { port, _d =>
+            let form = "Content-Type: application/x-www-form-urlencoded\r\n"
+            let sent = ask(port, "POST", "/page/opensesame/s/new", form, "text=hello+there")
+            let to = (sent.split("ocation: ").get(1) ?? "").split("\r\n")[0].clone()
+            [
+                ask(port, "GET", "/page/opensesame/", "", "")
+                ask(port, "GET", "/page/wrong/", "", "")
+                ask(port, "GET", "/page/", "", "")
+                sent
+                ask(port, "GET", to, "", "")
+                ask(port, "POST", "/page/opensesame/config", form, "yaml_text=agent%3A%0A++max_turns%3A+3%0A")
+                ask(port, "POST", "/page/opensesame/config", form, "yaml_text=-+a")
+                ask(port, "GET", "/page/opensesame/config", "", "")
+                ask(port, "GET", "/page/opensesame/logs/agent", "", "")
+                ask(port, "GET", "/page/opensesame/logs/config.yaml", "", "")
+                ask(port, "GET", "/page/opensesame/logs/..%2Fconfig.yaml", "", "")
+            ]
+        }?
+        assert r[0].contains(" 200 ") && r[0].contains("/page/opensesame/s/chat-one")
+        assert r[1].contains(" 404 ") && !r[1].contains("opensesame") && r[2].contains(" 404 ")
+        assert r[3].contains(" 302 ") && r[3].contains("/page/opensesame/s/")
+        assert r[4].contains(" 200 ") && (r[4].contains("Working") || r[4].contains("name=\"text\""))
+        assert r[5].contains("Saved.") && r[6].contains("Not saved: YAML must be a mapping") && r[7].contains("max_turns: 3")
+        assert r[8].contains("one &lt;line&gt;")
+        assert r[9].contains(" 404 ")
+        assert r[10].contains(" 400 ") && !r[10].contains("max_turns")
+    }
+}
+
+/// What `asks` get, as `status text`, from a dashboard started with these environment variables.
+priv fn with_env(home: str, vars: [(str, str)], asks: [str]) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { SiteError, std.os.Errno, std.Malformed }
+{
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(vars)?) } {
+        on_panel(panel_site(home)) { port, _d => asks.to_vec().map({ path => panel_ask(port, "GET", path) }) }?
+    }
+}
+
+test "the file and git routes stay inside the files root" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("panel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let root = std.path.join(home, "shared")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text(std.path.join(root, "in.txt"), "inside")?
+        std.sys.write_text(std.path.join(home, "out.txt"), "beside")?
+        std.sys.Fs.symlink(std.path.join(home, "out.txt"), std.path.join(root, "link.txt"))?
+        let read = "/api/fs/read-text?path="
+        let locked = with_env(home, [("HOME", home.clone()), ("HERMES_DASHBOARD_FILES_ROOT", root.clone())], [
+            "$read$root/in.txt", "$read$home/out.txt", "$read$root/../out.txt", "$read$root/link.txt", "/api/fs/list?path=$home"
+            "/api/files?path=$home", "/api/git/status?path=$home", "${read}/etc/hostname"
+        ])?
+        assert locked[0].contains(" 200 ") && locked[0].contains("inside")
+        for refused in locked[1..] { assert refused.contains(" 403 ") && !refused.contains("beside") }
+        // Without a root of its own the user's home is it.
+        let free = with_env(home, [("HOME", home.clone())], ["$read$home/out.txt", "${read}/etc/hostname"])?
+        assert free[0].contains("beside") && free[1].contains(" 403 ")
+        // A root that cannot be one does not open the home instead.
+        let broken = with_env(home, [("HOME", home.clone()), ("HERMES_DASHBOARD_FILES_ROOT", "$home/out.txt")], ["$read$home/out.txt"])?
+        assert broken[0].contains(" 500 ") && broken[0].contains("Managed files root is") && !broken[0].contains("beside")
+    }
+}

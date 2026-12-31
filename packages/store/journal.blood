@@ -1,0 +1,184 @@
+namespace hermes.store
+
+pub struct Options {
+    pub database: std.json.Value = .Null
+    pub holder: str = ""
+    pub sender: Option<SenderScope> = .None
+    pub source: str = "cli"
+    pub profile: str = "default"
+    pub model: Option<str> = .None
+    pub max_resume_messages: u64 = 20000
+}
+
+/// Keep the writer for the duration of the service. A failed append cannot end a turn.
+pub layer Live(path: str, options: Options): hermes.core.Journal, hermes.core.SessionBook, Recall, hermes.compact.History, hermes.compact.Guards needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error, Error } {
+    let store: std.sync.Mutex<bsqlite.Database> = open_store(path,options)?
+    defer close_store(move store)
+    let original: std.sync.Mutex<FileIdentity> = watch_file(path)?
+    let seen: std.sync.Mutex<Map<str,Coverage>> = new_index()
+    let locks: std.sync.Mutex<Map<str,str>> = no_locks()
+
+    fn append(session_id: str, message: hermes.core.Message, usage: Option<hermes.core.Usage>) {
+        store.with(|mut db: bsqlite.Database| {
+            if original.with(|mut current: FileIdentity| -> bool { replaced(mut current,path) }) {
+                std.sys.Stdio.eprintln("FATAL: state.db was replaced underneath the gateway; refusing further writes to this file. Divert transcripts to sessions/<id>.jsonl (and the gateway pending_messages spool) and restore or reopen after operator intervention.")
+                if (try rescue_message(path,session_id,message)) is .Err(_) { std.sys.Stdio.eprintln("Could not save the pending transcript.") }
+                return
+            }
+            let session = NewSession { id: session_id.clone(), source: options.source.clone(), profile: options.profile.clone(), model: options.model.clone() }
+            match (try append_turn(mut db, session, message, usage, options.holder)) {
+                .Err(e) => std.sys.Stdio.eprintln("Could not save message to state.db: ${bsqlite.error_text(e)}"),
+                .Ok(row) => seen.with(|mut index: Map<str,Coverage>| {
+                    let held = index.remove(session_id) ?? Coverage { session_id: session_id.clone(), revision: 0, watermark: 0, ids: [] }
+                    held.ids.push(row)
+                    held.watermark = row
+                    index.insert(session_id.clone(),held)
+                }),
+            }
+        })
+    }
+
+    fn load(session_id: str) -> Vec<hermes.core.Message> fails { hermes.core.JournalError } {
+        store.with(|mut db: bsqlite.Database| -> Result<Vec<hermes.core.Message>,hermes.core.JournalError> {
+            let limit = options.max_resume_messages
+            let (rows,held) = db.transaction(|mut tx: bsqlite.Database| -> (Vec<hermes.core.Message>,Option<Coverage>) {
+                let rows = transcript(mut tx,session_id,.Active,limit)?
+                let held: Option<Coverage> = if rows.is_empty() { .None } else { .Some(coverage(mut tx,session_id)?) }
+                (rows,held)
+            }) catch {
+                Error.TooLarge(n) => return .Err(hermes.core.JournalError {
+                    message: "This session is too long to reload safely ($n messages; limit $limit). Start a fresh chat and keep a copy with the dashboard Sessions page's Export action or `hermes sessions export --format md --session-id <id>` (neither is capped), or raise the limit with `hermes config set sessions.max_resume_messages 0`."
+                }),
+                Error.Invalid(message) => return .Err(hermes.core.JournalError { message: message.clone() }),
+                Error.Version(n) => return .Err(hermes.core.JournalError { message: Error.Version(n).message() }),
+                Error.Conflict { title,holder } => return .Err(hermes.core.JournalError { message: Error.Conflict { title,holder }.message() }),
+                e => return .Err(hermes.core.JournalError { message: bsqlite.error_text(e) }),
+            }
+            seen.with(|mut index: Map<str,Coverage>| {
+                let _ = index.remove(session_id)
+                if held is .Some(snapshot) { index.insert(session_id.clone(),snapshot.clone()) }
+            })
+            .Ok(replay_history(rows))
+        })?
+    }
+
+    fn replace(session_id: str, messages: Vec<hermes.core.Message>) -> bool {
+        store.with(|mut db: bsqlite.Database| -> bool {
+            if original.with(|mut current: FileIdentity| -> bool { replaced(mut current,path) }) { return false }
+            let held = seen.with(|mut index: Map<str,Coverage>| -> Option<Coverage> { index.get_cloned(session_id) })
+            let .Some(snapshot) = held else { return false }
+            let saved: Option<Coverage> = try compact(mut db,snapshot,messages,options.holder,locks.with(|mut held: Map<str,str>| -> Option<str> { held.get_cloned(session_id) }))
+            let .Some(next) = saved else { return false }
+            seen.with(|mut index: Map<str,Coverage>| { index.insert(session_id.clone(),next.clone()) })
+            true
+        })
+    }
+
+    fn load_guard(session_id: str) -> Option<hermes.compact.Guard> {
+        store.with(|mut db: bsqlite.Database| -> Option<hermes.compact.Guard> {
+            let s: CompressionState = compression_state(mut db,session_id) ?? return .None
+            .Some(hermes.compact.Guard {
+                cooldown_until: whole(s.cooldown ?? 0.0), error: s.error.clone() ?? "", ineffective: tally(s.ineffective)
+                recover_at: whole(s.recovery ?? 0.0), fallbacks: tally(s.fallback), overloads: tally(s.overload), compactions: tally(s.count)
+            })
+        })
+    }
+
+    fn save_guard(session_id: str, guard: hermes.compact.Guard) {
+        store.with(|mut db: bsqlite.Database| {
+            if original.with(|mut current: FileIdentity| -> bool { replaced(mut current,path) }) { return }
+            let state = CompressionState {
+                fallback: guard.fallbacks.to_i64(), ineffective: guard.ineffective.to_i64(), overload: guard.overloads.to_i64()
+                recovery: moment(guard.recover_at), cooldown: moment(guard.cooldown_until), error: if guard.error.is_empty() { .None } else { .Some(guard.error.clone()) }
+            }
+            if (try save_compression(mut db,session_id,state)) is .Err(e) { std.sys.Stdio.eprintln("Could not save the compression state: ${bsqlite.error_text(e)}") }
+        })
+    }
+
+    // Every lock has a token of its own, so two turns of this program exclude each other as well.
+    fn lock(session_id: str, lapse_s: u64) -> bool {
+        store.with(|mut db: bsqlite.Database| -> bool {
+            let token: str = uuid() ?? return false
+            if !(acquire(mut db,.Compression,session_id,token,lapse_s.to_f64()) ?? false) { return false }
+            locks.with(|mut held: Map<str,str>| { let _ = held.insert(session_id.clone(),token.clone()) })
+            true
+        })
+    }
+
+    fn unlock(session_id: str) {
+        let .Some(token) = locks.with(|mut held: Map<str,str>| -> Option<str> { held.remove(session_id) }) else { return }
+        store.with(|mut db: bsqlite.Database| { let _ = try release(mut db,.Compression,session_id,token) })
+    }
+
+    fn hide_last(session_id: str, rows: u64) {
+        store.with(|mut db: bsqlite.Database| {
+            if original.with(|mut current: FileIdentity| -> bool { replaced(mut current,path) }) { return }
+            if (try retain_refused(mut db,session_id,rows,options.holder)) is .Err(e) {
+                std.sys.Stdio.eprintln("Could not hide refused messages: ${bsqlite.error_text(e)}")
+            } else if rows>0 {
+                seen.with(|mut index: Map<str,Coverage>| { let _ = index.remove(session_id) })
+            }
+        })
+    }
+
+    fn list(limit: u64, hidden: bool) -> Vec<hermes.core.SessionCard> {
+        store.with(|mut db: bsqlite.Database| -> Vec<hermes.core.SessionCard> {
+            cards(mut db,options.profile,.None,limit,hidden) ?? []
+        })
+    }
+
+    fn find(id_or_title: str) -> Option<hermes.core.SessionCard> {
+        store.with(|mut db: bsqlite.Database| -> Option<hermes.core.SessionCard> {
+            let rows = cards(mut db,options.profile,.Some(id_or_title.clone()),1,true) ?? []
+            if rows.is_empty() { return .None }
+            .Some(rows[0].clone())
+        })
+    }
+
+    fn save(card: hermes.core.SessionCard) {
+        store.with(|mut db: bsqlite.Database| {
+            if original.with(|mut current: FileIdentity| -> bool { replaced(mut current,path) }) { return }
+            let saved: Option<()> = try save_card(mut db,options.profile,card)
+            if saved.is_none() { std.sys.Stdio.eprintln("Could not save session ${card.id} to state.db.") }
+        })
+    }
+
+    fn fetch(query: RecallQuery, caller: hermes.core.ToolContext) -> Page {
+        store.with(|mut db: bsqlite.Database| -> Page {
+            recall(mut db,options.profile,options.sender,query,caller) ?? Page { error: "Could not read session history" }
+        })
+    }
+}
+
+priv fn watch_file(path: str) -> std.sync.Mutex<FileIdentity> needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.sync.Mutex.new<FileIdentity>(file_identity(path)?)
+}
+
+/// Seconds since 1970 in the store, where null is none.
+priv fn whole(at: f64) -> u64 { if at > 0.0 { at.to_u64() } else { 0 } }
+priv fn moment(at: u64) -> Option<f64> { if at == 0 { .None } else { .Some(at.to_f64()) } }
+priv fn tally(n: i64) -> u64 { if n > 0 { n.to_u64() } else { 0 } }
+
+priv fn no_locks() -> std.sync.Mutex<Map<str,str>> { std.sync.Mutex.new<Map<str,str>>(Map.new()) }
+
+priv fn new_index() -> std.sync.Mutex<Map<str,Coverage>> {
+    std.sync.Mutex.new<Map<str,Coverage>>(Map.new())
+}
+
+pub fn append_turn(mut db: bsqlite.Database, session: NewSession, m: hermes.core.Message, usage: Option<hermes.core.Usage>, holder: str = "") -> i64 needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    write_tx(mut db,.Transcript,|mut tx: bsqlite.Database| -> i64 {
+        ensure_session(mut tx, session)?
+        check_turn(mut tx,session.id,holder)?
+        let row = write_message(mut tx, session.id, m)?
+        if usage is .Some(tokens) { apply_usage(mut tx, session.id, Delta { tokens })? }
+        row
+    })?
+}
+
+priv fn open_store(path: str, options: Options) -> std.sync.Mutex<bsqlite.Database> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error, Error } {
+    std.sync.Mutex.new<bsqlite.Database>(open(path,.Writer,options.database)?)
+}
+
+priv fn close_store(move store: std.sync.Mutex<bsqlite.Database>) needs { std.sys.Fs } {
+    bsqlite.Database.close(std.sync.Mutex.into_inner(move store))
+}

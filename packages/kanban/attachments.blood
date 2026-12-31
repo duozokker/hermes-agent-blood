@@ -1,0 +1,144 @@
+namespace hermes.kanban
+
+pub const ATTACHMENT_MAX: u64 = 25*1024*1024
+
+pub fn check_size(n: u64) fails { Refused } {
+    if n>ATTACHMENT_MAX { fail Refused { status:413,message:"attachment exceeds 25 MB limit" } }
+}
+
+priv fn basename(name: str) -> str fails { Refused } {
+    let parts=name.replace("\\","/").split("/")
+    let clean=""
+    for ch in parts[parts.len()-1].trim().chars() {
+        let n:u32=ch
+        if n<32 || n==127 || clean.is_empty() && (n==46 || n==32) { continue }
+        std.text.push_char(mut clean,ch)
+    }
+    if clean.trim().is_empty() { fail Refused { message:"invalid attachment filename" } }
+    hermes.core.clip(clean.trim(),200)
+}
+
+priv fn store_file(b: Board,id: str,name: str,bytes: [u8]) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error,Refused } {
+    check_size(bytes.len())?
+    let safe=basename(name)?
+    let dir="${b.attachments}/${segment(id)?}"
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail bsqlite.Error.Io }
+    let root=std.sys.Fs.resolve(b.attachments) catch { _ => fail bsqlite.Error.Io }
+    let parent=std.sys.Fs.resolve(dir) catch { _ => fail bsqlite.Error.Io }
+    if parent!="$root/$id" { fail Refused { message:"invalid attachment directory" } }
+    let filename=safe.clone()
+    let dot=safe.find(".") ?? safe.len()
+    let i:u64=0
+    let fd=loop {
+        match (try std.sys.Fs.open("$parent/$filename",.CreateNew)) {
+            .Ok(f) => break move f,
+            .Err(e) => {
+                if !(e.kind is .Exists) { fail bsqlite.Error.Io }
+                i+=1
+                filename="${safe[0..dot]} ($i)${safe[dot..safe.len()]}"
+            },
+        }
+    }
+    let path="$parent/$filename"
+    errdefer std.sys.Fs.remove(path) ?? ()
+    {
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,bytes) catch { _ => fail bsqlite.Error.Io }
+    }
+    move path
+}
+
+pub fn attach(mut db: bsqlite.Database,b: Board,id: str,name: str,bytes: [u8],mime: str,author: str) -> i64
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
+    let path = store_file(b,id,name,bytes)?
+    errdefer std.sys.Fs.remove(path) ?? ()
+    write_txn(mut db,|mut tx: bsqlite.Database| -> i64 {
+        record_file(mut tx,id,path,mime,author)?
+    })?
+}
+
+priv fn record_file(mut tx: bsqlite.Database,id: str,path: str,mime: str,author: str) -> i64
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
+        let filename = std.path.file_name(path) ?? ""
+        let size = (std.sys.Fs.stat(path) catch { _ => fail bsqlite.Error.Io }).len
+        let _ = task(mut tx,id)?
+        let _ = tx.exec_params("""
+            INSERT INTO task_attachments(task_id,filename,stored_path,content_type,size,uploaded_by,created_at)
+            VALUES(?,?,?,?,?,?,?)
+            """,[sql(id),sql(filename),sql(path),nullable(mime),.Int(size.to_i64()),sql(author),.Int(now())])?
+        let aid=tx.last_insert_rowid()
+        let obj=hermes.core.Obj.new()
+        obj.text("filename",filename)
+        obj.uint("size",size)
+        obj.text("by",author)
+        event(mut tx,id,"attached",hermes.core.Obj.done(move obj))?
+        aid
+}
+
+pub fn attachment(mut db: bsqlite.Database,b: Board,aid: i64,remove: bool = false) -> std.json.Value
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
+    let found=rows(mut db,"SELECT * FROM task_attachments WHERE id=?",[bsqlite.OwnedVal.Int(aid)])?
+    if found.is_empty() { fail Refused { status:404,message:"attachment not found" } }
+    let a=found[0]
+    let id=segment(field(a,"task_id"))?
+    let file=basename(field(a,"filename"))?
+    let root=std.sys.Fs.resolve(b.attachments) catch { _ => fail bsqlite.Error.Io }
+    let path=field(a,"stored_path")
+    if path!="$root/$id/$file" || (std.sys.Fs.resolve(path) ?? "")!=path { fail Refused { message:"invalid attachment path" } }
+    if remove {
+        let _ = db.exec_params("DELETE FROM task_attachments WHERE id=?",[bsqlite.OwnedVal.Int(aid)])?
+        std.sys.Fs.remove(path) ?? ()
+    }
+    a.clone()
+}
+
+/// Only scratch files need a durable copy. Stage first, keep database rows and
+/// the terminal transition in one transaction, remove just our copies on error.
+pub fn handoff_files(mut db: bsqlite.Database,b: Board,t: std.json.Value,target: str,args: std.json.Value,worker: Option<Lease>,proof: Option<Acceptance> = .None) -> str
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
+    let id = field(t,"id")
+    let metadata = hermes.core.at(args,"metadata") ?? .Null
+    let staged: Vec<str> = []
+    let refs: Vec<std.json.Value> = []
+    let seen = Set.new<str>()
+    let root = std.sys.Fs.resolve(field(t,"workspace_path")) ?? ""
+    errdefer discard(staged.view_of())
+    for source in [metadata.clone(),args.clone()] {
+        for item in hermes.core.items_at(source,"artifacts") {
+            let path = (item.as_str() ?? "").trim()
+            if path.is_empty() || !seen.insert(path.clone()) { continue }
+            if field(t,"workspace_kind")!="scratch" || root.is_empty() || !path.starts_with("$root/") {
+                refs.push(.Str(path.clone()))
+                continue
+            }
+            let missing = Refused { message:"declared scratch artifact is unavailable or not a regular file: $path" }
+            let resolved = std.sys.Fs.resolve(path) catch { _ => fail missing }
+            if !resolved.starts_with("$root/") { fail missing }
+            let info = std.sys.Fs.stat(resolved) catch { _ => fail missing }
+            if !(info.kind is .File) { fail missing }
+            check_size(info.len)?
+            let fd = std.sys.Fs.open(resolved,.Read) catch { _ => fail missing }
+            defer std.sys.Fs.close_quiet(move fd)
+            let data = std.bytes.Bytes.new()
+            let _ = std.sys.Fs.read_at(fd,0,ATTACHMENT_MAX+1,mut data) catch { _ => fail missing }
+            let saved = store_file(b,id,std.path.file_name(resolved) ?? "",data.view_of())?
+            staged.push(saved.clone())
+            refs.push(.Str(saved.clone()))
+        }
+    }
+    let obj = copy_fields(args)
+    let meta = copy_fields(metadata)
+    meta.list("artifacts",move refs)
+    obj.put("metadata",hermes.core.Obj.done(move meta))
+    let body = hermes.core.Obj.done(move obj)
+    let by = if target=="done" { "kanban_complete" } else { "kanban_request_review" }
+    write_txn(mut db,|mut tx: bsqlite.Database| -> str {
+        for path in staged { let _ = record_file(mut tx,id,path,"",by)? }
+        move_task(mut tx,id,target,body,worker,proof)?
+    })?
+}
+
+priv fn discard(paths: [str]) needs { std.sys.Fs } {
+    for path in paths { std.sys.Fs.remove(path) ?? () }
+}

@@ -1,0 +1,199 @@
+namespace hermes.store
+
+pub struct Worker {
+    pub id: str
+    pub session: str
+    pub epoch: i64
+    pub generation: i64
+    pub kind: str
+}
+
+priv fn assignment(mut db: bsqlite.Database, worker: Worker) -> bsqlite.OutRow needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    let rows = db.query_params("""
+        SELECT w.status,w.owner_epoch,w.adoption_digest,w.last_sequence FROM worker_executions w
+        JOIN sessions s ON s.id=w.session_id AND s.runtime_generation=w.generation
+        WHERE w.execution_id=? AND w.session_id=? AND w.generation=? AND w.kind=?
+        """,[bsqlite.OwnedVal.text(worker.id),bsqlite.OwnedVal.text(worker.session),.Int(worker.generation),bsqlite.OwnedVal.text(worker.kind)])?
+    if rows.is_empty() { fail Error.Invalid("stale_generation") }
+    rows.rows[0].clone()
+}
+
+pub fn register_worker(mut db: bsqlite.Database, worker: Worker, secret: str, require_idle: bool = false, detached: Option<Detached> = .None) needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    if secret.is_empty() || worker.id.is_empty() || worker.session.is_empty() { fail Error.Invalid("invalid_params") }
+    match worker.kind {
+        "cron" | "compute" | "child" | "kanban" => {},
+        _ => fail Error.Invalid("invalid_params"),
+    }
+    let digest = hermes.agent.sha256_hex(secret)
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        fence(mut tx,worker.epoch)?
+        let target = bsqlite.OwnedVal.text(worker.session)
+        if tx.query_params("SELECT 1 FROM sessions WHERE id=? AND runtime_generation=?",[target.clone(),.Int(worker.generation)])?.is_empty() {
+            fail Error.Invalid("stale_generation")
+        }
+        let args = [bsqlite.OwnedVal.text(worker.id),target,.Int(worker.generation),bsqlite.OwnedVal.text(worker.kind),
+            .Int(worker.epoch),bsqlite.OwnedVal.text(digest)]
+        if !tx.query_params("""
+            SELECT 1 FROM worker_executions WHERE execution_id=? AND session_id=? AND generation=? AND kind=? AND owner_epoch=? AND adoption_digest=?
+            """,args)?.is_empty() { return }
+        if !tx.query_params("SELECT 1 FROM worker_executions WHERE execution_id=?",[bsqlite.OwnedVal.text(worker.id)])?.is_empty() {
+            fail Error.Invalid("admission_conflict")
+        }
+        for id in lineage(mut tx,worker.session)? {
+            let key = [bsqlite.OwnedVal.text(id)]
+            if !tx.query_params("SELECT 1 FROM worker_executions WHERE session_id=? AND status!='terminal'",key)?.is_empty() { fail Error.Invalid("stale_generation") }
+            let rows = tx.query_params("SELECT status FROM session_admissions WHERE target_session_id=? AND status!='terminal'",key)?
+            if require_idle && !rows.is_empty() { fail Error.Invalid("stale_generation") }
+            for row in rows.rows { if row.vals[0].as_str()==.Some("unknown") { fail Error.Invalid("unknown_execution") } }
+        }
+        let _ = tx.exec_params("""
+            INSERT INTO worker_executions(execution_id,session_id,generation,kind,owner_epoch,adoption_digest,status) VALUES(?,?,?,?,?,?,'registered')
+            """,args)?
+        if detached is .Some(identity) {
+            if worker.kind!="compute" || worker.id!="admission-worker:${identity.admission}" || identity.pid<1 || !std.f64.is_finite(identity.birth) || identity.socket.is_empty() {
+                fail Error.Invalid("invalid_params")
+            }
+            let root=queue_root(mut tx,worker.session)?
+            if tx.query_params("""
+                SELECT 1 FROM session_admissions WHERE admission_id=? AND target_session_id=? AND status='started'
+                AND owner_epoch=? AND generation=?
+                """,[bsqlite.OwnedVal.text(identity.admission),bsqlite.OwnedVal.text(root),.Int(worker.epoch),.Int(worker.generation)])?.is_empty() {
+                fail Error.Invalid("stale_generation")
+            }
+            let record=hermes.core.Obj.new()
+            record.text("session_id",worker.session)
+            record.text("execution_id",worker.id)
+            record.text("admission_id",identity.admission)
+            record.text("socket",identity.socket)
+            if identity.boot_id is .Some(boot) { record.text("boot_id",boot) } else { record.null("boot_id") }
+            record.int("pid",identity.pid)
+            record.float("birth",identity.birth)
+            record.int("generation",worker.generation)
+            save_meta(mut tx,"gateway.detached_worker.v1.${worker.id}",hermes.core.Obj.done(move record))?
+        }
+    })?
+}
+
+/// The host verifies the worker's process identity before handing off its execution.
+pub fn adopt_worker(mut db: bsqlite.Database, worker: Worker, secret: str) needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        fence(mut tx,worker.epoch)?
+        let row = assignment(mut tx,worker)?
+        if row.vals[0].as_str()==.Some("terminal") { fail Error.Invalid("stale_generation") }
+        let previous = row.vals[1].as_i64() ?? 0
+        let expected = row.vals[2].as_str() ?? ""
+        if !std.crypto.ct_eq(std.bytes.of_str(expected),std.bytes.of_str(hermes.agent.sha256_hex(secret))) { fail Error.Invalid("permission_denied") }
+        if previous!=worker.epoch && worker.id.starts_with("admission-worker:") { fail Error.Invalid("stale_epoch") }
+        let root = queue_root(mut tx,worker.session)?
+        let _ = tx.exec_params("""
+            UPDATE session_admissions SET owner_epoch=?,status='started' WHERE target_session_id=? AND generation=? AND owner_epoch=? AND status IN ('started','unknown')
+            """,[bsqlite.OwnedVal.Int(worker.epoch),bsqlite.OwnedVal.text(root),.Int(worker.generation),.Int(previous)])?
+        let started = tx.query_params("SELECT started_at FROM session_admissions WHERE target_session_id=? AND status='started' LIMIT 1",[bsqlite.OwnedVal.text(root)])?
+        if !started.is_empty() { turn_clock(mut tx,root,.Some(real(started.rows[0].vals[0])))? }
+        let _ = tx.exec_params("UPDATE worker_executions SET owner_epoch=?,status='running' WHERE execution_id=?",
+            [bsqlite.OwnedVal.Int(worker.epoch),bsqlite.OwnedVal.text(worker.id)])?
+    })?
+}
+
+pub const PAYLOAD_LIMIT: u64 = 64*1024*1024
+pub const RESULT_LIMIT: u64 = 376*1024*1024
+
+/// Only the host chooses a handler. The handler and its receipt share the writer transaction.
+pub fn persist_worker(mut db: bsqlite.Database, worker: Worker, sequence: i64, operation: str, payload: std.json.Value,
+    apply: |mut bsqlite.Database| -> std.json.Value from { apply } fails E) -> std.json.Value needs { std.sys.Fs } fails { Error, bsqlite.Error, E } {
+    let encoded = hermes.agent.canonical(payload)
+    if sequence<1 || operation.is_empty() || encoded.len()>PAYLOAD_LIMIT { fail Error.Invalid("invalid_params") }
+    let body = "{\"operation\":${std.json.encode(operation)},\"payload\":$encoded}"
+    let digest = hermes.agent.sha256_hex("{\"payload\":$body,\"target\":${std.json.encode(worker.session)}}")
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> std.json.Value {
+        fence(mut tx,worker.epoch)?
+        let row = assignment(mut tx,worker)?
+        if row.vals[1].as_i64()!=.Some(worker.epoch) { fail Error.Invalid("stale_epoch") }
+        let key = bsqlite.OwnedVal.text(worker.id)
+        let old = tx.query_params("SELECT payload_digest,result_json FROM worker_receipts WHERE execution_id=? AND sequence=?",[key.clone(),.Int(sequence)])?
+        if !old.is_empty() {
+            if old.rows[0].vals[0].as_str()!=.Some(digest.clone()) { fail Error.Invalid("admission_conflict") }
+            return std.json.Value.parse(old.rows[0].vals[1].as_str() ?? "") ?? fail Error.Invalid("stale_generation")
+        }
+        let status = row.vals[0].as_str() ?? ""
+        if status!="registered" && status!="running" { fail Error.Invalid("stale_generation") }
+        if sequence!=(row.vals[3].as_i64() ?? 0)+1 { fail Error.Invalid("invalid_params") }
+        let before = tx.total_changes()
+        let result = apply(mut tx)?
+        let changed = tx.total_changes()!=before || operation=="execution.finish"
+        let stored = ascii_json(result)
+        if stored.len()>RESULT_LIMIT { fail Error.Invalid("receipt_result_too_large") }
+        let _ = tx.exec_params("INSERT INTO worker_receipts(execution_id,sequence,payload_digest,result_json) VALUES(?,?,?,?)",
+            [key.clone(),.Int(sequence),bsqlite.OwnedVal.text(digest),bsqlite.OwnedVal.text(stored)])?
+        let next = if operation=="execution.finish" { "terminal" } else { "running" }
+        let _ = tx.exec_params("UPDATE worker_executions SET last_sequence=?,status=? WHERE execution_id=?",
+            [bsqlite.OwnedVal.Int(sequence),bsqlite.OwnedVal.text(next),key])?
+        if changed {
+            let _ = tx.exec_params("UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?",[bsqlite.OwnedVal.text(worker.session)])?
+        }
+        result
+    })?
+}
+
+pub struct ChildScope {
+    pub profile: str
+    pub principal: str
+    pub pid: i64
+    pub birth: f64
+    pub max_depth: u64
+    pub max_children: u64
+}
+
+pub fn reserve_child(mut db: bsqlite.Database, worker: Worker, sequence: i64, scope: ChildScope, secret: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error, bsqlite.Error } {
+    let count = 0u64
+    for _ in secret.chars() { count+=1 }
+    if count<16 || count>256 { fail Error.Invalid("invalid_params") }
+    let input = hermes.core.Obj.new()
+    input.text("secret",secret)
+    persist_worker(mut db,worker,sequence,"child.reserve",hermes.core.Obj.done(move input),|mut tx: bsqlite.Database| -> std.json.Value {
+        let prefix = "${worker.id}/child:"
+        let children = tx.query_params("""
+            SELECT execution_id FROM worker_executions WHERE execution_id>=? AND execution_id<? AND status!='terminal'
+            """,[bsqlite.OwnedVal.text(prefix),bsqlite.OwnedVal.text("${worker.id}/child;")])?
+        let live = 0u64
+        for row in children.rows {
+            let child = row.vals[0].as_str() ?? ""
+            if !child[prefix.len()..].contains("/") { live+=1 }
+        }
+        let result = hermes.core.Obj.new()
+        if worker.id.split("/child:").len()>scope.max_depth { result.text("refused","delegation_depth_exceeded") }
+        else if live>=scope.max_children { result.text("refused","delegation_capacity") }
+        else {
+            let sid = new_session_id()?
+            let suffix = uuid()?.replace("-","")
+            let eid = "$prefix${suffix[0..16]}"
+            let parent = tx.query_params("SELECT profile_name FROM sessions WHERE id=?",[bsqlite.OwnedVal.text(worker.session)])?
+            let profile = parent.rows[0].vals[0].as_str() ?? scope.profile.clone()
+            if profile!=scope.profile { fail Error.Invalid("permission_denied") }
+            ensure_session(mut tx,NewSession { id: sid.clone(),source: "subagent",parent: .Some(worker.session.clone()),profile,
+                model_config: .Some("{\"_delegate_from\":${std.json.encode(worker.session)}}") })?
+            let identity = hermes.core.Obj.new()
+            identity.text("session_id",sid)
+            identity.text("execution_id",eid)
+            identity.int("generation",0)
+            identity.text("profile_id",scope.profile)
+            identity.text("principal",scope.principal)
+            identity.int("pid",scope.pid)
+            identity.float("birth",scope.birth)
+            identity.text("secret",secret)
+            let data = hermes.agent.canonical(hermes.core.Obj.done(move identity))
+            let claim = hermes.agent.sha256_hex("{\"payload\":$data,\"target\":${std.json.encode(sid)}}")
+            let _ = tx.exec_params("""
+                INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest)
+                VALUES(?,?,'child',?,0,'running',?)
+                """,[bsqlite.OwnedVal.text(eid),bsqlite.OwnedVal.text(sid),.Int(worker.epoch),bsqlite.OwnedVal.text(hermes.agent.sha256_hex(claim))])?
+            let child = hermes.core.Obj.new()
+            child.text("session_id",sid)
+            child.text("execution_id",eid)
+            child.int("generation",0)
+            result.put("child",hermes.core.Obj.done(move child))
+        }
+        hermes.core.Obj.done(move result)
+    })?
+}

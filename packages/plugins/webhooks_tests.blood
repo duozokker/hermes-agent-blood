@@ -1,0 +1,96 @@
+namespace hermes.plugins
+
+test "webhook targets deduplicate match filter sign masked bytes and skip safe workers" {
+    provide { std.sys.Host, Session, hermes.core.Front.Silent, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let config = parse_yaml("hooks:\n  outbound:\n    - url: https://example.org/hook\n      events: [pre_tool_call, pre_tool_call]\n      matcher: read\n      secret: fixture\n      timeout: 100\n    - url: file:///bad\n      events: [post_tool_call]")
+        let p = Profile { home: ".", cwd: ".", redactions: ["vault-value"] }
+        let rt = Runtime { profile: p.clone(), webhooks: targets(p, config) }
+        assert rt.webhooks.len() == 1 && rt.webhooks[0].timeout == 60
+        p.safe_worker = true
+        assert targets(p, config).is_empty()
+        provide { Live(rt) } {
+            assert hermes.core.Hooks.has("pre_tool_call")
+            let _ = hermes.core.Hooks.invoke("pre_tool_call", parse_yaml("tool_name: write"))
+            assert Processes.delivery().is_none()
+            let args = parse_yaml("tool_name: read\nargs: {password: private, text: vault-value, nested: fixture}")
+            let _ = hermes.core.Hooks.invoke("pre_tool_call", args)
+            let .Some(job) = Processes.delivery() else { fail NotFound {} }
+            let req = webhook_request(job, "example", std.time.Timestamp { ns: 123000000000 })?
+            let .Json(body) = req.body else { fail NotFound {} }
+            assert !body.contains("private") && !body.contains("vault-value") && !body.contains("fixture")
+            let v1 = std.enc.hex_str(std.crypto.hmac_sha256("fixture", body))
+            let v2 = std.enc.hex_str(std.crypto.hmac_sha256("fixture", "123.$body"))
+            assert req.headers.get("X-Hermes-Signature-256") == .Some("sha256=$v1")
+            assert req.headers.get("X-Webhook-Signature-V2") == .Some(v2)
+            assert req.headers.get("X-Webhook-Timestamp") == .Some("123")
+            for _ in 0..256 { assert Processes.enqueue(job) }
+            assert !Processes.enqueue(job)
+        }
+    }
+}
+
+priv fn serve_hook(listener: std.os.Fd, status: str) -> str needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + 5000000000
+    loop {
+        let peer = std.sys.Net.accept(listener) catch {
+            e => {
+                if !(e.kind is .WouldBlock) || std.sys.Clock.now() >= until { fail e }
+                std.tasks.sleep(std.time.millis(5)) ?? ()
+                continue
+            },
+        }
+        defer std.sys.Net.close_quiet(move peer)
+        let input = std.bytes.Bytes.new()
+        while input.len() < 16384 {
+            if std.sys.Net.recv_upto(peer, mut input, 4096)? == 0 { break }
+            let text = input.to_str() ?? ""
+            if text.contains("\r\n\r\n") && text.ends_with("}") { break }
+        }
+        std.sys.Net.send(peer, "HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        return input.to_str() ?? ""
+    }
+}
+
+test "webhook worker sends a signed masked POST without blocking hook results" {
+    provide { std.sys.Host, Session, hermes.core.Front.Silent, http.DnsLookup, tls.Disabled, std.tasks.PoolTasks, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let config = parse_yaml("hooks: {outbound: [{url: 'http://127.0.0.1:$port/test', events: [post_tool_call], secret: fixture}]}")
+        let net = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+        let p = Profile { home: ".", cwd: "." }
+        let rt = Runtime { profile: p.clone(), webhooks: targets(p, config) }
+        provide { Live(rt), http.Client.Reactor(net) } {
+            let (wire, retry, next, elapsed) = with_workers(|| {
+                let _ = hermes.core.Hooks.invoke("post_tool_call", parse_yaml("args: {password: masked-value}"))
+                let first = serve_hook(listener, "503 Unavailable") ?? ""
+                let start = std.sys.Clock.now()
+                let retry = serve_hook(listener, "302 Found\r\nLocation: /wrong") ?? ""
+                let elapsed = std.sys.Clock.now() - start
+                let _ = hermes.core.Hooks.invoke("post_tool_call", parse_yaml("tool_name: second"))
+                let next = serve_hook(listener, "204 No Content") ?? ""
+                (first, retry, next, elapsed)
+            })
+            assert elapsed >= 900000000
+            assert wire == retry
+            assert next.starts_with("POST /test ") && next.contains("second")
+            assert wire.starts_with("POST /test ")
+            assert std.text.ascii_lower_str(wire).contains("x-webhook-signature-v2:")
+            assert wire.contains("post_tool_call") && !wire.contains("masked-value")
+        }
+    }
+}
+
+test "webhook named targets prefer scoped environment and refuse malformed entries" {
+    provide { std.sys.SystemStdio, std.sys.Env.Test } {
+        std.sys.Env.Test.set("SIGNING_TEST", "scoped")
+        let p = Profile { home: ".", cwd: "." }
+        let config = parse_yaml("hooks:\n  outbound:\n    - url: https://example.org/hook\n      events: [post_tool_call]\n      name: sample\n      secret: inline\n      secret_env: SIGNING_TEST\n    - url: https://example.org/skip\n    - bogus")
+        assert targets(p, parse_yaml("hooks: {outbound: malformed}")).is_empty()
+        let rows = targets(p, config)
+        assert rows.len() == 1 && rows[0].name == "sample" && rows[0].secret == "scoped" && rows[0].timeout == 10
+        std.sys.Env.Test.set("HERMES_SAFE_MODE", "1")
+        assert targets(p, config).is_empty()
+    }
+}

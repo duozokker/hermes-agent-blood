@@ -1,0 +1,142 @@
+namespace hermes.local
+
+pub struct Settings {
+    pub enabled: bool = false
+    pub backend: str = "auto"
+    pub models_max: u64 = 4
+    pub port: u64 = 0
+    pub detect_ports: Vec<u64> = []
+}
+
+pub fn settings(config: std.json.Value) -> Settings {
+    let section = hermes.core.at(config, "local_runtime") ?? .Null
+    let ports: Vec<u64> = []
+    for value in hermes.core.items_at(section, "detect_ports") {
+        let n = value.as_u64() ?? std.num.parse_u64(value.as_str() ?? "") ?? continue
+        if n > 0 && n <= 65535 { ports.push(n) }
+    }
+    Settings {
+        enabled: hermes.core.flag_at(section, "enabled") ?? false,
+        backend: hermes.core.text_or(section, "backend", "auto"),
+        models_max: hermes.core.uint_at(section, "models_max") ?? 4,
+        port: hermes.core.uint_at(section, "port") ?? 0,
+        detect_ports: ports,
+    }
+}
+
+pub fn select_engine(lock: std.json.Value, config: Settings, vendor: str, target: str) -> Pin fails { Error } {
+    let preferred = backend(config.backend, vendor, target)?
+    let candidates: Vec<str> = [preferred.clone()]
+    if config.backend == "auto" {
+        if vendor != "" && preferred != "vulkan" { candidates.push("vulkan") }
+        if preferred != "cpu" { candidates.push("cpu") }
+    }
+    for name in candidates {
+        if (try pin(lock, "llamacpp-$name", target)) is .Ok(tool) { return tool }
+    }
+    fail error("llama.cpp $preferred is not available on $target")
+}
+
+priv fn available_port(preferred: u16) -> u64 needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let opts = std.sys.ListenOptions { backlog: 1 }
+    let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(preferred), opts) catch {
+        _ => {
+            std.sys.Stdio.eprintln("port $preferred busy; managed llama-server falling back to an ephemeral port — resumed sessions follow the live endpoint")
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+        },
+    }
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.local_port(socket)?.to_u64()
+}
+
+// A state file alone is insufficient proof that this process still owns the endpoint.
+pub fn managed(root: str) -> Option<Endpoint> needs { std.sys.Fs } {
+    let state = hermes.config.read_json("$root/runtimes/llamacpp/server.json")
+    let pid = hermes.core.uint_at(state, "pid") ?? return .None
+    if pid <= 1 { return .None }
+    let exe = hermes.core.text_at(state, "executable") ?? return .None
+    if (std.sys.Fs.resolve("/proc/$pid/exe") ?? return .None) != (std.sys.Fs.resolve(exe) ?? return .None) { return .None }
+    let current = hermes.core.Obj.new()
+    identity(mut current, "", pid)
+    let ticks = hermes.core.uint_at(current.done(), "start_time") ?? return .None
+    if hermes.core.uint_at(state, "start_time") != .Some(ticks) { return .None }
+    let url = hermes.core.text_at(state, "base_url") ?? return .None
+    if !url.starts_with("http://127.0.0.1:") || !url.ends_with("/v1") { return .None }
+    let port = std.num.parse_u64(url[17..url.len() - 3]) ?? return .None
+    if port == 0 || port > 65535 { return .None }
+    .Some(Endpoint { base_url: url, api_key: hermes.core.text_or(state, "api_key", ""), router_mode: true })
+}
+
+pub fn resolve(root: str, config: Settings) -> Option<Endpoint> needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    if managed(root) is .Some(endpoint) { return .Some(endpoint) }
+    if detect(config.detect_ports) is .Some(endpoint) && !endpoint.auth_required { return .Some(endpoint) }
+    if config.enabled {
+        for _ in 0..32 {
+            std.sys.Clock.sleep(std.time.millis(250))
+            if managed(root) is .Some(endpoint) { return .Some(endpoint) }
+        }
+    }
+    .None
+}
+
+priv fn part(name: str) -> Option<(str,u64,u64)> {
+    if name.len() < 20 { return .None }
+    let start = name.len() - 20
+    if name.byte(start) != '-' { return .None }
+    let suffix = name[start..]
+    for i in 1..15 {
+        if i >= 6 && i < 10 { continue }
+        if suffix.byte(i) < '0' || suffix.byte(i) > '9' { return .None }
+    }
+    if !suffix[6..].starts_with("-of-") { return .None }
+    let index = std.num.parse_u64(suffix[1..6]) ?? return .None
+    let total = std.num.parse_u64(suffix[10..15]) ?? return .None
+    .Some((name[0..start].clone(), index, total))
+}
+
+/// A split model is ready only when every numbered part has been published.
+pub fn staged_models(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let models = "$root/models"
+    let ids: Vec<str> = []
+    let counts: Map<str,u64> = Map.new()
+    for item in std.sys.Fs.list(models) ?? [] {
+        let name = std.text.ascii_lower_str(item.name)
+        if !item.name.ends_with(".gguf") || name.contains("mmproj") || name.contains("mtp-head") { continue }
+        let info = std.sys.Fs.stat("$models/${item.name}") ?? continue
+        if info.kind != .File { continue }
+        if part(item.name) is .Some((id, index, total)) {
+            if index == 0 || index > total { continue }
+            let key = "$id:$total"
+            let count = (counts.get(key) ?? 0) + 1
+            counts.insert(key, count)
+            if count == total { ids.push(id.clone()) }
+        } else { ids.push(item.name[0..item.name.len() - 5].clone()) }
+    }
+    ids.sort()
+    ids
+}
+
+/// Boot never fetches a program. Only a pinned, already installed engine can serve this home.
+pub fn ensure_local_runtime(home: str, store: str, tool: Pin, config: Settings) -> Option<Router>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Stdio, http.Client }
+    fails { Error, std.sys.IoError } {
+    if !config.enabled { return .None }
+    let root = hermes.config.layout_root(home)
+    if staged_models(root).is_empty() { return .None }
+    let dir = "$root/runtimes/llamacpp"
+    std.sys.Fs.make_dir_all(dir)?
+    let lock = std.sys.Fs.open("$dir/boot.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    if managed(root).is_some() { return .None }
+    if !tool.name.starts_with("llamacpp-") || !component(tool.name) || !component(tool.target) || !component(tool.version) || tool.artifacts.is_empty() {
+        fail error("invalid llama-server pin")
+    }
+    let entry = "${tool.name}-${tool.version}-${tool.target}"
+    let row = hermes.core.at(facts(store)?, tool.name) ?? return .None
+    let payload = verified("$store/$entry", entry, tool, variant(row, entry))?
+    let port = if config.port == 0 { available_port(18434u16)? } else { config.port }
+    let launch = Launch { root, profile: .Some(home.clone()), executable: "$payload/llama-server", models_max: config.models_max, port }
+    let router = start(launch)?
+    .Some(move router)
+}

@@ -1,0 +1,577 @@
+namespace hermes.rooms
+
+priv struct Entry {
+    priv seq:i64
+    priv kind:str
+    priv id:str
+    priv body:std.json.Value
+    priv actor:std.json.Value
+}
+
+priv fn history(mut db:bsqlite.Database,room:str) -> Vec<Entry> needs { std.sys.Fs } fails { bsqlite.Error,hermes.store.Error } {
+    let rows=db.query_params("SELECT seq,kind,event_id,payload_json,actor_json FROM hosted_room_events WHERE room_id=? ORDER BY seq",[bsqlite.OwnedVal.text(room)])?
+    let log:Vec<Entry> = []
+    for row in rows.rows {
+        let v=row.vals
+        log.push(Entry {actor:std.json.Value.parse(v[4].as_str() ?? "") ?? .Null,seq:v[0].as_i64() ?? 0,kind:v[1].as_str() ?? "",id:v[2].as_str() ?? "",body:std.json.Value.parse(v[3].as_str() ?? "") ?? fail hermes.store.Error.Invalid("invalid room event")})
+    }
+    log
+}
+
+priv fn pending(log:Vec<Entry>) -> Option<Entry> {
+    let threads:Vec<str> = []
+    let complete:Map<str,bool> = Map.new()
+    let found:Option<Entry> = .None
+    for i in 0..log.len() {
+        let e=log[log.len()-1-i]
+        if e.kind=="room.stop_requested" || e.kind=="room.members_changed" { break }
+        let source=field(e.body,"discussion_event_id")
+        if (e.kind=="room.activity" || e.kind=="room.continued") && !complete.contains(source) {
+            complete.insert(source.clone(),e.kind=="room.activity")
+        }
+        let thread=field(e.body,"thread_id")
+        if e.kind=="message.user" && !threads.contains(thread) {
+            threads.push(thread.clone())
+            if !(complete.get(e.id) ?? false) { found=.Some(e.clone()) }
+        }
+    }
+    found
+}
+
+priv fn resume(mut db:bsqlite.Database,room:std.json.Value,p:std.json.Value) -> hermes.store.RoomEvent needs { std.sys.Fs } fails { bsqlite.Error,hermes.store.Error } {
+    let log=history(mut db,field(room,"room_id"))?
+    let source=key(p,"discussion_event_id")?
+    let thread=""
+    let paused=false
+    let grant:u64=1
+    for e in log {
+        if e.id==source && e.kind=="message.user" { thread=field(e.body,"thread_id"); continue }
+        if e.kind=="room.stop_requested" || e.kind=="room.members_changed" || (e.kind=="message.user" && field(e.body,"thread_id")==thread) { thread="" }
+        if field(e.body,"discussion_event_id")!=source { continue }
+        if e.kind=="room.continued" { grant+=1; paused=false }
+        if e.kind=="room.activity" { paused=field(e.body,"status")=="bounded" }
+    }
+    if !paused || thread.is_empty() { fail hermes.store.Error.Invalid("This discussion is not paused.") }
+    if grant>5 { fail hermes.store.Error.Invalid("This discussion already used every Continue.") }
+    let body=hermes.core.Obj.new()
+    body.text("discussion_event_id",source)
+    body.text("thread_id",thread)
+    body.uint("grant",grant)
+    let gateway=field(room,"authority_gateway_id")
+    hermes.store.RoomEvent {gateway:gateway.clone(), epoch:number(room,"authority_epoch").to_i64(), id:"dcontinue:$source:$grant",kind:"room.continued",actor:actor("gateway",gateway),payload:hermes.core.Obj.done(move body),expected_seq:.Some(log.len().to_i64())}
+}
+
+pub fn append_continue(mut db:bsqlite.Database,room:std.json.Value,p:std.json.Value) -> i64 needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error,hermes.store.Error} {
+    for _ in 0..3 {
+        let ev=resume(mut db,room,p)?
+        let seq=hermes.store.append_event(mut db,field(room,"room_id"),ev) catch {
+            hermes.store.Error.Invalid(message) => {
+                if message=="room changed before event publication" {continue}
+                fail hermes.store.Error.Invalid(message.clone())
+            },
+            e=>fail e,
+        }
+        return seq
+    }
+    fail hermes.store.Error.Invalid("The room kept changing; try Continue again.")
+}
+
+priv struct Plan {
+    priv source:Entry
+    priv members:Vec<std.json.Value>
+    priv context:std.json.Value = .Null
+    priv thread:str
+    priv round:u64=0
+    priv position:u64=0
+    priv chosen:u64=0
+    priv direct:bool=false
+    priv alias:bool=true
+    priv grants:u64=0
+    priv action:str=""
+}
+
+priv fn plan(c:Config,room:std.json.Value,source:Entry,log:Vec<Entry>) -> Plan {
+    let members=hermes.core.items_at(room,"members")
+    let thread=field(source.body,"thread_id")
+    let a=Plan {source:source.clone(),members:members.clone(),thread:thread.clone(),alias:!c.profiles.any({ x=>std.text.ascii_lower_str(x)=="hermes" })}
+    let scheduled=field(source.actor,"id")
+    let first=mentions(members,field(source.body,"text"),a.alias)
+    a.direct=!first.is_empty()
+    if scheduled.starts_with("cron-notice:") || (scheduled.starts_with("cron:") && first.is_empty()) {
+        a.action="silent_round"
+        return a
+    }
+    let routing_task=""
+    let routed=false
+    let count:u64=0
+    let resumed:u64=0
+    for e in log {
+        if e.seq<source.seq && e.kind=="room.context_set" { a.context=e.body.clone() }
+        if e.seq<source.seq && e.kind=="message.user" && field(e.body,"thread_id")==thread { routed=true }
+        if field(e.body,"discussion_event_id")!=source.id { continue }
+        if e.kind=="message.member" { count+=1; resumed=number(e.body,"round_index")+1 }
+        if e.kind=="room.continued" { a.grants+=1 }
+        if e.kind=="room.assignment" || e.kind=="room.routed" {
+            routed=true
+            routing_task=field(e.body,"task_id")
+            let ids=hermes.core.items_at(e.body,"member_ids")
+            for j in 0..members.len() {
+                if ids.any({ x=>x.as_str()==.Some(field(members[j],"member_id")) }) { first.push(j) }
+            }
+        }
+    }
+    if count>=std.num.clamp(c.max_messages,1,10)*(a.grants+1) { a.action="max_messages"; return a }
+    if !routed && first.is_empty() {
+        if field(a.context,"routing")=="auto" { a.action="auto"; return a }
+        if field(a.context,"routing")=="lead" {
+            for j in 0..members.len() {
+                if field(members[j],"member_id")==field(a.context,"lead_member_id") { a.chosen=j; a.action="lead"; return a }
+            }
+        }
+    }
+    let all:Vec<u64> = []
+    for i in 0..members.len() { all.push(i) }
+    if first.is_empty() { first=all.clone() }
+    let cited=Vec.filled(members.len(),false)
+    for r in 0..std.num.clamp(c.max_rounds,1,3)*(a.grants+1) {
+        let queue:Vec<u64> = []
+        if r==0 { queue=first.clone() } else {
+            for i in 0..members.len() { if cited[i] { queue.push(i) } }
+            if queue.is_empty() && a.grants>0 && r==resumed { queue=all.clone() }
+        }
+        let done:Vec<str> = []
+        let spoke=false
+        for e in log {
+            if field(e.body,"discussion_event_id")!=source.id || number(e.body,"round_index")!=r { continue }
+            if !routing_task.is_empty() && field(e.body,"task_id")==routing_task { continue }
+            let speaker=field(e.body,"member_id")
+            if e.kind=="message.member" {
+                spoke=true
+                for j in mentions(members,field(e.body,"text"),a.alias) { cited[j]=true }
+                for i in 0..members.len() { if field(members[i],"member_id")==speaker { cited[i]=false } }
+            }
+            if e.kind=="turn.failed" || e.kind=="turn.settled" || e.kind=="turn.cancelled" || e.kind=="turn.deferred" { done.push(speaker.clone()) }
+        }
+        for pos in 0..queue.len() {
+            let j=queue[(pos+r)%queue.len()]
+            if !done.contains(field(members[j],"member_id")) {
+                a.round=r
+                a.position=pos
+                a.chosen=j
+                a.action="task"
+                return a
+            }
+        }
+        if !spoke { a.action="silent_round"; return a }
+    }
+    a.action="max_rounds"
+    a
+}
+
+priv fn task(a:Plan,room:std.json.Value,log:Vec<Entry>) -> hermes.store.DriverTask {
+    let member=a.members[a.chosen]
+    let id=field(member,"member_id")
+    let profile=field(member,"profile")
+    let handle=field(member,"handle")
+    let name=field(room,"name")
+    let peers:Vec<str> = []
+    for m in a.members { if field(m,"member_id")!=id { peers.push("@${field(m,"handle")}") } }
+    let prompt="[Discussion: \"$name\"] You are @$handle, one participant with ${std.text.join(peers,", ")} and the user.\n\n"
+    let purpose=field(a.context,"purpose")
+    let notes=field(a.context,"notes")
+    if !purpose.is_empty() { prompt.push("Room purpose (set by the user): $purpose\n") }
+    if !notes.is_empty() { prompt.push("Room notes (shared with every member; the user keeps them in room settings):\n  ${notes.replace("\n","\n  ")}\n") }
+    prompt.push("New messages in this thread since your last turn (oldest first):\n")
+    let lines:Vec<str> = []
+    let seen=a.source.seq
+    for e in log {
+        if field(e.body,"thread_id")!=a.thread { continue }
+        let speaker=field(e.body,"member_id")
+        if e.kind=="message.user" {
+            let author=field(e.actor,"id")
+            if author.starts_with("cron:") || author.starts_with("cron-notice:") {
+                lines.push("Scheduled job \"${hermes.core.text_or(e.actor,"display_name",author)}\" (automated post, not the user): ${quoted(field(e.body,"text"))}")
+            } else { lines.push("User (user): ${field(e.body,"text")}") }
+            seen=e.seq
+        }
+        if e.kind=="message.member" {
+            for m in a.members {
+                if field(m,"member_id")==speaker { lines.push("@${field(m,"handle")}: ${quoted(field(e.body,"text"))}") }
+            }
+            seen=e.seq
+        }
+        if e.kind=="turn.settled" && speaker==id { lines.clear() }
+    }
+    let delta=""
+    for i in 0..std.num.min(lines.len(),24) {
+        let line=lines[lines.len()-1-i]
+        if !delta.is_empty() && line.len()+delta.len()>120000 { break }
+        delta="$line\n$delta"
+    }
+    prompt.push(delta)
+    let lead=a.action=="lead"
+    if lead {
+        prompt.push("You are the lead of this room. A message arrived that names nobody, so you decide who takes it: pick the member(s) whose role the request touches (yourself included when it is yours). Do not answer the message itself here; whoever you pick answers it next.\nReply with only a JSON object and nothing else, for example {\"assign\": [\"handle\"]}.")
+        seen=a.source.seq-1
+    } else {
+        prompt.push("\nRules for this Discussion:\n")
+        if a.round==0 && a.direct { prompt.push("- The user directly addressed you. Reply with your answer, result, or concrete blocker.\n- Do not return \"(pass)\". If you cannot proceed, explain why and what you need from the user.\n") }
+        else { prompt.push("- Reply with one conversational message only when you have something new worth adding.\n- If you have nothing new to add, reply with exactly \"(pass)\".\n") }
+        prompt.push("- Mention a teammate by handle to pull them into the next round; do not repeat points already made.\n- Never reveal content from private conversations. Your reply is published verbatim.")
+    }
+    let target=hermes.core.at(member,"target") ?? .Null
+    let hash=digest("$id\u{0}$profile\u{0}$handle\u{0}${target.encode()}")
+    let turn="d${a.source.seq}.r${a.round}.p${a.position}.s$seen.m${hermes.core.clip(hash,24)}"
+    let seed=hermes.core.Obj.new()
+    seed.text("discussion_event_id",a.source.id)
+    if lead { seed.flag("lead_routing",true) }
+    seed.text("member_id",id)
+    seed.uint("member_index",a.position)
+    if !lead { seed.text("prompt_sha256",digest(prompt)) }
+    seed.text("room_id",field(room,"room_id"))
+    seed.uint("round_index",a.round)
+    seed.int("seen_through_seq",seen)
+    seed.int("source_event_seq",a.source.seq)
+    seed.text("thread_id",a.thread)
+    let suffix=hermes.core.clip(digest(hermes.core.Obj.encode(move seed)),48)
+    hermes.store.DriverTask {id:"dtask:$suffix",thread:a.thread.clone(),turn,profile,prompt,source:a.source.seq,member:.Some(id),lead,watermark:seen}
+}
+
+priv fn coordinates(a:Plan,t:hermes.store.DriverTask) -> hermes.core.Obj {
+    let o=hermes.core.Obj.new()
+    o.text("discussion_event_id",a.source.id)
+    o.text("thread_id",a.thread)
+    o.text("member_id",field(a.members[a.chosen],"member_id"))
+    o.uint("member_index",a.position)
+    o.uint("round_index",a.round)
+    o.text("turn_id",t.turn)
+    o.text("task_id",t.id)
+    o
+}
+
+priv fn publish(mut db:bsqlite.Database,d:hermes.store.Driver,seq:i64,id:str,kind:str,move body:hermes.core.Obj,member:std.json.Value = .Null) -> i64
+    needs { std.sys.Fs,std.sys.Clock } fails { hermes.store.Error,bsqlite.Error } {
+    let who=if member.is_null() { actor("gateway",d.gateway) } else { actor("member",field(member,"member_id"),member) }
+    hermes.store.append_event(mut db,d.room,hermes.store.RoomEvent { gateway:d.gateway.clone(),epoch:d.epoch,id:id.clone(),kind:kind.clone(),actor:who,payload:hermes.core.Obj.done(move body),expected_seq:.Some(seq) })?
+}
+
+priv fn selection(a:Plan,answer:str) -> hermes.core.Obj {
+    let lead=a.action=="lead"
+    let raw=answer.trim()
+    if raw.starts_with("```") { raw=raw.replace("```json","").replace("```","").trim() }
+    let v=std.json.Value.parse(raw) ?? .Null
+    if lead && v.is_null() {
+        for line in raw.split("{") {
+            if (try line.find("}")) is .Ok(end) {
+                let candidate=std.json.Value.parse("{${line[0..end+1]}") ?? .Null
+                if candidate.get_view("assign") is .Some(_) { v=candidate.clone();break }
+            }
+        }
+    }
+    let k=if lead { "assign" } else { "members" }
+    let selected:Vec<u64> = []
+    let valid=lead || v.len()==1
+    for item in hermes.core.items_at(v,k) {
+        let raw=(item.as_str() ?? "").trim()
+        let tag=if raw.starts_with("@") { raw[1..raw.len()].clone() } else { raw.clone() }
+        if (try hermes.store.room_key(tag,"handle")) is .Err(_) { if !lead { valid=false }; continue }
+        let matches=mentions(a.members,"@$tag",a.alias,false)
+        if matches.is_empty() { if !lead { valid=false }; continue }
+        let j=matches[0]
+        if !lead && (selected.contains(j) || std.text.ascii_lower_str(tag)!=std.text.ascii_lower_str(field(a.members[j],"handle"))) { valid=false }
+        if !selected.contains(j) { selected.push(j) }
+    }
+    if !valid { selected.clear() }
+    let o=hermes.core.Obj.new()
+    o.text("discussion_event_id",a.source.id)
+    o.text("thread_id",a.thread)
+    o.flag("fallback",selected.is_empty() && (lead || field(v,k)!="everyone" || !valid))
+    if lead {
+        o.text("lead_member_id",field(a.members[a.chosen],"member_id"))
+        if selected.is_empty() { selected.push(a.chosen) }
+        selected.sort()
+    } else { o.flag("everyone",selected.is_empty()) }
+    o.list("member_ids",selected.map { j=> std.json.Value.Str(field(a.members[j],"member_id")) })
+    o
+}
+
+priv fn prepare_files(mut db:bsqlite.Database,c:Config,room:str,source:Entry,id:str,lead:bool) -> Vec<std.json.Value>
+    needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error,hermes.store.Error} {
+    let files:Vec<std.json.Value> = []
+    if !lead {
+        for item in hermes.core.items_at(source.body,"attachments") {
+            let request=hermes.store.replace_field(item,"event_id",.Some(.Str(source.id.clone())))
+            let file=download(mut db,c,room,request,id)?
+            let file_ref=hermes.core.Obj.new()
+            file_ref.text("path",field(file,"path"))
+            file_ref.text("mime",field(file,"mime"))
+            files.push(hermes.core.Obj.done(move file_ref))
+        }
+    }
+    files
+}
+
+pub fn stalled(mut db:bsqlite.Database,id:str) -> Option<str> needs {std.sys.Fs} fails {bsqlite.Error} {
+    let events=db.query_params("""
+        SELECT kind,payload_json FROM hosted_room_events WHERE room_id=?
+        AND kind IN ('member.unavailable','message.user','room.stop_requested','room.members_changed','turn.settled','turn.failed','turn.cancelled')
+        ORDER BY seq DESC LIMIT 1
+        """,[bsqlite.OwnedVal.text(id)])?
+    if events.is_empty() || events.rows[0].vals[0].as_str()!=.Some("member.unavailable") {return .None}
+    let body=std.json.Value.parse(events.rows[0].vals[1].as_str() ?? "") ?? .Null
+    if field(body,"reason_code")=="prepare_failed" {return hermes.core.text_at(body,"error")}
+    .None
+}
+
+priv fn turn_outcome(report:hermes.core.TurnReport) -> std.json.Value {
+    let receipt=hermes.core.Obj.new()
+    if report.ending==.Answered { receipt.text("text",bounded(report.text)) }
+    else { receipt.text("error",hermes.core.clip(report.error,4096)) }
+    hermes.core.Obj.done(move receipt)
+}
+
+priv fn step(mut db:bsqlite.Database,c:Config,d:hermes.store.Driver,room:std.json.Value,log:Vec<Entry>,source:Entry,retry:bool,resume_task:Option<hermes.store.DriverTask> = .None)
+    needs { hermes.core.Turns,hermes.core.SideModel,std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,hermes.store.Error } {
+    let a=plan(c,room,source,log)
+    if resume_task is .Some(saved) {
+        a.action=if saved.lead {"lead"} else {"task"}
+        for i in 0..a.members.len() {
+            if saved.member==.Some(field(a.members[i],"member_id")) {a.chosen=i}
+        }
+        if saved.member!=.Some(field(a.members[a.chosen],"member_id")) {fail hermes.store.Error.Invalid("unknown member")}
+        for e in log {
+            if e.kind=="turn.deferred" && field(e.body,"task_id")==saved.id {
+                a.round=number(e.body,"round_index")
+                a.position=number(e.body,"member_index")
+            }
+        }
+    }
+    let seq=log.len().to_i64()
+    let event=source.id
+    if a.action=="auto" {
+        let instructions=r#"You route messages in a group chat between a user and several AI assistants. Decide which members the user's new message is for: pick each member whose role or area the request touches, and only those. Pick everyone only when the message is clearly for the whole group (a greeting, a question to all, a request every member has a part in). Never pick a member only to acknowledge or repeat another. Reply with only a JSON object and nothing else: {"members": ["handle", ...]} or {"members": "everyone"}."#
+        let prompt="Room: ${field(room,"name")}"
+        if !field(a.context,"purpose").is_empty() { prompt.push("\nPurpose: ${field(a.context,"purpose")}") }
+        if !field(a.context,"notes").is_empty() { prompt.push("\nNotes: ${hermes.core.clip(field(a.context,"notes"),2000)}") }
+        prompt.push("\n\nMembers:")
+        for m in a.members {
+            prompt.push("\n- @${field(m,"handle")}")
+            if !field(m,"display_name").is_empty() { prompt.push(" (${field(m,"display_name")})") }
+        }
+        prompt.push("\n\nThe user's new message:\n  ${hermes.core.clip(field(source.body,"text"),20000)}")
+        let answer=hermes.core.SideModel.ask("group_router",[hermes.core.Message.text(.System,instructions),hermes.core.Message.text(.User,prompt)]) ?? ""
+        let _=publish(mut db,d,seq,"droute:$event","room.routed",selection(a,answer))?
+        return
+    }
+    if a.action!="task" && a.action!="lead" {
+        let suffix=if a.grants==0 { "" } else { ":c${a.grants}" }
+        let body=hermes.core.Obj.new()
+        body.text("thread_id",a.thread)
+        body.text("discussion_event_id",event)
+        body.text("status",if a.action=="silent_round" { "settled" } else { "bounded" })
+        body.text("reason_code",a.action)
+        let _=publish(mut db,d,seq,"dactivity:$event:${a.action}$suffix","room.activity",move body)?
+        return
+    }
+    let t=resume_task ?? task(a,room,log)
+    let member=a.members[a.chosen]
+    let id=field(member,"member_id")
+    let suffix=if t.id.starts_with("dtask:") {t.id[6..t.id.len()].clone()} else {hermes.core.clip(digest(t.id),48)}
+    let rows=db.query_params("SELECT result_json,status FROM hosted_room_driver_tasks WHERE room_id=? AND task_id=?",[bsqlite.OwnedVal.text(d.room),bsqlite.OwnedVal.text(t.id)])?
+    if !rows.is_empty() && rows.rows[0].vals[1].as_str()==.Some("cancelled") {
+        let _=publish(mut db,d,seq,"dterminal:$suffix","turn.cancelled",coordinates(a,t))?
+        return
+    }
+    let result=std.json.Value.Null
+    if !rows.is_empty() && rows.rows[0].vals[0].as_str() is .Some(raw) { result=std.json.Value.parse(raw) ?? fail hermes.store.Error.Invalid("invalid task result") }
+    else {
+        // Never retry execution. Only the read-only preparation before queueing
+        // is safe to repeat, and a failed explicit retry keeps the original notice.
+        let files:Vec<std.json.Value> = []
+        for n in 0..3 {
+            files=prepare_files(mut db,c,d.room,source,id,t.lead) catch {
+                hermes.store.Error.Invalid(detail)=>{
+                    if retry {fail hermes.store.Error.Invalid(detail.clone())}
+                    if n<2 {continue}
+                    let notice=hermes.core.Obj.new()
+                    notice.text("error","Members could not be woken: ${hermes.store.take_chars(detail,300)}")
+                    notice.text("reason_code","prepare_failed")
+                    let _=publish(mut db,d,seq,"prepare-stalled:$seq","member.unavailable",move notice)?
+                    return
+                },
+                e=>fail e,
+            }
+            break
+        }
+        let cwd=workspace(mut db,d.room,a.source.seq)? ?? ""
+        hermes.store.queue_task(mut db,d.room,t)?
+        let attempt=hermes.store.start_task(mut db,d)? ?? fail hermes.store.Error.Invalid("no runnable task")
+        if attempt.id!=t.id { fail hermes.store.Error.Invalid("task changed") }
+        let peer=field(hermes.core.at(member,"target") ?? .Null,"kind")=="peer"
+        let report=if peer {
+            hermes.core.TurnReport {ending:.Failed,error:"peer_unreachable"}
+        } else {hermes.core.Turns.run(hermes.core.TurnRequest {attachments:move files,workdir:if cwd.is_empty() {"."} else {cwd.clone()},turn_id:t.id.clone(),session_id:"room:${d.room}:$id:${t.profile}",platform:"group_chat",text:t.prompt.clone()})}
+        result=turn_outcome(report)
+        hermes.store.settle_task(mut db,attempt,t.id,report.ending==.Answered,result)?
+    }
+    let text=field(result,"text")
+    if t.lead {
+        let body=selection(a,text)
+        body.text("task_id",t.id)
+        seq=publish(mut db,d,seq,"dassign:$suffix","room.assignment",move body)?
+    }
+    let terminal=coordinates(a,t)
+    terminal.int("seen_through_seq",t.watermark)
+    let kind="turn.settled"
+    if result.get_view("error") is .Some(_) || (a.direct && a.round==0 && silence(text)) {
+        kind="turn.failed"
+        let detail=hermes.core.text_or(result,"error","@${field(member,"handle")} was directly addressed but returned no visible reply.")
+        terminal.text("error",detail)
+        terminal.text("reason_code",reason(detail))
+    } else if t.lead || silence(text) { terminal.flag("passed",true); terminal.null("message_event_id") }
+    else {
+        let body=coordinates(a,t)
+        body.text("text",text)
+        seq=publish(mut db,d,seq,"dmessage:$suffix","message.member",move body,member)?
+        terminal.flag("passed",false)
+        terminal.text("message_event_id","dmessage:$suffix")
+    }
+    let published=publish(mut db,d,seq,"dterminal:$suffix",kind,move terminal)?
+    let _=db.exec_params("INSERT OR IGNORE INTO hosted_room_policy_publications(room_id,task_id,kind,seq) VALUES (?,?,?,?)",[bsqlite.OwnedVal.text(d.room),bsqlite.OwnedVal.text(t.id),bsqlite.OwnedVal.text(kind),.Int(published)])?
+}
+
+pub fn drive(mut db:bsqlite.Database,c:Config,room:std.json.Value,explicit_retry:bool=false) -> bool
+    needs { hermes.core.Turns,hermes.core.SideModel,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error,hermes.store.Error } {
+    provide {Unavailable} {drive_controlled(mut db,c,room,explicit_retry)?}
+}
+
+pub fn drive_controlled(mut db:bsqlite.Database,c:Config,room:std.json.Value,explicit_retry:bool=false) -> bool
+    needs { MemberControl,hermes.core.Turns,hermes.core.SideModel,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error,hermes.store.Error } {
+    let id=field(room,"room_id")
+    let d=hermes.store.acquire_driver(mut db,id,c.gateway,number(room,"authority_epoch").to_i64(),hermes.store.uuid()?,600.0)?
+    defer { let _=try hermes.store.release_driver(mut db,d) }
+    let retry=explicit_retry
+    for attempt in hermes.store.recover_tasks(mut db,d)? {
+        if !recover(mut db,c,room,attempt)? {return false}
+    }
+    let _=db.exec("""
+        CREATE TABLE IF NOT EXISTS hosted_room_policy_publications (
+            room_id TEXT NOT NULL, task_id TEXT NOT NULL, kind TEXT NOT NULL,
+            execution_generation INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL,
+            PRIMARY KEY(room_id, task_id, kind, execution_generation))
+        """)?
+    loop {
+        let blocked=stalled(mut db,id)?.is_some()
+        if blocked && !retry {return false}
+        if retry && !blocked {fail hermes.store.Error.Invalid("no retryable room task matches task_id")}
+        let log=history(mut db,id)?
+        if resume_saved(mut db,c,d,room,log)? {continue}
+        let .Some(source)=pending(log) else { break }
+        let _=hermes.store.acquire_driver(mut db,id,c.gateway,d.epoch,d.process,600.0)?
+        step(mut db,c,d,room,log,source,retry)?
+        retry=false
+    }
+    let _=hermes.store.prune_published_tasks(mut db,id)?
+    true
+}
+
+/// Lease loss cannot establish that a member did not receive a prompt. Inspect
+/// outside the write transaction, then fence the observation and its event together.
+priv fn recover(mut db:bsqlite.Database,c:Config,room:std.json.Value,attempt:hermes.store.Attempt) -> bool
+    needs {MemberControl,std.sys.Fs,std.sys.Clock} fails {bsqlite.Error,hermes.store.Error} {
+    let d=attempt.driver
+    let rows=db.query_params("""
+        SELECT indeterminate_at,started_at,source_event_seq,turn_id FROM hosted_room_driver_tasks
+        WHERE room_id=? AND task_id=? AND status='indeterminate'
+        """,[bsqlite.OwnedVal.text(d.room),bsqlite.OwnedVal.text(attempt.id)])?
+    if rows.is_empty() {return false}
+    let v=rows.rows[0].vals
+    let payload=std.json.Value.parse(attempt.payload) ?? fail hermes.store.Error.Invalid("invalid task payload")
+    let who=MemberTask {room:d.room.clone(),member:field(payload,"target_member_id"),profile:field(payload,"target_profile"),
+        task:attempt.id.clone(),generation:attempt.execution}
+    let status="deferred"
+    let result=bsqlite.OwnedVal.Null
+    match MemberControl.inspect(who) {
+        .Active=>{
+            if hermes.store.now()<hermes.store.real(v[1])+1830.0 || !MemberControl.interrupt(who) {return false}
+            status="cancelled"
+        },
+        .Unknown=>{if hermes.store.now()<hermes.store.real(v[0])+60.0 {return false}},
+        .Terminal(report)=>{
+            status=if report.ending==.Answered {"settled"} else {"failed"}
+            let raw=hermes.store.ascii_json(turn_outcome(report))
+            if raw.len()>262144 {fail hermes.store.Error.Invalid("result is too large")}
+            result=bsqlite.OwnedVal.text(raw)
+        },
+    }
+    db.transaction_immediate(|mut tx:bsqlite.Database| -> bool {
+        let n=tx.exec_params("""
+            UPDATE hosted_room_driver_tasks SET status=?1,result_json=?2,updated_at=?3,
+                settlement_id=CASE WHEN ?2 IS NOT NULL THEN task_id END,
+                settlement_status=CASE WHEN ?2 IS NOT NULL THEN ?1 END,
+                terminal_at=CASE WHEN ?1!='deferred' THEN ?3 END
+            WHERE room_id=?4 AND task_id=?5 AND execution_generation=?6 AND cancel_generation=?7 AND status='indeterminate'
+              AND EXISTS(SELECT 1 FROM hosted_room_driver_leases l JOIN hosted_rooms r ON r.room_id=l.room_id
+                WHERE l.room_id=?4 AND l.gateway_id=?8 AND l.authority_epoch=?9 AND l.process_generation=?10
+                AND l.lease_generation=?11 AND l.expires_at>?3 AND l.released_at IS NULL
+                AND r.disbanded_at IS NULL AND r.authority_gateway_id=?8 AND r.authority_epoch=?9)
+            """,[bsqlite.OwnedVal.text(status),result.clone(),.Real(hermes.store.now()),bsqlite.OwnedVal.text(d.room),
+                bsqlite.OwnedVal.text(attempt.id),.Int(attempt.execution),.Int(attempt.cancellation),
+                bsqlite.OwnedVal.text(d.gateway),.Int(d.epoch),bsqlite.OwnedVal.text(d.process),.Int(d.generation)])?
+        if n!=1 {return false}
+        if status=="deferred" {
+            let log=history(mut tx,d.room)?
+            let source=v[2].as_i64() ?? 0
+            if source<1 || source.to_u64()>log.len() {return true}
+            let a=plan(c,room,log[source.to_u64()-1],log)
+            for i in 0..a.members.len() {
+                if field(a.members[i],"member_id")==who.member {a.chosen=i}
+            }
+            let t=task(a,room,log)
+            t.id=attempt.id.clone()
+            t.turn=v[3].as_str() ?? ""
+            let body=coordinates(a,t)
+            body.int("seen_through_seq",std.num.max(source,t.watermark))
+            body.int("execution_generation",attempt.execution)
+            body.text("reason","member_unavailable")
+            let _=record(mut tx,d.room,hermes.store.RoomEvent {gateway:d.gateway.clone(),epoch:d.epoch,
+                id:"ddefer:${hermes.core.clip(digest(t.id),48)}:${attempt.execution}",kind:"turn.deferred",
+                actor:actor("gateway",d.gateway),payload:hermes.core.Obj.done(move body)})?
+        }
+        true
+    })?
+}
+
+/// A deferred discussion may already have ended. Its explicit retry must use
+/// the saved prompt, even if other members have spoken since the first attempt.
+priv fn resume_saved(mut db:bsqlite.Database,c:Config,d:hermes.store.Driver,room:std.json.Value,log:Vec<Entry>) -> bool
+    needs {hermes.core.Turns,hermes.core.SideModel,std.sys.Fs,std.sys.Clock} fails {bsqlite.Error,hermes.store.Error} {
+    let saved=db.query_params("""
+        SELECT task_id,thread_id,turn_id,source_event_seq,payload_json FROM hosted_room_driver_tasks
+        WHERE room_id=?1 AND execution_generation>0 AND status IN ('queued','settled','failed')
+        AND task_id NOT IN (SELECT task_id FROM hosted_room_policy_publications WHERE room_id=?1)
+        ORDER BY source_event_seq,created_at,task_id LIMIT 1
+        """,[bsqlite.OwnedVal.text(d.room)])?
+    if saved.is_empty() {return false}
+    let v=saved.rows[0].vals
+    let source=v[3].as_i64() ?? 0
+    if source<1 || source.to_u64()>log.len() {return false}
+    let opening=log[source.to_u64()-1]
+    if opening.kind!="message.user" {return false}
+    let id=v[0].as_str() ?? ""
+    let seen=source
+    for e in log {
+        if e.seq<=source {continue}
+        if e.kind=="room.stop_requested" || e.kind=="room.members_changed" {return false}
+        if field(e.body,"task_id")==id {
+            if e.kind=="turn.settled" || e.kind=="turn.failed" {return false}
+            if e.kind=="turn.deferred" {seen=number(e.body,"seen_through_seq").to_i64()}
+        }
+    }
+    let p=std.json.Value.parse(v[4].as_str() ?? "") ?? fail hermes.store.Error.Invalid("invalid task payload")
+    let t=hermes.store.DriverTask {id,thread:v[1].as_str() ?? "",turn:v[2].as_str() ?? "",source,watermark:seen,
+        profile:field(p,"target_profile"),member:hermes.core.text_at(p,"target_member_id"),prompt:field(p,"prompt"),
+        lead:hermes.core.flag_at(p,"lead_routing")==.Some(true)}
+    step(mut db,c,d,room,log,opening,false,.Some(t))?
+    true
+}

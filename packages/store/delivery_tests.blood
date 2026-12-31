@@ -1,0 +1,124 @@
+namespace hermes.store
+
+test "reply recovery observes owner generation, peer, retry budget and flood delays" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("delivery")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open(std.path.join(tmp.path(),"state.db"))?
+        defer bsqlite.Database.close(move db)
+        let old = Owner { pid: 7, started: 1 }
+        let owner = Owner { pid: 7, started: 2 }
+        let reply = Reply { id: "x",peer: Peer { key: "telegram:12",source: "telegram",chat: "12" },content: "hi" }
+        record_reply(mut db,reply,old)?
+        assert mark_reply(mut db,"x",old,.Attempting)?
+        assert retry_replies(mut db,"telegram","default",owner)?.is_empty()
+        let boot = retry_replies(mut db,"telegram","default",owner,.Some(old))?
+        assert boot.len()==1 && boot[0].content.contains("gateway restarted")
+        assert !mark_reply(mut db,"x",old,.Delivered)?
+        assert mark_reply(mut db,"x",owner,.Failed("send_path_degraded"))?
+        assert retry_replies(mut db,"telegram","other",owner)?.is_empty()
+        let retry = retry_replies(mut db,"telegram","default",owner)?
+        assert retry.len()==1 && retry[0].content=="♻️ Recovered reply — the messaging platform reconnected after the original delivery failed, so this may be a duplicate:\n\nhi"
+        assert mark_reply(mut db,"x",owner,.Failed("flood_control:75"))?
+        assert retry_replies(mut db,"telegram","default",owner)?.is_empty()
+        let _ = db.exec("UPDATE delivery_obligations SET updated_at=1")?
+        let flood = retry_replies(mut db,"telegram","default",owner)?
+        assert flood.len()==1 && flood[0].content.contains("rate limit refused")
+        assert mark_reply(mut db,"x",owner,.Failed("send_path_degraded"))?
+        assert retry_replies(mut db,"telegram","default",owner)?.is_empty()
+        assert db.query("SELECT obligation_id FROM delivery_obligations WHERE state='abandoned' AND attempts=3")?.len()==1
+        assert flood_wait("flood_control:bad")==60.0 && flood_wait("Flood control exceeded. Retry in 8.5 seconds")==8.5
+        assert flood_wait("flood_control:75")==75.0
+        reply.id="y"
+        record_reply(mut db,reply,owner)?
+        assert mark_reply(mut db,"y",owner,.Failed("peer_must_write_first"))?
+        let _ = db.exec("UPDATE delivery_obligations SET updated_at=1")?
+        assert retry_replies(mut db,"telegram","default",owner)?.is_empty()
+        assert retry_replies(mut db,"telegram","default",owner,.None,.Some("13"))?.is_empty()
+        let delayed = retry_replies(mut db,"telegram","default",owner,.None,.Some("12"))?
+        assert delayed.len()==1 && delayed[0].content.contains("until you wrote again")
+        assert mark_reply(mut db,"y",owner,.Delivered)?
+        reply.id="z"
+        record_reply(mut db,reply,owner)?
+        assert db.query("SELECT obligation_id FROM delivery_obligations")?.len()==2
+        let _ = db.exec("UPDATE delivery_obligations SET state='failed',created_at=1")?
+        assert retry_replies(mut db,"telegram","default",owner)?.is_empty()
+        assert db.query("SELECT obligation_id FROM delivery_obligations WHERE state='abandoned'")?.len()==2
+    }
+}
+
+test "reply ledger prunes old settlements first and preserves the newest 500" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ledger")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open(std.path.join(tmp.path(),"state.db"))?
+        defer bsqlite.Database.close(move db)
+        let owner = Owner { pid: 12, started: 7 }
+        let r = Reply { id: "done", peer: Peer { source: "telegram",key: "x",chat: "2" }, content: "ok" }
+        record_reply(mut db,r,owner)?
+        let _ = db.exec("UPDATE delivery_obligations SET state='delivered',updated_at=1")?
+        r.id="keep"
+        record_reply(mut db,r,owner)?
+        assert db.query("SELECT obligation_id FROM delivery_obligations")?.len()==1
+        db.transaction_immediate(|mut tx: bsqlite.Database| {
+            for i in 0..500u64 {
+                let _ = tx.exec_params("""
+                    INSERT INTO delivery_obligations(obligation_id,session_key,platform,chat_id,content,state,created_at,updated_at)
+                    VALUES(?,'x','telegram','2','hi','pending',1,?)
+                    """,[bsqlite.OwnedVal.text("$i"),.Int(i.to_i64())])?
+            }
+        })?
+        r.id="new"
+        record_reply(mut db,r,owner)?
+        assert db.query("SELECT obligation_id FROM delivery_obligations")?.len()==500
+        assert db.query("SELECT obligation_id FROM delivery_obligations WHERE obligation_id IN ('0','1')")?.is_empty()
+    }
+}
+
+test "settlement and reply commit together, one owner can attempt and terminal retries stay closed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("outbox")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"state.db")
+        let old=Owner { pid:3, started:5 }
+        let owner=Owner { pid:4, started:6 }
+        let r=Reply { id:obligation_id("key","1","hi"),peer:Peer { key:"key",source:"telegram",chat:"c" },content:"hi" }
+        {
+            let db=open(path)?
+            defer bsqlite.Database.close(move db)
+            assert reply_owners(mut db,"telegram","default")?.is_empty()
+            create(mut db,NewSession { id:"s" })?
+            let e=begin_epoch(mut db,"old")?
+            let _=admit(mut db,e,Admission { principal:"p",session_id:"s",request_id:"1",input:.Str("a") })?
+            let t=claim(mut db,e,"s")? ?? fail Error.Invalid("missing")
+            let _=db.exec("CREATE TABLE delivery_obligations(broken TEXT)")?
+            let refused: Option<()> = try settle(mut db,t,"completed",.Null,[],[],"",.Some((r.clone(),old)))
+            assert refused.is_none() && db.query("SELECT 1 FROM session_admissions WHERE status='started'")?.len()==1
+            let _=db.exec("DROP TABLE delivery_obligations")?
+            settle(mut db,t,"completed",.Null,[],[],"",.Some((r.clone(),old)))?
+            assert reply_owners(mut db,"telegram","another")?.is_empty()
+        }
+        let db=open(path)?
+        defer bsqlite.Database.close(move db)
+        let owners=reply_owners(mut db,"telegram","default")?
+        assert owners.len()==1 && owners[0].pid==3 && owners[0].started==5
+        let recovered=retry_replies(mut db,"telegram","default",owner,.Some(old))?
+        assert recovered.len()==1 && recovered[0].content=="hi"
+        assert retry_replies(mut db,"telegram","default",owner,.Some(old))?.is_empty()
+        assert mark_reply(mut db,r.id,owner,.Delivered)?
+        record_reply(mut db,r,old)?
+        assert !mark_reply(mut db,r.id,old,.Attempting)?
+        assert reply_owners(mut db,"telegram","default")?.is_empty()
+        assert flood_retry_delay("flood_control:bad")==62.0 && flood_retry_delay("flood_control:9999")==902.0
+        assert flood_retry_delay("flood_control:10")==12.0
+        for i in 0..21u64 {
+            r.id="peer-$i"
+            record_reply(mut db,r,owner)?
+            assert mark_reply(mut db,r.id,owner,.Attempting)?
+            assert !mark_reply(mut db,r.id,owner,.Attempting)?
+            assert mark_reply(mut db,r.id,owner,.Failed("peer_must_write_first"))?
+        }
+        let delayed=retry_replies(mut db,"telegram","default",owner,.None,.Some("c"))?
+        assert delayed.len()==20 && delayed[0].id=="peer-1"
+    }
+}

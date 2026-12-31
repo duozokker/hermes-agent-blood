@@ -1,0 +1,534 @@
+/// The `/api/sessions` routes: conversations in the session database, listed, read, changed, branched and deleted.
+namespace hermes.server
+
+priv const PREVIEW_CHARS: u64 = 60
+priv const MAX_PAGE: u64 = 500
+priv const SOURCES: [str; 8] = ["api_server", "hermes_browser", "cli", "telegram", "discord", "slack", "desktop", "dashboard"]
+
+/// When something last happened in session `s`.
+priv const LAST_ACTIVE: str = "max(s.started_at,coalesce(s.last_activity_at,0),coalesce((SELECT max(timestamp) FROM messages WHERE session_id=s.id),0))"
+/// What clients may know about session `s`; the prompt and the model settings only by their presence.
+priv const SESSION_COLUMNS: str = """
+    s.id,s.source,s.user_id,s.model,s.title,s.started_at,s.ended_at,s.end_reason,s.message_count,s.tool_call_count,
+    s.input_tokens,s.output_tokens,s.cache_read_tokens,s.cache_write_tokens,s.reasoning_tokens,s.estimated_cost_usd,
+    s.actual_cost_usd,s.api_call_count,s.parent_session_id,s.pinned,s.archived,s.hidden,s.last_read_at,
+    coalesce(s.system_prompt,'')<>'' OR s.system_prompt_hash IS NOT NULL AS has_system_prompt,
+    coalesce(s.model_config,'') NOT IN ('','{}') AS has_model_config,
+    json_extract(s.model_config,'$$._delegate_from') IS NOT NULL AS is_internal_child
+    """
+priv const FLAGS: [str; 7] = ["pinned", "archived", "hidden", "unread", "has_system_prompt", "has_model_config", "is_internal_child"]
+priv const MESSAGE_COLUMNS: str = """
+    id,session_id,role,content,tool_call_id,tool_calls,tool_name,timestamp,token_count,finish_reason,reasoning,
+    reasoning_content,display_kind,_compressed_summary
+    """
+
+/// The query string as an object of texts; the last of two equal names wins.
+pub fn query_of(req: http.Request) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    let pairs = http.parse_query_pairs(std.text.from_utf8_lossy(req.query())) catch { _ => return .Null }
+    for (name, value) in pairs { o.text(name, value) }
+    hermes.core.Obj.done(move o)
+}
+
+/// The session database of a home: `chosen` when the program picked it already.
+pub fn store_path(home: str, chosen: str = "") -> str needs { std.sys.Fs } {
+    if !chosen.is_empty() { return chosen.clone() }
+    // The program tells the user about the other file once, when it starts.
+    provide { std.sys.Stdio.Capture } { hermes.store.choose_path(home) }
+}
+
+/// Answers one route of the family.
+pub fn session_answer(site: ApiSite, hub: Hub, route: str, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused }
+{
+    let gone = refuse(503, "Session database unavailable", "session_db_unavailable")
+    if site.home.is_empty() { fail gone }
+    let db = hermes.store.open(store_path(site.home, site.state_path)) catch { _ => fail gone }
+    defer bsqlite.Database.close(move db)
+    session_route(mut db, site, hub, route, req) catch {
+        Refused { response, message } => fail Refused { response, message },
+        _ => fail gone,
+    }
+}
+
+priv fn session_route(mut db: bsqlite.Database, site: ApiSite, hub: Hub, route: str, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, bsqlite.Error, hermes.store.Error }
+{
+    let id = req.param(0) ?? ""
+    match route {
+        "GET /api/sessions" => return list_page(mut db, query_of(req))?,
+        "POST /api/sessions" => return create_session(mut db, site, body_object(req)?)?,
+        _ => {},
+    }
+    if session_json(mut db, id)? is .None { fail missing_session(id) }
+    match route {
+        "GET /api/sessions/{session_id}" => one_session(mut db, id, 200)?,
+        "POST /api/sessions/{session_id}/model" => lock_model(mut db, site, id, body_object(req)?)?,
+        "PATCH /api/sessions/{session_id}" => change_session(mut db, id, body_object(req)?)?,
+        "DELETE /api/sessions/{session_id}" => {
+            if hub.is_busy(id) { fail busy_session(id) }
+            let removed = delete_session(mut db, id, false)?
+            let o = hermes.core.Obj.new()
+            o.text("object", "hermes.session.deleted")
+            o.text("id", id)
+            o.flag("deleted", !removed.is_empty())
+            json_reply(200, hermes.core.Obj.done(move o))
+        },
+        "GET /api/sessions/{session_id}/messages" => {
+            let (latest, data, page) = message_page(mut db, id, query_of(req))?
+            let o = hermes.core.Obj.new()
+            o.text("object", "list")
+            o.text("session_id", latest)
+            o.list("data", data)
+            o.put("pagination", page)
+            json_reply(200, hermes.core.Obj.done(move o))
+        },
+        "GET /api/sessions/{session_id}/messages/{message_id}" => {
+            let (latest, message) = one_message(mut db, id, req.param(1) ?? "")?
+            let o = hermes.core.Obj.new()
+            o.text("object", "hermes.message")
+            o.text("session_id", latest)
+            o.put("data", message)
+            json_reply(200, hermes.core.Obj.done(move o))
+        },
+        "POST /api/sessions/{session_id}/fork" => fork_session(mut db, id, body_object(req)?)?,
+        other => not_ported(other),
+    }
+}
+
+priv fn missing_session(id: str) -> Refused { refuse(404, "Session not found: $id", "session_not_found") }
+
+priv fn busy_session(id: str) -> Refused {
+    refuse(409, "session '$id' (or a delegate child) has an active turn lease or compression lock", "session_active_turn")
+}
+
+/// Row `at` as an object, one field for each column.
+priv fn row_json(rows: bsqlite.RowSet, at: u64) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    for i in 0..rows.columns.len() {
+        let name = rows.columns[i].name
+        match rows.rows[at].vals[i] {
+            .Null => o.null(name),
+            .Int(n) => if is_one_of(name, FLAGS) { o.flag(name, n != 0) } else { o.int(name, n) },
+            .Real(n) => o.float(name, n),
+            v => o.text(name, v.as_str() ?? ""),
+        }
+    }
+    o
+}
+
+priv fn session_json(mut db: bsqlite.Database, id: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT $SESSION_COLUMNS FROM sessions s WHERE s.id=?", [bsqlite.OwnedVal.text(id)])?
+    if rows.is_empty() { return .None }
+    .Some(hermes.core.Obj.done(row_json(rows, 0)))
+}
+
+priv fn one_session(mut db: bsqlite.Database, id: str, status: u16) -> http.Response needs { std.sys.Fs } fails { bsqlite.Error } {
+    let o = hermes.core.Obj.new()
+    o.text("object", "hermes.session")
+    o.put("session", session_json(mut db, id)? ?? .Null)
+    json_reply(status, hermes.core.Obj.done(move o))
+}
+
+pub struct ListFilter {
+    /// Empty lists every source.
+    pub sources: Vec<str> = []
+    pub not_sources: Vec<str> = []
+    pub title: str = ""
+    pub children: bool = false
+    pub hidden: bool = false
+    pub archived: bool = false
+    pub only_archived: bool = false
+    /// By start instead of latest activity.
+    pub by_start: bool = false
+    pub min_messages: u64 = 0
+    pub limit: u64 = 50
+    pub offset: u64 = 0
+}
+
+/// Conversations by latest activity. A compressed one is listed once, as its latest segment. Pinned ones
+/// the page missed come after it. Answers the page and how many there are in all.
+pub fn list_rows(mut db: bsqlite.Database, f: ListFilter) -> (Vec<std.json.Value>, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // The markers decide what a child is: a branch and a reset are conversations of their own.
+    let found = db.query_params("""
+        SELECT s.id,$LAST_ACTIVE,s.end_reason='compression',s.pinned,s.archived,s.started_at FROM sessions s
+        WHERE (?1 OR s.parent_session_id IS NULL OR json_extract(s.model_config,'$$._branched_from') IS NOT NULL
+               OR json_extract(s.model_config,'$$._reset_from') IS NOT NULL)
+          AND (?1 OR json_extract(s.model_config,'$$._delegate_from') IS NULL)
+          AND (?2='[]' OR s.source IN (SELECT value FROM json_each(?2))) AND s.source NOT IN (SELECT value FROM json_each(?3))
+          AND (?4 OR s.archived=0 OR s.pinned=1) AND (NOT ?5 OR s.archived=1) AND (?6 OR s.hidden=0) AND s.message_count>=?7
+        """, [
+        bsqlite.OwnedVal.bool(f.children), bsqlite.OwnedVal.text(text_list(f.sources)), bsqlite.OwnedVal.text(text_list(f.not_sources))
+        bsqlite.OwnedVal.bool(f.archived), bsqlite.OwnedVal.bool(f.only_archived), bsqlite.OwnedVal.bool(f.hidden), .Int(f.min_messages.to_i64())
+    ])?
+    let all: Vec<ListedRow> = []
+    for row in found.rows {
+        let v = row.vals
+        let root = v[0].as_str() ?? ""
+        let entry = ListedRow { root: root.clone(), tip: root, active_at: hermes.store.real(v[1]), pinned: v[3].as_i64() == .Some(1), archived: v[4].as_i64() == .Some(1) }
+        if !f.children && v[2].as_i64() == .Some(1) {
+            let chain = hermes.store.lineage(mut db, entry.root)?
+            if !chain.is_empty() { entry.tip = chain[chain.len() - 1].clone() }
+            let last = db.query_params("SELECT $LAST_ACTIVE FROM sessions s WHERE s.id=?", [bsqlite.OwnedVal.text(entry.tip)])?
+            if !last.is_empty() { entry.active_at = hermes.store.real(last.rows[0].vals[0]) }
+        }
+        entry.order = if f.by_start { hermes.store.real(v[5]) } else { entry.active_at }
+        all.push(move entry)
+    }
+    all.sort_by({ a, b => if a.order > b.order { .Less } else if a.order < b.order { .Greater } else { b.root.cmp(a.root) } })
+    let out: Vec<std.json.Value> = []
+    let late: Vec<std.json.Value> = []
+    let place: u64 = 0
+    for entry in all {
+        let paged = f.archived || !entry.archived
+        let inside = paged && place >= f.offset && place < f.offset + f.limit
+        if paged { place += 1 }
+        if !inside && !entry.pinned { continue }
+        let .Some(shown) = listed_json(mut db, entry)? else { continue }
+        if !f.title.is_empty() && hermes.core.text_or(shown, "title", "").trim() != f.title { continue }
+        if inside { out.push(move shown) } else { late.push(move shown) }
+    }
+    out.append_move(move late)
+    (out, place)
+}
+
+priv struct ListedRow {
+    root: str
+    tip: str
+    active_at: f64
+    order: f64 = 0.0
+    pinned: bool
+    archived: bool
+}
+
+priv fn text_list(items: Vec<str>) -> str { hermes.core.list(items.map({ i => std.json.Value.Str(i.clone()) })).encode() }
+
+priv fn listed_json(mut db: bsqlite.Database, entry: ListedRow) -> Option<std.json.Value> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("""
+        SELECT $SESSION_COLUMNS,
+            s.last_read_at IS NOT NULL AND coalesce((SELECT max(timestamp) FROM messages WHERE session_id=s.id),0)>s.last_read_at AS unread
+        FROM sessions s WHERE s.id=?
+        """, [bsqlite.OwnedVal.text(entry.tip)])?
+    if rows.is_empty() { return .None }
+    let o = row_json(rows, 0)
+    o.float("last_active", entry.active_at)
+    let first = db.query_params("""
+        SELECT content FROM messages WHERE session_id=? AND role='user' AND _compressed_summary=0
+            AND coalesce(display_kind,'')<>'hidden' ORDER BY id LIMIT 1
+        """, [bsqlite.OwnedVal.text(entry.root)])?
+    let text = if first.is_empty() { "" } else { hermes.store.plain_content(first.rows[0].vals[0].as_str() ?? "") }
+    let flat = std.text.join(text.split_whitespace(), " ")
+    let head = hermes.store.take_chars(flat, PREVIEW_CHARS)
+    o.text("preview", if head.len() < flat.len() { "$head..." } else { head })
+    if entry.tip != entry.root { o.text("_lineage_root_id", entry.root) }
+    .Some(hermes.core.Obj.done(move o))
+}
+
+/// A count from the query, `fallback` when it is not one, at most `most`.
+priv fn count_of(query: std.json.Value, name: str, fallback: u64, most: u64) -> u64 {
+    std.num.min(std.text.parse_u64(hermes.core.text_or(query, name, "").trim()) ?? fallback, most)
+}
+
+priv fn list_page(mut db: bsqlite.Database, query: std.json.Value) -> http.Response needs { std.sys.Fs } fails { bsqlite.Error } {
+    let title = hermes.core.text_or(query, "title", "").trim()
+    let f = ListFilter {
+        sources: split_list(hermes.core.text_or(query, "source", "")), title: title.clone(), children: wants(query, "include_children", false)
+        // Hidden ones only for who knows the title: this listing does not reveal them.
+        hidden: !title.is_empty() && wants(query, "include_hidden", false)
+        limit: count_of(query, "limit", 50, 200), offset: count_of(query, "offset", 0, 1_000_000)
+    }
+    let (data, _) = list_rows(mut db, f)?
+    let counted: u64 = 0
+    for row in data { if hermes.core.flag_at(row, "pinned") != .Some(true) { counted += 1 } }
+    let o = hermes.core.Obj.new()
+    o.text("object", "list")
+    o.list("data", move data)
+    o.uint("limit", f.limit)
+    o.uint("offset", f.offset)
+    o.flag("has_more", counted >= f.limit)
+    json_reply(200, hermes.core.Obj.done(move o))
+}
+
+/// The id a client asked for, or a new one.
+priv fn wanted_id(body: std.json.Value) -> str needs { std.sys.Clock, std.sys.Random } fails { Refused } {
+    let given = first_text([scalar_text(body, "id"), scalar_text(body, "session_id")])
+    if given.is_empty() { return new_id("api_${unix_seconds()}_", 8) }
+    let id = given.trim()
+    if id.is_empty() || is_path_unsafe(id) { fail refuse(400, "Invalid session ID", "invalid_session_id") }
+    if id.len() > MAX_SESSION_HEADER { fail refuse(400, "Session ID too long", "invalid_session_id") }
+    id
+}
+
+/// A text, or a number as text.
+priv fn scalar_text(body: std.json.Value, key: str) -> str {
+    match hermes.core.at(body, key) {
+        .None | .Some(.Null) | .Some(.Bool(_)) => "",
+        .Some(.Str(s)) => s.clone(),
+        .Some(v) => v.encode(),
+    }
+}
+
+priv fn create_session(mut db: bsqlite.Database, site: ApiSite, body: std.json.Value) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, bsqlite.Error, hermes.store.Error }
+{
+    let id = wanted_id(body)?
+    let prompt: Option<str> = match hermes.core.at(body, "system_prompt") {
+        .None | .Some(.Null) => .None,
+        .Some(.Str(s)) => .Some(s.clone()),
+        _ => fail refuse(400, "system_prompt must be a string", "invalid_system_prompt"),
+    }
+    let lock = read_ask(site, body)
+    let is_locked = wants(body, "require_model_lock", false)
+    if is_locked { check_lock(lock)? }
+    let source = std.text.ascii_lower_str(hermes.core.text_or(body, "source", "").trim())
+    if source == "browser" { source = "hermes_browser" }
+    if !is_one_of(source, SOURCES) { source = "api_server" }
+    let taken = db.query_params("""
+        SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1),EXISTS(SELECT 1 FROM state_meta WHERE key='gateway.retired_session.v1.'||?1)
+        """, [bsqlite.OwnedVal.text(id)])?.rows[0].vals
+    if taken[0].as_i64() == .Some(1) { fail refuse(409, "Session already exists: $id", "session_exists") }
+    if taken[1].as_i64() == .Some(1) { fail refuse(409, "Session was deleted; its id cannot be reused: $id", "session_deleted") }
+    let title = hermes.core.at(body, "title") ?? .Null
+    let model = clean_text(body, "model")
+    hermes.store.create(mut db, hermes.store.NewSession { id: id.clone(), source, model: if model.is_empty() || model == site.model { .None } else { .Some(model) } })?
+    let _ = db.exec_params("UPDATE sessions SET system_prompt=? WHERE id=?", [hermes.store.nullable(prompt), bsqlite.OwnedVal.text(id)])?
+    if !(title is .Null) {
+        if retitle(mut db, id, scalar_text(body, "title"))? is .Some(why) {
+            let _ = db.exec_params("DELETE FROM sessions WHERE id=?", [bsqlite.OwnedVal.text(id)])?
+            fail why
+        }
+    }
+    if is_locked { keep_lock(mut db, id, lock, true)? }
+    one_session(mut db, id, 201)?
+}
+
+/// Sets a title, or says why it cannot be used.
+priv fn retitle(mut db: bsqlite.Database, id: str, title: str) -> Option<Refused> needs { std.sys.Fs } fails { bsqlite.Error, hermes.store.Error } {
+    let refused: Option<Refused> = try { let _ = hermes.store.set_title(mut db, id, title, .User)?; .None } catch {
+        hermes.store.Error.Conflict { holder } => .Some(refuse(400, "Title '$title' is already in use by session $holder", "invalid_title")),
+        hermes.store.Error.Invalid { message } => .Some(refuse(400, message, "invalid_title")),
+        _ => ?,
+    }
+    refused
+}
+
+priv fn change_session(mut db: bsqlite.Database, id: str, body: std.json.Value) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } fails { Refused, bsqlite.Error, hermes.store.Error }
+{
+    let unknown: Vec<str> = []
+    hermes.core.each_field(body) { key, _v =>
+        if !is_one_of(key, ["title", "end_reason", "pinned", "archived", "hidden", "unread"]) { unknown.push(key.clone()) }
+    }
+    if !unknown.is_empty() {
+        unknown.sort()
+        fail refuse(400, "Unsupported session fields: ${std.text.join(unknown, ", ")}", "unsupported_session_field")
+    }
+    for flag in ["pinned", "archived", "hidden", "unread"] {
+        if hermes.core.at(body, flag) is .Some(v) && !(v is .Bool(_)) { fail refuse(400, "'$flag' must be a boolean", "invalid_session_field") }
+    }
+    if hermes.core.at(body, "title") is .Some(_) { if retitle(mut db, id, scalar_text(body, "title"))? is .Some(why) { fail why } }
+    // Pinning unhides, so it comes after `hidden`.
+    if hermes.core.flag_at(body, "archived") is .Some(on) { hermes.store.set_flag(mut db, id, .Archived, on)? }
+    if hermes.core.flag_at(body, "hidden") is .Some(on) { hermes.store.set_flag(mut db, id, .Hidden, on)? }
+    if hermes.core.flag_at(body, "pinned") is .Some(on) { hermes.store.set_flag(mut db, id, .Pinned, on)? }
+    match hermes.core.flag_at(body, "unread") {
+        .Some(true) => { let _ = db.exec_params("UPDATE sessions SET last_read_at=0 WHERE id=?", [bsqlite.OwnedVal.text(id)])? },
+        .Some(false) => hermes.store.set_flag(mut db, id, .Read, true)?,
+        .None => {},
+    }
+    let reason = scalar_text(body, "end_reason")
+    if !reason.is_empty() { let _ = hermes.store.end_session(mut db, id, reason)? }
+    one_session(mut db, id, 200)?
+}
+
+/// Deletes a session with the runs it delegated, and with `chain` every segment of the same conversation.
+/// Its other children stay. The id is marked, so that nothing writes to it again. Answers the removed ids.
+pub fn delete_session(mut db: bsqlite.Database, id: str, chain: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Refused, bsqlite.Error } {
+    let at = std.sys.Clock.wall().ns.to_f64() / 1.0e9
+    let segments: Vec<str> = if chain { hermes.store.lineage(mut db, id)? } else { [id.clone()] }
+    let removed: Option<Vec<str>> = db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<Vec<str>> {
+        let doomed = segments.clone()
+        let i: u64 = 0
+        while i < doomed.len() {
+            let children = tx.query_params("SELECT id FROM sessions WHERE json_extract(model_config,'$$._delegate_from')=?1 OR (parent_session_id=?1 AND json_extract(model_config,'$$._delegate_from') IS NOT NULL)",
+                [bsqlite.OwnedVal.text(doomed[i])])?
+            for c in children.rows {
+                let child = c.vals[0].as_str() ?? ""
+                if !doomed.contains(child) { doomed.push(child) }
+            }
+            i += 1
+        }
+        for d in doomed {
+            let held = tx.query_params("""
+                SELECT 1 FROM session_turn_leases WHERE conversation_id=?1 AND expires_at>?2
+                UNION ALL SELECT 1 FROM compression_locks WHERE session_id=?1 AND expires_at>?2
+                """, [bsqlite.OwnedVal.text(d), .Real(at)])?
+            if !held.is_empty() { return .None }
+        }
+        for d in doomed {
+            let key = [bsqlite.OwnedVal.text(d)]
+            for sql in [
+                "DELETE FROM worker_receipts WHERE execution_id IN (SELECT execution_id FROM worker_executions WHERE session_id=?)",
+                "DELETE FROM worker_executions WHERE session_id=?",
+                "DELETE FROM session_admissions WHERE target_session_id=?",
+                "DELETE FROM gateway_routing WHERE json_valid(entry_json) AND json_extract(entry_json,'$$.session_id')=?",
+                "UPDATE sessions SET parent_session_id=NULL WHERE parent_session_id=?",
+                "DELETE FROM messages WHERE session_id=?",
+                "DELETE FROM sessions WHERE id=?",
+            ] { let _ = tx.exec_params(sql, key)? }
+            let mark = hermes.core.Obj.new()
+            mark.float("retired_at", at)
+            mark.flag("own", true)
+            let _ = tx.exec_params("INSERT OR REPLACE INTO state_meta(key,value) VALUES('gateway.retired_session.v1.'||?,?)",
+                [bsqlite.OwnedVal.text(d), bsqlite.OwnedVal.text(mark.encode())])?
+        }
+        let _ = tx.exec("DELETE FROM system_prompts WHERE hash NOT IN (SELECT system_prompt_hash FROM sessions WHERE system_prompt_hash IS NOT NULL)")?
+        .Some(doomed)
+    })?
+    removed ?? fail busy_session(id)
+}
+
+/// Starts a new conversation with this one's transcript, and ends this one as branched.
+priv fn fork_session(mut db: bsqlite.Database, id: str, body: std.json.Value) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, bsqlite.Error, hermes.store.Error }
+{
+    let fork_id = wanted_id(body)?
+    if session_json(mut db, fork_id)? is .Some(_) { fail refuse(409, "Session already exists: $fork_id", "session_exists") }
+    let marker = hermes.core.Obj.new()
+    marker.text("_branched_from", id)
+    let source = db.query_params("SELECT model,title,system_prompt,system_prompt_hash FROM sessions WHERE id=?", [bsqlite.OwnedVal.text(id)])?.rows[0].vals
+    hermes.store.create(mut db, hermes.store.NewSession {
+        id: fork_id.clone(), source: "api_server", model: source[0].as_str(), parent: .Some(id.clone()), model_config: .Some(marker.encode())
+    })?
+    let _ = db.exec_params("UPDATE sessions SET system_prompt=?,system_prompt_hash=? WHERE id=?", [source[2].clone(), source[3].clone(), bsqlite.OwnedVal.text(fork_id)])?
+    let _ = hermes.store.end_session(mut db, id, "branched")?
+    let rows = hermes.store.transcript(mut db, id, .Active, 0)?
+    hermes.store.replace_transcript(mut db, fork_id, .Destructive, rows)?
+    let title = scalar_text(body, "title")
+    if title.is_empty() { title = hermes.store.next_title(mut db, source[1].as_str() ?? "fork")? }
+    if retitle(mut db, fork_id, title)? is .Some(why) { fail why }
+    one_session(mut db, fork_id, 201)?
+}
+
+/// A stored message for a client. The summary a compaction left is not one.
+priv fn message_json(rows: bsqlite.RowSet, at: u64, preview: u64) -> std.json.Value {
+    let raw = hermes.core.Obj.done(row_json(rows, at))
+    let summary = hermes.core.uint_at(raw, "_compressed_summary") == .Some(1)
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(raw) { key, value =>
+        match key {
+            "_compressed_summary" => {},
+            "content" => {
+                let content = if summary { std.json.Value.Str("") } else { hermes.store.decode_content(value.as_str() ?? "") }
+                let full = content.as_str() ?? ""
+                let head = if preview > 0 && hermes.core.text_or(raw, "role", "") == "tool" { hermes.store.take_chars(full, preview) } else { full.clone() }
+                if head.len() == full.len() { o.put("content", content) } else {
+                    o.text("content", head)
+                    o.flag("content_truncated", true)
+                    o.uint("content_bytes", full.len())
+                    o.uint("content_chars", std.text.char_count(full))
+                }
+            },
+            "tool_calls" => o.put(key, std.json.Value.parse(value.as_str() ?? "") ?? .Null),
+            "display_kind" if summary => o.text(key, "hidden"),
+            _ => o.put(key, value.clone()),
+        }
+    }
+    hermes.core.Obj.done(move o)
+}
+
+/// Every segment of the conversation, as a bound JSON list, and its latest one.
+priv fn segments_of(mut db: bsqlite.Database, id: str) -> (bsqlite.OwnedVal, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids = hermes.store.lineage(mut db, id)?
+    if !ids.contains(id) { ids = [id.clone()] }
+    let names: Vec<std.json.Value> = []
+    for i in ids { names.push(.Str(i.clone())) }
+    (bsqlite.OwnedVal.text(hermes.core.list(move names).encode()), ids[ids.len() - 1].clone())
+}
+
+priv fn bad_page(why: str) -> Refused { refuse(400, why, "invalid_pagination") }
+
+/// An opaque place in a transcript, in upstream's form.
+priv fn cursor_of(root: str, row: u64, view_name: str) -> str {
+    let items: Vec<std.json.Value> = [
+        .Str("m1"), std.json.Value.from_u64(row), std.json.Value.from_u64(row), .Str(view_name.clone()), .Str(lineage_tag(root)),
+    ]
+    std.enc.base64_str(std.bytes.of_str(hermes.core.list(move items).encode()), .UrlNoPad)
+}
+
+priv fn lineage_tag(root: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(root)))[0..32].clone() }
+
+/// The row a cursor names.
+priv fn read_cursor(token: str, root: str, view_name: str) -> u64 fails { Refused } {
+    let broken = bad_page("invalid transcript cursor")
+    if token.is_empty() || token.len() > 512 { fail broken }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(token), .UrlNoPad) catch { _ => fail broken }
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(raw)) ?? .Null
+    let .List(parts) = v else { fail broken }
+    if parts.len() != 5 || parts[0].as_str() != .Some("m1") { fail broken }
+    if parts[3].as_str() != .Some(view_name.clone()) { fail bad_page("before_cursor view does not match include_compacted") }
+    if parts[4].as_str() != .Some(lineage_tag(root)) { fail bad_page("before_cursor belongs to a different session") }
+    match parts[1].as_i64() { .Some(n) if n > 0 => n.to_u64(), _ => fail broken }
+}
+
+/// A page of a transcript: the conversation's latest session, its messages and where the page lies.
+priv fn message_page(mut db: bsqlite.Database, id: str, query: std.json.Value) -> (str, Vec<std.json.Value>, std.json.Value)
+    needs { std.sys.Fs } fails { Refused, bsqlite.Error }
+{
+    let order = hermes.core.text_or(query, "order", "")
+    if !is_one_of(order, ["", "oldest", "latest"]) { fail bad_page("order must be one of: oldest, latest") }
+    let whole = "limit and offset must be non-negative integers"
+    let asked: Option<u64> = .None
+    if hermes.core.text_at(query, "limit") is .Some(text) { asked = .Some(std.text.parse_u64(text.trim()) ?? fail bad_page(whole)) }
+    let offset = std.text.parse_u64(hermes.core.text_or(query, "offset", "0").trim()) ?? fail bad_page(whole)
+    let preview: u64 = 0
+    let preview_text = hermes.core.text_or(query, "tool_preview_chars", "")
+    if !preview_text.is_empty() {
+        preview = std.text.parse_u64(preview_text.trim()) ?? 0
+        if preview < 1 || preview > 65536 { fail bad_page("tool_preview_chars must be an integer between 1 and 65536") }
+    }
+    let compacted = wants(query, "include_compacted", false)
+    let view_name = if compacted { "display" } else { "active" }
+    let (segments, latest_id) = segments_of(mut db, id)?
+    let root = hermes.store.lineage(mut db, id)?
+    let root_id = if root.is_empty() { id.clone() } else { root[0].clone() }
+    let before: Option<u64> = .None
+    if hermes.core.text_at(query, "before_cursor") is .Some(token) {
+        if order == "oldest" { fail bad_page("before_cursor is incompatible with order=oldest") }
+        if offset > 0 { fail bad_page("before_cursor is incompatible with offset") }
+        before = .Some(read_cursor(token, root_id, view_name)?)
+    }
+    let latest = order == "latest" || before is .Some(_) || (order.is_empty() && asked is .None)
+    let limit = std.num.min(asked ?? MAX_PAGE, MAX_PAGE)
+    let shown = if compacted { "(active=1 OR compacted=1)" } else { "active=1" }
+    let rows = db.query_params("""
+        SELECT * FROM (SELECT $MESSAGE_COLUMNS FROM messages WHERE session_id IN (SELECT value FROM json_each(?1)) AND $shown AND (?2 IS NULL OR id<?2)
+            ORDER BY id ${if latest { "DESC" } else { "ASC" }} LIMIT ?3 OFFSET ?4) ORDER BY id
+        """, [segments, match before { .Some(n) => .Int(n.to_i64()), .None => .Null }, .Int((limit + 1).to_i64()), .Int(offset.to_i64())])?
+    let more = rows.len() > limit
+    // The row past the page is the oldest one when reading backwards.
+    let from: u64 = if more && latest { rows.len() - limit } else { 0 }
+    let until = if more && !latest { limit } else { rows.len() }
+    let data: Vec<std.json.Value> = []
+    for i in from..until { data.push(message_json(rows, i, preview)) }
+    let page = hermes.core.Obj.new()
+    page.uint("limit", limit)
+    page.uint("offset", offset)
+    page.text("order", if !order.is_empty() { order } else if latest { "latest" } else { "oldest" })
+    page.uint("returned", data.len())
+    if latest {
+        page.flag("has_more", more && limit > 0)
+        if more && limit > 0 { page.text("next_cursor", cursor_of(root_id, hermes.core.uint_at(data[0], "id") ?? 0, view_name)) } else { page.null("next_cursor") }
+    }
+    (latest_id, data, hermes.core.Obj.done(move page))
+}
+
+/// One whole message and the conversation's latest session.
+priv fn one_message(mut db: bsqlite.Database, id: str, number: str) -> (str, std.json.Value) needs { std.sys.Fs } fails { Refused, bsqlite.Error } {
+    let (segments, latest_id) = segments_of(mut db, id)?
+    let row = (std.text.parse_u64(number) ?? 0).to_i64()
+    let rows = db.query_params("SELECT $MESSAGE_COLUMNS FROM messages WHERE id=? AND session_id IN (SELECT value FROM json_each(?)) AND (active=1 OR compacted=1)",
+        [bsqlite.OwnedVal.Int(row), segments])?
+    if rows.is_empty() { fail refuse(404, "Message not found", "message_not_found") }
+    (latest_id, message_json(rows, 0, 0))
+}

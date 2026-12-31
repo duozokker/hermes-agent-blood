@@ -1,0 +1,185 @@
+namespace hermes.kanban
+
+priv const PROTOCOL: str = "worker exited cleanly (rc=0) without kanban_complete, kanban_block or kanban_request_review — protocol violation. If the prior run already did the work, verify it and report it via kanban_complete (or kanban_request_review); a run without a terminal kanban call counts as failed no matter what it did."
+
+priv fn streak(mut db: bsqlite.Database,id: str,protocol: bool) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let count:i64=0
+    for r in rows(mut db,"SELECT outcome,metadata FROM task_runs WHERE task_id=? AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 100",[sql(id)])? {
+        if field(r,"outcome")=="rate_limited" {
+            if !protocol { count+=1 }
+        } else if protocol && (hermes.core.flag_at(hermes.core.at(r,"metadata") ?? .Null,"protocol_violation") ?? false) { count+=1 }
+        else { break }
+    }
+    count
+}
+
+pub fn cooldown(mut db: bsqlite.Database,id: str) -> bool needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let runs = rows(mut db,"SELECT * FROM task_runs WHERE task_id=? AND ended_at IS NOT NULL ORDER BY ended_at DESC,id DESC LIMIT 1",[sql(id)])?
+    !runs.is_empty() && field(runs[0],"outcome") == "rate_limited" && quota_held(mut db,id,runs[0])?
+}
+
+pub fn quota_held(mut db: bsqlite.Database,id: str,run: std.json.Value) -> bool needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let age = now()-number(run,"ended_at")
+    let delay:i64=300
+    let n=streak(mut db,id,false)?
+    let metadata = hermes.core.at(run,"metadata") ?? .Null
+    let failure = field(metadata,"failure_reason")
+    if !failure.is_empty() && failure!="billing" && failure!="rate_limit" && failure!="upstream_rate_limit" { return age<delay }
+    let reset = number(metadata,"quota_resets_at")
+    if reset>0 && reset<=now() { return n>1 && age<delay }
+    if reset>now() && reset-now()<=14*86400 { return true }
+    for _i in 1..n.to_u64() { delay=std.num.min(delay*2,21600) }
+    age<delay
+}
+
+/// Re-read the run inside the write lock. An exit arriving late can never bill a successor.
+pub fn exit_worker(mut db: bsqlite.Database,c: Lease,code: i64,limits: Limits,reason: str = "",expired: bool = false,quota_reset: i64 = 0,failure_reason: str = "",observed: Option<std.json.Value> = .None,deadline: str = "")
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
+    write_txn(mut db,|mut tx: bsqlite.Database| {
+        let t=task(mut tx,c.id)?
+        if !owns(c,t) || owner_pending(mut tx,c)? || expired && number(t,"claim_expires")>=now() { return }
+        if observed is .Some(snapshot) && (number(snapshot,"worker_pid")!=number(t,"worker_pid") ||
+            field(snapshot,"worker_started_at")!=field(t,"worker_started_at")) { return }
+        let source=field(previous(mut tx,c.id,"claimed",c.run)?,"source_status")
+        let retry=if source=="review" { "review" } else { "ready" }
+        let stale = deadline == "stale"
+        if stale && observed is .Some(before) && number(before,"last_heartbeat_at") != number(t,"last_heartbeat_at") { return }
+        let outcome=if !deadline.is_empty() { deadline.clone() } else if expired { "reclaimed" } else if code==75 { "rate_limited" } else { "crashed" }
+        let kind=if code==0 { "protocol_violation" } else { outcome.clone() }
+        let pid=number(t,"worker_pid")
+        let error=if !reason.is_empty() { reason.clone() } else if code==0 { PROTOCOL }
+            else if code==75 { "pid $pid exited rate-limited (quota wall) — requeued without counting a failure" }
+            else { "pid $pid exited with code $code" }
+        let limit=if value(t,"max_retries").is_null() { if code==0 { 3 } else { limits.failures } } else { number(t,"max_retries") }
+        let failures=number(t,"consecutive_failures")
+        let gave_up=false
+        if code==0 { gave_up=streak(mut tx,c.id,true)?+1>=limit }
+        else if code!=75 && !stale {
+            failures+=1
+            gave_up=code==78 || failures>=limit
+        }
+        let payload=hermes.core.Obj.new()
+        payload.text("claimer",c.lock)
+        payload.int("pid",pid)
+        payload.int("exit_code",code)
+        payload.text("retry_status",retry)
+        if code==0 { payload.flag("protocol_violation",true) }
+        if code==75 && quota_reset>0 { payload.int("quota_resets_at",quota_reset) }
+        if code==75 && !failure_reason.is_empty() { payload.text("failure_reason",failure_reason) }
+        if code==78 { payload.flag("terminal_provider",true) }
+        if !deadline.is_empty() && observed is .Some(before) {
+            payload.int("elapsed_seconds",now()-number(before,"active_start"))
+            if stale {
+                payload.int("timeout_seconds",limits.stale_timeout)
+                payload.put("last_heartbeat_at",hermes.core.at(before,"last_heartbeat_at") ?? .Null)
+                if value(before,"last_heartbeat_at").is_null() { payload.null("heartbeat_age_seconds") }
+                else { payload.int("heartbeat_age_seconds",now()-number(before,"last_heartbeat_at")) }
+            } else { payload.int("limit_seconds",number(before,"max_runtime_seconds")) }
+        }
+        if expired {
+            payload.flag("heartbeat_stale",stale_heartbeat(t))
+            payload.text("stale_lock",c.lock)
+            payload.int("claim_expires",number(t,"claim_expires"))
+            payload.int("now",now())
+        }
+        let data=hermes.core.Obj.done(move payload)
+        end_run(mut tx,c,outcome,outcome,"",data,error)?
+        let _ = tx.exec_params("""
+            UPDATE tasks SET status=?,claim_lock=NULL,claim_expires=NULL,worker_pid=NULL,worker_started_at=NULL,
+                current_run_id=NULL,last_heartbeat_at=NULL,consecutive_failures=?,last_failure_error=? WHERE id=?
+            """,[sql(if gave_up { "blocked" } else { retry }),.Int(failures),if stale { value(t,"last_failure_error") } else { sql(error) },sql(c.id)])?
+        event(mut tx,c.id,kind,data,c.run)?
+        if gave_up { event(mut tx,c.id,"gave_up",data,c.run)? }
+    })?
+}
+
+priv fn stale_heartbeat(t: std.json.Value) -> bool needs { std.sys.Clock } {
+    !value(t,"last_heartbeat_at").is_null() && now()-number(t,"last_heartbeat_at")>3600
+}
+
+pub fn maintain(mut db: bsqlite.Database,owner: str,limits: Limits) needs { std.sys.Fs,std.sys.Clock,Workers } fails { bsqlite.Error,Refused } {
+    let local=owner.split(":")[0].clone()
+    reap_terminal(mut db,local)?
+    for t in rows(mut db,"SELECT t.*,coalesce(r.started_at,t.started_at) AS active_start FROM tasks t LEFT JOIN task_runs r ON r.id=t.current_run_id WHERE t.status='running'",[])? {
+        let c=lease(t)
+        let pid=number(t,"worker_pid")
+        if owner_pending(mut db,c)? { continue }
+        if limits.reconcile && (c.lock.is_empty() || value(t,"claim_expires").is_null()) {
+            if pid<=1 || Workers.probe(pid,field(t,"worker_started_at")) is .Dead(_) { reconcile(mut db,t)? }
+            continue
+        }
+        let elapsed = now()-number(t,"active_start")
+        let maximum = number(t,"max_runtime_seconds")
+        let timeout = maximum > 0 && elapsed >= maximum && pid > 1 && c.lock.starts_with("$local:")
+        let stale = limits.stale_timeout > 0 && elapsed >= limits.stale_timeout &&
+            (value(t,"last_heartbeat_at").is_null() || now()-number(t,"last_heartbeat_at") >= 3600)
+        if (stale || timeout) && !value(t,"active_start").is_null() {
+            if pid > 1 {
+                let fingerprint = field(t,"worker_started_at")
+                let stopped = match Workers.probe(pid,fingerprint) {
+                    .Dead(_) => true,
+                    .Alive => c.lock.starts_with("$local:") && stop_verified(c.run,pid,fingerprint),
+                    .Unknown => false,
+                }
+                if !stopped {
+                    event(mut db,c.id,"reclaim_deferred",envelope("reason",.Str("heartbeat_stale_worker_alive")),c.run)?
+                    continue
+                }
+            }
+            let reason = if timeout { "elapsed ${elapsed}s > limit ${maximum}s" }
+                else if value(t,"last_heartbeat_at").is_null() { "no heartbeat ever" }
+                else { "no heartbeat for ${now()-number(t,"last_heartbeat_at")}s" }
+            exit_worker(mut db,c,-1,limits,reason,false,0,"",.Some(t.clone()),if timeout { "timed_out" } else { "stale" })?
+            continue
+        }
+        let expired= !value(t,"claim_expires").is_null() && number(t,"claim_expires")<now()
+        if pid>1 && c.lock.starts_with("$local:") {
+            if now()-number(t,"active_start")<limits.grace { continue }
+            match Workers.probe(pid,field(t,"worker_started_at")) {
+                .Alive | .Unknown => {
+                    if expired {
+                        let stale=stale_heartbeat(t)
+                        let _ = db.exec_params("UPDATE tasks SET claim_expires=? WHERE id=? AND current_run_id=? AND claim_expires<?",
+                            [bsqlite.OwnedVal.Int(now()+limits.ttl),sql(c.id),.Int(c.run),.Int(now())])?
+                        if stale { event(mut db,c.id,"reclaim_deferred",.Null,c.run)? }
+                    }
+                    continue
+                },
+                .Dead(code) => { exit_worker(mut db,c,code,limits,"",false,0,"",.Some(t.clone()))?
+                    continue },
+            }
+        }
+        if expired { exit_worker(mut db,c,-1,limits,"claim expired",true,0,"",.Some(t.clone()))? }
+    }
+    write_txn(mut db,|mut tx: bsqlite.Database| {
+        for t in rows(mut tx,"SELECT id FROM tasks WHERE status='scheduled' AND scheduled_until<=?",[bsqlite.OwnedVal.Int(now())])? {
+            let id=field(t,"id")
+            let status=if satisfied(mut tx,id)? { "ready" } else { "todo" }
+            let _ = tx.exec_params("UPDATE tasks SET status=?,scheduled_until=NULL WHERE id=?",[sql(status),sql(id)])?
+            let obj=hermes.core.Obj.new()
+            obj.flag("automatic",true)
+            obj.text("reason","scheduled deadline elapsed")
+            event(mut tx,id,"unblocked",hermes.core.Obj.done(move obj))?
+        }
+        let _ = promote_children(mut tx)?
+    })?
+}
+
+pub fn reconcile(mut db: bsqlite.Database,t: std.json.Value) needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
+    let c=lease(t)
+    write_txn(mut db,|mut tx: bsqlite.Database| {
+        if owner_pending(mut tx,c)? { return }
+        if tx.exec_params("""
+            UPDATE tasks SET status='ready',claim_lock=NULL,claim_expires=NULL,worker_pid=NULL,
+                worker_started_at=NULL,current_run_id=NULL,last_heartbeat_at=NULL
+            WHERE id=? AND status='running' AND claim_lock IS ? AND claim_expires IS ? AND worker_pid IS ?
+            """,[sql(c.id),value(t,"claim_lock"),value(t,"claim_expires"),value(t,"worker_pid")])?!=1 { return }
+        let data=select_fields(t,["claim_lock","claim_expires","worker_pid"])
+        data.text("reason","orphaned_running")
+        data.int("now",now())
+        let payload=hermes.core.Obj.done(move data)
+        end_run(mut tx,c,"reclaimed","reclaimed","",payload,"orphaned running card (broken claim bookkeeping)")?
+        let _ = insert_comment(mut tx,c.id,"dispatcher","reconciliation: card was 'running' with no valid claim (dead/gone worker) — requeued to ready")?
+        event(mut tx,c.id,"reconciled",payload,c.run)?
+    })?
+}

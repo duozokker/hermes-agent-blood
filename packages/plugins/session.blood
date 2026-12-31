@@ -1,0 +1,233 @@
+namespace hermes.plugins
+
+pub shareable service Processes {
+    fn schedule(watch: Watch) -> bool
+    fn watch() -> Option<Watch>
+    fn wake(watch: Watch, message: std.json.Value)
+    fn take_wake(session: str) -> Option<std.json.Value>
+    fn reset_wakes(session: str)
+    fn enqueue(job: Delivery) -> bool
+    fn delivery() -> Option<Delivery>
+    fn request(p: Profile, m: Manifest, method: str, params: std.json.Value, seconds: u64) -> std.json.Value fails { PluginError }
+}
+
+priv struct Worker {
+    child: Option<std.sys.IoChild> = .None
+    init: std.json.Value = .Null
+    id: u64 = 0
+    starts: u64 = 0
+    suppressed: Map<str,u64> = Map.new()
+}
+
+priv struct Slot {
+    path: str
+    worker: std.sync.Shared<std.sync.Mutex<Worker>>
+}
+
+priv fn release(move handle: std.sync.Shared<std.sync.Mutex<Worker>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move handle) { move w =>
+        let Worker { child, .. } = move w
+        if move child is .Some(c) {
+            c.close_stdin()
+            let _ = c.wait_within(100_000_000) ?? .None
+            // Clean up any descendants even when the leader exited on EOF.
+            c.abort()
+        }
+    }
+}
+
+priv struct Pool {
+    slots: Vec<Slot>
+    deliveries: Vec<Delivery> = []
+    waiting: Vec<Watch> = []
+    wakes: Vec<std.json.Value> = []
+    streaks: Map<str, u64> = Map.new<str, u64>()
+}
+
+priv fn shutdown(move pool: std.sync.Mutex<Pool>) needs { std.sys.Process } {
+    let Pool { slots, .. } = std.sync.Mutex.into_inner(move pool)
+    for s in move slots {
+        let Slot { worker, .. } = move s
+        release(move worker)
+    }
+}
+
+priv fn streak(w: Watch) -> str { "${w.session}\0${w.hook.event}\0${w.hook.command}" }
+
+pub layer Session: Processes needs { std.sys.Process, std.sys.Clock } {
+    let pool: std.sync.Mutex<Pool> = std.sync.Mutex.new(Pool { slots: Vec.new_linear<Slot>() })
+    defer shutdown(move pool)
+
+    fn schedule(watch: Watch) -> bool {
+        pool.with { mut state =>
+            let n = state.streaks.get(streak(watch)) ?? 0
+            let limit = watch.hook.max_consecutive_wakes
+            if (limit > 0 && n >= limit) || state.waiting.len() >= 64 { return false }
+            state.waiting.push(watch.clone())
+            true
+        }
+    }
+
+    fn watch() -> Option<Watch> { pool.with { mut state => state.waiting.try_remove(0) } }
+
+    fn wake(watch: Watch, message: std.json.Value) {
+        pool.with { mut state =>
+            let key = streak(watch)
+            let n = (state.streaks.get(key) ?? 0) + 1
+            state.streaks.insert(key, n)
+            if state.wakes.len() >= 64 { let _ = state.wakes.try_remove(0) }
+            state.wakes.push(hermes.config.with_field(message, "wake_number", std.json.Value.from_u64(n)))
+        }
+    }
+
+    fn take_wake(session: str) -> Option<std.json.Value> {
+        pool.with { mut state =>
+            for i in 0..state.wakes.len() {
+                if hermes.core.text_or(state.wakes[i], "parent_session_id", "") == session {
+                    return state.wakes.try_remove(i)
+                }
+            }
+            .None
+        }
+    }
+
+    fn reset_wakes(session: str) {
+        pool.with { mut state =>
+            for key in state.streaks.keys_view().to_vec() {
+                if key.starts_with("$session\0") { let _ = state.streaks.remove(key) }
+            }
+        }
+    }
+
+    fn enqueue(job: Delivery) -> bool {
+        pool.with { mut state =>
+            if state.deliveries.len() >= 256 { return false }
+            state.deliveries.push(job.clone())
+            true
+        }
+    }
+
+    fn delivery() -> Option<Delivery> { pool.with { mut state => state.deliveries.try_remove(0) } }
+
+    fn request(p: Profile, m: Manifest, method: str, params: std.json.Value, seconds: u64) -> std.json.Value fails { PluginError } {
+        let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
+        let identity = "${p.home}\0${m.dir}"
+        let handle = pool.with { mut state =>
+            for slot in state.slots {
+                if slot.path == identity { return slot.worker.share() }
+            }
+            let worker = std.sync.Shared.new_mutex<Worker>(Worker {})
+            state.slots.push(Slot { path: identity.clone(), worker: worker.share() })
+            move worker
+        }
+        defer release(move handle)
+        loop {
+            let result = handle.try_with_mutex { mut w => try w.request(p, m, method, params, deadline) }
+            match result {
+                .Some(.Ok(value)) => return value.clone(),
+                .Some(.Err(err)) => fail err,
+                .None => {
+                    if std.sys.Clock.now() >= deadline { fail timeout() }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                },
+            }
+        }
+    }
+}
+
+priv fn timeout() -> PluginError { PluginError { message: "timed out waiting for plugin" } }
+
+priv fn Worker.attach(mut w: Worker, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let previous = std.mem.replace<Option<std.sys.IoChild>>(mut w.child, .Some(move child))
+    if move previous is .Some(old) { old.abort() }
+}
+
+priv fn Worker.request(mut w: Worker, p: Profile, m: Manifest, method: str, params: std.json.Value, deadline: u64) -> std.json.Value
+    needs { std.sys.Process, std.sys.Clock } fails { PluginError } {
+    let hook = if method == "hook" { hermes.core.text_or(params, "name", "") } else { "" }
+    if !hook.is_empty() && (w.suppressed.get(hook) ?? 0) > std.sys.Clock.now() { fail timeout() }
+    if w.child.is_none() {
+        if w.starts >= 2 { fail PluginError { message: "exited again after restart" } }
+        let cmd = child_command(p, "./plugin", 0)
+        cmd.cwd = m.dir.clone()
+        let options = std.sys.SpawnOptions.piped()
+        options.stderr = .Inherit
+        w.starts += 1
+        match (try std.sys.spawn_io(cmd, options)) {
+            .Ok(c) => w.attach(move c),
+            .Err(e) => fail PluginError { message: "could not run: ${e.kind.message()}" },
+        }
+        if method != "register" && object(w.init) {
+            let init = w.init.clone()
+            let reply = w.exchange("register", init, deadline) ?? .Null
+            if !object(reply) {
+                let idle = w.child.take()
+                if move idle is .Some(c) { c.abort() }
+                fail PluginError { message: "invalid registration after restart" }
+            }
+        }
+    }
+    if method == "register" { w.init = params.clone() }
+    w.exchange(method, params, deadline) catch { e => {
+        if !hook.is_empty() && e.message == timeout().message {
+            let _ = w.suppressed.insert(hook.clone(), std.sys.Clock.now() + 60_000_000_000)
+        }
+        fail e
+    } }
+}
+
+priv fn Worker.exchange(mut w: Worker, method: str, params: std.json.Value, deadline: u64) -> std.json.Value
+    needs { std.sys.Process, std.sys.Clock } fails { PluginError } {
+    let .Some(child) = move w.child.take() else { fail PluginError { message: "plugin is offline" } }
+    w.id += 1
+    let req = hermes.core.Obj.new()
+    req.text("jsonrpc", "2.0")
+    req.uint("id", w.id)
+    req.text("method", method)
+    req.put("params", params.clone())
+    let input = hermes.core.Obj.encode(move req)
+    let reply = match (try transact(mut child, "$input\n", method, deadline)) {
+        .Ok(v) => v,
+        .Err(err) => { child.abort(); fail err },
+    }
+    if hermes.core.text_or(reply, "jsonrpc", "") != "2.0" || hermes.core.uint_at(reply, "id") != .Some(w.id) {
+        child.abort()
+        fail PluginError { message: "invalid JSON-RPC response to $method" }
+    }
+    w.attach(move child)
+    if hermes.core.at(reply, "error") is .Some(err) {
+        fail PluginError { message: hermes.core.clip(hermes.core.text_or(err, "message", "plugin error"), 500) }
+    }
+    let .Some(value) = hermes.core.at(reply, "result") else { fail PluginError { message: "missing result for $method" } }
+    value.clone()
+}
+
+priv fn transact(mut child: std.sys.IoChild, input: [u8], method: str, deadline: u64) -> std.json.Value
+    needs { std.sys.Clock } fails { PluginError } {
+    let sent: u64 = 0
+    while sent < input.len {
+        if std.sys.Clock.now() >= deadline { fail timeout() }
+        match (try child.write_some(input[sent..input.len])) {
+            .Ok(n) => sent += n,
+            .Err(err) if err.kind is .WouldBlock => std.sys.Clock.sleep(std.time.millis(1)),
+            .Err(_) => fail PluginError { message: "exited during $method" },
+        }
+    }
+    let output = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail timeout() }
+        let start = output.len()
+        match (try child.read_stdout_within(mut output, deadline - now)) {
+            .Ok(0) => fail PluginError { message: "exited during $method" },
+            .Ok(_) => {},
+            .Err(err) if err.kind is .TimedOut => fail timeout(),
+            .Err(err) => fail PluginError { message: "exited during $method (${err.kind.message()})" },
+        }
+        if output.len() > 8388608 { fail PluginError { message: "response exceeds 8 MiB" } }
+        for i in start..output.len() {
+            if output.view_of()[i] != 10u8 { continue }
+            return std.json.Value.parse(output.to_str() ?? "") ?? .Null
+        }
+    }
+}

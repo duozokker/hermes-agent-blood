@@ -1,0 +1,296 @@
+namespace hermes
+
+/// The private HTTP client is captured here before the strict client is installed.
+/// Callers can only send a resolved model request, never a URL from a tool.
+pub shareable service LocalModels {
+    fn send(target: hermes.llm.ResolvedRoute, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool)
+        -> hermes.core.ModelReply fails { hermes.core.ModelError };
+}
+
+priv fn blocked_host(host: str) -> bool {
+    if hermes.socket.metadata_host(host) { return true }
+    let address = if host.starts_with("[") && host.ends_with("]") { host[1..host.len()-1].clone() } else { host.clone() }
+    let .Some(ip) = http.parse_ip(address) else { return false }
+    if ip is .V6 { hi, .. } && hi >> 54 == 0x3fa { return true }
+    hermes.socket.metadata(ip)
+}
+
+priv fn local_endpoint(url: str) -> bool {
+    let .Ok(u) = try hermes.net.parse(url) else { return false }
+    if blocked_host(u.host) { return false }
+    let h = std.text.ascii_lower_str(u.host)
+    h == "localhost" || h == "host.docker.internal" || http.is_private(h)
+        || (h.starts_with("[") && h.ends_with("]") && http.is_private(h[1..h.len()-1]))
+}
+
+pub layer LocalProvider: LocalModels needs { http.Client, std.sys.Clock } {
+    let habits: std.sync.Mutex<hermes.llm.Habits> = std.sync.Mutex.new(hermes.llm.Habits.new())
+
+    fn send(target: hermes.llm.ResolvedRoute, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool)
+        -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        if !local_endpoint(target.route.base_url) {
+            fail hermes.core.ModelError { kind: .BadRequest, message: "Expected a local model endpoint" }
+        }
+        send_model(target, habits, req, on)?
+    }
+}
+
+priv fn declared_cache(block: std.json.Value, url: str, model: str) -> Option<bool> {
+    if hermes.llm.clean_url(hermes.llm.route_options(block).base_url) != url { return .None }
+    let models = hermes.core.at(block, "models") ?? return .None
+    hermes.core.flag_at(hermes.core.at(models, model) ?? .Null, "prompt_caching")
+}
+
+priv fn model_cache(url: str, model: str) -> Option<bool> needs { hermes.core.Settings } {
+    let declared: Option<bool> = .None
+    hermes.core.each_field(hermes.core.Settings.value("providers") ?? .Null) { _, block =>
+        if declared.is_none() { declared = declared_cache(block, url, model) }
+    }
+    if declared.is_none() && hermes.core.Settings.value("custom_providers") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if declared_cache(items[i], url, model) is .Some(value) { return .Some(value) }
+        }
+    }
+    declared
+}
+
+// Resolve against the actual destination of each attempt, including fallback and MoA routes.
+priv fn cache_request(target: hermes.llm.ResolvedRoute, req: hermes.core.ModelRequest) -> hermes.core.ModelRequest
+    needs { std.sys.Fs, std.sys.Stdio, hermes.core.Settings } {
+    let mode = match target.mode {
+        .ChatCompletions => "chat_completions",
+        .AnthropicMessages => "anthropic_messages",
+        _ => return req.clone(),
+    }
+    let route = hermes.compact.CacheRoute {
+        provider: target.provider.clone(), base_url: target.route.base_url.clone(), api_mode: mode,
+        model: target.model.clone(), declared: model_cache(hermes.llm.clean_url(target.route.base_url), target.model)
+    }
+    let layout = hermes.compact.cache_layout(route)
+    let ttl = hermes.compact.cache_ttl(route, "", false)
+    let plan = hermes.compact.CachePlan { layout: .Off }
+    if layout != .Off && ttl is .Some(duration) {
+        plan = hermes.compact.CachePlan {
+            layout, ttl: duration.clone(), static_prefix: stable_prefix(target.home, target.route.session),
+            tool_rows: !hermes.compact.is_litellm(route), tools: !req.tools.is_empty() && hermes.compact.caches_tools(route)
+        }
+    }
+    let out = req.clone()
+    out.messages = hermes.compact.mark_cache(req.messages, plan)
+    out
+}
+
+pub layer ModelWire: hermes.llm.Wire needs { http.Client, LocalModels, std.sys.Clock, std.sys.Fs, std.sys.Stdio, hermes.core.Settings } {
+    let habits: std.sync.Mutex<hermes.llm.Habits> = std.sync.Mutex.new(hermes.llm.Habits.new())
+
+    fn send(target: hermes.llm.ResolvedRoute, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool)
+        -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        if (try hermes.net.parse(target.route.base_url)) is .Ok(u) && blocked_host(u.host) {
+            fail hermes.core.ModelError { kind: .BadRequest, message: "Model server address is blocked" }
+        }
+        let request = cache_request(target, req)
+        let reply = if local_endpoint(target.route.base_url) { try LocalModels.send(target, request, on) }
+            else { try send_model(target, habits, request, on) }
+        match reply {
+            .Ok(value) => value,
+            .Err(e) => {
+                // Providers sometimes include the rejected credential in the error body.
+                let error = e.clone()
+                error.message = hide_keys(error.message, model_keys([target.clone()]))
+                if error.kind == .ContextOverflow && !target.home.is_empty() && hermes.compact.stated_window(error.message) is .Some(limit) {
+                    let url = target.route.base_url
+                    if !url.contains("?") && !url.contains("@") && !url.contains("#") {
+                        hermes.llm.save_context_length(target.home, target.model, url, limit, target.provider == "bedrock") ?? ()
+                    }
+                }
+                fail error
+            },
+        }
+    }
+}
+
+priv fn send_model(target: hermes.llm.ResolvedRoute, habits: std.sync.Mutex<hermes.llm.Habits>, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool)
+    -> hermes.core.ModelReply needs { http.Client, std.sys.Clock } fails { hermes.core.ModelError } {
+    let named = target.clone()
+    named.route.provider = target.provider.clone()
+    hermes.llm.send_wire(named, habits, req, on)?
+}
+
+test "cache markers follow the destination of each attempt and stay off the transcript" {
+    let url = "http://127.0.0.1:8080/v1"
+    let target = hermes.llm.ResolvedRoute {
+        model: "claude-sonnet-4-5", provider: "custom", route: hermes.llm.Route { base_url: url }, mode: .AnthropicMessages
+    }
+    let req = hermes.core.ModelRequest {
+        model: target.model.clone(), messages: [hermes.core.Message.text(.System, "fixed"), hermes.core.Message.text(.User, "hi")]
+    }
+    let providers = std.json.Value.parse(r#"{"local":{"base_url":"http://127.0.0.1:8080/v1/","models":{"demo":{"prompt_caching":true}}}}"#)?
+    provide { std.sys.Host, hermes.core.Settings.Of([("providers", providers)]) } {
+        assert cache_request(target, req).messages[1].to_json().encode().contains("cache_control")
+        target.mode = .ChatCompletions
+        assert !cache_request(target, req).messages[0].to_json().encode().contains("cache_control")
+        target.model = "demo"
+        assert cache_request(target, req).messages[0].to_json().encode().contains("cache_control")
+        target.route.base_url = "http://127.0.0.1:8081/v1"
+        assert !cache_request(target, req).messages[0].to_json().encode().contains("cache_control")
+        assert !req.messages[1].to_json().encode().contains("cache_control")
+    }
+}
+
+test "only exact local model hosts can use the local client" {
+    assert local_endpoint("http://127.0.0.1:8000/v1")
+    assert local_endpoint("http://[::1]:8000")
+    assert local_endpoint("https://172.16.0.4/v1")
+    assert !local_endpoint("http://localhost.example.org/")
+    assert !local_endpoint("http://10.example.org/")
+    assert !local_endpoint("http://127.0.0.1@example.org/")
+    for url in ["http://169.254.169.254/latest/meta-data/", "http://169.254.1.1", "http://[fe80::1]",
+            "http://[fd00:ec2::254]", "http://[::ffff:169.254.169.254]", "https://metadata.google.internal."] {
+        assert !local_endpoint(url)
+        assert blocked_host(hermes.net.parse(url)?.host)
+    }
+}
+
+/// Only the exact version the caller observed may win the next recovery attempt.
+pub layer Outages(path: str): hermes.llm.OutageStore needs { std.sys.Fs } {
+    fn read(key: str) -> Option<str> {
+        let db = hermes.store.open_existing(path) ?? return .None
+        defer bsqlite.Database.close(move db)
+        let rows = db.query_params("SELECT value FROM state_meta WHERE key=?", [bsqlite.OwnedVal.text(key)]) ?? return .None
+        if rows.is_empty() { return .None }
+        rows.rows[0].vals[0].as_str()
+    }
+
+    fn replace(key: str, expected: Option<str>, value: str) -> bool {
+        let db = hermes.store.open_existing(path) ?? return false
+        defer bsqlite.Database.close(move db)
+        if expected is .Some(old) {
+            return (db.exec_params("UPDATE state_meta SET value=? WHERE key=? AND value=?",
+                [bsqlite.OwnedVal.text(value), bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(old)]) ?? 0) == 1
+        }
+        (db.exec_params("INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING",
+            [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(value)]) ?? 0) == 1
+    }
+}
+
+test "only one contender may update an outage record" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "outage")?
+        defer { tmp.close_quiet() }
+        let path = tmp.join("state.db")?
+        provide { hermes.store.Live(path, hermes.store.Options {}), Outages(path) } {
+            let key = "provider_outage:example:0000000000000000"
+            assert !hermes.llm.OutageStore.replace(key, .Some("missing"), "bad")
+            assert hermes.llm.OutageStore.replace(key, .None, "first")
+            assert !hermes.llm.OutageStore.replace(key, .None, "bad")
+            let version = hermes.llm.OutageStore.read(key)
+            assert version == .Some("first")
+            assert hermes.llm.OutageStore.replace(key, version, "next")
+            assert !hermes.llm.OutageStore.replace(key, version, "bad")
+            assert hermes.llm.OutageStore.read(key) == .Some("next")
+        }
+    }
+}
+
+pub fn mcp_options(cwd: str, safe: bool) -> (hermes.mcp.PoolOptions, hermes.mcp.PoolOptions)
+    needs { std.sys.Env, hermes.core.Settings } {
+    let remote = hermes.mcp.PoolOptions.load(cwd, hermes.cli.VERSION)
+    if safe { remote.servers = [] }
+    let local = remote.clone()
+    local.servers.retain({ server => server.url is .Some(url) && local_endpoint(url) })
+    remote.servers.retain({ server => !(server.url is .Some(url) && local_endpoint(url)) })
+    (local, remote)
+}
+
+// RemoteLink follows redirects itself. Apply this boundary to every hop, including OAuth discovery.
+priv fn allowed_mcp(servers: [hermes.mcp.ServerConfig], url: str) -> bool {
+    if !local_endpoint(url) { return false }
+    for server in servers {
+        if server.refusal.is_none() && server.url is .Some(base) && hermes.mcp.is_same_origin(base, url) { return true }
+    }
+    false
+}
+
+priv shareable service Origins {
+    fn replace(servers: Vec<hermes.mcp.ServerConfig>);
+}
+
+priv fn initial_origins(servers: Vec<hermes.mcp.ServerConfig>) -> std.sync.Mutex<Vec<hermes.mcp.ServerConfig>> {
+    std.sync.Mutex.new(servers.clone())
+}
+
+pub layer McpOrigins(servers: Vec<hermes.mcp.ServerConfig>): http.Client, Origins needs { http.Client } {
+    let active: std.sync.Mutex<Vec<hermes.mcp.ServerConfig>> = initial_origins(servers)
+    fn replace(next: Vec<hermes.mcp.ServerConfig>) { active.with { mut all => all = next.clone() } }
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let allowed = active.with { mut all => allowed_mcp(all, req.url) }
+        if !allowed {
+            fail http.ClientError.Request { method: req.method, url: "", kind: .Insecure }
+        }
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            let allowed = active.with { mut all => allowed_mcp(all, req.url) }
+            if allowed { out.push(try http.Client.execute(req)) }
+            else { out.push(.Err(.Request { method: req.method, url: "", kind: .Insecure })) }
+        }
+        out
+    }
+}
+
+test "private MCP connections stay on configured origins" {
+    let servers = [hermes.mcp.ServerConfig { name: "local", url: .Some("http://127.0.0.1:8000/mcp") }]
+    assert allowed_mcp(servers, "http://127.0.0.1:8000/messages")
+    assert !allowed_mcp(servers, "http://127.0.0.1:9000/")
+    assert !allowed_mcp(servers, "http://127.0.0.1@other.example:8000/")
+}
+
+/// Only discovered tools cross the boundary between the two HTTP clients.
+pub shareable service Mcp default Mcp.Empty {
+    fn listed() -> Vec<(str, hermes.core.ToolSpec)> { [] }
+    fn discover(turn_id: str) -> Vec<(str, hermes.core.ToolSpec)>;
+    fn call(turn_id: str, name: str, args: std.json.Value) -> Option<hermes.core.ToolOutput>;
+    fn run(local: bool);
+    fn reload(local: Vec<hermes.mcp.ServerConfig>, remote: Vec<hermes.mcp.ServerConfig>);
+}
+
+pub layer Mcp.Empty: Mcp {
+    fn discover(_turn_id: str) -> Vec<(str, hermes.core.ToolSpec)> { [] }
+    fn call(_turn_id: str, _name: str, _args: std.json.Value) -> Option<hermes.core.ToolOutput> { .None }
+    fn run(_local: bool) {}
+    fn reload(_local: Vec<hermes.mcp.ServerConfig>, _remote: Vec<hermes.mcp.ServerConfig>) {}
+}
+
+pub layer McpPool(private_pool: bool): Mcp needs { Mcp, hermes.mcp.Servers, Origins } {
+    fn run(local: bool) {
+        if local == private_pool { hermes.mcp.Servers.run() } else { Mcp.run(local) }
+    }
+    fn reload(local: Vec<hermes.mcp.ServerConfig>, remote: Vec<hermes.mcp.ServerConfig>) {
+        if private_pool {
+            Origins.replace(local)
+            hermes.mcp.Servers.reload(local)
+        } else { hermes.mcp.Servers.reload(remote) }
+        Mcp.reload(local, remote)
+    }
+    fn discover(turn_id: str) -> Vec<(str, hermes.core.ToolSpec)> {
+        let out = Mcp.discover(turn_id)
+        let _ = hermes.mcp.Servers.specs(turn_id)
+        for entry in hermes.mcp.Servers.listed() { out.push(entry.clone()) }
+        out
+    }
+    fn listed() -> Vec<(str, hermes.core.ToolSpec)> {
+        let out = Mcp.listed()
+        for entry in hermes.mcp.Servers.listed() { out.push(entry.clone()) }
+        out
+    }
+    fn call(turn_id: str, name: str, args: std.json.Value) -> Option<hermes.core.ToolOutput> {
+        if hermes.mcp.Servers.call(turn_id, name, args) is .Some(out) { return .Some(out.clone()) }
+        Mcp.call(turn_id, name, args)
+    }
+}

@@ -1,0 +1,783 @@
+/// What the host knows, and every change to it. Nothing here waits or does I/O: `host.blood` runs
+/// these functions under one lock and then rings whoever has something to do.
+namespace hermes.rpc
+
+/// A client that stops reading loses its subscriptions once this much waits for it.
+priv const OUTBOX_BYTES: u64 = 4_194_304
+/// Finished turns whose receipt can still be asked for, per session.
+priv const RECEIPTS: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum AdmissionStatus { Queued, Started, Terminal }
+
+/// One message a client sent: queued, running or done.
+pub struct Admission {
+    pub id: str
+    /// The client's own id for it; sending it again answers the first receipt.
+    pub input_id: str
+    pub sequence: u64
+    pub text: str
+    pub attachments: Vec<std.json.Value> = []
+    pub hidden: bool = false
+    pub status: AdmissionStatus = .Queued
+    /// `completed`, `interrupted`, `failed`, `cancelled` or `steered` once terminal.
+    pub outcome: str = ""
+    pub generation: Option<u64> = .None
+    /// Runs before the ordinary queue.
+    pub first: bool = false
+    /// Waits for the user to resume the queue after a stop.
+    pub held: bool = false
+    /// The client that sent it shows a form of several questions at once.
+    pub forms: bool = false
+    pub started_at: f64 = 0.0
+    pub answer: str = ""
+    pub usage: std.json.Value = .Null
+}
+
+pub struct Viewer {
+    pub client: u64
+    pub subscription: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuestionKind { Approval, Clarify, Secret, Form }
+
+/// The server request that puts it, for the kinds that are not events.
+pub fn QuestionKind.request(k: QuestionKind) -> Option<str> {
+    match k { .Secret => .Some("secret"), .Form => .Some("clarify"), .Approval | .Clarify => .None }
+}
+
+/// Something the running turn asked and waits for.
+pub struct Question {
+    pub id: str
+    pub kind: QuestionKind
+    pub generation: u64
+    /// The bell its turn waits on.
+    pub bell: u64
+    /// The prompt as clients see it.
+    pub prompt: std.json.Value
+    pub choices: Vec<str> = []
+    /// How long it waits; someone filling it in starts that over. 0 is for ever.
+    pub seconds: u64 = 0
+    pub deadline: Option<f64> = .None
+    pub answer: Option<str> = .None
+    pub settled: bool = false
+    /// How it ended, once settled.
+    pub end: hermes.core.FormEnd = .Submitted
+    /// A form's answers so far, by place. `.None` inside is a skipped question.
+    pub locked: Vec<(u64, Option<str>)> = []
+    /// Clients that said they cannot show it.
+    pub declined: Vec<u64> = []
+}
+
+pub struct Session {
+    pub card: hermes.core.SessionCard
+    /// Changes when event numbers start over.
+    pub epoch: str
+    pub seq: u64 = 0
+    /// The newest event that changes what a transcript snapshot shows.
+    pub durable_seq: u64 = 0
+    pub ring: Ring = Ring {}
+    pub revision: u64 = 0
+    /// Counts turns; controls name the one they mean.
+    pub generation: u64 = 0
+    pub admitted: u64 = 0
+    pub running: Option<Admission> = .None
+    pub turn_id: str = ""
+    pub stopping: bool = false
+    pub steers: Vec<str> = []
+    pub queue: Vec<Admission> = []
+    pub finished: Vec<Admission> = []
+    pub viewers: Vec<Viewer> = []
+    pub questions: Vec<Question> = []
+    /// Session-scoped settings such as `busy`, by config key.
+    pub options: Vec<(str, str)> = []
+    pub effort: Option<str> = .None
+    pub max_turns: Option<u64> = .None
+    /// The toolsets it was opened with; empty means the configured ones.
+    pub toolsets: Vec<str> = []
+    /// Skills loaded from the first turn on.
+    pub skills: Vec<str> = []
+    pub usage: hermes.core.Usage = hermes.core.Usage {}
+    /// Tokens the last request sent. 0 before the first turn.
+    pub context: u64 = 0
+    /// What `SessionFacts` answered; null until then.
+    pub facts: std.json.Value = .Null
+    /// Results of recent `session.mutate` calls, by request id.
+    pub changes: Vec<(str, std.json.Value)> = []
+    /// Ends once its turn is over and nobody watches it.
+    pub closing: bool = false
+}
+
+pub struct Client {
+    pub id: u64
+    pub bell: u64
+    pub outbox: Vec<str> = []
+    pub outbox_bytes: u64 = 0
+    pub gone: bool = false
+    /// Whether it answers questions sent as requests, such as secrets.
+    pub answers_requests: bool = false
+    /// A front in this process, which is asked the questions of a form one by one.
+    pub in_process: bool = false
+    pub name: str = ""
+    /// Where its last replay ended, by session: the next resume continues there.
+    pub cursors: Vec<(str, u64)> = []
+    /// What a front in this process has not read yet.
+    pub events: Vec<hermes.core.HostEvent> = []
+}
+
+/// Work for the host's own tasks.
+pub enum Job {
+    Turn { request: hermes.core.TurnRequest },
+    Facts { session_id: str },
+    Call { client: u64, id: std.json.Value, method: str, params: std.json.Value },
+}
+
+pub struct State {
+    pub instance: str
+    pub profile: str = "default"
+    pub sessions: Vec<Session> = []
+    pub clients: Vec<Client> = []
+    pub jobs: Vec<Job> = []
+    /// How many of them already have a task on its way.
+    pub jobs_claimed: u64 = 0
+    /// Bells to ring once the lock is released.
+    pub ring: Vec<u64> = []
+    pub bells_in_use: Vec<bool> = []
+    pub clients_seen: u64 = 0
+    pub created: Vec<(str, str)> = []
+    pub tickets: Vec<Ticket> = []
+    /// The latest questions that nobody answered in time.
+    pub timeouts: Vec<str> = []
+    pub closing: bool = false
+}
+
+/// The bell of the task that starts turns and calls.
+priv const WORK_BELL: u64 = 0
+
+pub fn State.new(instance: str, bells: u64) -> State {
+    let in_use: Vec<bool> = [true]
+    for _i in 1..bells { in_use.push(false) }
+    State { instance: instance.clone(), bells_in_use: in_use }
+}
+
+/// A free bell, or `.None` when the host serves as many clients and questions as it can.
+pub fn State.take_bell(mut s: State) -> Option<u64> {
+    for i in 0..s.bells_in_use.len() {
+        if !s.bells_in_use[i] {
+            s.bells_in_use[i] = true
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn State.session(s: State, id: str) -> Option<u64> {
+    for i in 0..s.sessions.len() { if s.sessions[i].card.id == id { return .Some(i) } }
+    .None
+}
+
+pub fn State.client(s: State, id: u64) -> Option<u64> {
+    for i in 0..s.clients.len() { if s.clients[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn State.running_turn(s: State, turn_id: str) -> Option<u64> {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].running is .Some(_) && s.sessions[i].turn_id == turn_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Session.option(s: Session, key: str) -> Option<str> {
+    for o in s.options { if o.0 == key { return .Some(o.1.clone()) } }
+    .None
+}
+
+pub fn Session.set_option(mut s: Session, key: str, value: str) {
+    for i in 0..s.options.len() {
+        if s.options[i].0 == key {
+            s.options[i].1 = value.clone()
+            return
+        }
+    }
+    s.options.push((key.clone(), value.clone()))
+}
+
+pub fn Session.is_watched_by(s: Session, client: u64) -> bool {
+    for v in s.viewers { if v.client == client { return true } }
+    false
+}
+
+// ---- sending
+
+/// Puts one line in a client's outbox. `false` means its reader is too far behind.
+pub fn State.send(mut s: State, client: u64, line: str, may_overflow: bool) -> bool {
+    let .Some(c) = s.client(client) else { return true }
+    if s.clients[c].gone { return true }
+    if !may_overflow && s.clients[c].outbox_bytes + line.len() > OUTBOX_BYTES { return false }
+    s.clients[c].outbox_bytes += line.len()
+    s.clients[c].outbox.push(line.clone())
+    s.ring.push(s.clients[c].bell)
+    true
+}
+
+/// Events that never change what a transcript snapshot shows.
+priv fn is_ephemeral(kind: str) -> bool {
+    match kind {
+        "message.delta" | "reasoning.delta" | "thinking.delta" | "tool.generating" | "tool.progress"
+        | "turn.finishing" | "notification.show" | "notification.clear" => true,
+        _ => kind.starts_with("subagent.") || kind.starts_with("moa."),
+    }
+}
+
+/// Numbers an event of session `i`, keeps it for replay and sends it to every viewer. It is stamped
+/// with the running turn, or with `admission` for one that never ran.
+pub fn State.publish(mut s: State, i: u64, kind: str, move payload: std.json.Value, admission: Option<str>) {
+    let o = hermes.core.Obj.new()
+    match admission {
+        .Some(id) => {
+            o.uint("authority_epoch", 1)
+            o.text("admission_id", id)
+        },
+        .None => if s.sessions[i].running is .Some(r) {
+            o.uint("authority_epoch", 1)
+            o.uint("execution_generation", r.generation ?? 0)
+            o.text("admission_id", r.id)
+        },
+    }
+    let seq = s.sessions[i].seq + 1
+    let session_id = s.sessions[i].card.id.clone()
+    let epoch = s.sessions[i].epoch.clone()
+    o.text("type", kind)
+    o.text("session_id", session_id)
+    o.put("payload", move payload)
+    o.text("replay_epoch", epoch)
+    o.uint("seq", seq)
+    let params = escape_separators(hermes.core.Obj.encode(move o))
+    let line = event_frame(params)
+    s.sessions[i].seq = seq
+    if !is_ephemeral(kind) { s.sessions[i].durable_seq = seq }
+    s.sessions[i].ring.keep(Kept {
+        seq, params
+        open_text: kind == "message.delta" || kind == "reasoning.delta"
+        closes_text: kind == "message.complete"
+    }, RING_EVENTS, RING_BYTES)
+    bound_rings(mut s, i)
+
+    let behind: Vec<u64> = []
+    let clients: Vec<u64> = []
+    for v in s.sessions[i].viewers { clients.push(v.client) }
+    for client in clients {
+        if s.send(client, line, false) { continue }
+        behind.push(client)
+        let gap = hermes.core.Obj.new()
+        gap.text("type", "session.replay_gap")
+        gap.text("session_id", session_id)
+        let where = hermes.core.Obj.new()
+        where.text("replay_epoch", epoch)
+        where.uint("latest_seq", seq)
+        gap.put("payload", hermes.core.Obj.done(move where))
+        let _ = s.send(client, event_frame(hermes.core.Obj.encode(move gap)), true)
+    }
+    if !behind.is_empty() { drop_viewers(mut s.sessions[i], behind) }
+}
+
+priv fn drop_viewers(mut session: Session, clients: Vec<u64>) {
+    let stay: Vec<Viewer> = []
+    for v in session.viewers { if !clients.contains(v.client) { stay.push(v.clone()) } }
+    session.viewers = stay
+}
+
+/// Keeps all sessions' replay tails together within bounds by freeing the ones quiet the longest.
+priv fn bound_rings(mut s: State, newest: u64) {
+    loop {
+        let count: u64 = 0
+        let bytes: u64 = 0
+        let oldest: Option<u64> = .None
+        for i in 0..s.sessions.len() {
+            if s.sessions[i].ring.len() == 0 { continue }
+            count += 1
+            bytes += s.sessions[i].ring.size()
+            if i == newest { continue }
+            let quieter = match oldest {
+                .Some(o) => s.sessions[i].card.last_active_at < s.sessions[o].card.last_active_at,
+                .None => true,
+            }
+            if quieter { oldest = .Some(i) }
+        }
+        if count <= RINGS_SESSIONS && bytes <= RINGS_BYTES { return }
+        let .Some(o) = oldest else { return }
+        s.sessions[o].ring.clear()
+    }
+}
+
+// ---- what clients see
+
+priv fn session_ref(s: State, i: u64) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("profile_id", s.profile)
+    o.text("session_id", s.sessions[i].card.id)
+    hermes.core.Obj.done(move o)
+}
+
+priv fn receipt_fields(s: State, i: u64, a: Admission) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    o.text("admission_id", a.id)
+    o.put("ref", session_ref(s, i))
+    o.uint("sequence", a.sequence)
+    o.text("status", match a.status {
+        .Queued => "queued",
+        .Started => "started",
+        .Terminal => "terminal",
+    })
+    if a.outcome.is_empty() { o.null("outcome") } else { o.text("outcome", a.outcome) }
+    o.uint("authority_epoch", 1)
+    match a.generation {
+        .Some(g) => o.uint("execution_generation", g),
+        .None => o.null("execution_generation"),
+    }
+    o
+}
+
+pub fn State.receipt(s: State, i: u64, a: Admission) -> std.json.Value {
+    hermes.core.Obj.done(receipt_fields(s, i, a))
+}
+
+/// The admission with this id, wherever it is in its life.
+pub fn Session.admission(s: Session, id: str) -> Option<Admission> { find_admission(s, id, false) }
+
+pub fn Session.input(s: Session, input_id: str) -> Option<Admission> { find_admission(s, input_id, true) }
+
+priv fn find_admission(s: Session, id: str, by_input: bool) -> Option<Admission> {
+    if s.running is .Some(r) && is_named(r, id, by_input) { return .Some(r.clone()) }
+    for a in s.queue { if is_named(a, id, by_input) { return .Some(a.clone()) } }
+    for a in s.finished { if is_named(a, id, by_input) { return .Some(a.clone()) } }
+    .None
+}
+
+priv fn is_named(a: Admission, id: str, by_input: bool) -> bool {
+    if by_input { a.input_id == id } else { a.id == id }
+}
+
+priv fn pending_row(s: State, i: u64, a: Admission) -> std.json.Value {
+    let o = receipt_fields(s, i, a)
+    o.text("input_id", a.input_id)
+    o.text("text", a.text)
+    let controls: Vec<std.json.Value> = []
+    if a.status == .Queued && !a.hidden {
+        // A steer is plain text: files and commands need a turn of their own.
+        if a.attachments.is_empty() {
+            if !a.text.starts_with("/") { controls.push(.Str("steer")) }
+            controls.push(.Str("replace"))
+        }
+        controls.push(.Str("send_next"))
+    }
+    o.list("controls", controls)
+    o.flag("steering", false)
+    if a.hidden { o.text("display_kind", "hidden") }
+    hermes.core.Obj.done(move o)
+}
+
+/// The running message first, then the queue in the order it will run.
+pub fn State.pending(s: State, i: u64) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    if s.sessions[i].running is .Some(r) { out.push(pending_row(s, i, r)) }
+    for a in s.sessions[i].queue { if a.first { out.push(pending_row(s, i, a)) } }
+    for a in s.sessions[i].queue { if !a.first { out.push(pending_row(s, i, a)) } }
+    hermes.core.list(out)
+}
+
+pub fn Session.is_held(s: Session) -> bool {
+    for a in s.queue { if a.held { return true } }
+    false
+}
+
+pub fn Session.phase(s: Session) -> str {
+    if s.running is .None { return if s.queue.is_empty() { "idle" } else { "starting" } }
+    for q in s.questions { if !q.settled { return "waiting" } }
+    "working"
+}
+
+pub fn State.handle(s: State, i: u64) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    o.put("ref", session_ref(s, i))
+    o.text("instance_id", s.instance)
+    o.uint("authority_epoch", 1)
+    o.uint("revision", s.sessions[i].revision)
+    o.uint("execution_generation", s.sessions[i].generation)
+    o.text("execution_state", match s.sessions[i].phase() {
+        "working" => "running",
+        "waiting" => "waiting",
+        _ => "idle",
+    })
+    o
+}
+
+/// `session.info` as every turn boundary sends it: the queue and the fences the next control needs.
+pub fn State.publish_pending(mut s: State, i: u64) {
+    let o = hermes.core.Obj.new()
+    o.text("stored_session_id", s.sessions[i].card.id)
+    o.put("pending", s.pending(i))
+    o.uint("authority_epoch", 1)
+    o.flag("queue_held", s.sessions[i].is_held())
+    o.text("desktop_protocol", PROTOCOL)
+    o.flag("running", s.sessions[i].running is .Some(_))
+    put_started(mut o, s.sessions[i])
+    o.uint("execution_generation", s.sessions[i].generation)
+    o.uint("revision", s.sessions[i].revision)
+    s.publish(i, "session.info", hermes.core.Obj.done(move o), .None)
+}
+
+priv fn put_started(mut o: hermes.core.Obj, session: Session) {
+    match session.running {
+        .Some(r) => o.float("turn_started_at", r.started_at),
+        .None => o.null("turn_started_at"),
+    }
+}
+
+// ---- turns
+
+/// Queues a message, or answers the receipt of the same one sent before. `at` is unix seconds.
+pub fn State.admit(mut s: State, i: u64, move a: Admission, at: f64) -> std.json.Value {
+    if s.sessions[i].input(a.input_id) is .Some(seen) { return s.receipt(i, seen) }
+    s.sessions[i].admitted += 1
+    a.sequence = s.sessions[i].admitted
+    // The user is back: whatever a stop had held runs again.
+    for q in 0..s.sessions[i].queue.len() { s.sessions[i].queue[q].held = false }
+    let id = a.id.clone()
+    s.sessions[i].card.last_active_at = at
+    s.sessions[i].queue.push(move a)
+    s.start_next(i, at)
+    s.publish_pending(i)
+    let now = s.sessions[i].admission(id)
+    if now is .Some(n) { s.receipt(i, n) } else { .Null }
+}
+
+/// Starts the next queued message when the session is free.
+pub fn State.start_next(mut s: State, i: u64, at: f64) {
+    if s.closing || s.sessions[i].running is .Some(_) || s.sessions[i].queue.is_empty() { return }
+    let next: u64 = 0
+    for q in 0..s.sessions[i].queue.len() {
+        if s.sessions[i].queue[q].first { next = q; break () }
+    }
+    if s.sessions[i].queue[next].held { return }
+    let .Ok(a) = try s.sessions[i].queue.remove(next) else { return }
+    let generation = s.sessions[i].generation + 1
+    a.status = .Started
+    a.generation = .Some(generation)
+    a.started_at = at
+    let turn_id = a.id.clone()
+    let start = hermes.core.Obj.new()
+    start.text("turn_id", turn_id)
+    start.text("user_text", a.text)
+    start.text("user_submission_id", a.input_id)
+    if a.hidden { start.text("display_kind", "hidden") }
+    let card = s.sessions[i].card.clone()
+    let request = hermes.core.TurnRequest {
+        turn_id: turn_id.clone(), session_id: card.id, text: a.text.clone()
+        attachments: a.attachments.clone(), workdir: card.cwd, platform: card.source
+        model: card.model, provider: card.provider
+        effort: s.sessions[i].effort.clone(), max_turns: s.sessions[i].max_turns
+        yolo: card.yolo
+        toolsets: if s.sessions[i].toolsets.is_empty() { .None } else { .Some(s.sessions[i].toolsets.clone()) }
+        skills: s.sessions[i].skills.clone()
+    }
+    s.sessions[i].generation = generation
+    s.sessions[i].revision += 1
+    s.sessions[i].turn_id = turn_id
+    s.sessions[i].stopping = false
+    s.sessions[i].steers = []
+    s.sessions[i].running = .Some(move a)
+    s.publish(i, "message.start", hermes.core.Obj.done(move start), .None)
+    s.jobs.push(.Turn(move request))
+    s.ring.push(WORK_BELL)
+}
+
+/// Settles the running turn with its report and moves on to the queue.
+pub fn State.finish_turn(mut s: State, turn_id: str, report: hermes.core.TurnReport, at: f64) {
+    let .Some(i) = s.running_turn(turn_id) else { return }
+    s.settle_questions(i, "interrupted")
+    let .Some(r) = s.sessions[i].running.clone() else { return }
+    let done = r.clone()
+    let ending = if s.sessions[i].stopping && report.ending == .Failed { hermes.core.TurnEnding.Interrupted } else { report.ending }
+    let (outcome, status) = match ending {
+        .Answered => ("completed", "complete"),
+        .Interrupted => ("interrupted", "interrupted"),
+        .Failed => ("failed", "error"),
+    }
+    if report.context > 0 { s.sessions[i].context = report.context }
+    let usage = usage_json(report.usage, s.sessions[i])
+    let o = hermes.core.Obj.new()
+    o.text("text", report.text)
+    o.text("content", report.text)
+    o.text("admission_id", done.id)
+    o.text("outcome", if ending == .Interrupted { "cancelled" } else { outcome })
+    o.text("status", status)
+    o.put("usage", usage.clone())
+    if ending == .Failed {
+        o.text("error", report.error)
+        let surface = hermes.core.Obj.new()
+        surface.text("layer", "agent")
+        surface.text("code", "turn_failed")
+        surface.flag("retryable", true)
+        o.put("error_surface", hermes.core.Obj.done(move surface))
+    }
+    s.publish(i, "message.complete", hermes.core.Obj.done(move o), .None)
+
+    done.status = .Terminal
+    done.outcome = outcome.clone()
+    done.answer = report.text.clone()
+    done.usage = usage
+    remember(mut s.sessions[i], done)
+    let left = s.sessions[i].steers.clone()
+    s.sessions[i].running = .None
+    s.sessions[i].steers = []
+    s.sessions[i].stopping = false
+    s.sessions[i].revision += 1
+    s.sessions[i].card.last_active_at = at
+    add_usage(mut s.sessions[i].usage, report.usage)
+    // Text meant for the turn that nobody took is the user's next message, ahead of the queue.
+    if !left.is_empty() && ending != .Interrupted {
+        s.sessions[i].admitted += 1
+        let n = s.sessions[i].admitted
+        s.sessions[i].queue.push(Admission {
+            id: "$turn_id-steer", input_id: "$turn_id-steer", sequence: n, text: std.text.join(left, "\n\n"), first: true
+        })
+    }
+    s.start_next(i, at)
+    s.publish_pending(i)
+}
+
+priv fn remember(mut session: Session, move a: Admission) {
+    if session.finished.len() >= RECEIPTS { let _ = try session.finished.remove(0) }
+    session.finished.push(move a)
+}
+
+priv fn add_usage(mut total: hermes.core.Usage, more: hermes.core.Usage) {
+    total.input += more.input
+    total.output += more.output
+    total.cache_read += more.cache_read
+    total.cache_write += more.cache_write
+    total.reasoning += more.reasoning
+}
+
+priv fn usage_json(u: hermes.core.Usage, session: Session) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("model", if session.card.model.is_empty() { hermes.core.text_or(session.facts, "model", "") } else { session.card.model })
+    if hermes.core.uint_at(session.facts, "context_length") is .Some(most) && most > 0 {
+        o.uint("context_max", most)
+        o.uint("context_used", session.context)
+        o.uint("context_percent", std.num.min((session.context * 100 + most / 2) / most, 100))
+    }
+    o.uint("input", u.input)
+    o.uint("output", u.output)
+    o.uint("reasoning", u.reasoning)
+    o.uint("cache_read", u.cache_read)
+    o.uint("cache_write", u.cache_write)
+    o.uint("total", u.input + u.output)
+    hermes.core.Obj.done(move o)
+}
+
+/// Takes a queued message out of the queue for good.
+pub fn State.cancel_queued(mut s: State, i: u64, admission_id: str, outcome: str) -> Option<Admission> {
+    for q in 0..s.sessions[i].queue.len() {
+        if s.sessions[i].queue[q].id != admission_id { continue }
+        let .Ok(a) = try s.sessions[i].queue.remove(q) else { return .None }
+        a.status = .Terminal
+        a.outcome = outcome.clone()
+        remember(mut s.sessions[i], a.clone())
+        let o = hermes.core.Obj.new()
+        o.text("text", "")
+        o.text("content", "")
+        o.text("admission_id", a.id)
+        o.text("outcome", outcome)
+        s.publish_pending(i)
+        s.publish(i, "message.complete", hermes.core.Obj.done(move o), .Some(a.id.clone()))
+        return .Some(a)
+    }
+    .None
+}
+
+/// Asks the running turn to stop. With `hold`, everything queued waits until the user resumes it.
+pub fn State.stop(mut s: State, i: u64, hold: bool) -> bool {
+    if s.sessions[i].running is .None { return false }
+    s.sessions[i].stopping = true
+    s.settle_questions(i, "interrupted")
+    let held = hold && !s.sessions[i].queue.is_empty()
+    if held {
+        for q in 0..s.sessions[i].queue.len() { s.sessions[i].queue[q].held = true }
+        s.publish_pending(i)
+    }
+    held
+}
+
+// ---- questions
+
+/// Shows a question to every viewer. Approvals and clarifications are events; secrets go out as
+/// requests, so only a client that said it answers those gets one.
+pub fn State.ask(mut s: State, i: u64, move q: Question) {
+    let kind = q.kind
+    let id = q.id.clone()
+    let prompt = q.prompt.clone()
+    s.sessions[i].questions.push(move q)
+    match kind {
+        .Approval => s.publish(i, "approval.request", move prompt, .None),
+        .Clarify => s.publish(i, "clarify.request", move prompt, .None),
+        .Secret | .Form => {
+            let line = encode_frame(request_frame(id, kind.request() ?? "", prompt))
+            for v in s.sessions[i].viewers.clone() {
+                if s.can_answer(v.client, kind) { let _ = s.send(v.client, line, true) }
+            }
+        },
+    }
+}
+
+pub fn State.can_answer(s: State, client: u64, kind: QuestionKind) -> bool {
+    match s.client(client) {
+        .Some(c) => s.clients[c].answers_requests && !(kind == .Form && s.clients[c].in_process),
+        .None => false,
+    }
+}
+
+priv fn request_frame(id: str, method: str, params: std.json.Value) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("jsonrpc", "2.0")
+    o.text("id", id)
+    o.text("method", method)
+    o.put("params", params.clone())
+    hermes.core.Obj.done(move o)
+}
+
+pub fn State.question(s: State, id: str) -> Option<(u64, u64)> {
+    for i in 0..s.sessions.len() {
+        for q in 0..s.sessions[i].questions.len() {
+            if s.sessions[i].questions[q].id == id { return .Some((i, q)) }
+        }
+    }
+    .None
+}
+
+/// Ends a question with an answer, or without one, and tells every viewer to put it away.
+pub fn State.settle(mut s: State, i: u64, q: u64, answer: Option<str>, reason: str) {
+    if s.sessions[i].questions[q].settled { return }
+    s.sessions[i].questions[q].settled = true
+    s.sessions[i].questions[q].answer = answer.clone()
+    match reason {
+        "timeout" => { s.sessions[i].questions[q].end = .TimedOut },
+        "interrupted" => { s.sessions[i].questions[q].end = .Cancelled },
+        _ => (),
+    }
+    s.ring.push(s.sessions[i].questions[q].bell)
+    let id = s.sessions[i].questions[q].id.clone()
+    if reason == "timeout" {
+        if s.timeouts.len() >= RECEIPTS { let _ = try s.timeouts.remove(0) }
+        s.timeouts.push(id.clone())
+    }
+    let o = hermes.core.Obj.new()
+    match s.sessions[i].questions[q].kind {
+        .Secret | .Form => {
+            o.text("id", id)
+            o.text("method", s.sessions[i].questions[q].kind.request() ?? "")
+            o.text("reason", reason)
+            s.publish(i, "request.cancel", hermes.core.Obj.done(move o), .None)
+        },
+        kind => {
+            o.text("prompt_id", id)
+            o.uint("execution_generation", s.sessions[i].questions[q].generation)
+            let name = if kind == .Approval { "approval.settled" } else { "clarify.settled" }
+            s.publish(i, name, hermes.core.Obj.done(move o), .None)
+        },
+    }
+}
+
+pub fn State.settle_questions(mut s: State, i: u64, reason: str) {
+    for q in 0..s.sessions[i].questions.len() { s.settle(i, q, .None, reason) }
+}
+
+/// The open approvals and clarifications, as `prompts` in a snapshot.
+pub fn Session.open_prompts(s: Session, at: f64) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for q in s.questions {
+        if q.settled || q.kind.request() is .Some(_) { continue }
+        let o = hermes.core.Obj.new()
+        hermes.core.each_field(q.prompt) { k, v => o.put(k, v.clone()) }
+        if q.deadline is .Some(d) { o.float("remaining_s", if d > at { d - at } else { 0.0 }) }
+        out.push(hermes.core.Obj.done(move o))
+    }
+    hermes.core.list(out)
+}
+
+/// The open requests, for a client that connected after they were sent.
+pub fn Session.open_requests(s: Session) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for q in s.questions {
+        let .Some(method) = q.kind.request() else { continue }
+        if q.settled { continue }
+        let o = hermes.core.Obj.new()
+        o.text("id", q.id)
+        o.text("method", method)
+        let params = hermes.core.Obj.new()
+        hermes.core.each_field(q.prompt) { k, v => params.put(k, v.clone()) }
+        if !q.locked.is_empty() {
+            let answers = hermes.core.Obj.new()
+            for (n, answer) in q.locked { answers.put("q$n", match answer { .Some(a) => .Str(a.clone()), .None => .Null }) }
+            params.put("answers", hermes.core.Obj.done(move answers))
+        }
+        o.put("params", hermes.core.Obj.done(move params))
+        out.push(hermes.core.Obj.done(move o))
+    }
+    hermes.core.list(out)
+}
+
+// ---- watching
+
+/// Adds or renews a client's subscription. A client that just replayed gets, before anything new, the
+/// events between that replay and now.
+pub fn State.watch(mut s: State, i: u64, client: u64, subscription: str) {
+    let .Some(c) = s.client(client) else { return }
+    drop_viewers(mut s.sessions[i], [client].to_vec())
+    let id = s.sessions[i].card.id.clone()
+    let rest: Vec<(str, u64)> = []
+    let from: Option<u64> = .None
+    for k in s.clients[c].cursors {
+        if k.0 == id { from = .Some(k.1) } else { rest.push(k.clone()) }
+    }
+    s.clients[c].cursors = rest
+    if from is .Some(seen) && !s.sessions[i].ring.has_hole(seen) {
+        let (missed, _more) = s.sessions[i].ring.after(seen, .None)
+        for params in missed { let _ = s.send(client, event_frame(params), true) }
+    }
+    s.sessions[i].closing = false
+    s.sessions[i].viewers.push(Viewer { client, subscription: subscription.clone() })
+}
+
+/// Drops sessions that were asked to end, once they are idle and unwatched. Their stored
+/// conversation stays.
+pub fn State.sweep(mut s: State, at: f64, idle_seconds: f64) {
+    loop (i: u64 = 0) {
+        if i >= s.sessions.len() { break () }
+        let quiet = s.sessions[i].running is .None && s.sessions[i].queue.is_empty() && s.sessions[i].viewers.is_empty()
+        if quiet && (s.sessions[i].closing || at - s.sessions[i].card.last_active_at > idle_seconds) {
+            let _ = try s.sessions.remove(i)
+            continue(i)
+        }
+        continue(i + 1)
+    }
+}
+
+/// Ends a client's subscriptions. Its sessions and their turns go on.
+pub fn State.disconnect(mut s: State, client: u64) {
+    let .Some(c) = s.client(client) else { return }
+    s.clients[c].gone = true
+    s.ring.push(s.clients[c].bell)
+    for i in 0..s.sessions.len() { drop_viewers(mut s.sessions[i], [client].to_vec()) }
+}
+
+/// Forgets a disconnected client. Only the task that waits on its bell may call this, because the
+/// bell can belong to someone else right after.
+pub fn State.forget(mut s: State, client: u64) {
+    let .Some(c) = s.client(client) else { return }
+    s.bells_in_use[s.clients[c].bell] = false
+    let _ = try s.clients.remove(c)
+}

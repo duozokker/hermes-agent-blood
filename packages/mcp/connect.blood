@@ -1,0 +1,171 @@
+/// Opening a server: transport, handshake and tool list.
+namespace hermes.mcp
+
+priv const PROTOCOL: str = "2025-11-25"
+priv const PAGES_MAX: u64 = 50
+
+/// What every connection needs to know about its surroundings.
+pub struct Surroundings {
+    pub home: str
+    pub workdir: str
+    pub version: str = "0"
+}
+
+/// A server that answered the handshake.
+pub linear struct Opened {
+    pub conn: Conn
+    pub tools: Vec<RemoteTool>
+    pub has_resources: bool
+    pub has_prompts: bool
+    /// The server only speaks the older event-stream transport.
+    pub uses_sse: bool
+}
+
+pub fn open_server(c: ServerConfig, use_sse: bool, bearer: Option<str>, s: Surroundings) -> Opened
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, http.Client, std.tasks.Tasks, hermes.core.Front }
+    fails { Fault }
+{
+    if c.refusal is .Some(why) { fail Fault { kind: .Unsent, message: why.clone(), is_final: true } }
+    let .Some(url) = c.url else {
+        let io = ChildLink.start(c, c.child_env, s.workdir, std.path.join(s.home, "logs/mcp-stderr.log"))?
+        return handshake(Link.Child(move io), c, s, false)?
+    }
+    let remote = RemoteLink { url: url.clone(), headers: c.headers.clone(), strict_redirects: c.strict_redirect_headers, bearer: bearer.clone() }
+    if c.protocol == "legacy" { remote.version = .Some("2025-03-26") }
+    if use_sse || c.transport == "sse" { return handshake(Link.Events(SseLink.open(remote, c.connect_timeout_ms)?), c, s, true)? }
+    if !c.skip_preflight { remote.check_is_mcp(c.name)? }
+    match move (try handshake(Link.Remote(remote.clone()), c, s, false)) {
+        .Ok(o) => move o,
+        .Err(f) => {
+            // An older server refuses the first POST; it gets one try on its own transport.
+            let is_mismatch = f.kind is .Http && (f.status == 400 || f.status == 405 || f.status == 406 || f.status == 411)
+            if !is_mismatch { fail f }
+            match move (try SseLink.open(remote, c.connect_timeout_ms)) {
+                .Ok(sse) => handshake(Link.Events(move sse), c, s, true)?,
+                .Err(_) => fail f,
+            }
+        },
+    }
+}
+
+/// Opens a server with the user's sign-in, when it has one. A refused token is refreshed once.
+pub fn open_signed_in(c: ServerConfig, use_sse: bool, s: Surroundings) -> Opened
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, http.Client, std.tasks.Tasks, hermes.core.Front }
+    fails { Fault }
+{
+    if c.oauth is .None || !c.is_http() || c.refusal is .Some(_) { return open_server(c, use_sse, .None, s)? }
+    let token = access_token(c, s.home, .None)?
+    match move (try open_server(c, use_sse, .Some(token.clone()), s)) {
+        .Ok(o) => move o,
+        .Err(f) => {
+            if f.status != 401 { fail f }
+            open_server(c, use_sse, .Some(access_token(c, s.home, .Some(token))?), s)?
+        },
+    }
+}
+
+priv fn handshake(move link: Link, c: ServerConfig, s: Surroundings, uses_sse: bool) -> Opened
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, http.Client, std.tasks.Tasks, hermes.core.Front }
+    fails { Fault }
+{
+    let conn = Conn { link: move link }
+    match (try introduce(mut conn, c, s)) {
+        .Ok(met) => Opened { conn: move conn, tools: met.0, has_resources: met.1, has_prompts: met.2, uses_sse },
+        .Err(f) => {
+            let words = Conn.last_words(mut conn)
+            Conn.close(move conn, 0)
+            f.message = connect_message(c, f)
+            if words.len() > 0 { f.message.push("\nLast stderr output:\n$words") }
+            fail f
+        },
+    }
+}
+
+pub fn no_answers(_method: str, _params: std.json.Value) -> Answer { .Error { code: -32601, message: "Method not found" } }
+
+priv fn introduce(mut conn: Conn, c: ServerConfig, s: Surroundings) -> (Vec<RemoteTool>, bool, bool)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, http.Client, std.tasks.Tasks, hermes.core.Front }
+    fails { Fault }
+{
+    let limits = Limits { timeout_ms: c.connect_timeout_ms }
+    let hello = conn.request("initialize", initialize_params(c, s.version), limits, { m, p => no_answers(m, p) })?
+    let version = hermes.core.text_or(hello, "protocolVersion", "")
+    match version {
+        "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25" => {},
+        _ => fail Fault { kind: .Protocol, is_final: true, message: "Unsupported protocol version from the server: $version" },
+    }
+    conn.agree_on(version)
+    conn.notify("notifications/initialized", .Null)?
+    let can = hermes.core.at(hello, "capabilities") ?? .Null
+    // A server without the tools capability may still have resources or prompts.
+    let tools = if hermes.core.at(can, "tools") is .Some(_) { list_tools(mut conn, c, limits)? } else { [] }
+    (tools, hermes.core.at(can, "resources") is .Some(_), hermes.core.at(can, "prompts") is .Some(_))
+}
+
+priv fn initialize_params(c: ServerConfig, version: str) -> std.json.Value {
+    let me = hermes.core.Obj.new()
+    me.text("name", "hermes-agent")
+    me.text("version", version)
+    let can = hermes.core.Obj.new()
+    if allows_sampling(c) {
+        let sampling = hermes.core.Obj.new()
+        if hermes.core.flag_at(c.sampling, "expose_client_tools") ?? false { sampling.put("tools", hermes.core.Obj.done(hermes.core.Obj.new())) }
+        can.put("sampling", hermes.core.Obj.done(move sampling))
+    }
+    if allows_elicitation(c) { can.put("elicitation", hermes.core.Obj.done(hermes.core.Obj.new())) }
+    let o = hermes.core.Obj.new()
+    o.text("protocolVersion", PROTOCOL)
+    o.put("capabilities", hermes.core.Obj.done(move can))
+    o.put("clientInfo", hermes.core.Obj.done(move me))
+    hermes.core.Obj.done(move o)
+}
+
+/// All pages of a listing such as `tools/list`.
+pub fn list_all(mut conn: Conn, method: str, key: str, limits: Limits, answer: (str, std.json.Value) -> Answer) -> Vec<std.json.Value>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, http.Client, std.tasks.Tasks, hermes.core.Front }
+    fails { Fault }
+{
+    let out: Vec<std.json.Value> = []
+    let cursor = ""
+    for _ in 0..PAGES_MAX {
+        let o = hermes.core.Obj.new()
+        if cursor.len() > 0 { o.text("cursor", cursor) }
+        let page = conn.request(method, hermes.core.Obj.done(move o), limits, answer)?
+        for item in hermes.core.items_at(page, key) { out.push(item.clone()) }
+        let next = hermes.core.text_or(page, "nextCursor", "")
+        if next.len() == 0 || next == cursor { break }
+        cursor = next
+    }
+    out
+}
+
+pub fn list_tools(mut conn: Conn, c: ServerConfig, limits: Limits) -> Vec<RemoteTool>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, http.Client, std.tasks.Tasks, hermes.core.Front }
+    fails { Fault }
+{
+    let out: Vec<RemoteTool> = []
+    for raw in list_all(mut conn, "tools/list", "tools", limits, { m, p => no_answers(m, p) })? {
+        let .Some(t) = remote_tool(c.name, raw) else { continue }
+        let is_known = false
+        for seen in out { if seen.spec.name == t.spec.name { is_known = true } }
+        if !is_known { out.push(t) }
+    }
+    out
+}
+
+/// What the user reads when a server cannot be opened.
+priv fn connect_message(c: ServerConfig, f: Fault) -> str {
+    if f.kind is .Http && (f.status == 401 || f.status == 403) {
+        let has_login = !c.headers.is_empty() || c.oauth is .Some(_)
+        let what = if has_login { "credentials rejected" } else { "authentication required" }
+        let fix = if has_login {
+            "update the Authorization header or token for this server in config.yaml or .env"
+        } else {
+            "configure OAuth (auth: oauth) or an Authorization header for this server"
+        }
+        return "MCP server '${c.name}': $what (${f.message}); $fix, then run /reload mcp"
+    }
+    if f.status == 429 { return "MCP server '${c.name}': rate limited (${f.message})" }
+    if f.kind is .TimedOut { return "MCP server '${c.name}' did not answer within ${c.connect_timeout_ms / 1_000}s" }
+    f.message.clone()
+}

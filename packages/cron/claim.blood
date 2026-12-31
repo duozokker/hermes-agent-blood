@@ -1,0 +1,311 @@
+/// Who runs a job right now. A claim is written into the job file under its lock, renewed while the
+/// run lasts, and free again when it is too old or its process is gone.
+namespace hermes.cron
+
+pub const FIRE_CLAIM_SECONDS: i64 = 300
+/// A run that ended this long before its time still counts for it: machines disagree about the time.
+pub const FIRE_SKEW_SECONDS: i64 = 60
+/// How often a running job renews its claims.
+pub const HEARTBEAT_SECONDS: i64 = 60
+
+/// How long a one-shot may go without a sign of life before it counts as lost.
+pub fn run_claim_seconds(place: Place) -> i64 {
+    let idle = idle_limit_seconds(place)
+    if idle <= 0 { 1800 } else { std.num.max(idle * 3, 1800) }
+}
+
+/// `HERMES_CRON_TIMEOUT`: an agent run without activity for this long is stopped; 0 is never.
+pub fn idle_limit_seconds(place: Place) -> i64 {
+    match place.number("HERMES_CRON_TIMEOUT") { .Some(n) => n.to_i64(), .None => 600 }
+}
+
+pub fn claim_live(place: Place, job: Record, key: str, at: Moment, ttl: i64) -> bool needs { std.sys.Process } {
+    let .Some(claim) = job.record_at(key) else { return false }
+    let .Some(since) = read_at(claim.text_or("at", ""), at.zone) else { return false }
+    let age = at.now.since(since)
+    age >= 0.0 && age < ttl.to_f64() && !place.owner_gone(claim.filled("adopted_by") ?? claim.text_or("by", ""))
+}
+
+/// Whether this very process runs the job.
+pub fn running_here(place: Place, job: Record, at: Moment) -> bool needs { std.sys.Process } {
+    let by = (job.record_at("fire_claim") ?? Record.new()).text_or("by", "")
+    by.starts_with("${place.me()}:") && claim_live(place, job, "fire_claim", at, FIRE_CLAIM_SECONDS)
+}
+
+priv fn later(job: Record, key: str, at: Moment) -> Option<str> {
+    let .Some(text) = job.filled(key) else { return .None }
+    match read_at(text, at.zone) { .Some(t) if t.us > at.now.us => .Some(text), _ => .None }
+}
+
+/// Takes the job for one run: `.None` when it may not run or someone else has it. The next slot is
+/// on file before the run starts, so a crash loses this run rather than repeating it. `by_hand`
+/// leaves a slot that is still ahead where it is; `wake` also starts a paused job.
+pub fn claim_fire(place: Place, id: str, by_hand: bool, wake: bool) -> Option<Record>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings } fails { Refused } {
+    let owner = "${place.me()}:${hex_id(32)?}"
+    edit(place, |mut book: Book| -> Option<Record> {
+        let .Some(i) = book.find(id) else { return .None }
+        let job = book.jobs[i].clone()
+        let at = moment(place)
+        if is_finished(job) || !wake && !is_runnable(job) || claim_live(place, job, "fire_claim", at, FIRE_CLAIM_SECONDS) { return .None }
+        let asked = job.filled("manual_run_at").is_some() && job.filled("manual_run_at") == job.filled("next_run_at")
+        let manual = by_hand || wake || asked
+        let slot = job.filled("next_run_at")
+        let after = next_run(schedule_of(job), .Some(at.now.iso()), at, zone_of(job))
+        if !manual && slot is .Some(text) && instant_text(text) is .Some(instant) {
+            let due = read_at(text, at.zone) ?? at.now
+            if due.since(at.now) < FIRE_SKEW_SECONDS.to_f64() && already_ran(place, id, instant)? {
+                if is_recurring(job) && after is .Some(next) {
+                    job.text("next_run_at", next)
+                    book.jobs[i] = job.clone()
+                    book.touch()
+                }
+                return .None
+            }
+        }
+        if wake {
+            job.flag("enabled", true)
+            job.text("state", "scheduled")
+            job.null("paused_at")
+            job.null("paused_reason")
+            job.drop("skip_missed_on_resume")
+        }
+        let claim = Record.new()
+        claim.text("at", at.now.iso())
+        claim.text("by", owner)
+        job.drop("pending_slot")
+        let kept: Option<str> = if asked { later(job, RESTORE, at) } else if manual { later(job, "next_run_at", at) } else { .None }
+        if kept is .Some(next) {
+            claim.text("extra_slot", next)
+            job.text("next_run_at", next)
+            job.drop(RESTORE)
+        } else if is_recurring(job) && after is .Some(next) {
+            job.text("next_run_at", next)
+        }
+        job.record("fire_claim", claim)
+        book.jobs[i] = job.clone()
+        book.touch()
+        .Some(job)
+    })?
+}
+
+/// Renews the claim `key` held by `owner`; false when it is no longer theirs.
+pub fn renew_claim(place: Place, id: str, key: str, owner: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } fails { Refused } {
+    edit(place, |mut book: Book| -> bool {
+        let .Some(i) = book.find(id) else { return false }
+        let .Some(claim) = book.jobs[i].record_at(key) else { return false }
+        if claim.text_or("by", "") != owner { return false }
+        claim.text("at", moment(place).now.iso())
+        book.jobs[i].record(key, claim)
+        book.touch()
+        true
+    })?
+}
+
+/// Counts the start of a one-shot before it runs, so that a crash cannot start it over and over.
+/// False when it has used up its runs.
+pub fn count_start(place: Place, id: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } fails { Refused } {
+    let wedged: Option<Record> = .None
+    let go = edit(place, |mut book: Book| -> bool {
+        let .Some(i) = book.find(id) else { return true }
+        let job = book.jobs[i].clone()
+        let repeat = job.record_at("repeat") ?? Record.new()
+        let .Some(times) = repeat.uint_at("times") else { return true }
+        if is_recurring(job) || times == 0 || is_extra(job) { return true }
+        let done = repeat.uint_at("completed") ?? 0
+        book.touch()
+        if done < times {
+            repeat.uint("completed", done + 1)
+            book.jobs[i].record("repeat", repeat)
+            return true
+        }
+        if job.filled("last_run_at").is_some() { retire(mut book.jobs[i]) } else {
+            wedged = .Some(job.clone())
+            let _ = try book.jobs.remove(i)
+        }
+        false
+    })?
+    if wedged is .Some(job) { explain_wedged(place, job) }
+    go
+}
+
+/// Whether the run in the claim is one asked for by hand in front of a later slot.
+pub fn is_extra(job: Record) -> bool { (job.record_at("fire_claim") ?? Record.new()).filled("extra_slot").is_some() }
+
+/// A job without runs left stays listed as completed.
+priv fn retire(mut job: Record) {
+    job.flag("enabled", false)
+    job.text("state", "completed")
+    job.null("next_run_at")
+}
+
+/// How one run ended.
+pub struct Outcome {
+    pub ok: bool
+    pub error: Option<str> = .None
+    pub delivery_error: Option<str> = .None
+    /// Replaces the status derived from the rest: `cancelled`, `delivery_queued`, `blocked_config`.
+    pub status: Option<str> = .None
+    pub silent: bool = false
+    /// The model could not be reached and nothing was done yet.
+    pub unreachable: bool = false
+    /// The provider named the time its usage window opens again.
+    pub hold_seconds: Option<u64> = .None
+    /// The occurrence this run was for.
+    pub instant: Option<str> = .None
+}
+
+/// Writes the end of a run into the job and plans the next one; false when `owner` lost the claim.
+pub fn finish_job(place: Place, id: str, owner: str, end: Outcome) -> bool
+    needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } fails { Refused } {
+    edit(place, |mut book: Book| -> bool {
+        let .Some(i) = book.find(id) else { return false }
+        let job = book.jobs[i].clone()
+        if (job.record_at("fire_claim") ?? Record.new()).text_or("by", "") != owner { return false }
+        let at = moment(place)
+        let now = at.now.iso()
+        let extra = is_extra(job)
+        let waiting = extra && extra_waiting(job)
+        let retried = is_retry(job, end.instant)
+        let error: Option<str> = match end.error { .Some(e) => .Some(kept_error(e)), .None => .None }
+        let undelivered = (end.delivery_error ?? "").trim().len() > 0
+
+        job.text("last_run_at", now)
+        job.flag("last_run_silent", end.silent)
+        if !waiting { for key in ["manual_run_at", RESTORE, "manual_run_prompt"] { job.drop(key) } }
+        let cancelled = end.status == .Some("cancelled")
+        job.text("last_status", end.status ?? (if !end.ok { "error" } else if undelivered { "delivery_failed" } else { "ok" }))
+        job.text_or_null("last_error", if end.ok || cancelled { .None } else { error.clone() })
+        if end.ok {
+            job.drop("preflight_alerted")
+            job.drop("last_fire_error")
+            job.uint("failure_streak", 0)
+        } else if !cancelled {
+            job.uint("failure_streak", (job.uint_at("failure_streak") ?? 0) + 1)
+            let failure = Record.new()
+            failure.text("at", now)
+            failure.text("detail", error.clone() ?? end.status.clone() ?? "run failed")
+            job.record("last_failure", failure)
+        }
+        if undelivered || !(end.silent || end.status == .Some("delivery_queued")) {
+            job.text_or_null("last_delivery_error", if undelivered { .Some(kept_error(end.delivery_error ?? "")) } else { .None })
+        }
+        job.null("fire_claim")
+        job.drop("pending_slot")
+        if job.has("run_claim") { job.null("run_claim") }
+
+        if extra {
+            if !waiting && later(job, "next_run_at", at).is_none() {
+                if !is_recurring(job) { job.text("next_run_at", now) } else if next_run(schedule_of(job), .Some(now), at, zone_of(job)) is .Some(next) { job.text("next_run_at", next) }
+            }
+        } else {
+            plan_next(mut job, at, zone_of(job), retried)
+        }
+        if !end.ok && end.unreachable && !is_terminal(job) { plan_retry(mut job, at) } else { job.drop("unreachable_retry") }
+        let hold = end.hold_seconds ?? 0
+        if !end.ok && hold > 0 && !is_terminal(job) { plan_hold(mut job, hold, end.instant.is_some(), at, zone_of(job)) } else { clear_hold(mut job) }
+        book.jobs[i] = job
+        book.touch()
+        true
+    })?
+}
+
+priv fn plan_next(mut job: Record, at: Moment, zone: Option<Zone>, retried: bool) {
+    let once = !is_recurring(job)
+    if job.record_at("repeat") is .Some(repeat) {
+        let times = repeat.uint_at("times") ?? 0
+        let done = repeat.uint_at("completed") ?? 0
+        // A one-shot was counted when it started, and a retry is the same run again.
+        if !retried && !(once && times > 0 && done > 0) { done += 1 }
+        repeat.uint("completed", done)
+        job.record("repeat", repeat)
+        if times > 0 && done >= times { return retire(mut job) }
+    }
+    match next_run(schedule_of(job), .Some(at.now.iso()), at, zone) {
+        .Some(next) => {
+            job.text("next_run_at", next)
+            if job.text_or("state", "") != "paused" { job.text("state", "scheduled") }
+        },
+        .None if once => retire(mut job),
+        .None => {
+            job.null("next_run_at")
+            job.text("state", "error")
+            if job.filled("last_error").is_none() { job.text("last_error", "Failed to compute next run for recurring schedule") }
+        },
+    }
+}
+
+/// Moves the next run, and a waiting extra run with it.
+priv fn move_next(mut job: Record, to: str) {
+    if extra_waiting(job) { job.text("manual_run_at", to) }
+    job.text("next_run_at", to)
+}
+
+/// Whether this occurrence is one of the automatic re-runs.
+pub fn is_retry(job: Record, instant: Option<str>) -> bool {
+    let planned = (job.record_at("unreachable_retry") ?? Record.new()).filled("at") ?? ""
+    instant.is_some() && instant_text(planned) == instant
+}
+
+/// The time of the next automatic re-run after 5, 15 and 30 minutes, when it comes before the
+/// regular one.
+pub fn retry_at(job: Record, at: Moment) -> Option<At> needs { hermes.core.Settings } {
+    let delays: [i64; 3] = [300, 900, 1800]
+    let tried = (job.record_at("unreachable_retry") ?? Record.new()).uint_at("attempt") ?? 0
+    if tried >= 3 || !is_recurring(job) || job.text_or("state", "") == "paused" || !hermes.core.setting_flag("cron.retry_unreachable", true) { return .None }
+    let again = at.now.plus(delays[tried])
+    if job.filled("next_run_at") is .Some(text) && read_at(text, at.zone) is .Some(next) && next.us <= again.us { return .None }
+    .Some(again)
+}
+
+priv fn plan_retry(mut job: Record, at: Moment) needs { hermes.core.Settings } {
+    let .Some(again) = retry_at(job, at) else { return job.drop("unreachable_retry") }
+    let plan = Record.new()
+    plan.uint("attempt", ((job.record_at("unreachable_retry") ?? Record.new()).uint_at("attempt") ?? 0) + 1)
+    plan.text("at", again.iso())
+    plan.put("expr", schedule_of(job).get("expr"))
+    plan.text("cause", "model_unreachable")
+    job.record("unreachable_retry", plan)
+    job.text("next_run_at", again.iso())
+    job.text("state", "scheduled")
+}
+
+pub fn clear_hold(mut job: Record) {
+    job.drop("quota_hold_until")
+    job.drop("quota_hold_cron_expr")
+}
+
+/// Parks the job until the provider's usage window opens again. A slot far behind that window gets
+/// one run right after it instead, once.
+priv fn plan_hold(mut job: Record, seconds: u64, recover: bool, at: Moment, zone: Option<Zone>) {
+    let held = job.has("quota_hold_until")
+    let schedule = schedule_of(job)
+    clear_hold(mut job)
+    if !is_recurring(job) || job.text_or("state", "") == "paused" { return }
+    let open = at.now.plus(seconds.to_i64() + 60)
+    let natural = read_at(job.text_or("next_run_at", ""), at.zone)
+    let blocked = match natural { .Some(n) => n.us < open.us, .None => true }
+    let cron = kind_of(job) == "cron"
+    let park = open.iso()
+    if blocked {
+        if cron && !extra_waiting(job) { park = next_run(schedule, .Some(park.clone()), at, zone) ?? park }
+    } else {
+        let gap = cadence(schedule, at) ?? 0
+        let wait = match natural { .Some(n) => n.since(open), .None => 0.0 }
+        if !cron || !recover || held || gap == 0 || wait < gap.to_f64() / 2.0 { return }
+        job.put("quota_hold_cron_expr", schedule.get("expr"))
+    }
+    move_next(mut job, park)
+    job.text("quota_hold_until", park)
+}
+
+/// Leaves a note in the output folder of a one-shot that started and never came back.
+pub fn explain_wedged(place: Place, job: Record) needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } {
+    if job.filled("last_run_at").is_some() { return }
+    let repeat = job.record_at("repeat") ?? Record.new()
+    let claim = job.record_at("run_claim") ?? Record.new()
+    let id = job.text_or("id", "")
+    let _ = try save_output(place, id, "# Cron job removed without producing output\n\n- job id: $id\n- name: ${job.text_or("name", "")}\n- dispatch claimed: ${repeat.uint_at("completed") ?? 0}/${repeat.uint_at("times") ?? 0}\n- run claimed at: ${claim.text_or("at", "unknown")} by ${claim.text_or("by", "unknown")}\n- removed at: ${moment(place).now.iso()}\n\nThis one-shot job's dispatch was claimed, but the run never completed (`last_run_at` was never written) — the scheduler process was most likely killed or restarted mid-execution. The job has been removed to stop it re-firing; recreate it to run again.\n")
+}

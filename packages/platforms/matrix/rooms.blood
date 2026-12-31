@@ -1,0 +1,121 @@
+/// Rooms: what they are called, who is in them, and invitations.
+namespace hermes.platforms.matrix
+
+/// One text out of a room's state, `.None` when it is not set or cannot be read.
+priv fn state_text(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, room: str, kind: str, key: str) -> Option<str> needs { http.Client } {
+    let .Ok(v) = try call(c, s, .Get, "rooms/${enc(room)}/state/$kind") else { return .None }
+    let text = hermes.core.text_or(v, key, "").trim()
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+/// The room as the server describes it, asked again after `room_ttl_ms` or a change.
+priv fn room_of(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> Room needs { http.Client, std.sys.Clock } {
+    let now = now_ms()
+    let (known, is_direct) = std.sync.Shared.with_mutex(s, { st =>
+        let found: Option<Room> = .None
+        for r in st.rooms { if r.id == id && (c.room_ttl_ms == 0 || now <= r.read_ms + c.room_ttl_ms) { found = .Some(r.clone()) } }
+        (found, st.direct.contains(id))
+    })
+    if known is .Some(r) { return r }
+    let name = state_text(c, s, id, "m.room.name", "name")
+    let room = Room {
+        id: id.clone(), topic: state_text(c, s, id, "m.room.topic", "topic"), has_name: name is .Some(_), is_direct, read_ms: now,
+        title: name ?? state_text(c, s, id, "m.room.canonical_alias", "alias") ?? id.clone(),
+    }
+    if (try call(c, s, .Get, "rooms/${enc(id)}/joined_members")) is .Ok(v) {
+        if hermes.core.at(v, "joined") is .Some(joined) {
+            let count: u64 = 0
+            hermes.core.each_field(joined, { user, member =>
+                count += 1
+                let shown = hermes.core.text_or(member, "display_name", "")
+                if !shown.is_empty() { room.names.push((user.clone(), shown)) }
+            })
+            room.members = .Some(count)
+        }
+    }
+    std.sync.Shared.with_mutex(s, { mut st =>
+        forget_room(mut st, id)
+        if st.rooms.len() >= 256 { st.rooms = st.rooms[1..st.rooms.len()].to_vec() }
+        st.rooms.push(room.clone())
+    })
+    room
+}
+
+priv fn forget_room(mut st: State, id: str) { st.rooms = st.rooms.filter({ r => r.id != id }) }
+
+/// The account's `m.direct`: user ids, each with the rooms that are direct chats with them.
+priv fn read_direct(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, own: str) -> Option<std.json.Value> needs { http.Client } {
+    match (try call(c, s, .Get, "user/${enc(own)}/account_data/m.direct")) {
+        .Ok(v) => .Some(v),
+        // An account that never had a direct chat has no such list.
+        .Err(e) => if e.error.kind == .NotFound { .Some(object([])) } else { .None },
+    }
+}
+
+priv fn refresh_direct(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>) needs { http.Client } {
+    let own = std.sync.Shared.with_mutex(s, { st => st.own.clone() })
+    let .Some(map) = read_direct(c, s, own) else { return }
+    let rooms: Vec<str> = []
+    hermes.core.each_field(map, { _, ids =>
+        if ids is .List { items } { for i in 0..items.len() { if items[i].as_str() is .Some(id) { rooms.push(id) } } }
+    })
+    std.sync.Shared.with_mutex(s, { mut st => st.direct = rooms; st.rooms = [] })
+}
+
+/// Joins a room and remembers a direct chat as one. An invitation that nobody can follow any more is
+/// declined, or it would be tried again at every start.
+priv fn join_room(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, room: str, inviter: str, is_direct: bool) needs { http.Client, std.Log } {
+    if (try call(c, s, .Post, "join/${enc(room)}", .Some(object([])))) is .Err(e) {
+        std.Log.warn("Matrix: error joining $room: ${e.error.message}")
+        let said = std.text.ascii_lower_str(e.error.message)
+        if said.contains("no servers") || said.contains("room not found") {
+            let _ = try call(c, s, .Post, "rooms/${enc(room)}/leave", .Some(object([])))
+        }
+        return
+    }
+    std.sync.Shared.with_mutex(s, { mut st => forget_room(mut st, room); if !st.joined.contains(room) { st.joined.push(room.clone()) } })
+    if !is_direct { return }
+    std.sync.Shared.with_mutex(s, { mut st => if !st.direct.contains(room) { st.direct.push(room.clone()) } })
+    let own = std.sync.Shared.with_mutex(s, { st => st.own.clone() })
+    // Written back whole: without the current list the user's other direct chats would be lost.
+    let .Some(map) = read_direct(c, s, own) else { return }
+    let rooms = hermes.core.items_at(map, inviter)
+    if rooms.any({ r => (r.as_str() ?? "") == room }) { return }
+    rooms.push(text_value(room))
+    let out = hermes.core.Obj.new()
+    hermes.core.each_field(map, { user, ids => out.put(user, ids.clone()) })
+    out.put(inviter, hermes.core.list(rooms))
+    let _ = try call(c, s, .Put, "user/${enc(own)}/account_data/m.direct", .Some(hermes.core.Obj.done(move out)))
+}
+
+/// Who invited the bot, and whether to a direct chat, from the invitation to the bot itself. Without
+/// one there is no inviter, and nobody joins.
+priv fn read_invite(own: str, invited: std.json.Value) -> (str, bool) {
+    for e in hermes.core.items_at(hermes.core.at(invited, "invite_state") ?? .Null, "events") {
+        let content = hermes.core.at(e, "content") ?? .Null
+        let is_ours = hermes.core.text_or(e, "type", "") == "m.room.member" && hermes.core.text_or(e, "state_key", "") == own
+        if !own.is_empty() && is_ours && hermes.core.text_or(content, "membership", "") == "invite" {
+            return (hermes.core.text_or(e, "sender", ""), hermes.core.flag_at(content, "is_direct") ?? false)
+        }
+    }
+    ("", false)
+}
+
+/// Follows the invitations of people who may write to the bot. Anybody on any server can send one.
+priv fn take_invites(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, invites: std.json.Value) needs { hermes.platforms.kit.Access, std.sys.Clock, std.Log } {
+    let own = std.sync.Shared.with_mutex(s, { st => st.own.clone() })
+    let now = now_ms()
+    hermes.core.each_field(invites, { room, invited =>
+        let (inviter, is_direct) = read_invite(own, invited)
+        let source = hermes.platforms.kit.Source {
+            platform: "matrix", chat_id: room.clone(), user_id: .Some(inviter.clone()), chat_type: if is_direct { .Dm } else { .Group }
+        }
+        if !inviter.is_empty() && (hermes.platforms.kit.Access.admits(source) ?? c.is_allowed(inviter)) {
+            std.sync.Shared.with_mutex(s, { mut st =>
+                if !st.joined.contains(room) { st.chores.push((now, .Join { room: room.clone(), inviter: inviter.clone(), is_direct })) }
+            })
+        } else {
+            std.Log.warn("Matrix: rejecting invite to $room from unauthorized user $inviter")
+        }
+    })
+}

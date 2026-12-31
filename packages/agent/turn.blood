@@ -1,0 +1,902 @@
+/// One user turn: call the model, run the tools it asks for, repeat until it answers.
+namespace hermes.agent
+
+pub struct TurnOptions {
+    pub model: str
+    /// The user's complete message when it includes attachments.
+    pub content: Option<hermes.core.Content> = .None
+    /// `hermes.core.TurnRequest.note`.
+    pub note: str = ""
+    /// The provider that serves the model, for compaction.
+    pub provider: str = ""
+    pub session_id: str = "local"
+    pub workdir: str = "."
+    /// Where the turn came from: `cli`, `tui`, `telegram`, `subagent` and so on.
+    pub platform: str = "cli"
+    pub task_id: Option<str> = .None
+    /// How deep in subagents this turn runs; `0` is the user's own agent.
+    pub depth: u64 = 0
+    /// Names of the tools this turn may use; empty means all.
+    pub enabled: Vec<str> = []
+    /// The most model calls in one turn; `.None` is unlimited, as upstream defaults to.
+    pub max_iterations: Option<u64> = .None
+    /// Tries per model call before the turn fails; the setting `agent.api_max_retries` wins.
+    pub max_attempts: u64 = 3
+    pub effort: Option<str> = .None
+    pub max_tokens: Option<u64> = .None
+    /// The model's window in tokens; `0` when unknown.
+    pub context_window: u64 = 0
+    /// Where oversized tool results are saved, upstream's `<hermes home>/cache/spillover`. Without it they are cut.
+    pub spill_dir: Option<str> = .None
+    /// The board task this process was started for. Such a turn must hand the task off before it ends.
+    pub board_task: Option<str> = .None
+    /// Offers `delegate_task`, subject to the depth and tool limits.
+    pub delegates: bool = false
+    /// A run that is over with its answer, such as `chat -q`: it starts only a few subagents.
+    pub finite: bool = false
+    /// The request this turn answers. Subagents that outlive the turn run under a copy of it; without it none does.
+    pub request: Option<hermes.core.TurnRequest> = .None
+    /// Where people can follow subagents at work, upstream's `<hermes home>/cache/delegation`. Without it there are no logs.
+    pub delegation_dir: Option<str> = .None
+    /// The text of the workspace's context files, for the prompt of subagents.
+    pub project_context: str = ""
+    /// The Hermes home as people write it, for hints such as where the log is.
+    pub home_label: str = "~/.hermes"
+    /// The profile's name, for commands the user can copy; empty for the default one.
+    pub profile: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum TurnEnd { Answered, Stopped, OutOfIterations, Partial, Failed }
+
+pub struct TurnResult {
+    pub end: TurnEnd
+    /// What the user should read: the answer, or why there is none.
+    pub answer: str
+    /// Upstream's `turn_exit_reason`, such as `text_response(finish_reason=stop)`.
+    pub reason: str
+    pub error: Option<hermes.core.ModelError> = .None
+    pub usage: hermes.core.Usage
+    pub model_calls: u64
+    /// Prompt tokens of the last request: how full the context is. 0 when no reply told, or after a compaction.
+    pub context: u64 = 0
+    /// Text the user sent during the turn that no request carried. Send it as the next user turn, unless
+    /// the user stopped this one.
+    pub leftover_steer: Option<str> = .None
+    /// Seconds until the provider serves this account again, when the turn failed on its limit and it said so.
+    pub closed_for: Option<u64> = .None
+}
+
+/// The state of one turn. Rows from `saved` on are not in the journal yet.
+priv struct Turn {
+    options: TurnOptions
+    user: str
+    rows: Vec<hermes.core.Message>
+    /// Where this turn begins: the user's row.
+    first_row: u64
+    saved: u64
+    /// Usage of the last reply, stored with its row.
+    fresh_usage: Option<hermes.core.Usage>
+    tools: Vec<hermes.core.ToolSpec>
+    offered: Vec<str>
+    guard: Guard
+    usage: hermes.core.Usage
+    calls: u64
+    refunded: u64
+    prompt_tokens: u64
+    /// Added to the next request only, never stored.
+    hint: Option<str>
+    /// Rows from here on are a re-prompt that must not outlive the reply to it.
+    scaffold: Option<u64>
+    /// Pieces of an answer the output limit cut, and where their rows start.
+    pieces: Vec<Piece>
+    trail: Option<u64>
+    cuts: u64
+    call_cuts: u64
+    think_off: bool
+    bad_names: u64
+    bad_json: u64
+    bad_json_rounds: u64
+    stalls: u64
+    dropped: u64
+    board_nudges: u64
+    edited: Vec<str>
+    end_checks: u64
+    /// An answer a check sent the model back from; it stands if the iterations run out.
+    held: Option<str>
+    empties: u64
+    blank_twice: bool
+    thinking_nudges: u64
+    nudged_after_tools: bool
+    /// Text written beside housekeeping calls; it is the answer if nothing follows.
+    line: Option<str>
+    shrinks: u64
+    shrink_tried: bool
+    warned_budget: bool
+    /// Whether a tool ran, so that the closing row does not claim otherwise.
+    acted: bool
+}
+
+/// Runs one turn. `history` starts with the system message and only grows at its end, so what the model
+/// saw stays byte-identical between calls and the provider's prompt cache keeps working; compaction is
+/// the one exception. The user's message is saved before the first model call.
+pub fn take_turn(mut history: Vec<hermes.core.Message>, user: str, options: TurnOptions) -> TurnResult
+    needs {
+        hermes.core.Model, hermes.core.Tools, hermes.core.Front, hermes.core.Settings, hermes.core.Journal, hermes.core.Children,
+        hermes.core.CommandGuard, Subagents, hermes.core.Compactor, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks,
+    }
+{
+    if hermes.core.Front.stopped() {
+        return TurnResult { end: .Stopped, answer: STOPPED_BEFORE_START, reason: "stopped_before_start", usage: .{}, model_calls: 0 }
+    }
+    let t = Turn.start(history, user, options)
+    hermes.core.Front.emit(.TurnStarted(options.session_id.clone()))
+    t.rows.push(request_row(user, options))
+    t.save()
+    let result = t.run()
+    t.save()
+    result.leftover_steer = pending_steer()
+    if result.error is .Some(e) { result.closed_for = closed_for(e) }
+    history = t.rows.clone()
+    hermes.core.Front.emit(.TurnFinished(result.usage))
+    result
+}
+
+/// `take_turn` for a caller without a config file, a session store or compaction. A turn the model could
+/// not serve fails with the model's error.
+pub fn run_turn(mut history: Vec<hermes.core.Message>, user: str, options: TurnOptions) -> TurnResult
+    needs {
+        hermes.core.Model, hermes.core.Tools, hermes.core.Front, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks,
+    }
+    fails { hermes.core.ModelError }
+{
+    let result = provide {
+        hermes.core.Settings.None, hermes.core.Journal.None, hermes.core.Compactor.None, hermes.core.Children.None
+        hermes.core.CommandGuard.AskUnlessReadOnly, Subagents.None,
+    } {
+        take_turn(mut history, user, options)
+    }
+    if result.error is .Some(e) { fail e.clone() }
+    result
+}
+
+priv fn Turn.start(history: Vec<hermes.core.Message>, user: str, options: TurnOptions) -> Turn
+    needs { hermes.core.Tools, hermes.core.Settings, hermes.core.Children, Subagents }
+{
+    let tools: Vec<hermes.core.ToolSpec> = []
+    let offered: Vec<str> = []
+    for spec in hermes.core.Tools.specs() {
+        // The agent runs this one itself and adds its own description of it below.
+        if spec.name == DELEGATE { continue }
+        if options.depth > 0 && !child_may_use(spec.name) { continue }
+        if options.enabled.is_empty() || has(options.enabled, spec.name) {
+            offered.push(spec.name.clone())
+            tools.push(spec.clone())
+        }
+    }
+    if options.delegates && may_delegate(options.depth) && (options.enabled.is_empty() || has(options.enabled, DELEGATE)) {
+        add_delegate(mut tools, mut offered, detaches(options))
+    }
+    Turn {
+        options: options.clone(), user: user.clone(), rows: history.clone(), first_row: history.len(), saved: history.len()
+        fresh_usage: .None, tools, offered, guard: Guard.new(guard_config(options.platform)), usage: .{}
+        calls: 0, refunded: 0, prompt_tokens: 0, hint: .None, scaffold: .None, pieces: [], trail: .None, cuts: 0, call_cuts: 0
+        think_off: false, bad_names: 0, bad_json: 0, bad_json_rounds: 0, stalls: 0, dropped: 0, board_nudges: 0
+        edited: [], end_checks: 0, held: .None
+        empties: 0, blank_twice: false, thinking_nudges: 0, nudged_after_tools: false, line: .None
+        shrinks: 0, shrink_tried: false, warned_budget: false, acted: false
+    }
+}
+
+/// Everything the user sent meanwhile, as one text.
+priv fn pending_steer() -> Option<str> needs { hermes.core.Front } {
+    let parts: Vec<str> = []
+    while hermes.core.Front.take_steer() is .Some(words) { if words.trim().len() > 0 { parts.push(words.clone()) } }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, "\n")) }
+}
+
+priv fn Turn.save(mut t: Turn) needs { hermes.core.Journal } {
+    for i in t.saved..t.rows.len() {
+        let usage: Option<hermes.core.Usage> = if t.rows[i].role == .Assistant { t.fresh_usage } else { .None }
+        if usage is .Some(_) { t.fresh_usage = .None }
+        hermes.core.Journal.append(t.options.session_id, t.rows[i], usage)
+    }
+    t.saved = t.rows.len()
+}
+
+priv fn Turn.run(mut t: Turn) -> TurnResult
+    needs {
+        hermes.core.Model, hermes.core.Tools, hermes.core.Front, hermes.core.Settings, hermes.core.Journal, hermes.core.Children,
+        hermes.core.CommandGuard, Subagents, hermes.core.Compactor, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks,
+    }
+{
+    let attempts = hermes.core.setting_uint("agent.api_max_retries", t.options.max_attempts)
+    if attempts == 0 { attempts = 1 }
+    loop {
+        if hermes.core.Front.stopped() { return t.stopped("", "interrupted_by_user") }
+        if t.options.max_iterations is .Some(cap) && t.calls - t.refunded >= cap { return t.summarize(cap, attempts) }
+        t.shrink_if_due()
+        let req = t.request()
+        t.hint = .None
+        let ended: Option<TurnResult> = match ask(req, attempts, t.options.platform) {
+            .Stopped { shown, waited_ms } => {
+                let tenths = waited_ms / 100
+                if shown.trim().len() == 0 {
+                    hermes.core.Front.emit(.Notice("Operation interrupted: waiting for model response (${tenths / 10}.${tenths % 10}s elapsed)."))
+                }
+                .Some(t.stopped(shown, "interrupted_during_api_call"))
+            },
+            .Looping => .Some(t.partial(COPY_REPETITION_CUT, "truncated")),
+            .Failed { error, shown, attempts: tried } => t.on_error(error, shown, tried),
+            .Reply { reply, cut, began_call } => t.on_reply(reply, cut, began_call),
+        }
+        if ended is .Some(result) { return result.clone() }
+    }
+}
+
+/// The next request. A hint rides on the newest user or tool row of the copy that is sent.
+priv fn Turn.request(t: Turn) -> hermes.core.ModelRequest {
+    let messages = outgoing(t.rows)
+    if t.hint is .Some(hint) && messages.len() > 0 {
+        let last = messages.len() - 1
+        messages[last].content = match messages[last].content {
+            .Parts(parts) => {
+                let all = parts.clone()
+                all.push(text_part(hint))
+                .Parts(all)
+            },
+            _ => .Text("${messages[last].plain()}\n\n$hint"),
+        }
+    }
+    let base = t.options.max_tokens ?? 4_096
+    let raised: Option<u64> = if t.call_cuts == 0 { t.options.max_tokens } else {
+        .Some(between(base << t.call_cuts, base, if base > 16_384 { base * 2 } else { 32_768 }))
+    }
+    hermes.core.ModelRequest {
+        model: t.options.model.clone(), messages, tools: t.tools.clone(), max_tokens: raised
+        effort: if t.think_off { .Some("none") } else { t.options.effort.clone() }
+    }
+}
+
+priv fn Turn.on_reply(mut t: Turn, reply: hermes.core.ModelReply, cut: bool, began_call: bool) -> Option<TurnResult>
+    needs {
+        hermes.core.Model, hermes.core.Tools, hermes.core.Front, hermes.core.Settings, hermes.core.Journal, hermes.core.Children,
+        hermes.core.CommandGuard, Subagents, hermes.core.Compactor, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks,
+    }
+{
+    t.calls += 1
+    t.usage.input += reply.usage.input
+    t.usage.output += reply.usage.output
+    t.usage.cache_read += reply.usage.cache_read
+    t.usage.cache_write += reply.usage.cache_write
+    t.usage.reasoning += reply.usage.reasoning
+    t.prompt_tokens = reply.usage.input
+    t.fresh_usage = .Some(reply.usage)
+    if t.scaffold is .Some(at) {
+        t.rows.truncate(at)
+        t.scaffold = .None
+    }
+    if reply.finish == .ContentFilter {
+        hermes.core.Front.emit(.Notice(COPY_REFUSED))
+        let said = visible_text(reply.message.plain()).trim()
+        return .Some(t.erased(if said.is_empty() { "the model returned no explanation" } else { said }, .None))
+    }
+    if reply.finish == .Length { return t.on_cut(reply, cut, began_call) }
+    t.think_off = false
+    t.call_cuts = 0
+    if reply.message.tool_calls.is_empty() { t.on_text(reply) } else { t.on_calls(reply) }
+}
+
+// ---- Tool calls ----
+
+priv fn Turn.on_calls(mut t: Turn, reply: hermes.core.ModelReply) -> Option<TurnResult>
+    needs {
+        hermes.core.Model, hermes.core.Tools, hermes.core.Front, hermes.core.Settings, hermes.core.Journal, hermes.core.Children,
+        hermes.core.CommandGuard, Subagents, hermes.core.Compactor, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks,
+    }
+{
+    let message = reply.message.clone()
+    let calls = message.tool_calls.clone()
+    repair_ids(mut calls, t.rows)
+    fill_blank_arguments(mut calls)
+    let known: u64 = 0
+    let first_unknown = ""
+    for i in 0..calls.len() {
+        if !has(t.offered, calls[i].name) && repair_name(calls[i].name, t.offered) is .Some(name) { calls[i].name = name.clone() }
+        if has(t.offered, calls[i].name) { known += 1 } else if first_unknown.len() == 0 { first_unknown = clip_chars(calls[i].name, 80) }
+    }
+    if known == 0 {
+        t.bad_names += 1
+        if t.bad_names >= 3 { return .Some(t.partial("Model generated invalid tool call: $first_unknown", "truncated")) }
+        hermes.core.Front.emit(.Status("⚠️ Unknown tool '$first_unknown' — sending error to model for agent-correction (${t.bad_names}/3)"))
+        message.tool_calls = calls.clone()
+        t.rows.push(message)
+        for c in calls { t.rows.push(result_row(c, unknown_tool_text(c.name, t.offered))) }
+        t.save()
+        return .None
+    }
+    t.bad_names = 0
+    let broken: Vec<u64> = []
+    let reads: u64 = 0
+    let writes: u64 = 0
+    for i in 0..calls.len() {
+        if argument_fault(calls[i].arguments) is .Some(_) {
+            if is_cut_off(calls[i].arguments) { return .Some(t.partial(COPY_CUT_ACTION_UNREPORTED, "truncated")) }
+            broken.push(i)
+        } else if only_reads(calls[i].name) { reads += 1 } else if has(t.offered, calls[i].name) { writes += 1 }
+    }
+    if broken.len() > 0 && (writes > 0 || reads == 0) { return t.on_bad_json(message, calls, broken) }
+    t.bad_json = 0
+    t.bad_json_rounds = 0
+    calls = drop_repeats(calls, max_children())
+    message.tool_calls = calls.clone()
+    let said = visible_text(message.plain()).trim()
+    if is_marker(said) {
+        message.content = .Empty
+        said = ""
+    }
+    let chores = true
+    for c in calls { if !within(["memory", "todo_list", "skill_manage", "session_search", "setup_beat"], c.name) { chores = false } }
+    if !chores { t.line = .None } else if said.len() > 0 { t.line = .Some(said) }
+    t.nudged_after_tools = false
+    t.thinking_nudges = 0
+    t.empties = 0
+    t.dropped = 0
+    // The request for these actions is on record before any of them runs.
+    t.rows.push(message)
+    t.trail = .None
+    t.pieces = []
+    t.cuts = 0
+    t.save()
+    t.acted = true
+    let done = run_round(mut t.guard, calls, t.offered, t.options)
+    if t.budget_notice() is .Some(notice) { done.texts[calls.len() - 1].push("\n\n$notice") }
+    let only_code = true
+    for i in 0..calls.len() {
+        let row = result_row(calls[i], done.texts[i])
+        if done.parts[i].len() > 0 { row.content = .Parts(with_text(done.texts[i], done.parts[i])) }
+        t.rows.push(row)
+        if calls[i].name != "execute_code" { only_code = false }
+    }
+    if only_code { t.refunded += 1 }
+    for path in done.edited { if !has(t.edited, path) { t.edited.push(path.clone()) } }
+    if done.ends is .Some(r) {
+        // Text the user sent meanwhile stays where it is: no request will carry it, so it opens the next turn.
+        hermes.core.Front.emit(.Notice("⚠️ Tool guardrail halted ${r.tool}: ${r.code}"))
+        let words = r.closing_reply()
+        t.rows.push(hermes.core.Message.text(.Assistant, words))
+        return .Some(t.result(.Partial, words, "guardrail_halt"))
+    }
+    if !hermes.core.Front.stopped() && pending_steer() is .Some(words) {
+        let row = hermes.core.Message.text(.User, steer_text(words))
+        row.carry.push(("display_kind", .Str("steer")))
+        t.rows.push(row)
+    }
+    t.save()
+    .None
+}
+
+/// A bare `[marker]` beside a call is protocol residue, not something the model said.
+priv fn is_marker(said: str) -> bool {
+    said.starts_with("[") && said.ends_with("]") && !said.contains(" ") && !said.contains("\n") && std.text.char_count(said) <= 64
+}
+
+priv fn result_row(call: hermes.core.ToolCall, text: str) -> hermes.core.Message {
+    let row = hermes.core.Message.tool_result(call.id, call.name, text)
+    row.carry.push(("tool_name", .Str(call.name.clone())))
+    row
+}
+
+priv fn text_part(text: str) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("type", "text")
+    o.text("text", text)
+    hermes.core.Obj.done(move o)
+}
+
+priv fn with_text(text: str, parts: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = [text_part(text)]
+    for p in parts { out.push(p.clone()) }
+    out
+}
+
+/// Malformed arguments: ask again twice without a trace, then show the model its mistake, then give up.
+priv fn Turn.on_bad_json(mut t: Turn, message: hermes.core.Message, calls: Vec<hermes.core.ToolCall>, broken: Vec<u64>) -> Option<TurnResult>
+    needs { hermes.core.Front, hermes.core.Journal }
+{
+    t.bad_json += 1
+    if t.bad_json < 3 {
+        hermes.core.Front.emit(.Status("🔄 Retrying API call (${t.bad_json}/3)..."))
+        return .None
+    }
+    t.bad_json = 0
+    if t.bad_json_rounds >= 2 { return .Some(t.partial(malformed_call_copy(t.options.model), "malformed_tool_call")) }
+    t.bad_json_rounds += 1
+    let row = message.clone()
+    row.tool_calls = calls.clone()
+    t.rows.push(row)
+    for c in calls {
+        t.rows.push(result_row(c, match argument_fault(c.arguments) {
+            .Some(fault) => "Error: Invalid JSON arguments. $fault. For tools with no required parameters, use an empty object: {}. Please retry with valid JSON.",
+            .None => "Skipped: other tool call in this response had invalid JSON.",
+        }))
+    }
+    t.save()
+    .None
+}
+
+/// Said once, when the configured share of the iterations is used up.
+priv fn Turn.budget_notice(mut t: Turn) -> Option<str> needs { hermes.core.Settings } {
+    let .Some(cap) = t.options.max_iterations else { return .None }
+    let .Some(v) = hermes.core.Settings.value("agent.budget_warning_ratio") else { return .None }
+    let ratio = v.as_f64() ?? 0.0
+    let used = t.calls - t.refunded
+    if t.warned_budget || ratio <= 0.0 || used >= cap || used.to_f64() < ratio * cap.to_f64() { return .None }
+    t.warned_budget = true
+    .Some("[SYSTEM NOTICE — iteration budget checkpoint] You have used $used of $cap iterations. Checkpoint durable progress now, then continue the task; do not stop solely because of this warning.")
+}
+
+// ---- Text ----
+
+priv fn Turn.on_text(mut t: Turn, reply: hermes.core.ModelReply) -> Option<TurnResult>
+    needs { hermes.core.Front, hermes.core.Settings, std.sys.Random, std.tasks.Tasks }
+{
+    let said = visible_text(reply.message.plain()).trim()
+    if said.len() == 0 { return t.on_empty(reply) }
+    if t.guard.watches_stalls() && t.stalls < 2 && !t.tools.is_empty() {
+        let fragment = t.worked() && is_fragment(said, t.user)
+        if fragment || announces_next_step(said) {
+            t.stalls += 1
+            t.rows.push(hermes.core.Message.text(.Assistant, said))
+            t.rows.push(hermes.core.Message.text(.User, if fragment { NUDGE_FRAGMENT } else { NUDGE_CONTINUE_NOW }))
+            return .None
+        }
+    }
+    let answer = said
+    if t.pieces.len() > 0 {
+        t.pieces.push(Piece { text: reply.message.plain(), loose: false })
+        answer = visible_text(join_pieces(t.pieces)).trim()
+        t.drop_trail()
+    }
+    if is_runaway(answer) { return .Some(t.partial(COPY_REPETITION_CUT, "truncated")) }
+    let row = reply.message.clone()
+    row.content = .Text(answer.clone())
+    if reply.finish == .ToolCalls && t.dropped < 3 {
+        t.dropped += 1
+        hermes.core.Front.emit(.Status("↻ Model signaled a tool call but sent none — re-prompting (${t.dropped}/3)"))
+        t.scaffold = .Some(t.rows.len())
+        t.rows.push(row)
+        t.rows.push(hermes.core.Message.text(.User, NUDGE_DROPPED_CALL))
+        return .None
+    }
+    t.dropped = 0
+    t.rows.push(row)
+    if t.end_check(answer) is .Some(nudge) {
+        t.end_checks += 1
+        t.held = .Some(answer)
+        t.rows.push(own_words(nudge))
+        return .None
+    }
+    if t.board_nudge() is .Some(nudge) {
+        t.board_nudges += 1
+        t.rows.push(own_words(nudge))
+        return .None
+    }
+    .Some(t.result(.Answered, answer, "text_response(finish_reason=${finish_name(reply.finish)})"))
+}
+
+priv fn finish_name(f: hermes.core.Finish) -> str {
+    match f { .Stop => "stop", .ToolCalls => "tool_calls", .Length => "length", .ContentFilter => "content_filter",
+        .ReasoningDeadlineExceeded => "reasoning_deadline_exceeded" }
+}
+
+/// A user row the user did not write: the model reads it, transcripts do not show it.
+priv fn own_words(text: str) -> hermes.core.Message {
+    let row = hermes.core.Message.text(.User, text)
+    row.carry.push(("display_kind", .Str("hidden")))
+    row
+}
+
+/// Whoever watches may send the model back to work twice before an answer stands.
+priv fn Turn.end_check(t: Turn, answer: str) -> Option<str> needs { hermes.core.Front } {
+    if t.end_checks >= 2 { return .None }
+    let edited = t.edited.clone()
+    edited.sort()
+    let nudge = hermes.core.Front.before_end(hermes.core.Ending {
+        session_id: t.options.session_id.clone(), workdir: t.options.workdir.clone(), platform: t.options.platform.clone()
+        answer: answer.clone(), edited, asked: t.end_checks
+    }) ?? return .None
+    if nudge.trim().is_empty() { .None } else { .Some(nudge) }
+}
+
+/// Whether tool results came in since the newest user row, re-prompts included.
+priv fn Turn.worked(t: Turn) -> bool {
+    let i = t.rows.len()
+    while i > 0 {
+        i -= 1
+        if t.rows[i].role == .User { return false }
+        if t.rows[i].role == .Tool { return true }
+    }
+    false
+}
+
+/// A board worker that ends with plain text would leave its card running, so it is asked to hand it off.
+priv fn Turn.board_nudge(t: Turn) -> Option<str> {
+    let .Some(task) = t.options.board_task else { return .None }
+    if t.board_nudges >= 2 || t.options.depth > 0 { return .None }
+    for row in t.rows {
+        for c in row.tool_calls { if hands_off(c.name) { return .None } }
+    }
+    .Some(board_nudge_text(task))
+}
+
+priv fn hands_off(tool: str) -> bool {
+    within(["kanban_complete", "kanban_block", "kanban_schedule", "kanban_request_review", "kanban_request_changes"], tool)
+}
+
+/// Nothing visible came back. Each step is tried once or a few times: earlier text, a reminder that
+/// travels only with the request, plain retries, and in the end an honest notice.
+priv fn Turn.on_empty(mut t: Turn, reply: hermes.core.ModelReply) -> Option<TurnResult>
+    needs { hermes.core.Front, std.sys.Random, std.tasks.Tasks }
+{
+    if t.pieces.len() > 0 {
+        let kept = t.collapse("")
+        return .Some(t.result(.Answered, kept, "partial_stream_recovery"))
+    }
+    if t.line is .Some(line) {
+        let words = line.clone()
+        t.rows.push(hermes.core.Message.text(.Assistant, words))
+        return .Some(t.result(.Answered, words, "fallback_prior_turn_content"))
+    }
+    let thought = reply.message.reasoning is .Some(_) || reply.message.plain().trim().len() > 0
+    let raw_thought = reply.message.plain().trim().len() > 0
+    if t.worked() && !t.nudged_after_tools && !raw_thought {
+        t.nudged_after_tools = true
+        t.hint = .Some(NUDGE_EMPTY_AFTER_TOOLS)
+        hermes.core.Front.emit(.Status("⚠️ Model returned empty after tool calls — nudging to continue"))
+        return .None
+    }
+    if thought && t.thinking_nudges < 2 {
+        t.thinking_nudges += 1
+        t.hint = .Some(NUDGE_THINKING_ONLY)
+        hermes.core.Front.emit(.Status("↻ Thinking-only response — requesting completion (${t.thinking_nudges}/2)"))
+        return .None
+    }
+    // Each retry of a large prompt costs real money, and a model that twice produced nothing at all will not change.
+    let budget: u64 = if reply.usage.input >= 50_000 { 1 } else { 3 }
+    let blank = !thought && reply.usage.output == 0 && reply.usage.input > 0
+    let hopeless = blank && t.blank_twice
+    t.blank_twice = blank
+    if t.empties < budget && !hopeless {
+        t.empties += 1
+        let wait = backoff_ms(t.empties, 5_000, 60_000, 50)
+        hermes.core.Front.emit(.Status("⚠️ Empty response from model — retrying (${t.empties}/$budget) in ${seconds(wait)}s"))
+        if !wait_unless_stopped(wait) { return .Some(t.stopped("", "interrupted_by_user")) }
+        return .None
+    }
+    if hopeless {
+        hermes.core.Front.emit(.Notice("⚠️ Model is repeatedly returning empty content — skipping further retries to avoid repeat charges"))
+    }
+    t.rows.push(hermes.core.Message.text(.Assistant, "(empty)"))
+    .Some(t.result(.Failed, no_final_reply_copy(t.options.model), "empty_response_exhausted"))
+}
+
+// ---- Cut replies ----
+
+priv fn Turn.on_cut(mut t: Turn, reply: hermes.core.ModelReply, network: bool, began_call: bool) -> Option<TurnResult>
+    needs { hermes.core.Front }
+{
+    let raw = reply.message.plain()
+    let said = visible_text(raw).trim()
+    if !network && (began_call || !reply.message.tool_calls.is_empty()) {
+        // Half an action never runs. The same request goes out again with more room.
+        t.call_cuts += 1
+        if t.call_cuts > 4 { return .Some(t.partial(COPY_CUT_ACTION, "truncated")) }
+        t.refunded += 1
+        hermes.core.Front.emit(.Status("⚠️  Truncated tool call detected — retrying API call (${t.call_cuts}/4)..."))
+        return .None
+    }
+    if raw.trim().len() > 0 && said.len() == 0 { return .Some(t.partial(COPY_THINKING_EXHAUSTED, "truncated")) }
+    if is_repetitive(said) { return .Some(t.partial(COPY_REPETITION_CUT, "truncated")) }
+    t.cuts += 1
+    if t.trail is .None { t.trail = .Some(t.rows.len()) }
+    if raw.len() > 0 {
+        let row = reply.message.clone()
+        row.tool_calls = []
+        t.rows.push(row)
+        t.pieces.push(Piece { text: raw, loose: network })
+    } else if !network {
+        t.think_off = true
+    }
+    let window = t.options.context_window
+    let full = window > 0 && t.prompt_tokens > 0 && t.prompt_tokens + 512 > window
+    if t.cuts < 4 && !full {
+        hermes.core.Front.emit(.Status("↻ ${if network { "Stream interrupted — requesting continuation" } else { "Requesting continuation" }} (${t.cuts}/4)..."))
+        t.rows.push(hermes.core.Message.text(.User, if network { NUDGE_NETWORK_CUT } else { NUDGE_OUTPUT_LIMIT }))
+        return .None
+    }
+    let kept = t.collapse("")
+    if full {
+        let notice = window_full_copy(t.prompt_tokens, window)
+        return .Some(t.partial(if kept.len() > 0 { "$kept\n\n$notice" } else { notice }, "truncated"))
+    }
+    if kept.len() == 0 { return .Some(t.partial(COPY_NO_VISIBLE_ANSWER, "truncated")) }
+    hermes.core.Front.emit(.Notice("Response remained truncated after 4 continuation attempts"))
+    .Some(t.partial(kept, "truncated"))
+}
+
+/// Takes the pieces of a cut answer and every re-prompt back out: they are the loop's words, not the user's.
+priv fn Turn.drop_trail(mut t: Turn) {
+    if t.scaffold is .Some(at) { t.rows.truncate(at) }
+    t.scaffold = .None
+    if t.trail is .Some(at) { t.rows.truncate(at) }
+    t.trail = .None
+    t.pieces = []
+    t.cuts = 0
+}
+
+/// Replaces the pieces and their re-prompts with one assistant row; answers its text.
+priv fn Turn.collapse(mut t: Turn, shown: str) -> str {
+    if shown.len() > 0 { t.pieces.push(Piece { text: shown.clone(), loose: true }) }
+    let kept = visible_text(join_pieces(t.pieces)).trim()
+    t.drop_trail()
+    if kept.len() > 0 { t.rows.push(hermes.core.Message.text(.Assistant, kept)) }
+    kept
+}
+
+// ---- Overflow and failure ----
+
+priv fn Turn.shrink_if_due(mut t: Turn) needs { hermes.core.Front, hermes.core.Compactor, hermes.core.Journal } {
+    if t.shrink_tried || t.trail is .Some(_) || t.scaffold is .Some(_) { return }
+    match t.shrink(.Routine, "") {
+        .Unable(_) | .Off => t.shrink_tried = true,
+        _ => {},
+    }
+}
+
+priv fn Turn.shrink(mut t: Turn, cause: hermes.core.ShrinkCause, detail: str) -> hermes.core.Shrunk
+    needs { hermes.core.Front, hermes.core.Compactor, hermes.core.Journal }
+{
+    // Re-prompts and the pieces of a cut answer are neither saved nor compacted; they go back on top.
+    let loose = t.trail ?? t.scaffold ?? t.rows.len()
+    let held: Vec<hermes.core.Message> = []
+    for i in loose..t.rows.len() { held.push(t.rows[i].clone()) }
+    t.rows.truncate(loose)
+    t.save()
+    let before = t.rows.len()
+    let outcome = hermes.core.Compactor.shrink(hermes.core.ShrinkRequest {
+        session_id: t.options.session_id.clone(), model: t.options.model.clone(), messages: t.rows.clone()
+        window: t.options.context_window, used: t.prompt_tokens, cause
+        tools: t.tools.clone(), provider: t.options.provider.clone(), detail: detail.clone()
+    })
+    if outcome is .Shorter(messages) {
+        t.rows = messages.clone()
+        t.saved = messages.len()
+        t.first_row = t.start_row()
+        t.prompt_tokens = 0
+        t.guard.forget_results()
+        hermes.core.Front.emit(.Status("🗜️ Compressed $before → ${messages.len()} messages, retrying..."))
+    }
+    if t.trail is .Some(_) { t.trail = .Some(t.rows.len()) }
+    if t.scaffold is .Some(_) { t.scaffold = .Some(t.rows.len()) }
+    for m in held { t.rows.push(m.clone()) }
+    outcome
+}
+
+priv fn Turn.on_error(mut t: Turn, error: hermes.core.ModelError, shown: str, attempts: u64) -> Option<TurnResult>
+    needs { hermes.core.Front, hermes.core.Settings, hermes.core.Compactor, hermes.core.Journal, std.sys.Clock }
+{
+    let cause: hermes.core.ShrinkCause = match error.kind {
+        .ContextOverflow => .ContextOverflow,
+        .PayloadTooLarge => .PayloadTooLarge,
+        _ => {
+            for line in failure_notices(error, attempts, t.options) { hermes.core.Front.emit(.Notice(line.clone())) }
+            if cause_of(error) == "content_policy_blocked" { return .Some(t.erased(summary_of(error), .Some(error.clone()))) }
+            let kept = t.collapse(shown)
+            let copy = failure_copy(error, attempts, t.options)
+            return .Some(t.failed(if kept.len() > 0 { "$kept\n\n$copy" } else { copy }, cause_of(error), .Some(error.clone())))
+        },
+    }
+    let cap = between(hermes.core.setting_uint("compression.max_attempts", 3), 1, 100)
+    let on = true
+    if t.shrinks < cap {
+        t.shrinks += 1
+        hermes.core.Front.emit(.Status("🗜️ Context too large (~${grouped(t.prompt_tokens)} tokens) — compressing (${t.shrinks}/$cap)..."))
+        match t.shrink(cause, error.message) {
+            .Shorter(_) => return .None,
+            .Off => {
+                on = false
+                hermes.core.Front.emit(.Notice("❌ The conversation is too long for the model and automatic shrinking is off (compression.enabled: false)."))
+            },
+            .Unable(why) => hermes.core.Front.emit(.Notice("❌ $why")),
+            .NotNeeded => {},
+        }
+    } else {
+        hermes.core.Front.emit(.Notice("❌ Max compression attempts ($cap) reached."))
+    }
+    if on { hermes.core.Front.emit(.Notice("   💡 Try /new to start a fresh conversation, or /compress to retry compression.")) }
+    .Some(t.failed(overflow_copy(error.kind, t.options.model, on), reason_of(error.kind), .Some(error.clone())))
+}
+
+priv fn cause_of(error: hermes.core.ModelError) -> str {
+    if error.reason.is_empty() { reason_of(error.kind) } else { error.reason.clone() }
+}
+
+priv fn closed_for(error: hermes.core.ModelError) -> Option<u64> needs { std.sys.Clock } {
+    if error.kind != .RateLimit && error.kind != .Billing { return .None }
+    let left = match error.reset_at { .Some(at) => at.saturating_sub(unix_seconds().to_u64()), .None => 0 }
+    if left > 0 { return .Some(left) }
+    let wait = ((error.retry_after_ms ?? 0) + 999) / 1_000
+    if wait > 0 { .Some(wait) } else { .None }
+}
+
+/// Upstream's `failure_reason` values.
+pub fn reason_of(kind: hermes.core.ModelErrorKind) -> str {
+    match kind {
+        .Auth => "auth",
+        .Billing => "billing",
+        .RateLimit => "rate_limit",
+        .Overloaded => "overloaded",
+        .ServerError => "server_error",
+        .Timeout | .Network => "timeout",
+        .ContextOverflow => "context_overflow",
+        .PayloadTooLarge => "payload_too_large",
+        .ModelNotFound => "model_not_found",
+        .BadRequest => "format_error",
+        .ContentPolicy => "content_policy_blocked",
+        .Cancelled => "interrupted",
+        .Malformed => "invalid_response",
+        .UnsupportedVideo => "unsupported_video",
+    }
+}
+
+// ---- Endings ----
+
+priv fn Turn.result(t: Turn, end: TurnEnd, answer: str, reason: str) -> TurnResult {
+    TurnResult { end, answer: answer.clone(), reason: reason.clone(), usage: t.usage, model_calls: t.calls, context: t.prompt_tokens }
+}
+
+/// Ends without a complete answer. A tool result never stays the last row: the next user message would
+/// follow it directly, which strict providers refuse.
+priv fn Turn.partial(mut t: Turn, copy: str, reason: str) -> TurnResult {
+    t.drop_trail()
+    t.close_tail(copy)
+    t.result(.Partial, copy, reason)
+}
+
+priv fn Turn.failed(mut t: Turn, copy: str, reason: str, error: Option<hermes.core.ModelError>) -> TurnResult {
+    t.drop_trail()
+    let last = t.rows[t.rows.len() - 1].role
+    // A row more would only make an overfull session longer.
+    if (last == .User || last == .Tool) && reason != "context_overflow" { t.close_failed(copy) }
+    let r = t.result(.Failed, copy, reason)
+    r.error = error.clone()
+    r
+}
+
+priv fn request_row(user: str, options: TurnOptions) -> hermes.core.Message {
+    let row = hermes.core.Message { role: .User, content: options.content.clone() ?? .Text(user.clone()) }
+    if !options.note.is_empty() {
+        // A message with files has no second wording: its note stays in front of its text.
+        match row.content {
+            .Parts(parts) => {
+                let first = hermes.core.Obj.new()
+                first.text("type", "text")
+                first.text("text", options.note)
+                let all: Vec<std.json.Value> = [hermes.core.Obj.done(move first)]
+                for p in parts { all.push(p.clone()) }
+                row.content = .Parts(all)
+            },
+            _ => row.carry.push(("api_content", .Str("${options.note}\n\n$user"))),
+        }
+    }
+    row
+}
+
+/// Where this turn's user row stands after a compaction; the end when it went into the summary.
+priv fn Turn.start_row(t: Turn) -> u64 {
+    let asked = request_row(t.user, t.options).plain()
+    let i = t.rows.len()
+    while i > 0 {
+        i -= 1
+        if t.rows[i].role == .User && t.rows[i].plain() == asked { return i }
+    }
+    t.rows.len()
+}
+
+/// Ends a turn the safety filter refused. The filter judges the whole conversation, so the turn leaves it
+/// entirely: a refused message that stayed would block every later one. The user can still read it.
+priv fn Turn.erased(mut t: Turn, said: str, error: Option<hermes.core.ModelError>) -> TurnResult needs { hermes.core.Journal } {
+    if t.saved > t.first_row { hermes.core.Journal.hide_last(t.options.session_id, t.saved - t.first_row) }
+    if t.rows.len() > t.first_row { t.rows.truncate(t.first_row) }
+    t.saved = t.rows.len()
+    let r = t.result(.Failed, policy_copy(said, t.options), "content_policy_blocked")
+    r.error = error.clone()
+    r
+}
+
+priv fn Turn.close_tail(mut t: Turn, copy: str) {
+    match t.rows[t.rows.len() - 1].role {
+        .Tool => t.rows.push(hermes.core.Message.text(.Assistant, copy)),
+        .User => t.close_failed(copy),
+        _ => {},
+    }
+}
+
+/// The row that keeps a failed request apart from the next one. It never claims that nothing happened
+/// when a tool may have run.
+priv fn Turn.close_failed(mut t: Turn, copy: str) {
+    let row = hermes.core.Message.text(.Assistant, if t.acted {
+        "This turn did not complete. Some actions may already have run; verify their effects before resending."
+    } else {
+        "Your request was not processed. Send it again if you still want me to carry it out."
+    })
+    let detail = hermes.core.Obj.new()
+    detail.text("error", clip_chars(copy, 2_000))
+    row.carry.push(("display_kind", .Str("failed_turn")))
+    row.carry.push(("display_metadata", hermes.core.Obj.done(move detail)))
+    t.rows.push(row)
+}
+
+priv fn Turn.stopped(mut t: Turn, shown: str, reason: str) -> TurnResult {
+    let kept = t.collapse(shown)
+    if kept.len() == 0 {
+        let row = hermes.core.Message.text(.Assistant, "")
+        row.carry.push(("display_kind", .Str("hidden")))
+        row.carry.push(("api_content", .Str(PLACEHOLDER_INTERRUPTED)))
+        t.rows.push(row)
+    }
+    let last = t.rows.len() - 1
+    let detail = hermes.core.Obj.new()
+    detail.flag("interrupted", true)
+    t.rows[last].carry.push(("finish_reason", .Str("interrupted")))
+    t.rows[last].carry.push(("display_metadata", hermes.core.Obj.done(move detail)))
+    t.result(.Stopped, kept, reason)
+}
+
+/// Out of iterations: one more request without tools, for a summary of what was done.
+priv fn Turn.summarize(mut t: Turn, cap: u64, attempts: u64) -> TurnResult
+    needs { hermes.core.Model, hermes.core.Front, hermes.core.Settings, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let used = t.calls - t.refunded
+    let reason = "max_iterations_reached($used/$cap)"
+    if t.scaffold is .Some(at) { t.rows.truncate(at) }
+    t.scaffold = .None
+    if t.held is .Some(answer) {
+        let words = answer.clone()
+        t.rows.push(hermes.core.Message.text(.Assistant, words))
+        return t.result(.OutOfIterations, words, reason)
+    }
+    hermes.core.Front.emit(.Notice("⚠️ Iteration budget exhausted ($used/$cap) — asking model to summarise"))
+    t.rows.push(hermes.core.Message.text(.User, ASK_FOR_SUMMARY))
+    let req = t.request()
+    req.tools = []
+    let words = EMPTY_SUMMARY.clone()
+    for _ in 0..2 {
+        match ask(req, attempts, t.options.platform) {
+            .Reply { reply, .. } => {
+                t.usage.input += reply.usage.input
+                t.usage.output += reply.usage.output
+                t.fresh_usage = .Some(reply.usage)
+                let raw = reply.message.plain()
+                if raw.trim().len() == 0 { continue }
+                let said = visible_text(raw).trim()
+                if said.len() > 0 {
+                    t.rows.push(hermes.core.Message.text(.Assistant, said))
+                    return t.result(.OutOfIterations, said, reason)
+                }
+                break
+            },
+            .Stopped { shown, .. } => {
+                t.rows.truncate(t.rows.len() - 1)
+                return t.stopped(shown, "interrupted_during_api_call")
+            },
+            _ => {
+                words = no_summary_copy(cap)
+                break
+            },
+        }
+    }
+    t.rows.push(hermes.core.Message.text(.Assistant, words))
+    t.result(.OutOfIterations, words, reason)
+}

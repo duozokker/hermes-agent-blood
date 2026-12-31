@@ -1,0 +1,137 @@
+/// Turning HTTP and transport failures into the loop's error classes.
+namespace hermes.llm
+
+priv fn has_any(text: str, needles: [str]) -> bool {
+    for n in needles { if text.contains(n) { return true } }
+    false
+}
+
+/// Reasons retain upstream names for diagnostics. ModelErrorKind is the coarser loop contract.
+pub struct Verdict {
+    pub reason: str
+    pub kind: hermes.core.ModelErrorKind
+    pub retryable: bool = true
+    pub should_compress: bool = false
+    pub should_rotate_credential: bool = false
+    pub should_fallback: bool = false
+}
+
+priv fn rotate(reason: str, kind: hermes.core.ModelErrorKind) -> Verdict {
+    Verdict { reason: reason.clone(), kind, retryable: kind == .RateLimit, should_rotate_credential: true, should_fallback: true }
+}
+
+priv fn switch_route(reason: str, kind: hermes.core.ModelErrorKind) -> Verdict {
+    Verdict { reason: reason.clone(), kind, retryable: false, should_fallback: true }
+}
+
+priv const REGION_BLOCKED: [str; 7] = [
+    "unsupported_country_region_territory", "country, region, or territory not supported", "not available in your country",
+    "not available in your region", "not supported in your region", "user location is not supported", "region is not supported",
+]
+
+/// Written by a firewall in front of the provider: the key never reached it.
+priv const FIREWALL: [str; 12] = [
+    "request blocked", "your request was blocked", "sorry, you have been blocked", "enable javascript and cookies",
+    "cdn-cgi/challenge-platform", "cf-browser-verification", "challenge-error-text", "__cf_chl", "cf-error-details",
+    "attention required! | cloudflare", "unable to load site", "cloudflare ray id",
+]
+
+pub fn verdict(status: u16, body: str, retry_forbidden: bool) -> Verdict {
+    let v = classify_body(status,body)
+    if retry_forbidden && (v.reason == "overloaded" || v.reason == "server_error" || v.reason == "timeout" || v.reason == "unknown") {
+        return switch_route("server_error",.ServerError)
+    }
+    v
+}
+
+priv fn classify_body(status: u16, body: str) -> Verdict {
+    let t = std.text.ascii_lower_str(body)
+    if t.contains("prompt injection patterns detected") { return switch_route("guardrail_blocked",.ContentPolicy) }
+    // A provider's own body may mention both, so the region comes first.
+    if status == 403 && has_any(t,REGION_BLOCKED) { return switch_route("region_blocked",.Auth) }
+    if status == 403 && has_any(t,FIREWALL) { return switch_route("upstream_blocked",.Auth) }
+    if status == 429 && t.contains("extra usage") && t.contains("long context") {
+        return Verdict { reason:"long_context_tier", kind:.ContextOverflow, should_compress:true }
+    }
+    if status == 400 && t.contains("long context beta") && t.contains("not yet available") {
+        return Verdict { reason:"oauth_long_context_beta_forbidden", kind:.BadRequest }
+    }
+    if status == 400 && !t.contains("no user query found") && has_any(t,["error parsing grammar","json-schema-to-grammar","regex lookaround is not supported"]) {
+        return Verdict { reason:"llama_cpp_grammar_pattern", kind:.BadRequest }
+    }
+    if has_any(t,["text is not set","tool message content must be a string","tool.content.str","chatcompletionrequesttoolmessagecontent"]) {
+        return Verdict { reason:"multimodal_tool_content_unsupported", kind:.BadRequest }
+    }
+    if has_any(t,["memory guard","memory limit exceeded","cuda out of memory","dynamic ceiling"]) {
+        return Verdict { reason:"overloaded", kind:.Overloaded }
+    }
+    if t.contains("incomplete_response") { return switch_route("incomplete_response",.Malformed) }
+    if has_any(t, ["certificate verify failed","certificate_verify_failed","unable to get local issuer certificate"]) { return switch_route("ssl_cert_verification",.BadRequest) }
+    if has_any(t, ["image exceeds","image too large","image_too_large","image dimensions exceed"]) { return Verdict { reason:"image_too_large", kind:.BadRequest } }
+    if has_any(t, ["invalid png image","invalid jpeg image","provided image cannot be decoded"]) { return Verdict { reason:"image_corrupt", kind:.BadRequest } }
+    if has_any(t, ["payload too large","request body too large","decoded body exceeds","request size exceeds","payload size exceeds"]) {
+        return Verdict { reason:"payload_too_large", kind:.PayloadTooLarge, should_compress:true }
+    }
+    if has_any(t, ["context length","context_length","maximum context","context window","context_window_exceeded","too many tokens","prompt is too long","input is too long","max_tokens_exceeded"]) {
+        return Verdict { reason:"context_overflow", kind:.ContextOverflow, should_compress:true }
+    }
+    if status == 413 { return Verdict { reason:"payload_too_large", kind:.PayloadTooLarge, should_compress:true } }
+    if has_any(t, REGION_BLOCKED) { return switch_route("region_blocked",.Auth) }
+    if has_any(t, ["content_policy","content policy","content_filter","safety system"]) { return switch_route("content_policy_blocked",.ContentPolicy) }
+    if t.contains("guardrail") { return switch_route("guardrail_blocked",.ContentPolicy) }
+    if t.contains("data policy") { return switch_route("data_policy_denied",.ContentPolicy) }
+    if t.contains("provider_policy_may_restrict") { return switch_route("provider_policy_blocked",.ContentPolicy) }
+    if has_any(t,["model_credits","not supported when using codex with a chatgpt account","not entitled to"]) { return rotate("model_entitlement",.Auth) }
+    if has_any(t,["terminal_quota_exhausted","insufficient_quota","billing_hard_limit_reached","monthly_cap"]) { return rotate("billing",.Billing) }
+    if status == 402 && t.contains("usage_window_and_credits_exhausted") { return Verdict { reason:"usage_window",kind:.Billing } }
+    let reset = has_any(t,["reset","try again in","retry after","retry_after","per minute","per second","rate limit"])
+    let spent = has_any(t,["billing","quota","insufficient credits","payment required","usage limit","usage_limit_reached","credit balance","out of credits"])
+    if status == 402 && (!reset || !spent) { return rotate("billing",.Billing) }
+    if status == 429 && has_any(t,["provider returned error","upstream request failed"]) {
+        return Verdict { reason:"upstream_rate_limit", kind:.RateLimit, should_fallback:true }
+    }
+    let overloaded = status == 529 || has_any(t,["overloaded","high concurrency","server is busy","at capacity"])
+    if !overloaded {
+        if spent && !reset { return rotate("billing",.Billing) }
+        if status == 429 || status == 402 || has_any(t,["rate_limit_exceeded","rate limit exceeded","too many requests"]) { return rotate("rate_limit",.RateLimit) }
+    }
+    if has_any(t,["invalid_grant","token_revoked","token_invalidated","refresh_token_reused"]) { return switch_route("auth_permanent",.Auth) }
+    if status == 401 || status == 403 || t.contains("invalid_api_key") { return rotate("auth",.Auth) }
+    if status == 404 || has_any(t,["model_not_found","model not found","invalid_model"]) { return switch_route("model_not_found",.ModelNotFound) }
+    if has_any(t,["roles must alternate","roles must strictly alternate"]) { return switch_route("role_alternation",.BadRequest) }
+    if t.contains("invalid_encrypted_content") { return Verdict { reason:"invalid_encrypted_content", kind:.BadRequest } }
+    if t.contains("thinking") && t.contains("signature") { return Verdict { reason:"thinking_signature", kind:.BadRequest } }
+    if t.contains("reasoning") && t.contains("required") { return Verdict { reason:"reasoning_mandatory", kind:.BadRequest } }
+    if t.contains("reasoning_effort") { return Verdict { reason:"reasoning_configuration", kind:.BadRequest, retryable:false } }
+    if overloaded || status == 503 { return Verdict { reason:"overloaded", kind:.Overloaded } }
+    if status == 408 || has_any(t, ["timed out","timeout"]) { return Verdict { reason:"timeout", kind:.Timeout } }
+    if status >= 500 { return Verdict { reason:"server_error", kind:.ServerError } }
+    if status == 400 || status == 422 { return switch_route("format_error",.BadRequest) }
+    Verdict { reason:"unknown", kind:.BadRequest }
+}
+
+pub fn classify(status: u16, body: str) -> hermes.core.ModelErrorKind {
+    verdict(status,body,false).kind
+}
+
+/// The message inside a provider error body, or the start of the body when it is not JSON.
+pub fn error_text(body: str) -> str {
+    let .Ok(v) = try std.json.Value.parse(body) else { return hermes.core.clip(body, 500).trim() }
+    if hermes.core.at(v, "error") is .Some(e) {
+        if e is .Str(s) { return s.clone() }
+        if hermes.core.text_at(e, "message") is .Some(m) { return m }
+    }
+    if hermes.core.text_at(v, "detail") is .Some(m) { return m }
+    hermes.core.text_at(v, "message") ?? hermes.core.clip(body, 500).trim()
+}
+
+pub fn from_transport(e: http.ClientError) -> hermes.core.ModelError {
+    let kind: hermes.core.ModelErrorKind = match e {
+        .Request { kind: .Timeout { .. }, .. } => .Timeout,
+        .Request { kind: .Cancelled, .. } => .Cancelled,
+        .Request { kind: .InvalidUrl { .. } | .Insecure | .PrivateAddress { .. } | .Tls { .. }, .. } => .BadRequest,
+        .Request { .. } => .Network,
+        .Response { .. } => .Malformed,
+    }
+    hermes.core.ModelError { kind, status: e.status() ?? 0, message: e.describe() }
+}

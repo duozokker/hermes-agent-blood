@@ -1,0 +1,119 @@
+namespace hermes
+
+fn session_command(home: str, args: hermes.cli.Invocation) -> hermes.cli.Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let path = hermes.store.choose_path(home)
+    if args.path == "sessions repair" {
+        if !(std.sys.Fs.exists(path) ?? true) { return hermes.cli.Outcome { text: "No session database at $path (nothing to repair)." } }
+        return repair(path, args) catch {
+            hermes.store.Error.Invalid(message) => command_error(message),
+            hermes.store.Error.Version(n) => command_error(hermes.store.Error.Version(n).message()),
+            hermes.store.Error.Conflict { .. } => command_error("Session title already in use"),
+            hermes.store.Error.TooLarge(n) => command_error(hermes.store.Error.TooLarge(n).message()),
+            std.sys.IoError { path: file, kind } => command_error("$file: $kind"),
+            e => command_error(bsqlite.error_text(e)),
+        }
+    }
+    if args.path != "insights" && !["sessions pin", "sessions unpin", "sessions pinned", "sessions stats", "sessions prune", "sessions archive"].to_vec().contains(args.path) {
+        return hermes.cli.missing(args.path)
+    }
+    if args.path == "sessions prune" && !args.has("dry_run") && hermes.ops.running(home) {
+        return hermes.cli.missing("sessions prune through the running gateway")
+    }
+    let missing = !(std.sys.Fs.exists(path) ?? true)
+    if missing && args.path == "insights" { return hermes.cli.Outcome { text: "  No session data yet." } }
+    let db = if missing {
+        let temp = bsqlite.Database.open_memory_rw() ?? return command_error("Could not open temporary database")
+        if (try temp.exec(hermes.store.SCHEMA)).is_err() {
+            temp.close()
+            return command_error("Could not initialize temporary database")
+        }
+        move temp
+    } else { hermes.store.open(path) ?? return command_error("Could not open $path") }
+    defer bsqlite.Database.close(move db)
+    let profile = hermes.config.profile_of(home) ?? "default"
+    let result = session_action(mut db, profile, args) catch { e => return command_error(bsqlite.error_text(e)) }
+    if !missing && args.path == "sessions stats" {
+        if (try std.sys.Fs.stat(path)) is .Ok(info) {
+            let size = std.text.fmt_f64_fixed_ties_even(info.len.to_f64() / 1048576.0, 1)
+            result.text.push("\nDatabase size: $size MB")
+        }
+    }
+    result
+}
+
+priv fn repair(path: str, args: hermes.cli.Invocation) -> hermes.cli.Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, hermes.store.Error, std.sys.IoError } {
+    let db = hermes.store.open_existing(path)?
+    defer bsqlite.Database.close(move db)
+    let health = hermes.store.doctor(mut db, true)?
+    if !health.intact { return command_error("✗ $path does not open cleanly: database integrity check failed") }
+    if health.search { return hermes.cli.Outcome { text: "✓ $path opens cleanly — no repair needed." } }
+    if args.has("check_only") { return command_error("✗ $path does not open cleanly: search index unavailable") }
+    if !args.has("no_backup") { hermes.store.backup(path, "$path.${hermes.ops.stamp()}.bak")? }
+    hermes.store.rebuild_index(mut db)?
+    hermes.cli.Outcome { text: "✓ Rebuilt the session search index in $path." }
+}
+
+priv fn session_action(mut db: bsqlite.Database, profile: str, args: hermes.cli.Invocation) -> hermes.cli.Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    if args.path == "sessions prune" || args.path == "sessions archive" { return retention_command(mut db, args, profile)? }
+    if args.path == "insights" { return insights(mut db,args)? }
+    if args.path == "sessions stats" {
+        let rows = db.query("SELECT count(*),(SELECT count(*) FROM messages) FROM sessions")?
+        let count = rows.rows[0].vals[0].as_i64() ?? 0
+        let messages = rows.rows[0].vals[1].as_i64() ?? 0
+        let text = "Total sessions: $count\nTotal messages: $messages"
+        for name in ["cli", "telegram", "discord", "whatsapp", "slack"] {
+            let by_source = db.query_params("SELECT count(*) FROM sessions WHERE source=?1 OR (source='local' AND created_source=?1)", [bsqlite.OwnedVal.text(name)])?
+            let n = by_source.rows[0].vals[0].as_i64() ?? 0
+            if n > 0 { text.push("\n  $name: $n sessions") }
+        }
+        return hermes.cli.Outcome { text }
+    }
+    if args.path == "sessions pin" || args.path == "sessions unpin" {
+        let pin = args.path == "sessions pin"
+        let verb = if pin { "Pinned" } else { "Unpinned" }
+        let lines: Vec<str> = []
+        let code: u8 = 0
+        for token in args.values.get("session_ids") ?? [] {
+            let id = hermes.store.resolve_id(mut db, token)? ?? ""
+            let rows = hermes.store.cards(mut db, profile, .Some(id.clone()), 1, true)?
+            if id.is_empty() || rows.is_empty() || rows[0].id != id {
+                code = 1
+                lines.push("No session '$token'. Run: hermes sessions list to find the id.")
+                continue
+            }
+            let _ = db.exec_params("UPDATE sessions SET pinned=? WHERE id=?", [bsqlite.OwnedVal.bool(pin), bsqlite.OwnedVal.text(id)])?
+            let suffix = if rows[0].title.is_empty() { "" } else { "  (${rows[0].title})" }
+            lines.push("$verb session '$id'.$suffix")
+        }
+        return hermes.cli.Outcome { code, text: hermes.cli.clean(std.text.join(lines, "\n")) }
+    }
+    if args.path == "sessions pinned" {
+        let rows = db.query_params("""
+            SELECT id,title,source,coalesce(last_activity_at,started_at),message_count FROM sessions
+            WHERE pinned=1 AND hidden=0 AND (profile_name IS NULL OR profile_name=?)
+            AND source NOT IN ('cron','webhook','push','kanban','tool','oneshot') ORDER BY 4 DESC
+            """, [bsqlite.OwnedVal.text(profile)])?
+        let data: Vec<std.json.Value> = []
+        let out: Vec<str> = []
+        for row in rows.rows {
+            let id = row.vals[0].as_str() ?? ""
+            let title = row.vals[1].as_str() ?? ""
+            let source = row.vals[2].as_str() ?? ""
+            let item = hermes.core.Obj.new()
+            item.text("id", id)
+            if title.is_empty() { item.null("title") } else { item.text("title", title) }
+            item.text("source", source)
+            item.float("last_active", hermes.store.real(row.vals[3]))
+            item.uint("message_count", (row.vals[4].as_i64() ?? 0).to_u64())
+            data.push(hermes.core.Obj.done(move item))
+            out.push("$title  $source  $id")
+        }
+        if args.has("json") { return hermes.cli.Outcome { text: hermes.core.list(move data).encode() } }
+        if out.is_empty() { return hermes.cli.Outcome { text: "No pinned sessions. Pin one with: hermes sessions pin <session_id>" } }
+        return hermes.cli.Outcome { text: hermes.cli.clean(std.text.join(out, "\n")) }
+    }
+    hermes.cli.missing(args.path)
+}

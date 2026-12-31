@@ -1,0 +1,190 @@
+/// The Matrix adapter: `layer Matrix(config): Adapter`, for rooms without encryption.
+///
+/// `listen` runs two tasks: one asks the server for news and turns it into events, room by room in
+/// order; the supervisor hands over texts that waited for their next piece, and does the small jobs.
+namespace hermes.platforms.matrix
+
+pub const HINT: str = "You are in a Matrix room. Your markdown converts to HTML — bold, italic, code, headings, lists, blockquotes, and links render. Do NOT use tables (popular clients like Element X collapse them into run-on text — use '**Label:** value' lines or bullets), and avoid ||spoilers||, ~~strikethrough~~, and checkboxes (they appear as literal characters). Prefer [descriptive text](url) over bare URLs. You can send files natively: write MEDIA:/absolute/path/to/file in your response. Images send as inline photos, audio (.ogg, .mp3) as voice/audio messages, video (.mp4) inline, other files as attachments."
+
+pub layer Matrix(config: Config): hermes.platforms.kit.Adapter
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.Log }
+{
+    let state: std.sync.Shared<std.sync.Mutex<State>> = open_state(config)
+    defer close_state(move state)
+    let bell: std.sync.Channel<bool> = open_bell()
+    defer close_bell(move bell)
+
+    fn info() -> hermes.platforms.kit.Info {
+        hermes.platforms.kit.Info { name: "matrix", max_length: config.max_length, unit: .Bytes, can_edit: true, can_delete: true, has_buttons: true, shows_code_blocks: true, hint: HINT }
+    }
+    fn listen() fails { hermes.platforms.kit.Fatal } { run(config, state, bell)? }
+    fn stop() {
+        std.sync.Shared.with_mutex(state, { mut st => st.is_stopped = true })
+        ring(bell)
+    }
+    fn send(to: hermes.platforms.kit.Target, text: str) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        send_all(config, state, to, to_parts(config, text).view_of(), [])?
+    }
+    fn send_parts(to: hermes.platforms.kit.Target, parts: Vec<str>) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        send_all(config, state, to, parts.view_of(), [])?
+    }
+    fn edit(to: hermes.platforms.kit.Target, message_id: str, text: str, is_final: bool) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        edit_text(config, state, to, message_id, text, is_final)?
+    }
+    fn delete(to: hermes.platforms.kit.Target, message_id: str) fails { hermes.platforms.kit.SendError } {
+        if (try redact(config, state, to.chat_id, message_id)) is .Err(e) { fail e.error.clone() }
+    }
+    fn typing(to: hermes.platforms.kit.Target) { show_typing(config, state, to.chat_id) }
+    fn send_files(to: hermes.platforms.kit.Target, files: Vec<hermes.platforms.kit.OutFile>) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        send_out(config, state, to, files)?
+    }
+    fn ask(to: hermes.platforms.kit.Target, prompt: hermes.platforms.kit.Prompt) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        ask_with_reactions(config, state, to, prompt)?
+    }
+    fn settle(press: hermes.platforms.kit.Press, toast: str, text: Option<str>) fails { hermes.platforms.kit.SendError } {
+        settle_press(config, state, press, toast, text)?
+        ring(bell)
+    }
+    fn react(to: hermes.platforms.kit.Target, message_id: str, outcome: hermes.platforms.kit.Outcome) {
+        if !config.reactions || message_id.is_empty() { return }
+        mark_progress(config, state, to.chat_id, message_id, outcome)
+        ring(bell)
+    }
+    fn chat_info(chat_id: str) -> hermes.platforms.kit.ChatInfo fails { hermes.platforms.kit.SendError } {
+        let room = room_of(config, state, chat_id)
+        hermes.platforms.kit.ChatInfo { id: chat_id.clone(), name: room.title.clone(), chat_type: if room.is_dm() { .Dm } else { .Group } }
+    }
+    /// A thread is whatever answers its first message, so opening one means writing that message.
+    fn create_thread(chat_id: str, name: str) -> str fails { hermes.platforms.kit.SendError } {
+        let title = if name.trim().is_empty() { "Hermes session" } else { name.trim() }
+        let root = send_all(config, state, hermes.platforms.kit.Target { chat_id: chat_id.clone() }, [title], [])?.last() ?? ""
+        mark_thread(config, state, root)
+        root
+    }
+}
+
+priv fn fatal(code: str, message: str, retryable: bool) -> hermes.platforms.kit.Fatal {
+    hermes.platforms.kit.Fatal { code: code.clone(), message: message.clone(), retryable }
+}
+
+priv fn rejected(e: ApiError) -> hermes.platforms.kit.Fatal {
+    fatal("matrix_auth_error", "Matrix: the homeserver refused this account: ${e.error.message}. Check MATRIX_ACCESS_TOKEN (or MATRIX_USER_ID and MATRIX_PASSWORD) and MATRIX_HOMESERVER.", false)
+}
+
+/// What the settings ask for that cannot work, found before any request.
+priv fn refusal(c: Config) -> Option<hermes.platforms.kit.Fatal> {
+    if c.homeserver.is_empty() { return .Some(fatal("missing_credentials", "Matrix: homeserver URL not configured (MATRIX_HOMESERVER)", false)) }
+    if c.access_token.is_empty() && (c.password.is_empty() || c.user_id.is_empty()) {
+        return .Some(fatal("missing_credentials", "Matrix: need MATRIX_ACCESS_TOKEN or MATRIX_USER_ID + MATRIX_PASSWORD", false))
+    }
+    if c.requires_encryption {
+        return .Some(fatal("matrix_e2ee_unavailable", "Matrix E2EE is required, but end-to-end encryption is not ported yet. Set MATRIX_E2EE_MODE=off to use rooms without encryption.", false))
+    }
+    // Going around the proxy in silence would show this machine's address to the homeserver.
+    if c.has_proxy { return .Some(fatal("matrix_proxy_unavailable", "MATRIX_PROXY is set, but proxies are not ported yet. Unset it to connect directly.", false)) }
+    .None
+}
+
+/// Finds out who the bot is and gets the first news, up to eight times.
+priv fn connect(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>) -> std.json.Value
+    needs { http.Client, std.sys.Fs, std.tasks.Tasks, std.Log }
+    fails { hermes.platforms.kit.Fatal }
+{
+    loop (attempt: u64 = 0) {
+        let result = try introduce(c, s)
+        let e = match result { .Ok(data) => return data, .Err(e) => e.clone() }
+        if e.is_rejection() { fail rejected(e) }
+        let wait: u64 = if attempt >= 4 { 15 } else { 1 << attempt }
+        if attempt >= 7 || !pause(e.error.retry_after_ms ?? wait * c.second_ms) { fail fatal("matrix_connect_error", "Matrix: could not connect to the homeserver: ${e.error.message}", true) }
+        continue(attempt + 1)
+    }
+}
+
+priv fn introduce(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>) -> std.json.Value needs { http.Client, std.sys.Fs, std.tasks.Tasks, std.Log } fails { ApiError } {
+    let me = call(c, s, .Get, "account/whoami")?
+    std.sync.Shared.with_mutex(s, { mut st => if hermes.core.text_at(me, "user_id") is .Some(id) { st.own = id } })
+    let device = hermes.core.text_or(me, "device_id", "")
+    if !device.is_empty() && !c.device_id.is_empty() && !c.access_token.is_empty() && device != c.device_id {
+        std.Log.warn("Matrix: MATRIX_DEVICE_ID=${c.device_id} does not match the device this access token belongs to ($device), so the configured value is being ignored.")
+    }
+    let data = first_sync(c, s)?
+    refresh_direct(c, s)
+    data
+}
+
+priv fn run(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log }
+    fails { hermes.platforms.kit.Fatal }
+{
+    if refusal(c) is .Some(why) { fail why }
+    let wall = hermes.platforms.kit.wall_ms()
+    std.sync.Shared.with_mutex(s, { mut st =>
+        st.is_stopped = false
+        st.ended = .None
+        if st.started_ms == 0 { st.started_ms = wall }
+    })
+    let first = connect(c, s)?
+    hermes.platforms.kit.Inbox.receive(.Connected(std.sync.Shared.with_mutex(s, { st => st.own.clone() })))
+    scope {
+        let poller = fork { poll(c, s, bell, first) }
+        supervise(c, s, bell)
+        std.tasks.Task.cancel(move poller)
+    }
+    let now = now_ms()
+    std.sync.Shared.with_mutex(s, { mut st =>
+        let held = st.batch.take(now, true)
+        hand_over(mut st, held)
+        save_cursor(c, st)
+    })
+    if std.sync.Shared.with_mutex(s, { st => st.ended.clone() }) is .Some(why) { fail why }
+}
+
+/// Hands over what is due, starts the small jobs, and returns when receiving is over.
+priv fn supervise(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>)
+    needs { hermes.platforms.kit.Inbox, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log }
+{
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        loop {
+            let now = now_ms()
+            let (is_over, due, wait) = std.sync.Shared.with_mutex(s, { mut st =>
+                let ready = st.batch.take(now)
+                hand_over(mut st, ready)
+                if !ready.is_empty() { save_cursor(c, st) }
+                let due = st.chores.filter({ x => x.0 <= now }).len()
+                let next = st.batch.next_due() ?? (now + 30_000)
+                for x in st.chores { if x.0 > now && x.0 < next { next = x.0 } }
+                (st.is_stopped || st.ended is .Some(_), due, if next > now { next - now } else { 1 })
+            })
+            if is_over { break }
+            for _ in 0..due { workers.push(fork { do_chore(c, s) }) }
+            let i: u64 = 0
+            while i < workers.len() {
+                if !workers[i].is_finished() { i += 1; continue }
+                match (try workers.swap_remove(i)) { .Ok(done) => done.join_ok(), .Err(_) => break }
+            }
+            let _ = bell.recv_timeout(wait * 1_000_000)
+        }
+        for w in move workers { std.tasks.Task.cancel(move w) }
+    }
+}
+
+/// Takes one job that is due and does it. Nobody waits for the result.
+priv fn do_chore(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>) needs { http.Client, std.sys.Clock, std.sys.Random, std.Log } {
+    let now = now_ms()
+    let job = std.sync.Shared.with_mutex(s, { mut st =>
+        let found: Option<Chore> = .None
+        let rest: Vec<(u64, Chore)> = []
+        for x in st.chores { if found is .None && x.0 <= now { found = .Some(x.1.clone()) } else { rest.push(x.clone()) } }
+        st.chores = rest
+        found
+    })
+    match job {
+        .Some(.Redact { room, event_id, reason }) => { let _ = try redact(c, s, room, event_id, reason) },
+        .Some(.Read { room, event_id }) => {
+            let _ = try call(c, s, .Post, "rooms/${enc(room)}/read_markers", .Some(object([("m.fully_read", text_value(event_id)), ("m.read", text_value(event_id))])))
+        },
+        .Some(.Join { room, inviter, is_direct }) => join_room(c, s, room, inviter, is_direct),
+        .None => (),
+    }
+}

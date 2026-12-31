@@ -1,0 +1,210 @@
+/// The `chat_completions` wire: what OpenAI, OpenRouter, Ollama, vLLM and most others speak.
+namespace hermes.llm
+
+/// Where a request goes.
+pub struct Route {
+    /// Up to and including the version part, such as `https://openrouter.ai/api/v1`.
+    pub base_url: str
+    pub api_key: str = ""
+    pub headers: Vec<(str, str)> = []
+    /// The provider id from the catalog, `custom` for a configured endpoint. Empty when only the
+    /// URL is known.
+    pub provider: str = ""
+    /// The conversation, for providers that route by it and for the prompt cache.
+    pub session: str = ""
+    /// Logical session before compaction rotated the transcript.
+    pub cache_scope: str = ""
+    /// Set only for a provider profile that accepts these data-use restrictions.
+    pub data_use_policy: std.json.Value = .Null
+    /// Selected web search backend, e.g. openai-native.
+    pub search_backend: str = ""
+    /// Explicit provider vocabulary. None uses the endpoint and model defaults.
+    pub effort_levels: Option<Vec<str>> = .None
+    /// The config's `model_overrides.<provider>.<model>`: how requests to this model differ.
+    pub compat: std.json.Value = .Null
+    /// OpenRouter's `provider` field: which upstreams may serve a request.
+    pub routing: std.json.Value = .Null
+    /// The least coding score OpenRouter's Pareto router may pick a model by.
+    pub coding_score: Option<f64> = .None
+    /// What signs a request to Bedrock.
+    pub login: wire.BedrockLogin = wire.BedrockLogin {}
+    /// Side requests, such as the summary of a long conversation, leave the effort to the provider.
+    pub is_side: bool = false
+}
+
+/// Whether the host is this machine or a private network, where plain HTTP is normal.
+pub fn Route.is_local(r: Route) -> bool {
+    let host = match (try r.base_url.split_once("://")) {
+        .Ok(p) => p.after,
+        .Err(_) => r.base_url.clone(),
+    }
+    host.starts_with("localhost") || host.starts_with("127.") || host.starts_with("[::1]")
+        || host.starts_with("10.") || host.starts_with("192.168.") || host.starts_with("host.docker.internal")
+}
+
+/// Sends requests to one `chat_completions` endpoint and remembers what it refused as long as the
+/// layer lives. A program that makes a layer per request uses `send_chat` with its own `Habits`.
+pub layer ChatModel(route: Route): hermes.core.Model needs { http.Client, std.sys.Clock } {
+    let habits: std.sync.Mutex<Habits> = std.sync.Mutex.new(Habits.new())
+
+    fn send(req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        send_chat(route, habits, req, on)?
+    }
+}
+
+/// What endpoints refused, so that it costs one request and not one per turn.
+pub struct Habits {
+    /// The endpoint, the model and the matter, with the second it was learned.
+    priv notes: Vec<(str, u64)> = []
+}
+
+pub fn Habits.new() -> Habits { Habits {} }
+
+pub fn learned(habits: std.sync.Mutex<Habits>, route: Route, model: str, what: str) -> Option<u64> {
+    let key = "${route.base_url}|$model|$what"
+    habits.with({ mut h =>
+        let at: Option<u64> = .None
+        for n in h.notes { if n.0 == key { at = .Some(n.1) } }
+        at
+    })
+}
+
+pub fn knows(habits: std.sync.Mutex<Habits>, route: Route, model: str, what: str) -> bool { learned(habits, route, model, what).is_some() }
+
+pub fn learn(habits: std.sync.Mutex<Habits>, route: Route, model: str, what: str) needs { std.sys.Clock } {
+    let key = "${route.base_url}|$model|$what"
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    habits.with({ mut h =>
+        let kept: Vec<(str, u64)> = [(key.clone(), now)]
+        for n in h.notes { if n.0 != key { kept.push(n.clone()) } }
+        h.notes = kept
+    })
+}
+
+pub const NO_STREAM_NOTICE: str = "⚠  Streaming is not supported for this model/provider. Switching to non-streaming.\n   To avoid this delay, set display.streaming: false in config.yaml"
+priv const EMPTY_FRAME_NOTICE: str = "⚠️ Provider stream returned an empty keepalive frame — retrying this turn without streaming (streaming stays off on this route)."
+
+/// One request, sent again in another form when the endpoint cannot take the first.
+pub fn send_chat(route: Route, habits: std.sync.Mutex<Habits>, wanted: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply
+    needs { http.Client, std.sys.Clock }
+    fails { hermes.core.ModelError }
+{
+    let req = wanted.clone()
+    if route.provider == "qwen-oauth" {
+        req.extra = [("metadata", qwen_metadata(route.session, std.sys.Clock.wall()))]
+        for x in wanted.extra { req.extra.push(x.clone()) }
+    }
+    // A request to llama-server that does not stream cannot be cancelled.
+    let must_stream = route.provider == "llamacpp"
+    let notices: Vec<str> = []
+    loop {
+        let has_usage = !knows(habits, route, req.model, "usage")
+        let is_stream = must_stream || !knows(habits, route, req.model, "stream")
+        let has_shown = false
+        let e: hermes.core.ModelError = match (try chat_once(route, habits, req, has_usage, is_stream, { d =>
+            has_shown = true
+            on(d)
+        })) {
+            .Ok(r) => {
+                let reply = r.clone()
+                reply.notices = move notices
+                return reply
+            },
+            .Err(e) => e.clone(),
+        }
+        if has_shown || e.kind == .Cancelled { fail e }
+        if has_usage && refuses_usage(e) {
+            learn(habits, route, req.model, "usage")
+            continue
+        }
+        if !is_stream || must_stream { fail e }
+        if e.message == EMPTY_FRAME || refuses_stream(e) {
+            learn(habits, route, req.model, "stream")
+            notices.push((if e.message == EMPTY_FRAME { EMPTY_FRAME_NOTICE } else { NO_STREAM_NOTICE }).clone())
+            continue
+        }
+        if e.status < 500 || e.retry_forbidden { fail e }
+        // Some gateways check a request only when it does not stream and otherwise break with an
+        // empty 5xx. One such request a minute finds out what is really wrong.
+        let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+        if learned(habits, route, "", "probe") is .Some(at) && now < at + 60 { fail e }
+        learn(habits, route, "", "probe")
+        match (try chat_once(route, habits, req, has_usage, false, on)) {
+            .Ok(reply) => return reply,
+            .Err(p) => if p.kind == .Cancelled || (p.status >= 400 && p.status < 500) { fail p.clone() } else { fail e },
+        }
+    }
+}
+
+priv fn refuses_usage(e: hermes.core.ModelError) -> bool {
+    let t = std.text.ascii_lower_str(e.message)
+    (e.status == 400 || e.status == 422) && t.contains("stream_options")
+        && (t.contains("extra") || t.contains("not supported") || t.contains("unrecognized") || t.contains("unexpected") || t.contains("unknown"))
+}
+
+pub fn refuses_stream(e: hermes.core.ModelError) -> bool {
+    let t = std.text.ascii_lower_str(e.message)
+    e.status >= 400 && t.contains("stream") && t.contains("not supported")
+}
+
+/// The request with the headers every wire shares.
+pub fn wire_request(route: Route, url: str, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let r = http.ClientRequest.post(url)
+        .with_header("Accept", "text/event-stream")?
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { connect_ms: 30_000, headers_ms: 1_800_000, total_ms: 0, idle_ms: 120_000 })
+    for h in route.headers { r = r.with_header(h.0, h.1)? }
+    r
+}
+
+/// The same with a wire's own headers. One from the config wins over ours.
+pub fn wire_request_with(route: Route, url: str, body: str, headers: Vec<(str, str)>) -> http.ClientRequest fails { hermes.core.ModelError } {
+    let built = match (try wire_request(route, url, body)) { .Ok(r) => r, .Err(_) => fail bad_header() }
+    for h in headers {
+        let is_set = false
+        for own in route.headers { if std.text.ascii_lower_str(own.0) == std.text.ascii_lower_str(h.0) { is_set = true } }
+        if is_set { continue }
+        built = match (try built.with_header(h.0, h.1)) { .Ok(r) => r, .Err(_) => fail bad_header() }
+    }
+    built
+}
+
+pub fn bad_header() -> hermes.core.ModelError {
+    hermes.core.ModelError { kind: .BadRequest, message: "The API key or a configured header has characters HTTP does not allow" }
+}
+
+priv fn chat_request(route: Route, req: hermes.core.ModelRequest, has_usage: bool, is_stream: bool) -> http.ClientRequest fails { hermes.core.ModelError } {
+    let o = chat_object(route, req, has_usage && is_stream)
+    if !is_stream { o.flag("stream", false) }
+    let built = match (try wire_request(route, "${route.base_url}/chat/completions", hermes.core.Obj.encode(move o))) {
+        .Ok(r) => r,
+        .Err(_) => fail bad_header(),
+    }
+    if session_header(route, req.model) is .Some(h) {
+        built = match (try built.with_header(h.0, h.1)) { .Ok(r) => r, .Err(_) => fail bad_header() }
+    }
+    if route.api_key.is_empty() { return built }
+    match (try built.with_bearer(route.api_key)) { .Ok(r) => r, .Err(_) => fail bad_header() }
+}
+
+pub fn stopped() -> hermes.core.ModelError { hermes.core.ModelError { kind: .Cancelled, message: "Stopped by the user" } }
+
+priv fn chat_once(route: Route, habits: std.sync.Mutex<Habits>, req: hermes.core.ModelRequest, has_usage: bool, is_stream: bool, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply
+    needs { http.Client, std.sys.Clock }
+    fails { hermes.core.ModelError }
+{
+    let stream = EventStream.open(chat_request(route, req, has_usage, is_stream)?)?
+    defer EventStream.close(move stream)
+    // A server that answers a streaming request in one piece always will.
+    if is_stream && stream.is_document() { learn(habits, route, req.model, "stream") }
+    let state = ChatStream.new(search_alias(route, req.tools))
+    loop {
+        let .Some(event) = stream.next()? else { break () }
+        match state.feed(event.data, on)? {
+            .Go => {},
+            .Done => break (),
+            .Stopped => fail stopped(),
+        }
+    }
+    ChatStream.finish(move state, on)?
+}

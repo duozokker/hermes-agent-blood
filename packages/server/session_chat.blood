@@ -1,0 +1,329 @@
+/// Turns in a stored conversation: `/api/sessions/{id}/chat`, whole or streamed, and the model a
+/// conversation is locked to.
+namespace hermes.server
+
+/// What a session client asked a conversation to run on.
+priv struct ModelAsk {
+    model: str = ""
+    provider: str = ""
+    /// Where the calls go: an alias names another model than the client did.
+    to_model: str = ""
+    to_provider: str = ""
+    /// `global`, `model_routes`, `raw_request` or `session_model_lock`.
+    source: str = "global"
+    options: std.json.Value = .Null
+    /// The conversation runs on this and on nothing else.
+    is_lock: bool = false
+}
+
+priv fn clean_id(body: std.json.Value, keys: [str], max: u64) -> str {
+    for key in keys {
+        let text = scalar_text(body, key).trim()
+        if text.is_empty() { continue }
+        return if text.len() > max || text.contains("\r") || text.contains("\n") || text.contains("\0") { "" } else { text }
+    }
+    ""
+}
+
+/// `provider::model` as its parts, any other name as it is.
+priv fn split_model(text: str) -> (str, str) {
+    let .Ok(gap) = try text.find("::") else { return ("", text.clone()) }
+    let provider = text[0..gap].clone()
+    let model = text[gap + 2..text.len()].trim()
+    let is_name = provider.len() >= 2 && provider.len() <= 64 && !provider.contains("/") && !provider.contains(" ")
+    if is_name && !model.is_empty() { (provider, model) } else { ("", text.clone()) }
+}
+
+priv fn read_ask(site: ApiSite, body: std.json.Value) -> ModelAsk {
+    let raw = clean_id(body, ["model", "model_id"], 200)
+    let (prefix, name) = split_model(raw)
+    let ask = ModelAsk { provider: first_text([clean_id(body, ["provider", "provider_id"], 80), prefix]), options: options_of(body) }
+    let route = hermes.core.at(site.routes, raw) ?? hermes.core.at(site.routes, name) ?? .Null
+    if name != site.model { ask.model = name }
+    if !(route is .Null) {
+        ask.to_model = clean_text(route, "model")
+        ask.to_provider = first_text([clean_text(route, "provider"), ask.provider.clone()])
+        ask.source = "model_routes"
+    } else if !ask.model.is_empty() {
+        ask.to_model = ask.model.clone()
+        ask.to_provider = ask.provider.clone()
+        ask.source = "raw_request"
+    }
+    ask
+}
+
+priv fn options_of(body: std.json.Value) -> std.json.Value {
+    let options = hermes.core.at(body, "model_options") ?? return .Null
+    if options.is_object() { options } else { .Null }
+}
+
+/// Why a lock on this cannot be held. Falling back to another model without saying so is not an answer.
+priv fn check_lock(ask: ModelAsk) fails { Refused } {
+    if ask.model.is_empty() && ask.provider.is_empty() {
+        fail refuse(400, "require_model_lock was set but no model/provider was provided", "missing_model")
+    }
+    if ask.source == "global" {
+        fail refuse(409, "Requested Browser model lock cannot be routed; refusing silent global fallback", "model_lock_unavailable")
+    }
+}
+
+/// How a lock is kept in the session's `model_config`.
+priv fn lock_json(ask: ModelAsk, confirmed: bool) -> std.json.Value needs { std.sys.Clock } {
+    let o = hermes.core.Obj.new()
+    o.text("provider", ask.provider)
+    o.text("model", ask.model)
+    o.put("model_options", if ask.options is .Null { hermes.core.Obj.done(hermes.core.Obj.new()) } else { ask.options.clone() })
+    o.text("route_source", ask.source)
+    o.flag("confirmed", confirmed)
+    o.float("updated_at", unix_now())
+    hermes.core.Obj.done(move o)
+}
+
+priv fn keep_lock(mut db: bsqlite.Database, id: str, ask: ModelAsk, confirmed: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let model: bsqlite.OwnedVal = if ask.model.is_empty() { .Null } else { bsqlite.OwnedVal.text(ask.model) }
+    let _ = db.exec_params("""
+        UPDATE sessions SET model=coalesce(?3,model),
+            model_config=json_set(CASE WHEN json_valid(model_config) THEN model_config ELSE '{}' END,'$$.browser_model_lock',json(?2))
+        WHERE id=?1
+        """, [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(lock_json(ask, confirmed).encode()), move model])?
+}
+
+/// The confirmed lock a session has.
+priv fn kept_lock(site: ApiSite, config: str, body: std.json.Value) -> Option<ModelAsk> {
+    let lock = hermes.core.at(std.json.Value.parse(config) ?? return .None, "browser_model_lock") ?? return .None
+    if !wants(lock, "confirmed", false) { return .None }
+    let ask = ModelAsk { model: clean_id(lock, ["model"], 200), provider: clean_id(lock, ["provider"], 80), source: "session_model_lock", is_lock: true }
+    if ask.model.is_empty() && ask.provider.is_empty() { return .None }
+    ask.options = if options_of(body) is .Null { options_of(lock) } else { options_of(body) }
+    if clean_text(lock, "route_source") == "model_routes" {
+        let route = hermes.core.at(site.routes, ask.model) ?? .Null
+        ask.to_model = clean_text(route, "model")
+        ask.to_provider = first_text([clean_text(route, "provider"), ask.provider.clone()])
+    } else {
+        ask.to_model = ask.model.clone()
+        ask.to_provider = ask.provider.clone()
+    }
+    .Some(ask)
+}
+
+/// What clients read about the model of a turn. `state` is the state of a lock, empty without one.
+pub fn runtime_body(model: str, provider: str, source: str, asked: str, asked_provider: str, state: str) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("provider", provider)
+    o.text("model", model)
+    o.text("route_source", source)
+    let requested = hermes.core.Obj.new()
+    requested.text("provider", asked_provider)
+    requested.text("model", asked)
+    o.put("requested", hermes.core.Obj.done(move requested))
+    if !state.is_empty() { o.text("model_lock", state) }
+    hermes.core.Obj.done(move o)
+}
+
+/// `POST /api/sessions/{id}/model`
+priv fn lock_model(mut db: bsqlite.Database, site: ApiSite, id: str, body: std.json.Value) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } fails { Refused }
+{
+    let ask = read_ask(site, body)
+    check_lock(ask)?
+    keep_lock(mut db, id, ask, true) catch { _ => fail refuse(500, "Could not persist the requested session model lock", "model_lock_persistence_failed") }
+    let o = hermes.core.Obj.new()
+    o.text("object", "hermes.session.model_lock")
+    o.text("session_id", id)
+    o.put("runtime", runtime_body(ask.to_model, ask.to_provider, ask.source, ask.model, ask.provider, "accepted"))
+    json_reply(200, hermes.core.Obj.done(move o))
+}
+
+/// The model a turn of this session runs on: what the request asks for, else the session's lock, else the
+/// model it was started with.
+priv fn pick_model(site: ApiSite, id: str, body: std.json.Value) -> ModelAsk needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let gone = refuse(503, "Session database unavailable", "session_db_unavailable")
+    if site.home.is_empty() { fail gone }
+    let db = hermes.store.open(store_path(site.home, site.state_path)) catch { _ => fail gone }
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT coalesce(model,''),coalesce(model_config,'') FROM sessions WHERE id=?", [bsqlite.OwnedVal.text(id)]) catch { _ => fail gone }
+    if rows.is_empty() { fail missing_session(id) }
+    let ask = read_ask(site, body)
+    ask.is_lock = wants(body, "require_model_lock", false)
+    if ask.model.is_empty() && ask.provider.is_empty() && kept_lock(site, rows.rows[0].vals[1].as_str() ?? "", body) is .Some(lock) { return lock }
+    if ask.is_lock {
+        check_lock(ask)?
+        keep_lock(mut db, id, ask, true) catch { _ => fail refuse(500, "Could not persist the requested session model lock", "model_lock_persistence_failed") }
+        return ask
+    }
+    let stored = rows.rows[0].vals[0].as_str() ?? ""
+    if ask.to_model.is_empty() && !stored.is_empty() && stored != site.model {
+        let route = hermes.core.at(site.routes, stored) ?? .Null
+        ask.to_model = if route is .Null { stored } else { clean_text(route, "model") }
+        if ask.to_provider.is_empty() { ask.to_provider = clean_text(route, "provider") }
+    }
+    ask
+}
+
+/// `POST /api/sessions/{id}/chat` and `/chat/stream`
+pub fn session_chat(site: ApiSite, hub: Hub, meta: http.RequestMeta, req: http.Request, streamed: bool) -> http.Outcome
+    needs { hermes.core.Turns, hermes.core.CommandGuard, Shelf, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused }
+{
+    let id = req.param(0) ?? ""
+    let key = session_key(req)?
+    let body = body_object(req)?
+    let raw = hermes.core.at(body, "message") ?? .Null
+    if !is_visible(read_content(raw, "message")?) { raw = hermes.core.at(body, "input") ?? .Null }
+    let content = read_content(raw, "message")?
+    if !is_visible(content) { fail refuse(400, "Missing 'message' field", "missing_message") }
+    check_author(body)?
+    let system = ""
+    for name in ["system_message", "instructions"] {
+        if !system.is_empty() { continue }
+        match hermes.core.at(body, name) {
+            .None | .Some(.Null) => {},
+            .Some(.Str(s)) => { system = s.clone() },
+            _ => fail refuse(400, "system_message must be a string", "invalid_system_message"),
+        }
+    }
+    let ask = pick_model(site, id, body)?
+    let options = hermes.core.Obj.new()
+    options.put("model_options", ask.options.clone())
+    let turn = hermes.core.TurnRequest {
+        turn_id: new_id("run_", 32), session_id: id.clone(), text: content_text(content), platform: "api_server"
+        model: ask.to_model.clone(), provider: ask.to_provider.clone(), effort: select_model(site, hermes.core.Obj.done(move options), false).effort
+        content: if content is .Parts(_) { .Some(content.clone()) } else { .None }, system
+    }
+    let requested = runtime_body("", "", ask.source, ask.model, ask.provider, if ask.is_lock { "accepted" } else { "" })
+    let used = runtime_body(ask.to_model, ask.to_provider, ask.source, ask.model, ask.provider, if ask.is_lock { "confirmed" } else { "" })
+    if streamed {
+        let flow = SessionFlow {
+            run_id: turn.turn_id.clone(), session_id: id.clone(), message_id: new_id("msg_", 32), model: first_text([clean_text(body, "model"), site.model.clone()])
+            user: content_value(content), requested, used
+        }
+        let admission = hub.start(turn, meta.request_id, .Session(flow), site.max_runs)
+        let .Admitted(number) = admission else { return .Reply(not_admitted(admission, site.max_runs)) }
+        return .Pull { head: stream_head(id, key), flight: http.FlightId.new(number) }
+    }
+    let report = match hub.run(turn, meta.request_id, site.max_runs) {
+        .Ok((done, _tale)) => done,
+        .Err(admission) => return .Reply(not_admitted(admission, site.max_runs)),
+    }
+    let o = hermes.core.Obj.new()
+    o.text("object", "hermes.session.chat.completion")
+    o.text("status", status_of(judge(report), report))
+    o.text("session_id", id)
+    let message = hermes.core.Obj.new()
+    message.text("role", "assistant")
+    message.text("content", if report.text.is_empty() { report.error } else { report.text })
+    o.put("message", hermes.core.Obj.done(move message))
+    o.put("usage", run_usage(report.usage))
+    o.put("runtime", if report.ending == .Answered { used } else { requested })
+    let r = json_reply(200, hermes.core.Obj.done(move o)).with_header("X-Hermes-Session-Id", id)
+    .Reply(if key.is_empty() { r } else { r.with_header("X-Hermes-Session-Key", key) })
+}
+
+/// The state of one streamed session turn. Every event names the session, the run, its place and its time.
+pub struct SessionFlow {
+    pub run_id: str
+    pub session_id: str
+    pub message_id: str
+    pub model: str
+    pub user: std.json.Value
+    pub requested: std.json.Value
+    pub used: std.json.Value
+    priv seq: u64 = 0
+    priv calls: Vec<Step> = []
+}
+
+priv fn SessionFlow.send(mut f: SessionFlow, name: str, fields: std.json.Value, now: f64, mut out: str) {
+    f.seq += 1
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(fields) { key, v => o.put(key, v.clone()) }
+    o.text("session_id", f.session_id)
+    o.text("run_id", f.run_id)
+    o.uint("seq", f.seq)
+    o.float("ts", now)
+    push_event(mut out, name, hermes.core.Obj.done(move o))
+}
+
+/// The fields of an event about the answer.
+priv fn SessionFlow.about(f: SessionFlow) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    o.text("message_id", f.message_id)
+    o
+}
+
+pub fn SessionFlow.begin(mut f: SessionFlow, now: f64, mut out: str) {
+    let user = hermes.core.Obj.new()
+    user.text("role", "user")
+    user.put("content", f.user.clone())
+    let o = hermes.core.Obj.new()
+    o.put("user_message", hermes.core.Obj.done(move user))
+    o.put("runtime", f.requested.clone())
+    f.send("run.started", hermes.core.Obj.done(move o), now, mut out)
+    let message = hermes.core.Obj.new()
+    message.text("id", f.message_id)
+    message.text("role", "assistant")
+    f.send("message.started", wrap("message", hermes.core.Obj.done(move message)), now, mut out)
+}
+
+pub fn SessionFlow.show(mut f: SessionFlow, event: hermes.core.Event, now: f64, mut out: str) {
+    let o = f.about()
+    match event {
+        .Text { value } => {
+            if value.is_empty() { return }
+            o.text("delta", value)
+            f.send("assistant.delta", hermes.core.Obj.done(move o), now, mut out)
+        },
+        .Reasoning { value } => {
+            if value.is_empty() { return }
+            o.text("tool_name", "_thinking")
+            o.text("delta", value)
+            f.send("tool.progress", hermes.core.Obj.done(move o), now, mut out)
+        },
+        .ToolStarted { call_id, name, arguments } => {
+            f.calls.push(Step { call_id: call_id.clone(), name: name.clone(), arguments: arguments.clone() })
+            tool_fields(mut o, call_id, name, arguments)
+            f.send("tool.started", hermes.core.Obj.done(move o), now, mut out)
+        },
+        .ToolFinished { call_id, name, output: _, is_error, ms: _ } => {
+            let arguments = "{}"
+            for c in f.calls { if c.call_id == call_id { arguments = c.arguments.clone() } }
+            f.calls.retain({ c => c.call_id != call_id })
+            tool_fields(mut o, call_id, name, arguments)
+            f.send(if is_error { "tool.failed" } else { "tool.completed" }, hermes.core.Obj.done(move o), now, mut out)
+        },
+        _ => {},
+    }
+}
+
+priv fn tool_fields(mut o: hermes.core.Obj, call_id: str, name: str, arguments: str) {
+    o.text("tool_name", name)
+    o.text("preview", tool_label(name, arguments))
+    o.put("args", std.json.Value.parse(arguments) ?? .Null)
+    if !call_id.is_empty() { o.text("tool_call_id", call_id) }
+}
+
+pub fn SessionFlow.ask(mut f: SessionFlow, question: std.json.Value, now: f64, mut out: str) {
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(question) { key, v => o.put(key, v.clone()) }
+    o.text("message_id", f.message_id)
+    f.send("approval.request", hermes.core.Obj.done(move o), now, mut out)
+}
+
+pub fn SessionFlow.end(mut f: SessionFlow, r: hermes.core.TurnReport, tale: Tale, now: f64, mut out: str) {
+    let (status, flags) = run_end(r)
+    let answer = if r.text.is_empty() { r.error.clone() } else { r.text.clone() }
+    let runtime = if r.ending == .Answered { f.used.clone() } else { f.requested.clone() }
+    let o = f.about()
+    o.text("content", answer)
+    hermes.core.each_field(flags) { key, v => o.put(key, v.clone()) }
+    o.put("runtime", runtime.clone())
+    f.send("assistant.completed", hermes.core.Obj.done(move o), now, mut out)
+    // What was said between tool calls cannot be put together from the deltas, so the end carries it all.
+    let x = Exchanged { id: "", created: 0, model: "", session_id: "" }
+    let said = x.transcript(tale, answer)
+    let end = f.about()
+    hermes.core.each_field(flags) { key, v => end.put(key, v.clone()) }
+    end.list("messages", said[1..said.len()].to_vec())
+    end.put("usage", run_usage(r.usage))
+    end.put("runtime", runtime)
+    f.send("run.$status", hermes.core.Obj.done(move end), now, mut out)
+    f.send("done", .Null, now, mut out)
+}

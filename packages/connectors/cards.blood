@@ -1,0 +1,244 @@
+namespace hermes.connectors
+
+/// The host supplies the authenticated owner. No session key comes from tool arguments.
+pub struct Card {
+    pub op: Operation
+    pub wake: bool = false
+}
+
+pub struct Refusal {
+    pub code: u64
+    pub reason: str
+    pub message: str
+}
+
+priv fn invalid_answer() -> Refusal {
+    Refusal { code:4002,reason:"invalid_answer",message:"Connection answer is invalid." }
+}
+priv fn view(op: Operation) -> std.json.Value {
+    hermes.config.with_field(op.snapshot(),"settled",.Bool(!op.reason.is_empty()))
+}
+priv fn answer(mut op: Operation,result: std.json.Value,now: f64) -> bool fails { Refusal } {
+    if !(result is .Object { .. }) { fail invalid_answer() }
+    let entries=field(result,"targets")
+    if !(entries is .Null) && !(entries is .List { .. }) { fail invalid_answer() }
+    let next=op.clone()
+    for entry in hermes.core.items_at(result,"targets") {
+        let name=text(entry,"name").lower()
+        let status=text(entry,"status")
+        if name.is_empty() || (status!="approved" && status!="skipped") { fail invalid_answer() }
+        if status!="skipped" { continue }
+        for i in 0..next.targets.len() {
+            if text(next.targets[i],"name").lower()!=name { continue }
+            let _=next.transition(i,"skipped","user")
+        }
+    }
+    let reason=text(result,"settled_by")
+    if !reason.is_empty() && reason!="continue" && reason!="all_resolved" && reason!="deadline" && reason!="interrupt" { fail invalid_answer() }
+    let done=next.settle(if reason=="continue" { "continue" } else { "all_resolved" },now)
+    op=next.clone()
+    done
+}
+
+pub shareable service Cards {
+    fn open(owner: str,op: Operation) fails { Invalid };
+    fn current(owner: str) -> Card;
+    fn publish(owner: str,op: Operation,previous: u64) -> Card;
+    fn close(owner: str);
+    fn rpc(owner: str,method: str,params: std.json.Value) -> std.json.Value fails { Refusal };
+}
+priv fn new_cards() -> std.sync.Mutex<Map<str,Card>> { std.sync.Mutex.new(Map.new<str,Card>()) }
+priv fn release_cards(move cards: std.sync.Mutex<Map<str,Card>>) { let _=std.sync.Mutex.into_inner(move cards) }
+
+pub layer Cards.Live: Cards needs { std.sys.Clock } {
+    let cards: std.sync.Mutex<Map<str,Card>>=new_cards()
+    defer release_cards(move cards)
+    fn open(owner: str,op: Operation) fails { Invalid } {
+        let old=std.sync.Mutex.with(cards) { mut live =>
+            if live.lookup(owner) is .Some(row) { return row.op.id.clone() }
+            let _=live.insert(owner.clone(),Card { op:op.clone() })
+            ""
+        }
+        if !old.is_empty() { fail invalid("a connection operation is already open in this session ($old); it settles when the user finishes with the card, on Continue, or at its deadline. Do not start another.") }
+    }
+    fn current(owner: str) -> Card {
+        std.sync.Mutex.with(cards) { mut live =>
+            let card=live.remove(owner) ?? return Card { op:Operation { id:"",deadline:0.0,reason:"interrupt" } }
+            let prior=card.clone()
+            card.wake=false
+            let _=live.insert(owner.clone(),card.clone())
+            prior
+        }
+    }
+    fn publish(owner: str,op: Operation,previous: u64) -> Card {
+        // A Continue or skip during the network read wins over its stale answer.
+        std.sync.Mutex.with(cards) { mut live =>
+            let card=live.remove(owner) ?? return Card { op:Operation { id:"",deadline:0.0,reason:"interrupt" } }
+            if card.op.id==op.id && card.op.seq==previous && card.op.reason.is_empty() { card.op=op.clone() }
+            let _=live.insert(owner.clone(),card.clone())
+            card
+        }
+    }
+    fn close(owner: str) { std.sync.Mutex.with(cards,{ mut live => { let _=live.remove(owner) } }) }
+    fn rpc(owner: str,method: str,params: std.json.Value) -> std.json.Value fails { Refusal } {
+        let now=clock()
+        let result: Result<std.json.Value,Refusal>=std.sync.Mutex.with(cards) { mut live =>
+            let unknown=Refusal { code:4004,reason:"unknown_operation",message:"No open operation with that op_id." }
+            let .Some(old)=live.lookup(owner) else { return .Err(unknown.clone()) }
+            let card=old.clone()
+            if card.op.id!=text(params,"op_id") || !card.op.reason.is_empty() { return .Err(unknown.clone()) }
+            let reply=hermes.core.Obj.new()
+            reply.text("status","ok")
+            match method {
+                "connectors.operation.status" => return .Ok(view(card.op)),
+                "connectors.operation.wake" => card.wake=true,
+                "connection.respond" => {
+                    let settled=answer(mut card.op,field(params,"result"),now) ?? return .Err(invalid_answer())
+                    reply.flag("settled",settled)
+                    card.wake=true
+                },
+                _ => return .Err(Refusal { code:4000,reason:"invalid_params",message:"Connector parameters are invalid." }),
+            }
+            let _=live.insert(owner.clone(),card.clone())
+            .Ok(hermes.core.Obj.done(move reply))
+        }
+        match result { .Ok(v)=>v.clone(), .Err(e)=>fail e.clone() }
+    }
+}
+
+pub fn tick_ms(hosted: bool) -> u64 { if hosted { 1000 } else { 5000 } }
+pub fn account_timeout_ms(remaining: f64) -> u64 { (std.num.clamp(remaining,1.0,10.0)*1000.0).to_u64() }
+
+priv fn observe(g: Gateway,ctx: hermes.core.ToolContext,mut op: Operation) -> f64
+    needs { Accounts,GatewayMemory,http.Client,std.sys.Clock }
+{
+    for i in 0..op.targets.len() {
+        let row=op.targets[i].clone()
+        let id=text(row,"connection_id")
+        if id.is_empty() || text(row,"state")!="initiated" { continue }
+        let path="/accounts/"
+        std.url.encode_component(mut path,id)
+        let r=request(g,ctx,path,.Null,account_timeout_ms(op.deadline-clock())) ?? continue
+        if r.status==429 { return clock()+(r.retry_after_ms ?? 1000).to_f64()/1000.0 }
+        if r.status==401 {
+            for j in 0..op.targets.len() {
+                if text(op.targets[j],"state")=="initiated" {
+                    let _=op.transition(j,"failed","backend_watcher",object([("detail",.Str("The Nous sign-in was refused. Sign in again, then try again."))]))
+                }
+            }
+            break
+        }
+        if !r.is_ok() { continue }
+        let body=r.json()
+        let state=match text(body,"status").lower() {
+            "active"=>"connected","inactive"|"revoked"|"failed"=>"failed","expired"=>"expired",_=>continue,
+        }
+        let more=hermes.core.Obj.new()
+        more.text_opt("detail",hermes.core.text_at(body,"statusReason"))
+        let _=op.transition(i,state,if state=="expired" { "clock" } else { "backend_watcher" },hermes.core.Obj.done(move more))
+    }
+    0.0
+}
+
+pub fn watch(ctx: hermes.core.ToolContext,initial: Operation,remote: Option<Gateway>) -> Operation
+    needs { Cards,Accounts,GatewayMemory,http.Client,hermes.core.Front,std.sys.Clock } fails { Invalid }
+{
+    let owner=ctx.session_id.clone()
+    Cards.open(owner,initial)?
+    defer Cards.close(owner)
+    hermes.core.Front.emit(.Extra { kind:"connection.request",data:initial.snapshot(true,ctx.call_id) })
+    let last=initial.seq
+    let next=0.0
+    let parked=0.0
+    loop {
+        let card=Cards.current(owner)
+        let op=card.op.clone()
+        let seq=op.seq
+        if op.reason.is_empty() {
+            if hermes.core.Front.stopped() { let _=op.settle("interrupt",clock()) }
+            else if clock()>=op.deadline { let _=op.settle("deadline",clock()) }
+            else if !op.settle("all_resolved",clock()) && (card.wake || clock()>=next) {
+                if remote is .Some(g) && clock()>=parked { parked=observe(g,ctx,mut op) }
+                let _=op.settle("all_resolved",clock())
+                next=clock()+tick_ms(remote.is_some()).to_f64()/1000.0
+            }
+        }
+        if seq!=op.seq { op=Cards.publish(owner,op,seq).op.clone() }
+        if op.seq!=last {
+            let session=object([("type",.Str("session")),("session_id",.Str(owner.clone()))])
+            hermes.core.Front.emit(.Extra { kind:"connection.update",data:hermes.config.with_field(view(op),"owner",session) })
+            last=op.seq
+        }
+        if !op.reason.is_empty() { return op.clone() }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+}
+
+/// Only for a host that has already checked session ownership and toolsets.
+pub fn session_rpc(p: Profile,g: Gateway,ctx: hermes.core.ToolContext,method: str,params: std.json.Value)
+    -> std.json.Value needs { Cards,Accounts,GatewayMemory,http.Client,std.sys.Clock,std.sys.Fs } fails { Refusal } {
+    let owner=ctx.session_id.clone()
+    if method!="connectors.list" && method!="connectors.connect" { return Cards.rpc(owner,method,params)? }
+    let denied=refusal(4031,"connectors_unavailable","Connectors are not available in this session.")
+    let failed=refusal(5034,"connector_request_failed","Connector request failed. Try again explicitly.")
+    let data=read(p.home) ?? fail failed.clone()
+    if !available(p,data) { fail denied.clone() }
+    let off=disabled(options(data))
+    if method=="connectors.list" {
+        let rows=listed(g,ctx,off) ?? fail failed.clone()
+        let shown=rows.map({ row=>select_keys(row,["connector","enabled","connected"],[
+            ("connectionStatus","connection_status"),("statusReason","status_reason"),("disabledTools","gateway_disabled_tools")]) })
+        return object([("available",.Bool(true)),("connectors",hermes.core.list(move shown))])
+    }
+    let names=strings(params,"connectors")
+    let alias=text(params,"alias")
+    let id=text(params,"connection_id")
+    if names.is_empty() || names.len()!=field(params,"connectors").len() || names.any({ name=>!matches(r"^[a-z0-9][a-z0-9_-]*$",name) })
+        || ((!alias.is_empty() || !id.is_empty()) && names.len()!=1) || (!alias.is_empty() && !matches(r"^[a-z0-9][a-z0-9-]{0,31}$",alias))
+        || (!id.is_empty() && (!alias.is_empty() || !(hermes.core.flag_at(params,"reconnect") ?? false))) {
+        fail refusal(4000,"invalid_params","Connector parameters are invalid.")
+    }
+    let op=Cards.current(owner).op.clone()
+    if op.id.is_empty() { fail refusal(4004,"unknown_operation","No open connection operation for this session.") }
+    let previous=op.seq
+    for name in names {
+        let rows=op.targets.filter({ row=>text(row,"name")==name })
+        if rows.is_empty() || (!alias.is_empty() && text(rows[0],"alias")!=alias)
+            || (!id.is_empty() && text(rows[0],"connection_id")!=id && text(rows[0],"repair_id")!=id) {
+            fail refusal(4004,"unknown_target","No such target on the open operation.")
+        }
+        let state=text(rows[0],"state")
+        if state!="failed" && state!="expired" { fail refusal(4002,"link_still_valid","Reopen the stored link.") }
+        if off.contains(name) || text(rows[0],"kind")!="connector" { fail refusal(4002,"reissue_refused","The target cannot be run again.") }
+    }
+    let body=hermes.core.Obj.new()
+    body.put("connectors",field(params,"connectors"))
+    body.flag("reinitiate",true)
+    body.text("initiator","card_retry")
+    if names.len()==1 {
+        for row in op.targets {
+            if text(row,"name")==names[0] {
+                body.text_opt("alias",hermes.core.text_at(row,"alias"))
+                body.text_opt("connectionId",hermes.core.text_at(row,"repair_id"))
+            }
+        }
+    }
+    for name in names { Accounts.forget(name) }
+    let response=try request(g,ctx,"/connections",return_to(g,ctx,hermes.core.Obj.done(move body),op.id),30000)
+    for name in names { Accounts.forget(name) }
+    let .Ok(r)=response else { fail failed.clone() }
+    let v=checked(r) ?? fail failed.clone()
+    for item in hermes.core.items_at(v,"results") {
+        let name=text(item,"connector")
+        if !names.contains(name) { continue }
+        for i in 0..op.targets.len() {
+            if text(op.targets[i],"name")!=name { continue }
+            let more=select_keys(item,[],[("connectionId","connection_id"),("connectUrl","connect_url")])
+            if op.transition(i,"initiated","user",more) {
+                let state=text(item,"status")
+                if state!="initiated" { let _=op.transition(i,if state=="active" { "connected" } else { "failed" },"backend_watcher") }
+            }
+        }
+    }
+    view(Cards.publish(owner,op,previous).op)
+}

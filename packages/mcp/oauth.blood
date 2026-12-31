@@ -1,0 +1,387 @@
+/// OAuth for remote servers: finding the sign-in server, registering, getting and refreshing
+/// tokens. The user's own client id comes from `mcp_servers.<name>.oauth`; none is built in.
+namespace hermes.mcp
+
+priv const REQUEST_MS: u64 = 30_000
+priv const DEVICE_GRANT: str = "urn:ietf:params:oauth:grant-type:device_code"
+
+priv fn trouble(message: str) -> Fault { Fault { kind: .Protocol, message: message.clone() } }
+
+/// Only a new sign-in helps.
+priv fn signed_out(message: str) -> Fault { Fault { kind: .Http, status: 401, message: message.clone() } }
+
+pub struct Fetched {
+    status: u16
+    headers: http.ClientHeaders
+    body: str
+    /// Where the answer came from, after redirects.
+    url: str
+}
+
+pub fn Fetched.is_ok(f: Fetched) -> bool { f.status >= 200 && f.status < 300 }
+
+pub fn Fetched.json(f: Fetched) -> std.json.Value { std.json.Value.parse(f.body) ?? .Null }
+
+/// One request. Redirects are followed only for GET and only on the same origin.
+priv fn fetch(method: http.Method, start: str, headers: Vec<(str, str)>, body: Option<(str, str)>) -> Fetched needs { http.Client } fails { Fault } {
+    let url = start.clone()
+    let left: u64 = 5
+    loop {
+        let r = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout {
+            connect_ms: REQUEST_MS, headers_ms: REQUEST_MS, total_ms: REQUEST_MS * 2, idle_ms: REQUEST_MS
+        })
+        let sent: Vec<(str, str)> = [("User-Agent", "Hermes-Agent")]
+        for h in headers { sent.push(h.clone()) }
+        if body is .Some(b) {
+            r = r.with_bytes_body(std.bytes.of_str(b.1).view_of().to_vec())
+            sent.push(("Content-Type", b.0.clone()))
+        }
+        for h in sent {
+            r = match (try r.with_header(h.0, h.1)) {
+                .Ok(next) => next,
+                .Err(_) => fail trouble("The OAuth header '${h.0}' has characters HTTP does not allow"),
+            }
+        }
+        let opened = match move (try http.Client.open(r)) { .Ok(o) => move o, .Err(e) => fail transport_fault(e, true) }
+        let (status, got, handle) = http.OpenedResponse.into_parts(move opened)
+        let text = try read_text(mut handle, 1_048_576)
+        http.Client.close_body_quiet(move handle)
+        if status >= 300 && status < 400 && method == .Get && left > 0 && got.get("location") is .Some(to) {
+            if (try std.url.resolve(url, to)) is .Ok(next) && is_same_origin(url, next.href()) {
+                url = next.href()
+                left -= 1
+                continue
+            }
+        }
+        return Fetched { status, headers: got, body: (move text)?, url }
+    }
+}
+
+priv fn form(fields: Vec<(str, str)>) -> str {
+    let out = ""
+    for f in fields {
+        if out.len() > 0 { out.push("&") }
+        std.url.encode_form(mut out, f.0)
+        out.push("=")
+        std.url.encode_form(mut out, f.1)
+    }
+    out
+}
+
+/// What the sign-in server publishes about itself.
+pub struct AuthServer {
+    doc: std.json.Value
+    issuer: str
+    /// The server the resource named, when it named one.
+    named: Option<str>
+    served_from: str
+    /// What the tokens will be for.
+    resource: str
+    /// What the server asked for or offers, best first.
+    asked_scope: Option<str>
+    offered_scope: Option<str>
+}
+
+pub fn AuthServer.at(a: AuthServer, key: str) -> Option<str> { hermes.core.text_at(a.doc, key) }
+
+/// The identity a client is registered under.
+pub fn AuthServer.known_as(a: AuthServer) -> str { if a.named is .Some(n) { n.clone() } else { a.issuer.clone() } }
+
+priv fn same_issuer(a: str, b: str) -> bool { bare(a) == bare(b) }
+
+priv fn bare(url: str) -> str {
+    let out = url.clone()
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+priv struct Address { origin: str, path: str }
+
+priv fn address(url: str) -> Address fails { Fault } {
+    let .Ok(u) = try std.url.parse(url) else { fail trouble("Not a URL: ${shown_url(url)}") }
+    Address { origin: u.origin(), path: bare(u.path) }
+}
+
+/// Finds the authorization server of an MCP server: first through the resource's own metadata,
+/// then, for older servers, on the server's origin.
+priv fn discover(url: str) -> AuthServer needs { http.Client } fails { Fault } {
+    let here = address(url)?
+    let knock = fetch(.Get, url, [("Accept", "application/json, text/event-stream")], .None)?
+    let challenge = knock.headers.get("www-authenticate") ?? ""
+    let places: Vec<str> = []
+    if challenge_value(challenge, "resource_metadata") is .Some(named) { places.push(named) }
+    places.push("${here.origin}/.well-known/oauth-protected-resource${here.path}")
+    if here.path.len() > 0 { places.push("${here.origin}/.well-known/oauth-protected-resource") }
+    let resource = std.json.Value.Null
+    for place in places {
+        let .Ok(r) = try fetch(.Get, place, [("Accept", "application/json")], .None) else { continue }
+        let doc = r.json()
+        if !r.is_ok() || hermes.core.text_at(doc, "resource") is .None { continue }
+        resource = doc
+        break
+    }
+    let covers = hermes.core.text_or(resource, "resource", url)
+    if !is_covered(url, covers) {
+        fail trouble("The server's metadata is for another resource (${shown_url(covers)}), so Hermes does not sign in")
+    }
+    let servers = texts_of(resource, "authorization_servers")
+    let first: Option<Fault> = .None
+    for server in servers {
+        match (try read_server(url, .Some(server.clone()))) {
+            .Ok(found) => return found.with_scopes(covers, challenge, resource),
+            .Err(e) => if first is .None { first = .Some(e) },
+        }
+    }
+    if first is .Some(e) { fail e }
+    read_server(url, .None)?.with_scopes(covers, challenge, resource)
+}
+
+priv fn AuthServer.with_scopes(a: AuthServer, resource: str, challenge: str, doc: std.json.Value) -> AuthServer {
+    let offered = texts_of(doc, "scopes_supported")
+    AuthServer {
+        resource: resource.clone(), asked_scope: challenge_value(challenge, "scope")
+        offered_scope: if offered.is_empty() { .None } else { .Some(std.text.join(offered, " ")) }
+        ..a.clone()
+    }
+}
+
+priv fn texts_of(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in hermes.core.items_at(v, key) { if x.as_str() is .Some(s) { out.push(s) } }
+    out
+}
+
+/// Whether tokens for `resource` are meant for `url`: same origin, and at or below its path.
+priv fn is_covered(url: str, resource: str) -> bool {
+    match ((try address(url)), (try address(resource))) {
+        (.Ok(a), .Ok(b)) => a.origin == b.origin && (a.path == b.path || a.path.starts_with("${b.path}/")),
+        _ => false,
+    }
+}
+
+priv fn read_server(url: str, named: Option<str>) -> AuthServer needs { http.Client } fails { Fault } {
+    let at = address(named ?? address(url)?.origin)?
+    let places: Vec<str> = ["${at.origin}/.well-known/oauth-authorization-server${at.path}"]
+    if at.path.len() > 0 { places.push("${at.origin}/.well-known/openid-configuration${at.path}") }
+    places.push("${at.origin}${at.path}/.well-known/openid-configuration")
+    let reason = "No OAuth authorization server metadata found"
+    for place in places {
+        let r = match (try fetch(.Get, place, [("Accept", "application/json")], .None)) {
+            .Ok(r) => r,
+            .Err(e) => { reason = e.message; continue },
+        }
+        if r.status == 404 { continue }
+        if !r.is_ok() {
+            reason = "Could not read authorization-server metadata (${r.status} from ${shown_url(place)})"
+            continue
+        }
+        let doc = r.json()
+        let issuer = hermes.core.text_or(doc, "issuer", "")
+        if issuer.len() == 0 || hermes.core.text_at(doc, "token_endpoint") is .None {
+            reason = "OAuth metadata has invalid fields"
+            continue
+        }
+        if !is_own_document(issuer, named ?? at.origin, r.url, place) {
+            fail trouble("Authorization server metadata issuer mismatch: ${shown_url(issuer)} != ${shown_url(named ?? at.origin)}")
+        }
+        return AuthServer { doc, issuer, named: named.clone(), served_from: r.url, resource: url.clone(), asked_scope: .None, offered_scope: .None }
+    }
+    fail trouble(reason)
+}
+
+priv const ENTRA: str = "https://login.microsoftonline.com"
+
+/// A document has to name the server it was asked for, so that nobody can pass off another
+/// server's endpoints. Two exact exceptions exist in the wild.
+priv fn is_own_document(issuer: str, server: str, read_at: str, asked_at: str) -> bool {
+    if same_issuer(issuer, server) { return true }
+    let .Ok(at) = try address(server) else { return false }
+    // A server below a path may name its origin, if the document is the one for that path.
+    if at.path.len() > 0 && same_issuer(issuer, at.origin) && read_at == asked_at
+        && read_at == "${at.origin}/.well-known/oauth-authorization-server${at.path}" { return true }
+    is_entra_template(issuer, server)
+}
+
+/// Microsoft's shared endpoints publish a placeholder instead of a tenant.
+priv fn is_entra_template(issuer: str, server: str) -> bool {
+    let is_shared = same_issuer(server, "$ENTRA/common/v2.0") || same_issuer(server, "$ENTRA/organizations/v2.0")
+    is_shared && same_issuer(issuer.replace("%7B", "{").replace("%7D", "}"), "$ENTRA/{tenantid}/v2.0")
+}
+
+/// The stored document, if it is this address's and its endpoints cannot be somebody else's.
+priv fn TokenStore.server(t: TokenStore, url: str) -> Option<AuthServer> needs { std.sys.Fs } {
+    let doc: std.json.Value = match (try t.read(".meta.json")) { .Ok(.Some(v)) => v, _ => return .None }
+    if hermes.core.text_at(doc, "hermes_resource") is .Some(at) && resource_key(at) != resource_key(url) { return .None }
+    let issuer = hermes.core.text_or(doc, "issuer", "")
+    let .Some(token_url) = hermes.core.text_at(doc, "token_endpoint") else { return .None }
+    let named = hermes.core.text_at(doc, "hermes_server")
+    let from = hermes.core.text_or(doc, "hermes_served_from", "")
+    let owner = named ?? issuer
+    if !(same_issuer(issuer, owner) && named is .Some(_)) && !is_same_origin(owner, from) && !is_same_origin(owner, token_url) { return .None }
+    .Some(AuthServer { doc, issuer, named, served_from: from, resource: url.clone(), asked_scope: .None, offered_scope: .None })
+}
+
+pub fn TokenStore.save_server(t: TokenStore, a: AuthServer) needs { std.sys.Fs } fails { Fault } {
+    t.write(".meta.json", with_fields(a.doc, [
+        ("hermes_server", if a.named is .Some(n) { .Str(n.clone()) } else { .Null }),
+        ("hermes_resource", .Str(t.resource_of())),
+        ("hermes_served_from", .Str(address(a.served_from)?.origin)),
+    ]))?
+}
+
+/// A client as the sign-in server knows it.
+pub struct ClientId {
+    id: str
+    secret: Option<str> = .None
+    /// `none`, `client_secret_post` or `client_secret_basic`.
+    method: str = "none"
+    redirect_uri: str = ""
+    issuer: Option<str> = .None
+    /// Taken from the user's configuration.
+    is_own: bool = false
+}
+
+pub fn TokenStore.client(t: TokenStore) -> Option<ClientId> needs { std.sys.Fs } fails { Fault } {
+    let .Some(v) = t.read(".client.json")? else { return .None }
+    let id = hermes.core.text_or(v, "client_id", "")
+    if id.len() == 0 { return .None }
+    let secret = hermes.core.text_at(v, "client_secret")
+    let uris = texts_of(v, "redirect_uris")
+    let method = method_for(hermes.core.text_or(v, "token_endpoint_auth_method", ""), secret is .Some(_))
+    .Some(ClientId {
+        id, secret, method
+        redirect_uri: if uris.is_empty() { "" } else { uris[0].clone() }
+        issuer: hermes.core.text_at(v, "issuer"), is_own: hermes.core.flag_at(v, "hermes_configured") ?? false
+    })
+}
+
+/// Some servers give out a secret without saying how to send it.
+priv fn method_for(said: str, has_secret: bool) -> str {
+    if has_secret && (said.len() == 0 || said == "none") { "client_secret_post" } else if said.len() == 0 { "none" } else { said.clone() }
+}
+
+pub fn TokenStore.save_client(t: TokenStore, c: ClientId, about: std.json.Value) needs { std.sys.Fs } fails { Fault } {
+    t.write(".client.json", with_fields(about, [
+        ("client_id", .Str(c.id.clone())),
+        ("client_secret", if c.secret is .Some(s) { .Str(s.clone()) } else { .Null }),
+        ("token_endpoint_auth_method", .Str(c.method.clone())),
+        ("issuer", if c.issuer is .Some(i) { .Str(i.clone()) } else { .Null }),
+        ("hermes_configured", if c.is_own { .Bool(true) } else { .Null }),
+    ]))?
+}
+
+/// Asks the token endpoint. The client proves itself the way it was registered.
+priv fn token_request(a: AuthServer, c: ClientId, agent: str, fields: Vec<(str, str)>) -> Fetched needs { http.Client } fails { Fault } {
+    let .Some(url) = a.at("token_endpoint") else { fail trouble("OAuth metadata has invalid fields") }
+    ask_as_client(url, c, agent, fields)?
+}
+
+priv fn ask_as_client(url: str, c: ClientId, agent: str, fields: Vec<(str, str)>) -> Fetched needs { http.Client } fails { Fault } {
+    let headers: Vec<(str, str)> = [("Accept", "application/json")]
+    if agent.len() > 0 { headers.push(("User-Agent", agent.clone())) }
+    let sent = fields.clone()
+    sent.push(("client_id", c.id.clone()))
+    if c.secret is .Some(secret) {
+        if c.method == "client_secret_basic" {
+            let pair = ""
+            std.url.encode_component(mut pair, c.id)
+            pair.push(":")
+            std.url.encode_component(mut pair, secret)
+            headers.push(("Authorization", "Basic ${std.enc.base64_str(std.bytes.of_str(pair).view_of(), .Standard)}"))
+        } else if c.method == "client_secret_post" {
+            sent.push(("client_secret", secret.clone()))
+        }
+    }
+    fetch(.Post, url, headers, .Some(("application/x-www-form-urlencoded", form(sent))))?
+}
+
+/// Reads a token answer. What it leaves out stays as it was.
+priv fn read_grant(r: Fetched, a: AuthServer, before: Option<Grant>, asked: Option<str>) -> Grant needs { std.sys.Clock } fails { Fault } {
+    let v = r.json()
+    let access = hermes.core.text_or(v, "access_token", "")
+    if access.len() == 0 { fail trouble("The token answer has no access token") }
+    let old_refresh: Option<str> = if before is .Some(g) { g.refresh.clone() } else { .None }
+    let old_scope: Option<str> = if before is .Some(g) { g.scope.clone() } else { asked.clone() }
+    let refresh = hermes.core.text_at(v, "refresh_token")
+    let scope = hermes.core.text_at(v, "scope")
+    let lasts: Option<f64> = match hermes.core.at(v, "expires_in") { .Some(n) => n.as_f64(), .None => .None }
+    Grant {
+        access, refresh: if refresh is .Some(_) { refresh } else { old_refresh }, scope: if scope is .Some(_) { scope } else { old_scope }
+        expires_at: if lasts is .Some(s) { .Some(epoch_seconds() + s) } else { .None }
+        issuer: .Some(bare(a.issuer))
+    }
+}
+
+/// The access token to send now, refreshed when it is out of date. `refused` is a token the
+/// server just rejected.
+pub fn access_token(c: ServerConfig, home: str, refused: Option<str>) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let url = c.url ?? ""
+    let store = TokenStore.of(home, c.name, url)
+    let .Some(g) = store.grant()? else {
+        fail signed_out("MCP OAuth for '${c.name}': non-interactive environment and no cached tokens found (looked for ${store.path(".json")}). Run `hermes mcp login ${c.name}` interactively first to complete initial authorization.")
+    }
+    drop_foreign_grant(c, store)?
+    if g.is_live(refused) { return g.access }
+    if g.refresh is .None { fail signed_out("The sign-in for '${c.name}' has expired") }
+    let fence = store.fence()?
+    defer std.sys.Fs.close_quiet(move fence)
+    // Another process may have done it while this one waited.
+    let .Some(now) = store.grant()? else { fail signed_out("The sign-in for '${c.name}' was removed") }
+    if now.is_live(refused) { now.access } else { refresh(c, store, now)? }
+}
+
+/// Tokens of one client are useless to another, so a new `client_id` or secret in the
+/// configuration ends the sign-in. A client that is kept for a different server changes nothing.
+priv fn drop_foreign_grant(c: ServerConfig, store: TokenStore) needs { std.sys.Fs } fails { Fault } {
+    let .Some(own) = own_client(c) else { return }
+    let .Some(known) = store.client()? else { return }
+    if known.id == own.id && (known.secret ?? "") == (own.secret ?? "") { return }
+    if known.id != own.id && known.issuer is .Some(at) && store.client_home(own.id)? is .Some(home) && !same_issuer(at, home) { return }
+    for suffix in [".json", ".meta.json"] { std.sys.Fs.remove(store.path(suffix)) ?? () }
+    fail signed_out("The configured OAuth client of '${c.name}' changed, so its old sign-in was removed. Re-authorize with: hermes mcp login ${c.name}")
+}
+
+/// The scopes the sign-in was given, as far as the server said so.
+pub fn granted_scope(c: ServerConfig, home: str) -> str needs { std.sys.Fs } {
+    match (try TokenStore.of(home, c.name, c.url ?? "").grant()) { .Ok(.Some(g)) => g.scope ?? "", _ => "" }
+}
+
+priv fn Grant.is_live(g: Grant, refused: Option<str>) -> bool needs { std.sys.Clock } {
+    if refused is .Some(old) && old == g.access { return false }
+    if g.expires_at is .Some(at) { epoch_seconds() < at } else { true }
+}
+
+priv fn refresh(c: ServerConfig, store: TokenStore, g: Grant) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let url = c.url ?? ""
+    let .Some(client) = store.client()? else { fail signed_out("The client registration for '${c.name}' is missing") }
+    let server = match store.server(url) {
+        .Some(s) => s,
+        .None => {
+            let found = discover(url)?
+            store.save_server(found)?
+            found
+        },
+    }
+    if g.issuer is .Some(issuer) && !same_issuer(issuer, server.issuer) {
+        fail signed_out("The sign-in for '${c.name}' was issued by another server (${shown_url(issuer)})")
+    }
+    if client.is_own && store.client_home(client.id)? is .Some(owner) && !same_issuer(owner, server.known_as()) && !same_issuer(owner, server.issuer) {
+        fail signed_out("The configured client for '${c.name}' belongs to another server (${shown_url(owner)})")
+    }
+    let once = if g.refresh is .Some(r) { r.clone() } else { "" }
+    let r = token_request(server, client, agent_of(c), [
+        ("grant_type", "refresh_token"), ("refresh_token", once), ("resource", server.resource.clone()),
+    ])?
+    if r.status == 429 || r.status >= 500 {
+        fail Fault {
+            kind: .Unsent, message: "MCP OAuth refresh temporarily unavailable (HTTP ${r.status})"
+            retry_after_ms: .Some(retry_after(r.headers, 3_600) ?? 1_000)
+        }
+    }
+    if !r.is_ok() { fail signed_out("The sign-in for '${c.name}' can no longer be refreshed (HTTP ${r.status})") }
+    let fresh = read_grant(r, server, .Some(g.clone()), .None)?
+    store.save_grant(fresh)?
+    fresh.access
+}
+
+priv fn agent_of(c: ServerConfig) -> str { hermes.core.text_or(c.oauth ?? .Null, "user_agent", "").trim().clone() }

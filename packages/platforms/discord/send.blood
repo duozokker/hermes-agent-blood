@@ -1,0 +1,237 @@
+/// Sending and editing: splitting, reply anchors, forum posts, and who a message may ping.
+namespace hermes.platforms.discord
+
+priv const LIMIT: u64 = 2_000
+
+/// One message on its way out.
+pub struct Post {
+    channel: str
+    text: str = ""
+    reply_to: Option<str> = .None
+    /// Embeds, buttons and flags.
+    extra: Vec<(str, std.json.Value)> = []
+    files: Vec<Upload> = []
+}
+
+/// Whom a text from the model may ping. Without this Discord follows every `@everyone` in it.
+pub fn Config.pings(c: Config) -> std.json.Value {
+    let parse: Vec<std.json.Value> = []
+    if c.mention_everyone { parse.push(.Str("everyone")) }
+    if c.mention_users { parse.push(.Str("users")) }
+    if c.mention_roles { parse.push(.Str("roles")) }
+    object([("parse", hermes.core.list(parse)), ("replied_user", .Bool(c.mention_replied_user))])
+}
+
+/// Discord shows Markdown itself, except tables.
+pub fn to_parts(text: str) -> Vec<str> { hermes.platforms.kit.chunk(hermes.platforms.kit.tables_to_bullets(text), LIMIT) }
+
+/// The message this one was to answer is gone, or is one of Discord's own.
+priv fn is_anchor_refused(e: ApiError) -> bool {
+    e.code == 10_008 || (e.code == 50_035 && e.error.message.contains("Cannot reply to a system message"))
+}
+
+priv fn fail_with(e: ApiError, sent: Vec<str>, rest: [str]) -> hermes.platforms.kit.SendError {
+    // A part that may have arrived does not belong to what is left to send.
+    let left = if e.error.kind == .Uncertain && rest.len() > 0 { rest[1..rest.len()].to_vec() } else { rest.to_vec() }
+    hermes.platforms.kit.SendError { kind: e.error.kind, message: e.error.message.clone(), retry_after_ms: e.error.retry_after_ms, sent: sent.clone(), rest: left }
+}
+
+pub fn Post.body(p: Post, c: Config) -> std.json.Value {
+    let fields = p.extra.clone()
+    // An approval card names the people it pings itself.
+    if !fields.any({ f => f.0 == "allowed_mentions" }) { fields.push(("allowed_mentions", c.pings())) }
+    if !p.text.is_empty() { fields.push(("content", .Str(p.text.clone()))) }
+    if p.reply_to is .Some(id) {
+        fields.push(("message_reference", object([("message_id", .Str(id.clone())), ("channel_id", .Str(p.channel.clone())), ("fail_if_not_exists", .Bool(false))])))
+    }
+    object(fields)
+}
+
+/// Sends one message, once more without its anchor when Discord refuses that.
+priv fn post(c: Config, p: Post) -> std.json.Value needs { http.Client, std.sys.Random, std.tasks.Tasks } fails { ApiError } {
+    let path = "/channels/${snowflake(p.channel)?}/messages"
+    let e = match (try c.call(Call { verb: .Post, path: path.clone(), body: p.body(c), files: p.files.clone() })) { .Ok(v) => return v, .Err(e) => e.clone() }
+    if p.reply_to is .None || !is_anchor_refused(e) { fail e }
+    let bare = p.clone()
+    bare.reply_to = .None
+    c.call(Call { verb: .Post, path, body: bare.body(c), files: bare.files.clone() })?
+}
+
+/// What Discord says about a channel, asked once.
+priv fn channel_of(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> Channel needs { http.Client, std.sys.Random, std.tasks.Tasks } fails { ApiError } {
+    if std.sync.Shared.with_mutex(s, { st => st.channel(id) }) is .Some(known) { return known }
+    let found = read_channel(c.get("/channels/${snowflake(id)?}")?, "")
+    std.sync.Shared.with_mutex(s, { mut st => st.add_channel(found) })
+    found
+}
+
+/// The channel a target means: its thread, else the chat.
+priv fn room(to: hermes.platforms.kit.Target) -> str {
+    let thread = to.thread_id ?? ""
+    if thread.is_empty() { to.chat_id.trim() } else { thread.trim() }
+}
+
+/// Where an earlier message of the bot is. Posts in a forum are threads of their own.
+priv fn room_of(s: std.sync.Shared<std.sync.Mutex<State>>, to: hermes.platforms.kit.Target, message_id: str) -> str {
+    std.sync.Shared.with_mutex(s, { st => st.posts.get(message_id) }) ?? room(to)
+}
+
+/// The title of a forum post: the first line without its `#`.
+pub fn post_title(text: str) -> str {
+    let first = (text.trim().split("\n"))[0].clone()
+    while first.starts_with("#") { first = first[1..first.len()].clone() }
+    let title = first.trim()
+    if title.is_empty() { "New Post" } else { hermes.platforms.kit.Unit.Chars.cut(title, 100) }
+}
+
+/// Opens a post in a forum and answers its thread and its first message.
+priv fn open_post(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, forum: str, title: str, first: Post) -> (str, str)
+    needs { http.Client, std.sys.Random, std.tasks.Tasks }
+    fails { ApiError }
+{
+    let body = object([("name", .Str(title.clone())), ("message", first.body(c))])
+    let made = c.call(Call { verb: .Post, path: "/channels/${snowflake(forum)?}/threads", body, files: first.files.clone() })?
+    let thread = text_of(made, "id")
+    let id = text_of(part(made, "message"), "id")
+    let first_id = if id.is_empty() { thread.clone() } else { id }
+    if !first.files.is_empty() && hermes.core.items_at(part(made, "message"), "attachments").is_empty() { fail api_error(0, .Unknown, "Discord created the forum thread but attached no files") }
+    std.sync.Shared.with_mutex(s, { mut st => st.posts.set(forum, thread); st.posts.set(first_id, thread) })
+    (thread, first_id)
+}
+
+/// Sends one message to a target and answers its channel and id. In a forum it goes into the post that
+/// was opened last, or opens one.
+priv fn place_post(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, to: hermes.platforms.kit.Target, title: str, p: Post) -> (str, str)
+    needs { http.Client, std.sys.Random, std.tasks.Tasks }
+    fails { ApiError }
+{
+    let channel = channel_of(c, s, room(to))?
+    if channel.is_forum() { return open_post(c, s, channel.id, title, p)? }
+    let made = post(c, p)?
+    if !p.files.is_empty() && hermes.core.items_at(made, "attachments").is_empty() { fail api_error(0, .Unknown, "Discord accepted the message but attached no files") }
+    (channel.id.clone(), text_of(made, "id"))
+}
+
+/// Sends parts in order. `is_rest` goes on in the forum post that the parts before it opened.
+priv fn send_all(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, to: hermes.platforms.kit.Target, title: str, parts: [str], is_rest: bool = false) -> hermes.platforms.kit.Sent
+    needs { http.Client, std.sys.Random, std.tasks.Tasks }
+    fails { hermes.platforms.kit.SendError }
+{
+    let ids: Vec<str> = []
+    let place = room(to)
+    let channel = match (try channel_of(c, s, place)) { .Ok(ch) => ch.clone(), .Err(e) => fail fail_with(e, ids, parts) }
+    let reply_to = if c.reply_to_mode == .Off || channel.is_forum() || is_rest && c.reply_to_mode == .First { Option<str>.None } else { to.reply_to.clone() }
+    let from: u64 = 0
+    if channel.is_forum() {
+        let known = if is_rest { std.sync.Shared.with_mutex(s, { st => st.posts.get(channel.id) }) } else { Option<str>.None }
+        if known is .Some(thread) { place = thread } else {
+            match (try open_post(c, s, place, title, Post { channel: place.clone(), text: parts[0].clone() })) {
+                .Ok(made) => { ids.push(made.1.clone()); place = made.0.clone() },
+                .Err(e) => fail fail_with(e, ids, parts),
+            }
+            from = 1
+        }
+    }
+    for i in from..parts.len() {
+        match (try post(c, Post { channel: place.clone(), text: parts[i].clone(), reply_to: reply_to.clone() })) {
+            .Ok(m) => {
+                ids.push(text_of(m, "id"))
+                if channel.is_forum() { std.sync.Shared.with_mutex(s, { mut st => st.posts.set(text_of(m, "id"), place) }) }
+            },
+            .Err(e) => fail fail_with(e, ids, parts[i..parts.len()]),
+        }
+        if c.reply_to_mode == .First { reply_to = .None }
+    }
+    std.sync.Shared.with_mutex(s, { mut st => st.typing.drop(place) })
+    hermes.platforms.kit.Sent { ids }
+}
+
+priv fn patch(c: Config, channel: str, id: str, text: str) needs { http.Client, std.sys.Random, std.tasks.Tasks } fails { ApiError } {
+    let body = object([("content", .Str(text.clone())), ("allowed_mentions", c.pings())])
+    let _ = c.call(Call { verb: .Patch, path: "/channels/${snowflake(channel)?}/messages/${snowflake(id)?}", body })?
+}
+
+/// Shows `text` in a message that is already there. While the answer grows, a text over the limit shows
+/// its beginning, and the same beginning is not sent again: it would only use up the edit budget. The
+/// final edit shows everything, the rest as a chain of replies.
+priv fn edit_text(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, to: hermes.platforms.kit.Target, id: str, text: str, is_final: bool) -> hermes.platforms.kit.Sent
+    needs { http.Client, std.sys.Random, std.tasks.Tasks }
+    fails { hermes.platforms.kit.SendError }
+{
+    let ids: Vec<str> = [id.clone()]
+    if text.trim().is_empty() { return hermes.platforms.kit.Sent { ids } }
+    let place = room_of(s, to, id)
+    let parts = to_parts(text)
+    let is_cut = parts.len() > 1 && !is_final
+    if is_cut && std.sync.Shared.with_mutex(s, { st => st.previews.get(id) }) == .Some(parts[0].clone()) { return hermes.platforms.kit.Sent { ids } }
+    if (try patch(c, place, id, parts[0])) is .Err(e) { fail fail_with(e, [], []) }
+    std.sync.Shared.with_mutex(s, { mut st => if is_cut { st.previews.set(id, parts[0]) } else { st.previews.drop(id) } })
+    if !is_final { return hermes.platforms.kit.Sent { ids } }
+    for i in 1..parts.len() {
+        match (try post(c, Post { channel: place.clone(), text: parts[i].clone(), reply_to: .Some(ids[i - 1].clone()) })) {
+            .Ok(m) => ids.push(text_of(m, "id")),
+            .Err(e) => fail fail_with(e, ids, parts[i..parts.len()]),
+        }
+    }
+    hermes.platforms.kit.Sent { ids }
+}
+
+/// The kit asks every two seconds; Discord shows the sign for ten and limits the calls. A message takes
+/// the sign away, so after one it is shown again at once.
+priv fn show_typing(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, channel: str) needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let now = now_ms()
+    let is_due = std.sync.Shared.with_mutex(s, { mut st =>
+        let until: Option<u64> = try (st.typing.get(channel) ?? "").parse_u64()
+        if now < (until ?? 0) { return false }
+        st.typing.set(channel, "${now + 12 * c.second_ms}")
+        true
+    })
+    if !is_due { return }
+    if (try c.post("/channels/$channel/typing", .Null)) is .Err(e) {
+        if e.error.retry_after_ms is .Some(wait) { std.sync.Shared.with_mutex(s, { mut st => st.typing.set(channel, "${now + wait}") }) }
+    }
+}
+
+/// Puts a reaction on a message or takes the bot's own away. Only a sign, so a failure is no news.
+priv fn react_with(c: Config, channel: str, id: str, emoji: str, is_on: bool) needs { http.Client, std.sys.Random, std.tasks.Tasks } {
+    if !is_digits(channel) || !is_digits(id) { return }
+    let path = "/channels/$channel/messages/$id/reactions/"
+    std.enc.push_percent(mut path, emoji, .Component)
+    path.push("/@me")
+    let _ = try c.call(Call { verb: if is_on { .Put } else { .Delete }, path })
+}
+
+/// One message without a running gateway, for `hermes send` and cron: no socket is opened. The text
+/// goes ahead of the files.
+pub fn standalone_send(c: Config, to: hermes.platforms.kit.Target, text: str, files: Vec<hermes.platforms.kit.OutFile> = []) -> hermes.platforms.kit.Sent
+    needs { http.Client, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { hermes.platforms.kit.SendError }
+{
+    if c.token.is_empty() { fail hermes.platforms.kit.SendError { kind: .Forbidden, message: "Discord standalone send: DISCORD_BOT_TOKEN is not set" } }
+    if text.trim().is_empty() && files.is_empty() { fail hermes.platforms.kit.SendError { kind: .Unknown, message: "No deliverable text or media remained after processing" } }
+    let own = c.clone()
+    if c.direct_sends_ping_all {
+        own.mention_everyone = true
+        own.mention_users = true
+        own.mention_roles = true
+        own.mention_replied_user = true
+    }
+    let state = open_state()
+    defer close_state(move state)
+    let sent = hermes.platforms.kit.Sent {}
+    let place = to.clone()
+    if !text.trim().is_empty() {
+        sent = send_all(own, state, to, post_title(text), to_parts(text))?
+        // In a forum the files belong into the post that was just opened.
+        place.thread_id = .Some(room_of(state, to, sent.ids[0]))
+    }
+    if files.is_empty() { return sent }
+    match (try upload(own, state, place, files)) {
+        .Ok(more) => { for id in more.ids { sent.ids.push(id.clone()) }; sent },
+        .Err(e) => {
+            let all = sent.ids.clone()
+            for id in e.sent { all.push(id.clone()) }
+            fail hermes.platforms.kit.SendError { kind: e.kind, message: e.message.clone(), retry_after_ms: e.retry_after_ms, sent: all }
+        },
+    }
+}

@@ -1,0 +1,256 @@
+/// Repairs tool arguments that models get slightly wrong, and spots output that has run away.
+namespace hermes.llm.wire
+
+/// JSON text with its missing closers. `tail` is what had to be added after the last byte: when it
+/// is empty the model did close its object.
+pub struct Closed { pub body: str, pub tail: str }
+
+/// Puts missing closers where they belong. Answers nothing when the text ends inside a string.
+pub fn close_json(raw: str) -> Option<Closed> {
+    let bytes = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.new()
+    let stack: Vec<u8> = []
+    let quoted = false
+    loop (i: u64 = 0) {
+        if i >= bytes.len() { break () }
+        let c = bytes[i]
+        if quoted {
+            out.push_byte(c)
+            if c == 92u8 && i + 1 < bytes.len() {
+                out.push_byte(bytes[i + 1])
+                continue(i + 2)
+            }
+            if c == 34u8 { quoted = false }
+            continue(i + 1)
+        }
+        if c == 34u8 {
+            quoted = true
+        } else if c == 123u8 || c == 91u8 {
+            stack.push(if c == 123u8 { 125u8 } else { 93u8 })
+        } else if (c == 125u8 || c == 93u8) && stack.contains(c) {
+            loop {
+                let want = stack[stack.len() - 1]
+                stack.truncate(stack.len() - 1)
+                if want == c { break () }
+                out.push_byte(want)
+            }
+        }
+        out.push_byte(c)
+        continue(i + 1)
+    }
+    if quoted { return .None }
+    let tail = std.bytes.Bytes.new()
+    while !stack.is_empty() {
+        tail.push_byte(stack[stack.len() - 1])
+        stack.truncate(stack.len() - 1)
+    }
+    .Some(Closed { body: out.to_str() ?? "", tail: tail.to_str() ?? "" })
+}
+
+/// Outside strings: drops commas before a closer. Inside: escapes raw control characters.
+priv fn tidy(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    loop (i: u64 = 0) {
+        if i >= bytes.len() { break () }
+        let c = bytes[i]
+        if quoted {
+            if c == 92u8 && i + 1 < bytes.len() {
+                out.push_byte(c)
+                out.push_byte(bytes[i + 1])
+                continue(i + 2)
+            }
+            if c < 32u8 {
+                match c {
+                    10u8 => out.push_str("\\n"),
+                    13u8 => out.push_str("\\r"),
+                    9u8 => out.push_str("\\t"),
+                    _ => {
+                        out.push_str("\\u00")
+                        out.push_str(std.enc.hex_str([c]))
+                    },
+                }
+                continue(i + 1)
+            }
+            if c == 34u8 { quoted = false }
+        } else if c == 34u8 {
+            quoted = true
+        } else if c == 44u8 {
+            let j = i + 1
+            while j < bytes.len() && std.text.is_ascii_space(bytes[j]) { j += 1 }
+            if j < bytes.len() && (bytes[j] == 125u8 || bytes[j] == 93u8) { continue(i + 1) }
+        }
+        out.push_byte(c)
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn is_json(text: str) -> bool { (try std.json.Value.parse(text)) is .Ok(_) }
+
+/// The arguments as valid JSON, or nothing when no safe repair exists. `may_write` says the tool
+/// can change something: then an object the model never closed is not completed for it, because
+/// the part that is missing would be missing from the action too.
+pub fn repair_args(raw: str, may_write: bool) -> Option<str> {
+    let text = raw.trim()
+    if text.is_empty() || text == "None" { return .Some("{}") }
+    let clean = tidy(text)
+    if is_json(clean) { return .Some(clean) }
+    let .Some(c) = close_json(clean) else { return .None }
+    if may_write && !c.tail.is_empty() { return .None }
+    let fixed = "${c.body}${c.tail}"
+    for _ in 0..50 {
+        if is_json(fixed) { return .Some(fixed) }
+        if !(fixed.ends_with("}") || fixed.ends_with("]")) { return .None }
+        fixed = fixed[0..fixed.len() - 1].clone()
+    }
+    .None
+}
+
+/// Whether the brackets of streamed arguments are balanced: the call is complete, even when a
+/// trailing comma still needs repair.
+pub fn is_balanced(raw: str) -> bool {
+    let t = raw.trim()
+    if !(t.contains("{") || t.contains("[")) { return false }
+    match close_json(t) {
+        .Some(c) => c.tail.is_empty(),
+        .None => false,
+    }
+}
+
+priv const MIN_FRAGMENT: u64 = 400
+priv const WINDOW: u64 = 60
+priv const MIN_REPEATS: u64 = 5
+priv const FIRST_CHECK: u64 = 16_000
+priv const TAIL: u64 = 64_000
+
+/// Whether one stretch of text, repeated without change, makes up at least half of it.
+pub fn is_repetitive(text: str) -> bool {
+    let n = text.len()
+    if n < MIN_FRAGMENT { return false }
+    let lines: std.Map<str, u64> = Map.new()
+    for line in text.lines() {
+        let l = line.trim()
+        if l.is_empty() { continue }
+        let c = (lines.lookup(l) ?? 0) + 1
+        if c >= MIN_REPEATS && c * l.len() * 2 >= n { return true }
+        lines.insert(l, c)
+    }
+    let bytes = std.bytes.of_str(text)
+    // A run with period p has text[i] == text[i + p]; the period is the distance to the next copy
+    // of a window, tried from evenly spaced starts.
+    let last = n - WINDOW
+    let step = std.num.max(1, last / 31)
+    loop (start: u64 = 0) {
+        if start > last { return false }
+        loop (tries: u64 = 0, from: u64 = start + 1) {
+            if tries >= 8 { break () }
+            let .Some(hit) = find_bytes(bytes.view_of(), from, start) else { break () }
+            let period = hit - start
+            let left = start
+            while left > 0 && bytes[left - 1] == bytes[left - 1 + period] { left -= 1 }
+            let right = start + WINDOW
+            while right + period < n && bytes[right] == bytes[right + period] { right += 1 }
+            let run = right + period - left
+            if run >= MIN_REPEATS * period && run * 2 >= n { return true }
+            continue(tries + 1, hit + 1)
+        }
+        continue(start + step)
+    }
+}
+
+/// The next place at or after `from` where the window that starts at `at` occurs again.
+priv fn find_bytes(bytes: [u8], from: u64, at: u64) -> Option<u64> {
+    let last = bytes.len() - WINDOW
+    loop (i: u64 = from) {
+        if i > last { return .None }
+        if bytes[i] == bytes[at] && bytes[i..i + WINDOW] == bytes[at..at + WINDOW] { return .Some(i) }
+        continue(i + 1)
+    }
+}
+
+/// Repetitive, and with at most half of its lines distinct: rows of a table are not a loop.
+pub fn is_runaway(text: str) -> bool {
+    if !is_repetitive(text) { return false }
+    let seen: std.Set<str> = Set.new()
+    let total: u64 = 0
+    for line in text.lines() {
+        let l = line.trim()
+        if l.is_empty() { continue }
+        total += 1
+        let _ = seen.insert(l)
+    }
+    total < MIN_REPEATS || seen.len() * 2 <= total
+}
+
+/// Watches one streamed channel. Checks grow further apart, so the total work stays linear.
+pub struct RunawayWatch {
+    priv text: str = ""
+    priv total: u64 = 0
+    priv next: u64 = FIRST_CHECK
+}
+
+pub fn RunawayWatch.new() -> RunawayWatch { RunawayWatch {} }
+
+/// Adds a piece; answers `true` once the channel has become a loop.
+pub fn RunawayWatch.feed(mut w: RunawayWatch, piece: str) -> bool {
+    w.text.push(piece)
+    w.total += piece.len()
+    if w.total < w.next { return false }
+    w.next = w.total + std.num.min(w.total, TAIL)
+    if w.text.len() > TAIL {
+        let from = std.text.floor_char_boundary(w.text, w.text.len() - TAIL)
+        w.text = w.text[from..].clone()
+    }
+    is_runaway(w.text)
+}
+
+/// The arguments of one streamed call as they will be run, or marked as cut off.
+pub struct Settled { pub arguments: str, pub is_cut: bool }
+
+priv const READERS: [str; 7] = ["read_file", "search_files", "web_search", "web_extract", "session_search", "skill_view", "skills_list"]
+
+/// `has_finish` says the provider named a reason for the end. Without one nothing is repaired:
+/// closing a prefix gives valid JSON that silently lacks the rest.
+pub fn settle(raw: str, tool: str, has_finish: bool) -> Settled {
+    let is_blank = raw.trim().is_empty()
+    if is_blank { return Settled { arguments: "{}", is_cut: !has_finish } }
+    if is_json(raw) { return Settled { arguments: raw.clone(), is_cut: !has_finish && is_repetitive(raw) } }
+    if !has_finish { return Settled { arguments: raw.clone(), is_cut: true } }
+    if repair_args(raw, !one_of(tool, READERS)) is .Some(fixed) { return Settled { arguments: fixed, is_cut: false } }
+    let t = raw.trim()
+    Settled { arguments: raw.clone(), is_cut: !(t.ends_with("}") || t.ends_with("]")) }
+}
+
+/// Watches the arguments of one call for whitespace without end, which some models fall into.
+pub struct BlankWatch {
+    priv in_string: bool = false
+    priv is_escaped: bool = false
+    priv has_newline: bool = false
+    priv run: u64 = 0
+}
+
+pub fn BlankWatch.new() -> BlankWatch { BlankWatch {} }
+
+/// Adds a piece; answers `true` at 4096 blanks in a row. Spaces inside a string are content, so
+/// there the run needs a raw newline, which JSON does not allow.
+pub fn BlankWatch.feed(mut w: BlankWatch, piece: str) -> bool {
+    for b in std.bytes.of_str(piece) {
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            w.is_escaped = false
+            w.run += 1
+            if b == 10u8 || b == 13u8 { w.has_newline = true }
+            if w.run >= 4_096 && (w.has_newline || !w.in_string) { return true }
+            continue
+        }
+        w.run = 0
+        w.has_newline = false
+        if w.in_string {
+            if w.is_escaped { w.is_escaped = false }
+            else if b == 92u8 { w.is_escaped = true }
+            else if b == 34u8 { w.in_string = false }
+        } else if b == 34u8 { w.in_string = true }
+    }
+    false
+}

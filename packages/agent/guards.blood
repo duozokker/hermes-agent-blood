@@ -1,0 +1,507 @@
+/// Noticing a turn that goes in circles: the same call failing, repeating or cycling.
+namespace hermes.agent
+
+pub struct GuardConfig {
+    pub warnings: bool = true
+    /// Whether many different failures of one tool end the turn. On by default where nobody watches.
+    pub hard_stop: bool = false
+    pub warn_exact: u64 = 2
+    pub warn_same_tool: u64 = 3
+    pub warn_no_progress: u64 = 2
+    pub stop_exact: u64 = 5
+    pub stop_same_tool: u64 = 8
+    pub stop_no_progress: u64 = 5
+    pub max_web_searches: u64 = 50
+    pub max_subagents: u64 = 50
+    pub stall_guards: bool = true
+}
+
+const ATTENDED: [str; 6] = ["cli", "tui", "desktop", "acp", "subagent", "api_server"]
+
+pub fn guard_config(platform: str) -> GuardConfig needs { hermes.core.Settings } {
+    let root = "tool_loop_guardrails"
+    let watched = platform.trim().len() == 0
+    for a in ATTENDED { if a == std.text.ascii_lower_str(platform.trim()) { watched = true } }
+    GuardConfig {
+        warnings: hermes.core.setting_flag("$root.warnings_enabled", true)
+        hard_stop: hermes.core.setting_flag("$root.hard_stop_enabled", false)
+            || (!watched && hermes.core.setting_flag("$root.non_interactive_hard_stop_enabled", true))
+        warn_exact: at_least_one("$root.warn_after.exact_failure", 2)
+        warn_same_tool: at_least_one("$root.warn_after.same_tool_failure", 3)
+        warn_no_progress: at_least_one("$root.warn_after.idempotent_no_progress", 2)
+        stop_exact: at_least_one("$root.hard_stop_after.exact_failure", 5)
+        stop_same_tool: at_least_one("$root.hard_stop_after.same_tool_failure", 8)
+        stop_no_progress: at_least_one("$root.hard_stop_after.idempotent_no_progress", 5)
+        max_web_searches: hermes.core.setting_uint("$root.loop_caps.max_web_searches", 50)
+        max_subagents: hermes.core.setting_uint("$root.loop_caps.max_subagents", 50)
+        stall_guards: hermes.core.setting_flag("agent.stall_guards", true)
+    }
+}
+
+priv fn at_least_one(path: str, fallback: u64) -> u64 needs { hermes.core.Settings } {
+    let n = hermes.core.setting_uint(path, fallback)
+    if n == 0 { fallback } else { n }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Warn, Steer, Block, Halt }
+
+/// What the guard says about a call. `Steer` refuses it and lets the turn go on; `Block` and `Halt` end the turn.
+pub struct Ruling {
+    pub verdict: Verdict
+    pub code: str
+    pub message: str
+    pub tool: str
+    pub count: u64
+    priv args_hash: str
+}
+
+pub fn Ruling.note(r: Ruling) -> str {
+    let label = match r.verdict {
+        .Halt => "Tool loop hard stop",
+        .Steer => "Tool loop steer",
+        _ => "Tool loop warning",
+    }
+    "[$label: ${r.code}; count=${r.count}; ${r.message}]"
+}
+
+/// The result a refused call gets, so the model learns why nothing ran.
+pub fn Ruling.as_result(r: Ruling) -> str {
+    let signature = hermes.core.Obj.new()
+    signature.text("tool_name", r.tool)
+    signature.text("args_hash", r.args_hash)
+    let detail = hermes.core.Obj.new()
+    detail.text("action", match r.verdict { .Warn => "warn", .Steer => "steer", .Block => "block", .Halt => "halt" })
+    detail.text("code", r.code)
+    detail.text("message", r.message)
+    detail.text("tool_name", r.tool)
+    detail.uint("count", r.count)
+    detail.put("signature", hermes.core.Obj.done(move signature))
+    let o = hermes.core.Obj.new()
+    o.text("error", if r.verdict == .Steer { r.note() } else { r.message.clone() })
+    o.put("guardrail", hermes.core.Obj.done(move detail))
+    o.flag("executed", false)
+    if r.verdict == .Steer { o.flag("guardrail_refusal", true) }
+    hermes.core.Obj.encode(move o)
+}
+
+pub fn Ruling.ends_turn(r: Ruling) -> bool { r.verdict == .Block || r.verdict == .Halt }
+
+/// The reply that closes a turn the guard ended.
+pub fn Ruling.closing_reply(r: Ruling) -> str {
+    "I stopped retrying because I kept running ${r.tool} ${r.count} times without making progress. ${r.message}"
+}
+
+priv struct Streak { key: str, result: str, count: u64, first_id: str }
+
+/// One turn's memory of its calls. A key is the tool name and a digest of its canonical arguments.
+pub struct Guard {
+    priv config: GuardConfig
+    priv failures: Map<str, u64>
+    priv failing_keys: Vec<(str, str)>
+    priv progressed: Set<str>
+    priv unchanged: Map<str, (str, u64)>
+    priv successes: Streak
+    priv identical: Streak
+    priv past: Vec<(str, str, bool)>
+    priv spilled: Map<str, str>
+    priv web_searches: u64
+    priv subagents: u64
+    /// Subagents a finite run started, counted against `delegation.oneshot_max_children`.
+    priv started: u64
+}
+
+pub fn Guard.new(config: GuardConfig) -> Guard {
+    Guard {
+        config: config.clone(), failures: Map.new(), failing_keys: [], progressed: Set.new(), unchanged: Map.new()
+        successes: no_streak(), identical: no_streak(), past: [], spilled: Map.new(), web_searches: 0, subagents: 0, started: 0
+    }
+}
+
+priv fn no_streak() -> Streak { Streak { key: "", result: "", count: 0, first_id: "" } }
+
+const CHANGE_COURSE: str = "Repeating it will not change the outcome. Change your approach (different arguments or a different tool) or answer the user with what you already have."
+
+priv const REREADS: [str; 12] = [
+    "read_file", "search_files", "web_search", "web_extract", "session_search", "skill_view", "skills_list"
+    "browser_snapshot", "browser_console", "browser_get_images", "tool_search", "tool_describe",
+]
+priv const MAY_FAIL: [str; 6] = ["terminal", "execute_code", "process_manage", "process", "browser_navigate", "web_extract"]
+priv const MOVES_THINGS: [str; 18] = [
+    "write_file", "patch", "terminal", "execute_code", "browser_click", "browser_type", "browser_press"
+    "browser_navigate", "process_manage", "process", "delegate_task", "send_message", "cronjob"
+    "cronjob_manage", "todo", "todo_list", "memory", "skill_manage",
+]
+priv const LOOKS_ONLY: [str; 13] = [
+    "list", "status", "get", "show", "read", "view", "search", "poll", "wait", "log", "logs", "info", "describe",
+]
+
+priv fn within(items: [str], x: str) -> bool {
+    for i in items { if i == x { return true } }
+    false
+}
+
+priv fn is_poller(tool: str) -> bool { tool == "process_manage" || tool.ends_with("_get_result") || tool.ends_with("_poll") }
+
+priv fn hash_of(tool: str, args: std.json.Value) -> str { sha256_hex(canonical(args)) }
+priv fn key_of(tool: str, args: std.json.Value) -> str { "$tool ${hash_of(tool, args)}" }
+
+/// Whether doing the same thing again with success would repeat its effect.
+priv fn repeats_effect(tool: str, args: std.json.Value) -> bool {
+    let action = std.text.ascii_lower_str(hermes.core.text_or(args, "action", "").trim())
+    let local = (try std.text.split_once(tool, "__")).ok()
+    let bare = match local { .Some(p) => p.after.clone(), .None => tool.clone() }
+    !within(REREADS, tool) && !only_reads(tool) && !within(MAY_FAIL, tool) && !is_poller(tool)
+        && tool != "computer_use" && tool != "read_terminal" && !bare.starts_with("browser_") && !within(LOOKS_ONLY, action)
+}
+
+/// Asked before a call runs. `.None` lets it run.
+pub fn Guard.before(mut g: Guard, tool: str, args: std.json.Value) -> Option<Ruling> {
+    let key = key_of(tool, args)
+    if g.successes.key != key {
+        g.successes = no_streak()
+    } else if repeats_effect(tool, args) && g.successes.count >= g.config.stop_no_progress {
+        g.successes.count += 1
+        let n = g.successes.count
+        return .Some(rule(.Steer, "repeated_successful_call_steer", tool, args, n
+            "Not run again: this is attempt $n of the exact same $tool call with identical arguments; it already succeeded, so the action is done and running it again would only duplicate its effect. Take the next step or answer the user."))
+    }
+    let failed = if g.progressed.contains(key) { 0 } else { g.failures.get_cloned(key) ?? 0 }
+    if failed >= g.config.stop_exact {
+        g.failures.insert(key, failed + 1)
+        return .Some(rule(.Steer, "repeated_exact_failure_steer", tool, args, failed + 1
+            "Not run again: this is attempt ${failed + 1} of the exact same $tool call with identical arguments, and every run failed the same way. $CHANGE_COURSE"))
+    }
+    if within(REREADS, tool) && g.unchanged.get_cloned(key) is .Some(seen) && seen.1 >= g.config.stop_no_progress {
+        let n = seen.1 + 1
+        g.unchanged.insert(key, (seen.0.clone(), n))
+        return .Some(rule(.Steer, "idempotent_no_progress_steer", tool, args, n
+            "Not run again: this is attempt $n of the exact same $tool call with identical arguments, and every run returned the same result (already above). $CHANGE_COURSE"))
+    }
+    g.cap(tool, args)
+}
+
+priv fn Guard.cap(mut g: Guard, tool: str, args: std.json.Value) -> Option<Ruling> {
+    if tool == "web_search" {
+        let max = g.config.max_web_searches
+        if max > 0 && g.web_searches >= max {
+            return .Some(rule(.Block, "loop_web_search_cap", tool, args, g.web_searches
+                "Blocked web_search: this turn has already made $max web searches, the per-turn limit. This looks like a runaway search loop. Work with the results you already have and give the user your answer."))
+        }
+        g.web_searches += 1
+    }
+    if tool == "delegate_task" {
+        let max = g.config.max_subagents
+        let spawns = spawn_count(args)
+        if spawns > 0 && max > 0 && g.subagents >= max {
+            return .Some(rule(.Block, "loop_subagent_cap", tool, args, g.subagents
+                "Blocked delegate_task: this turn has already spawned ${g.subagents} subagents (limit $max). This looks like a runaway delegation loop. Finish the work with the results you have and answer the user."))
+        }
+        g.subagents += spawns
+    }
+    .None
+}
+
+priv fn spawn_count(args: std.json.Value) -> u64 {
+    match std.text.ascii_lower_str(hermes.core.text_or(args, "action", "").trim()) {
+        "list" | "steer" | "stop" => 0,
+        _ => {
+            let n = hermes.core.items_at(args, "tasks").len()
+            if n > 0 { n } else { 1 }
+        },
+    }
+}
+
+priv fn rule(verdict: Verdict, code: str, tool: str, args: std.json.Value, count: u64, message: str) -> Ruling {
+    Ruling { verdict, code: code.clone(), message: message.clone(), tool: tool.clone(), count, args_hash: hash_of(tool, args) }
+}
+
+/// What the guard adds to a finished call.
+pub struct Observed {
+    /// Replaces the result when it repeats an earlier one byte for byte.
+    pub stub: Option<str>
+    /// Lines for the model after the result.
+    pub notes: str
+    /// Set when the turn has to end.
+    pub ends: Option<Ruling>
+}
+
+/// The result as the model reads it. `shown` is the result, or the preview of a spilled one.
+pub fn Observed.text(o: Observed, shown: str) -> str {
+    match o.stub { .Some(s) => "$s${o.notes}", .None => "$shown${o.notes}" }
+}
+
+/// Records a finished call.
+pub fn Guard.after(mut g: Guard, call_id: str, tool: str, args: std.json.Value, output: hermes.core.ToolOutput) -> Observed {
+    let failed = is_failure(tool, output)
+    let ruling = if failed { g.count_failure(tool, args, output.text) } else { g.count_success(tool, args, output.text) }
+    let out = Observed { stub: .None, notes: "", ends: .None }
+    if g.config.stall_guards && output.parts.is_empty() {
+        let (notice, stub) = g.watch_repeats(call_id, tool, args, output.text, failed)
+        out.stub = stub
+        if notice is .Some(n) { out.notes.push("\n\n$n") }
+    }
+    if ruling is .Some(r) {
+        out.notes.push("\n\n${r.note()}")
+        if r.ends_turn() { out.ends = .Some(r.clone()) }
+    }
+    out
+}
+
+priv fn Guard.count_failure(mut g: Guard, tool: str, args: std.json.Value, text: str) -> Option<Ruling> {
+    let key = key_of(tool, args)
+    g.successes = no_streak()
+    if g.progressed.contains(key) {
+        g.progressed.remove(key)
+        g.failures.remove(key)
+    }
+    let exact = (g.failures.get_cloned(key) ?? 0) + 1
+    g.failures.insert(key.clone(), exact)
+    g.unchanged.remove(key)
+    let known = false
+    let same: u64 = 0
+    for f in g.failing_keys {
+        if f.0 == tool { same += 1 }
+        if f.1 == key { known = true }
+    }
+    if !known {
+        g.failing_keys.push((tool.clone(), key.clone()))
+        same += 1
+    }
+    if g.config.hard_stop && !within(MAY_FAIL, tool) && same >= g.config.stop_same_tool {
+        return .Some(rule(.Halt, "same_tool_failure_halt", tool, args, same
+            "Stopped $tool: it failed $same times this turn. Stop retrying the same failing tool path and choose a different approach."))
+    }
+    if !g.config.warnings { return .None }
+    let body = parsed(text)
+    if exact >= g.config.warn_exact && !is_throttled(body, text) {
+        return .Some(rule(.Warn, "repeated_exact_failure_warning", tool, args, exact
+            "$tool has failed $exact times with identical arguments. This looks like a loop; inspect the error and change strategy instead of retrying it unchanged."))
+    }
+    if same >= g.config.warn_same_tool && hermes.core.flag_at(body, "policy_stop") != .Some(true) {
+        return .Some(rule(.Warn, "same_tool_failure_warning", tool, args, same, recovery_hint(tool, same)))
+    }
+    .None
+}
+
+priv fn recovery_hint(tool: str, count: u64) -> str {
+    let advice = if tool == "terminal" {
+        "For terminal failures, run a small diagnostic such as `pwd && ls -la` in the same tool, then try an absolute path, a simpler command, a different working directory, or a different tool such as read_file/write_file/patch."
+    } else {
+        "Try different arguments, a narrower query/path, an absolute path when relevant, or a different tool that can make progress. If the blocker is external, report the blocker after one diagnostic attempt instead of repeating the same failing path."
+    }
+    "$tool has failed $count times this turn. This looks like a loop. Do not switch to text-only replies; keep using tools, but diagnose before retrying. First inspect the latest error/output and verify your assumptions. $advice"
+}
+
+priv fn Guard.count_success(mut g: Guard, tool: str, args: std.json.Value, text: str) -> Option<Ruling> {
+    let key = key_of(tool, args)
+    g.failures.remove(key)
+    let others: Vec<(str, str)> = []
+    for f in g.failing_keys { if f.0 != tool { others.push(f.clone()) } }
+    g.failing_keys = others
+    if within(MOVES_THINGS, tool) {
+        for (k, _) in g.failures.entries() { g.progressed.insert(k.clone()) }
+        g.failing_keys = []
+        g.unchanged = Map.new()
+    }
+    if repeats_effect(tool, args) {
+        let result = sha256_hex(canonical(without_identifiers(parsed(text))))
+        if g.successes.key == key && g.successes.result == result {
+            g.successes.count += 1
+        } else {
+            g.successes = Streak { key: key.clone(), result, count: 1, first_id: "" }
+        }
+    } else {
+        g.successes = no_streak()
+    }
+    if !within(REREADS, tool) { return .None }
+    let result = result_hash(tool, text)
+    let n: u64 = match g.unchanged.get_cloned(key) {
+        .Some(seen) if seen.0 == result => seen.1 + 1,
+        _ => 1,
+    }
+    g.unchanged.insert(key, (result, n))
+    if g.config.warnings && n >= g.config.warn_no_progress {
+        return .Some(rule(.Warn, "idempotent_no_progress_warning", tool, args, n
+            "$tool returned the same result $n times. Use the result already provided or change the query instead of repeating it unchanged."))
+    }
+    .None
+}
+
+/// Notices calls repeated back to back or in a cycle of two to four, and swaps a large repeated result for a reference.
+priv fn Guard.watch_repeats(mut g: Guard, call_id: str, tool: str, args: std.json.Value, text: str, failed: bool) -> (Option<str>, Option<str>) {
+    let key = key_of(tool, args)
+    let result = result_hash(tool, text)
+    if g.identical.key == key && g.identical.result == result {
+        g.identical.count += 1
+    } else {
+        g.identical = Streak { key: key.clone(), result: result.clone(), count: 1, first_id: call_id.clone() }
+    }
+    let n = g.identical.count
+    let notice: Option<str> = .None
+    if n >= 3 && !is_poller(tool) {
+        notice = .Some(if n >= g.config.stop_no_progress {
+            rule(.Steer, "identical_call_streak_steer", tool, args, n
+                "This is the ${ordinal(n)} consecutive identical call to $tool: you have now made it $n times in a row with identical arguments and it returned the same result each time. $CHANGE_COURSE").note()
+        } else {
+            "[hermes note: this is the ${ordinal(n)} consecutive identical call to $tool with identical arguments returning the same result. Do not repeat it — change arguments, use a different tool, or proceed with what you have.]"
+        })
+    }
+    g.past.push((key.clone(), result, is_poller(tool)))
+    if notice is .None && cycle(g.past) is .Some(c) {
+        let (period, laps) = c
+        notice = .Some(if laps >= g.config.stop_no_progress {
+            rule(.Steer, "identical_cycle_steer", tool, args, laps
+                "You have now repeated the same cycle of $period tool calls (ending with $tool) $laps times with identical arguments and identical results. $CHANGE_COURSE").note()
+        } else {
+            "[hermes note: the last $laps rounds repeated the same cycle of $period tool calls (ending with $tool) with identical arguments and identical results. Do not repeat the batch — change arguments, use a different tool, or proceed with what you have.]"
+        })
+    }
+    if notice is .None && !failed && g.successes.key == key && g.successes.count >= 3 {
+        notice = .Some("[hermes note: this is the ${ordinal(g.successes.count)} consecutive call to $tool with identical arguments, and each one succeeded. The action is already done — repeating it unchanged only duplicates its effect. Move on to the next step or report back.]")
+    }
+    if n < 2 || failed || std.text.char_count(text) < 512 { return (notice, .None) }
+    (notice, .Some(g.reference(tool, args)))
+}
+
+priv fn Guard.reference(g: Guard, tool: str, args: std.json.Value) -> str {
+    let shown = canonical(args)
+    let cut = clip_chars(shown, 120)
+    let more = if cut.len() < shown.len() { "…" } else { "" }
+    let first = g.identical.first_id
+    let out = "[hermes note: this result is byte-identical to the $tool result earlier this turn (tool_call_id $first). Refer to that result; it has not changed. Args: $cut$more]"
+    if g.spilled.get_cloned(first) is .Some(path) {
+        out.push("\n[The referenced result was persisted to: $path — page through it with read_file if you need the full content.]")
+    }
+    out
+}
+
+/// Remembers where a large result went, so a later reference can name the file.
+pub fn Guard.note_spill(mut g: Guard, call_id: str, path: str) { g.spilled.insert(call_id.clone(), path.clone()) }
+
+/// Compaction may have removed results a refusal calls "already above", so repeated reads count afresh.
+pub fn Guard.forget_results(mut g: Guard) {
+    g.unchanged = Map.new()
+    g.identical = no_streak()
+}
+
+priv fn cycle(past: Vec<(str, str, bool)>) -> Option<(u64, u64)> {
+    let n = past.len()
+    for period in 2..5 {
+        let laps: u64 = 1
+        while n >= period * (laps + 1) {
+            let same = true
+            for i in 0..period {
+                let a = past[n - period * (laps + 1) + i]
+                let b = past[n - period + i]
+                if a.0 != b.0 || a.1 != b.1 { same = false }
+            }
+            if !same { break }
+            laps += 1
+        }
+        if laps < 3 { continue }
+        for i in 0..period { if !past[n - period + i].2 { return .Some((period, laps)) } }
+    }
+    .None
+}
+
+pub fn ordinal(n: u64) -> str {
+    let tail = if n % 100 >= 11 && n % 100 <= 13 { "th" } else {
+        match n % 10 { 1 => "st", 2 => "nd", 3 => "rd", _ => "th" }
+    }
+    "$n$tail"
+}
+
+/// The first `max` characters.
+pub fn clip_chars(text: str, max: u64) -> str {
+    let left = max
+    let at: u64 = 0
+    while left > 0 && at < text.len() {
+        at += 1
+        while !text.is_char_boundary(at) { at += 1 }
+        left -= 1
+    }
+    text[0..at].clone()
+}
+
+priv fn parsed(text: str) -> std.json.Value { (try std.json.Value.parse(text)).ok() ?? .Str(text.clone()) }
+
+/// A result's digest; `execute_code` reports counters that change although nothing else did.
+priv fn result_hash(tool: str, text: str) -> str {
+    let v = parsed(text)
+    if tool != "execute_code" { return sha256_hex(canonical(v)) }
+    let kept = hermes.core.Obj.new()
+    hermes.core.each_field(v) { k, x =>
+        if k == "kernel" {
+            let kernel = hermes.core.Obj.new()
+            hermes.core.each_field(x) { k2, y => if k2 != "execution_count" { kernel.put(k2, y.clone()) } }
+            kept.put(k, hermes.core.Obj.done(move kernel))
+        } else if k != "duration_seconds" {
+            kept.put(k, x.clone())
+        }
+    }
+    sha256_hex(canonical(hermes.core.Obj.done(move kept)))
+}
+
+priv const ID_KEYS: [str; 12] = ["id", "ids", "uuid", "guid", "url", "uri", "href", "link", "etag", "timestamp", "created", "updated"]
+priv const ID_ENDS: [str; 10] = ["_id", "_ids", "_url", "_uri", "_at", "_ts", "Id", "Ids", "Url", "At"]
+
+/// The value without fields a repeated action refreshes anyway, such as the id of what it created.
+priv fn without_identifiers(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { .. } => {
+            let kept = hermes.core.Obj.new()
+            hermes.core.each_field(v) { k, x =>
+                let is_id = within(ID_KEYS, std.text.ascii_lower_str(k))
+                for end in ID_ENDS { if k.ends_with(end) { is_id = true } }
+                if !is_id { kept.put(k, without_identifiers(x)) }
+            }
+            hermes.core.Obj.done(move kept)
+        },
+        .List(items) => {
+            let kept: Vec<std.json.Value> = []
+            for i in 0..items.len() { kept.push(without_identifiers(items[i])) }
+            hermes.core.list(move kept)
+        },
+        _ => v.clone(),
+    }
+}
+
+/// Whether a result means the call failed. A refusal by this guard or a "no" from the user is not a failure.
+pub fn is_failure(tool: str, output: hermes.core.ToolOutput) -> bool {
+    let v = parsed(output.text)
+    if v is .Object { .. } {
+        if hermes.core.flag_at(v, "guardrail_refusal") == .Some(true) || hermes.core.flag_at(v, "declined") == .Some(true) { return false }
+        if tool == "terminal" {
+            return match hermes.core.at(v, "exit_code") { .Some(code) => code.encode() != "0" && code.encode() != "null", .None => output.is_error }
+        }
+        let status = std.text.ascii_lower_str(hermes.core.text_or(v, "status", ""))
+        return has_value(v, "error") || (hermes.core.flag_at(v, "success") == .Some(false) && has_value(v, "message"))
+            || status == "failed" || status == "error" || every_result_failed(v)
+    }
+    output.is_error || output.text.starts_with("Error")
+}
+
+priv fn has_value(v: std.json.Value, key: str) -> bool {
+    match hermes.core.at(v, key) {
+        .Some(x) => match x.encode() { "null" | "false" | "0" | "\"\"" | "[]" | "{}" => false, _ => true },
+        .None => false,
+    }
+}
+
+priv fn every_result_failed(v: std.json.Value) -> bool {
+    let items = hermes.core.items_at(v, "results")
+    for i in items { if !has_value(i, "error") { return false } }
+    items.len() > 0
+}
+
+priv fn is_throttled(v: std.json.Value, text: str) -> bool {
+    for k in ["retry_after", "retryAfter", "retry_after_seconds", "retry_after_ms"] { if has_value(v, k) { return true } }
+    for k in ["status", "status_code", "code"] { if hermes.core.uint_at(v, k) == .Some(429) { return true } }
+    let said = std.text.ascii_lower_str(hermes.core.text_or(v, "error", hermes.core.clip(text, 500)))
+    for w in ["rate limit", "rate-limit", "rate_limit", "ratelimit", "too many requests", "429"] { if said.contains(w) { return true } }
+    false
+}
+
+/// Whether `agent.stall_guards` is on.
+pub fn Guard.watches_stalls(g: Guard) -> bool { g.config.stall_guards }

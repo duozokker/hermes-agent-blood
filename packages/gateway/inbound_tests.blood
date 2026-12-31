@@ -1,0 +1,1549 @@
+namespace hermes.gateway
+
+priv layer ChatDefaults = { Models.Off, hermes.core.HostMethods.None, hermes.core.SideModel.None }
+
+priv struct Script {
+    pub calls: Vec<hermes.core.TurnRequest> = []
+    pub sent: Vec<Output> = []
+    pub reactions: Vec<(str, str, hermes.platforms.kit.Outcome)> = []
+    pub inbox: Vec<Input> = []
+}
+
+priv layer Chat(script: std.sync.Shared<std.sync.Mutex<Script>>): Adapter {
+    fn send(output: Output) -> Receipt {
+        if output.typing { return .Sent("") }
+        std.sync.Shared.with_mutex(script) { mut log => log.sent.push(output.clone()) }
+        .Sent("bubble")
+    }
+}
+
+priv layer Messages(script: std.sync.Shared<std.sync.Mutex<Script>>): Inbox {
+    fn channels() -> Vec<str> { ["telegram"] }
+    fn next(_timeout_ms: u64) -> Input {
+        std.sync.Shared.with_mutex(script) { mut log => log.inbox.remove(0) ?? Input.Shutdown }
+    }
+}
+
+priv layer Host(script: std.sync.Shared<std.sync.Mutex<Script>>): hermes.core.Turns needs { hermes.core.Stage } {
+    fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        std.sync.Shared.with_mutex(script) { mut log => log.calls.push(turn.clone()) }
+        provide { hermes.core.Front.On(turn.turn_id.clone()) } {
+            hermes.core.Front.emit(.Text("a"))
+            hermes.core.Front.emit(.ToolStarted { call_id: "id", name: "echo", arguments: "{}" })
+            hermes.core.Front.emit(.Text("b"))
+        }
+        hermes.core.TurnReport { ending: .Answered, text: "ab!" }
+    }
+}
+
+priv fn message(chat: str, user: str, text: str) -> Inbound {
+    Inbound {
+        source: Source { profile: "default", platform: "telegram", chat_id: chat.clone(), user_id: user.clone() }
+        message_id: "m-$text", text: text.clone()
+    }
+}
+
+test "only authorized chats start turns and cumulative previews reconcile by edit" {
+    provide { ChatDefaults, std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let script = std.sync.Shared.new_mutex(Script { inbox: [
+            .Message(message("1", "9", "forbidden")),
+            .Message(message("1", "7", "one")),
+            .Message(message("2", "8", "two")),
+        ] })
+        defer std.sync.Shared.release_mutex(move script)
+        let p = Profile { name: "default", home: temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS", "7, 8")
+        p.config = std.json.Value.parse(r#"{"streaming":{"enabled":true}}"#)?
+        let state = std.sync.Shared.new_mutex(Gateway { profile: p })
+        defer std.sync.Shared.release_mutex(move state)
+        provide { hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly, Chat(script), Messages(script), ChatStage(state), Host(script) } { assert run(state) == 0 }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.calls.len() == 2
+        assert log.calls[0].text == "one" && log.calls[1].text == "two"
+        assert log.calls[0].session_id != log.calls[1].session_id
+        assert log.sent.len() == 6
+        assert log.sent[0].text == "a" && log.sent[1].text == "ab"
+        assert hermes.core.flag_at(log.sent[1].metadata, "_interim_send") == .Some(true)
+        assert log.sent[2].frame == .Edit && log.sent[2].message_id == "bubble"
+        assert log.sent[2].text == "ab!" && log.sent[2].reply_to == "m-one"
+        assert log.sent[5].source.chat_id == "2"
+    }
+}
+
+/// The turn itself is paused at an observable point while the scripted
+/// transport hands a second message to the same gateway.
+priv layer During(script: std.sync.Shared<std.sync.Mutex<Script>>, state: std.sync.Shared<std.sync.Mutex<Gateway>>): hermes.core.Turns
+    needs { Models, hermes.core.HostMethods, hermes.core.SideModel, std.sys.Stdio, hermes.core.Stage, Adapter, hermes.core.Hooks, hermes.core.CommandGuard, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        std.sync.Shared.with_mutex(script) { mut log => log.calls.push(turn.clone()) }
+        if turn.text == "first" {
+            hermes.core.Stage.emit(turn.turn_id, .Text("working"))
+            std.sync.Shared.with_mutex(state) { mut g =>
+                g.receive(message("1", "unknown", "/stop"))
+                g.receive(message("1", "7", "follow"))
+            }
+            if hermes.core.Stage.stopped(turn.turn_id) {
+                hermes.core.Stage.emit(turn.turn_id, .Text("late"))
+                return hermes.core.TurnReport { ending: .Interrupted, text: "late" }
+            }
+            if hermes.core.Stage.take_steer(turn.turn_id) is .Some(text) {
+                return hermes.core.TurnReport { ending: .Answered, text: text.clone() }
+            }
+        }
+        if turn.text == "before" {
+            std.sync.Shared.with_mutex(state) { mut g =>
+                g.receive(message("1", "7", "discarded"))
+                g.receive(message("1", "7", "/stop"))
+                g.receive(message("1", "7", "after"))
+            }
+        }
+        if turn.text == "drain" {
+            std.sync.Shared.with_mutex(state) { mut g =>
+                g.receive(message("1", "7", "saved"))
+                g.receive(message("1", "7", "/restart"))
+            }
+        }
+        hermes.core.TurnReport { ending: .Answered, text: "answer ${turn.text}" }
+    }
+}
+
+priv fn scripted(p: Profile, inbox: Vec<Input>, code: u8) -> Script
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.sys.Process } {
+    let script = std.sync.Shared.new_mutex(Script { inbox: inbox.clone() })
+    defer std.sync.Shared.release_mutex(move script)
+    let state = std.sync.Shared.new_mutex(Gateway { profile: p.clone() })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { ChatDefaults, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly, Chat(script), Messages(script), ChatStage(state), During(script, state) } {
+        let status = run(state)
+        if status != code { return Script {} }
+    }
+    std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+}
+
+test "busy queue steer and interrupt preserve the right reply and cancel late output" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = Profile { name: "default", home: temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS", "7")
+        p.env.insert("HERMES_GATEWAY_BUSY_ACK_ENABLED", "false")
+        p.config = std.json.Value.parse(r#"{"streaming":{"enabled":true}}"#)?
+        for mode in ["queue", "steer", "interrupt"] {
+            p.env.insert("HERMES_GATEWAY_BUSY_INPUT_MODE", mode.clone())
+            let out = scripted(p, [.Message(message("1", "7", "first"))], 0)
+            assert out.sent[0].text == "working"
+            if mode == "steer" {
+                assert out.calls.len() == 1 && out.sent.len() == 2
+                assert out.sent[1].text.starts_with("Gateway message origin")
+                assert out.sent[1].text.ends_with("\n\nfollow")
+                assert out.sent[1].reply_to == "m-follow"
+            } else {
+                assert out.calls.len() == 2 && out.calls[1].text == "follow"
+                assert out.calls[0].session_id == out.calls[1].session_id
+                assert out.sent.len() == 3 && out.sent[2].text == "answer follow" && out.sent[2].reply_to == "m-follow"
+                if mode == "queue" { assert out.sent[1].text == "answer first" }
+                else { assert out.sent[1].frame == .Retract }
+            }
+        }
+    }
+}
+
+test "stop fences previous input and reset alias rotates only this session" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = Profile { name: "default", home: temp.path() }
+        p.config = std.json.Value.parse(r#"{"approvals":{"destructive_slash_confirm":false}}"#)?
+        p.env.insert("TELEGRAM_ALLOWED_USERS", "7")
+        p.env.insert("HERMES_GATEWAY_BUSY_INPUT_MODE", "queue")
+        let out = scripted(p, [
+            .Message(message("1", "7", "/start")),
+            .Message(message("1", "7", "before")),
+            .Message(message("1", "7", "/new")),
+            .Message(message("1", "7", "fresh")),
+            .Message(message("1", "7", "/reset")),
+            .Message(message("1", "7", "again")),
+        ], 0)
+        assert out.calls.len() == 4 && out.calls[1].text == "after"
+        assert out.calls[0].session_id == out.calls[1].session_id
+        assert out.calls[1].session_id != out.calls[2].session_id
+        assert out.calls[2].session_id != out.calls[3].session_id
+        assert out.sent[1].text == "⚡ Stopped. You can continue this session."
+    }
+}
+
+test "a mid-turn planned restart drains each accepted message once before reopening" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = Profile { name: "default", home: temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS", "7")
+        p.env.insert("HERMES_GATEWAY_BUSY_INPUT_MODE", "queue")
+        let old = scripted(p, [.Message(message("1", "7", "drain"))], 75)
+        assert old.calls.len() == 2
+        assert old.sent.len() == 4 && old.sent[2].text == "answer drain" && old.sent[3].text == "answer saved"
+        let next = scripted(p, [.Message(message("1", "7", "later"))], 0)
+        assert next.calls.len() == 1 && next.calls[0].text == "later"
+        assert next.sent[0].text == "♻ Gateway restarted successfully. Your session continues."
+        assert !std.sys.Fs.exists(temp.join("gateway.pid")?)?
+        assert std.sys.Fs.exists(temp.join("gateway.lock")?)?
+        let status = read_object(temp.join("gateway_state.json")?)?
+        assert hermes.core.text_or(status, "gateway_state", "") == "stopped"
+        assert next.calls[0].session_id == old.calls[0].session_id
+    }
+}
+
+test "unknown sender receives one code then only new messages reach a turn" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = Profile { name: "default", home: temp.path() }
+        let out = scripted(p, [.Message(message("7", "7", "unknown"))], 0)
+        assert out.calls.is_empty() && out.sent.len() == 1
+        let code = out.sent[0].text.split("`")[1].clone()
+        assert p.approve_code("telegram", code, now())? == .Some("7")
+        let again = scripted(p, [.Message(message("7", "7", "hello"))], 0)
+        assert again.calls.len() == 1 && again.calls[0].text == "hello"
+    }
+}
+
+priv layer Asking: hermes.core.Turns needs { hermes.core.Stage } {
+    fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        let first = hermes.core.Stage.approve(turn.turn_id, "echo first", "one", "test")
+        let second = hermes.core.Stage.approve(turn.turn_id, "echo second", "two", "test")
+        let ok = first == .Once && second == .Session
+        hermes.core.TurnReport { ending: .Answered, text: if ok { "approved twice" } else { "wrong decision" } }
+    }
+}
+
+priv layer Answers(script: std.sync.Shared<std.sync.Mutex<Script>>): Inbox needs { std.sys.Clock } {
+    fn next(_timeout_ms: u64) -> Input {
+        std.sys.Clock.sleep(std.time.millis(5))
+        std.sync.Shared.with_mutex(script) { mut log =>
+            if log.inbox.is_empty() { return if log.sent.any({ o => o.frame == .Final }) { Input.Shutdown } else { Input.Tick } }
+            if log.sent.is_empty() && log.inbox.len() < 5 { return Input.Tick }
+            if log.sent.len() == 1 && log.inbox.len() < 2 { return Input.Tick }
+            let input = log.inbox.remove(0) ?? Input.Shutdown
+            if input is .Message(m) && m.button.is_some() && m.prompt_id.is_empty() {
+                let click = m.clone()
+                click.prompt_id = log.sent[0].message_id.clone()
+                return Input.Message(move click)
+            }
+            input
+        }
+    }
+}
+
+test "same chat wrong actor and stale buttons cannot approve then button and text resume the turn" {
+    provide { ChatDefaults, std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = Profile { name: "default", home: temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS", "7,8")
+        p.config = std.json.Value.parse(r#"{"approvals":{"timeout":3,"approvers":[]}}"#)?
+        let wrong = message("1", "8", "")
+        wrong.button = .Some(.Always)
+        let stale = message("1", "7", "")
+        stale.button = .Some(.Deny)
+        stale.prompt_id = "old"
+        let button = message("1", "7", "")
+        button.button = .Some(.Once)
+        let script = std.sync.Shared.new_mutex(Script { inbox: [
+            .Message(message("1", "7", "go")), .Message(wrong), .Message(stale),
+            .Message(button), .Message(message("1", "7", "/approve session")),
+        ] })
+        defer std.sync.Shared.release_mutex(move script)
+        let state = std.sync.Shared.new_mutex(Gateway { profile: p })
+        defer std.sync.Shared.release_mutex(move state)
+        provide { hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly, Chat(script), Answers(script), ChatStage(state), Asking } {
+            assert run(state) == 0
+        }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.sent.len() == 5
+        assert log.sent[0].frame == .Approval && log.sent[0].text.contains("echo first")
+        assert log.sent[1].text == "Only 7 can answer this approval."
+        assert log.sent[2].frame == .Approval && log.sent[2].text.contains("echo second")
+        assert log.sent[3].text == "✅ Command approved (pattern approved for this session). The agent is resuming..."
+        assert log.sent[4].text == "approved twice"
+    }
+}
+
+test "profile cache media travels natively while paths and cron targets stay scoped" {
+    provide { std.sys.Host, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let p = Profile { name: "default", home: temp.path() }
+        p.env.insert("TELEGRAM_HOME_CHANNEL", "Home")
+        let path = temp.join("cache/images/frame.png")?
+        std.sys.Fs.make_dir_all(temp.join("cache/images")?)?
+        std.sys.write_text(path, "pixels")?
+        let file = hermes.core.Obj.new()
+        file.text("path", path)
+        file.text("mime", "image/png")
+        let m = message("1", "7", "")
+        m.attachments.push(hermes.core.Obj.done(move file))
+        assert p.turn_text(m, "") == "[User sent an image: $path]" && p.pictures(m).len() == 1
+        assert p.turn_text(m, "look") == "look"
+        p.config = std.json.Value.parse(r#"{"gateway":{"max_inbound_media_bytes":2}}"#)?
+        assert p.pictures(m).is_empty()
+        assert p.turn_text(m, "look") == "[The user sent an image. File unavailable in this sandbox.]\n\nlook"
+        assert !p.cached("${p.home}/cache/../.env")
+        provide { Chat(script) } {
+            let args = hermes.core.Obj.new()
+            args.text("target", "Telegram:Case:Thread")
+            args.text("message", "photo\nMEDIA:$path\n[[as_document]]")
+            assert !p.send_message(hermes.core.Obj.done(move args), .None).is_error
+            let wrong = std.json.Value.parse(r#"{"action":"list"}"#)?
+            assert p.send_message(wrong, .None).text.contains("send_message only sends")
+            assert p.send_message(.Null, .None).is_error
+            let auto = p.target("telegram", .None)
+            assert p.deliver(Delivery { target:"ORIGIN",message:"to sender",origin:.Some(m.source.clone()) }).text.contains("message_id")
+            let foreign = m.source.clone()
+            foreign.profile = "other"
+            assert p.deliver(Delivery { target:"origin",message:"wrong home",origin:.Some(foreign) }).is_error
+            assert !p.deliver(Delivery { target:"TELEGRAM:Caps",message:"explicit" }).is_error
+            assert p.deliver(Delivery { target: "telegram:Home", message: "skip", cron_auto_delivery: auto }).text.contains("cron_auto_delivery_duplicate_target")
+            assert p.deliver(Delivery { target: "missing", message: "x" }).is_error
+            let local = p.deliver(Delivery { target: "local", message: "report", job_id: "job" })
+            let dest = hermes.core.text_or(std.json.Value.parse(local.text)?, "path", "")
+            assert std.sys.Fs.read_text(dest)?.ends_with("**Job ID:** job\n\n---\n\nreport")
+        }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.sent.len() == 3 && log.sent[1].source.chat_id == "1"
+        assert log.sent[2].source.chat_id == "Caps" && log.sent[2].source.thread_id.is_empty()
+        assert log.sent[0].source.chat_id == "Case" && log.sent[0].source.thread_id == "Thread"
+        assert log.sent[0].media[0].at == path && log.sent[0].text == "photo"
+        assert log.sent[0].media[0].kind == .Document
+    }
+}
+
+priv layer Transport(script: std.sync.Shared<std.sync.Mutex<Script>>): hermes.platforms.kit.Adapter needs { hermes.platforms.kit.Inbox } {
+    fn info() -> hermes.platforms.kit.Info { hermes.platforms.kit.Info { name: "telegram", can_edit: true } }
+    fn listen() fails { hermes.platforms.kit.Fatal } {
+        let s = hermes.platforms.kit.Source { platform: "telegram", chat_id: "abc", user_id: .Some("7"), thread_id: .Some("T") }
+        hermes.platforms.kit.Inbox.receive(.Message(hermes.platforms.kit.Inbound {
+            source: s, message_id: "id", text: "question", channel_context: .Some("previous")
+        }))
+    }
+    fn stop() {}
+    fn react(to: hermes.platforms.kit.Target, id: str, outcome: hermes.platforms.kit.Outcome) {
+        std.sync.Shared.with_mutex(script) { mut log => log.reactions.push((to.chat_id.clone(), id.clone(), outcome)) }
+    }
+    fn send(to: hermes.platforms.kit.Target, text: str) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        let m = message(to.chat_id, "7", text)
+        std.sync.Shared.with_mutex(script) { mut log =>
+            log.sent.push(Output { source: m.source.clone(), frame: .Preview, reply_to: to.reply_to.clone() ?? "", text: text.clone() })
+        }
+        hermes.platforms.kit.Sent { ids: ["visible"] }
+    }
+    fn edit(to: hermes.platforms.kit.Target, id: str, text: str, final: bool) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        let m = message(to.chat_id, "7", text)
+        std.sync.Shared.with_mutex(script) { mut log =>
+            log.sent.push(Output { source: m.source.clone(), frame: if final { .Edit } else { .Preview },
+                reply_to: to.reply_to.clone() ?? "", text: text.clone(), message_id: id.clone() })
+        }
+        hermes.platforms.kit.Sent { ids: [id.clone()] }
+    }
+    fn chat_info(id: str) -> hermes.platforms.kit.ChatInfo fails { hermes.platforms.kit.SendError } {
+        hermes.platforms.kit.ChatInfo { id: id.clone(), name: "", chat_type: .Dm }
+    }
+}
+
+test "kit inbox and adapter deliver one answer through the shared turn service" {
+    provide { ChatDefaults, std.sys.Host, std.tasks.Tasks.Deterministic, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let p = Profile { name: "default", home: temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS", "7")
+        p.env.insert("TELEGRAM_REACTIONS", "true")
+        p.config = std.json.Value.parse(r#"{"streaming":{"enabled":true}}"#)?
+        let state = std.sync.Shared.new_mutex(Gateway { profile: p })
+        defer std.sync.Shared.release_mutex(move state)
+        provide { hermes.platforms.kit.Inbox.Queue, Transport(script), Platform("default"), ChatStage(state), Host(script) } {
+            assert Inbox.channels().len() == 1 && Inbox.channels()[0] == "telegram"
+            assert run(state) == 0
+        }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.calls.len() == 1 && log.calls[0].text == "previous\n\n[New message]\nquestion"
+        assert log.reactions.len() == 2
+        let (chat, id, first) = log.reactions[0]
+        let (_, _, last) = log.reactions[1]
+        assert chat == "abc" && id == "id" && first == .Working && last == .Success
+        assert log.sent.len() == 3 && log.sent[0].reply_to == "id"
+        assert log.sent[2].message_id == "visible" && log.sent[2].frame == .Edit && log.sent[2].text == "ab!"
+    }
+}
+
+priv layer NoAck(script: std.sync.Shared<std.sync.Mutex<Script>>): Adapter {
+    fn send(output: Output) -> Receipt {
+        std.sync.Shared.with_mutex(script) { mut data => data.sent.push(output.clone()) }
+        .Ambiguous
+    }
+}
+
+test "uncertain previews never resend and silence retracts a masked preview" {
+    provide { std.sys.Host, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let p = Profile { name: "default", home: "/a" }
+        p.env.insert("TELEGRAM_BOT_TOKEN", "example-not-real")
+        let m = message("1", "7", "go")
+        provide { NoAck(script) } {
+            let stream = Stream {}
+            stream.emit(p, m, .Text("first"))
+            stream.emit(p, m, .Text("next"))
+            stream.finish(p, m, "final")
+        }
+        provide { Chat(script) } {
+            let stream = Stream {}
+            stream.emit(p, m, .Text("before example-no"))
+            stream.emit(p, m, .Text("t-real"))
+            stream.finish(p, m, "[静默]")
+        }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.sent.len() == 4 && log.sent[0].text == "first"
+        assert !log.sent[1].text.contains("example")
+        assert log.sent[2].text == "before [REDACTED]"
+        assert log.sent[3].frame == .Retract
+    }
+}
+
+priv layer BlockReset: hermes.core.Hooks {
+    fn has(event: str) -> bool { event == "command:new" || event == "command:help" }
+    fn invoke(event: str, _payload: std.json.Value) -> std.json.Value {
+        if event == "command:help" { return std.json.Value.parse(r#"{"decision":"rewrite","command_name":"restart"}"#) ?? .Null }
+        std.json.Value.parse(r#"{"decision":"deny"}"#) ?? .Null
+    }
+}
+
+test "command hooks use canonical names recheck rewritten rights and leave live controls alone" {
+    provide { std.sys.Host, BlockReset } {
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let g = Gateway { profile: Profile { name: "default", home: "/a" } }
+        provide { Chat(script) } {
+            let m = message("1", "7", "/reset")
+            assert g.command(m, "key", false).is_none()
+            assert g.command(m, "key", true).is_some()
+            g.profile.config = std.json.Value.parse(r#"{"platforms":{"telegram":{"extra":{"allow_admin_from":[]}}}}"#)?
+            assert g.command(message("1", "7", "/help"), "key", false).is_none()
+        }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.sent.len() == 2 && log.sent[0].text == "Command `/reset` was blocked by a hook."
+        assert log.sent[1].text.contains("/restart is admin-only")
+    }
+}
+
+test "a second gateway cannot overwrite the running owner's pid or release its lock" {
+    provide { ChatDefaults, std.sys.Host, std.tasks.Tasks.Deterministic, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let state = std.sync.Shared.new_mutex(Gateway { profile: Profile { name: "default", home: temp.path() } })
+        defer std.sync.Shared.release_mutex(move state)
+        let pid = temp.join("gateway.pid")?
+        let lock = temp.join("gateway.lock")?
+        provide { Chat(script), Messages(script), ChatStage(state), Host(script) } {
+            let excluded = std.sys.Fs.with_lock(lock, .Exclusive) {
+                std.sys.write_text(pid, "owner")?
+                run(state) == 1 && run(state) == 1 && std.sys.Fs.read_text(pid)? == "owner"
+            }?
+            assert excluded
+            let profile = std.sync.Shared.with_mutex(state) { mut g => g.profile.clone() }
+            provide { Speech.Off } {
+                let db = hermes.store.open(profile.database())?
+                defer bsqlite.Database.close(move db)
+                let code = std.sys.Fs.with_lock(lock,.Exclusive) {
+                    let owner = hermes.store.begin_epoch(mut db,"first")?
+                    run_locked(state,profile,owner)
+                }?
+                assert code == 0 && !std.sys.Fs.exists(pid)?
+                let held = std.sync.Shared.with_mutex(state) { mut g => g.authority_epoch }
+                assert held == 1
+                let status = read_object(temp.join("gateway_state.json")?)?
+                assert hermes.core.text_at(status,"gateway_state") == .Some("stopped")
+            }
+            assert run(state) == 0
+            assert !std.sys.Fs.exists(pid)?
+        }
+    }
+}
+
+test "private Slack slash replies keep their original handle without previews" {
+    provide { ChatDefaults, std.sys.Host, std.tasks.Tasks.Deterministic, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let handle = "slack:private:T:opaque"
+        let s = hermes.platforms.kit.Source { platform: "slack", chat_id: "D", scope_id: .Some("T"), user_id: .Some("7"), message_id: .Some(handle.clone()) }
+        let input = incoming("default", .Message(hermes.platforms.kit.Inbound { source: s, kind: .Command, text: "/queue private" }))
+        let script = std.sync.Shared.new_mutex(Script { inbox: [input] })
+        defer std.sync.Shared.release_mutex(move script)
+        let p = Profile { name: "default", home: temp.path() }
+        p.env.insert("SLACK_ALLOWED_USERS", "7")
+        p.config = std.json.Value.parse(r#"{"streaming":{"enabled":true}}"#)?
+        let state = std.sync.Shared.new_mutex(Gateway { profile: p })
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chat(script), Messages(script), ChatStage(state), Host(script) } { assert run(state) == 0 }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.calls.len() == 1 && log.calls[0].text == "private"
+        assert log.sent.len() == 1 && log.sent[0].frame == .Final && log.sent[0].reply_to == handle
+    }
+}
+
+test "an unanswered approval expires closed and rejects delayed clicks" {
+    provide { std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let p = Profile { name: "default", home: "/a" }
+        p.config = std.json.Value.parse(r#"{"approvals":{"timeout":1}}"#)?
+        let m = message("1","7","go")
+        let state = std.sync.Shared.new_mutex(Gateway { profile: p, active: [Active { key: "key", session_id: "s", id: "turn", message: m }] })
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chat(script), ChatStage(state) } {
+            assert hermes.core.Stage.approve("turn","example","rule","test") == .Deny
+        }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.sent.len() == 2 && log.sent[1].text == hermes.platforms.kit.approval_expired(1)
+        let closed = std.sync.Shared.with_mutex(state) { mut g => g.active[0].prompt.is_empty() && g.active[0].decision.is_none() }
+        assert closed
+    }
+}
+
+test "mute uses arrival intervals per chat and profile while slash commands still work" {
+    provide { ChatDefaults, std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = Profile { name: "default", home: temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7")
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let g = Gateway { profile: p.clone() }
+        provide { Chat(script) } {
+            let m = message("1","7","/mute 2h")
+            m.arrived = 100.0
+            g.receive(m)
+            assert p.muted(m.source, 101.0) && !p.muted(m.source, 7300.0)
+            m.arrived = 150.0
+            m.text = "/profile"
+            g.receive(m)
+            m.text = "/mute"
+            g.receive(m)
+            m.arrived = 130.0
+            m.text = "late"
+            g.receive(m)
+            assert g.pending.is_empty()
+            m.arrived = 150.0
+            g.receive(m)
+            assert g.pending.len() == 1
+            m.source.profile = "other"
+            assert !p.muted(m.source,130.0)
+            m.source.profile = "default"
+            assert p.mute(m.source,"30",200.0).starts_with("🔇 Muted for 30m.")
+            assert p.mute(m.source,"1d",200.0).starts_with("🔇 Muted for 1d 0h.")
+            assert p.mute(m.source,"0",300.0).starts_with("Usage:")
+            std.sys.write_text(temp.join(".chat_mutes.json")?, "broken")?
+            assert !p.muted(m.source,301.0)
+        }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.sent.len() == 3 && log.sent[0].text.starts_with("🔇 Muted for 2h 0m.")
+        assert log.sent[1].text == "👤 **Profile:** `default`\n📂 **Home:** `${p.home}`"
+        assert log.sent[2].text.starts_with("🔊 Unmuted")
+    }
+}
+
+test "a mixed group cannot transfer approval or slash rights to a different participant" {
+    provide { ChatDefaults, std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = Profile { name: "default", home: temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7,8")
+        p.config = std.json.Value.parse(r#"{"approvals":{"approvers":[]},"platforms":{"telegram":{"extra":{"group_allow_admin_from":["7"],"group_user_allowed_commands":["approve"]}}}}"#)?
+        let owner = message("-42","7","run")
+        owner.source.chat_type = "group"
+        owner.source.shared_session = true
+        let key = p.session_key(owner.source)
+        let g = Gateway { profile: p.clone(), active: [Active { key, session_id: "s", id: "turn", message: owner.clone(), prompt: "request" }] }
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        provide { Chat(script), Intake(p) } {
+            let stranger = hermes.platforms.kit.Source { platform: "telegram", chat_id: "-42", chat_type: .Group, user_id: .Some("9") }
+            assert hermes.platforms.kit.Access.admits(stranger) == .Some(false)
+            let other = owner.clone()
+            other.source.user_id = "8"
+            other.text = "/stop"
+            g.receive(other)
+            other.text = "/approve"
+            g.receive(other)
+            other.button = .Some(.Always)
+            other.prompt_id = "request"
+            g.receive(other)
+            assert !g.active[0].stopped && g.active[0].decision.is_none()
+            owner.text = "/approve"
+            g.receive(owner)
+            assert g.active[0].decision == .Some(hermes.core.Approval.Once)
+            other.button = .None
+            other.text = "regular chat"
+            g.receive(other)
+            assert g.active[0].queue.len() == 1
+        }
+    }
+}
+
+test "a message sent elsewhere masks secrets and cron keeps the full artifact on disk" {
+    provide { std.sys.Host, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let p = Profile { name: "work", home: temp.path() }
+        p.env.insert("TELEGRAM_HOME_CHANNEL", "Case")
+        p.env.insert("TELEGRAM_HOME_CHANNEL_THREAD_ID", "Topic")
+        p.env.insert("TEST_SECRET", "fixture-value")
+        let long = ""
+        for _ in 0..4100 { long.push("ä") }
+        provide { Chat(script) } {
+            let message = std.json.Value.parse(r#"{"target":"Telegram:","message":"text fixture-value"}"#)?
+            assert !p.send_message(message,.None).is_error
+            let marker = ""
+            for _ in 0..64 { marker.push(".") }
+            for noise in ["(silent)","**(No reply.)**","🔇…",marker.clone()] {
+                let dropped = p.deliver(Delivery { target:"telegram",message:noise.clone() })
+                assert !dropped.is_error && dropped.text.contains("silence_narration")
+                assert hermes.core.flag_at(std.json.Value.parse(dropped.text)?,"delivered") == .Some(false)
+            }
+            assert !p.deliver(Delivery { target:"telegram", message:"...", job_id:"artifact" }).is_error
+            assert !p.deliver(Delivery { target:"telegram", message:long.clone(), job_id:"artifact" }).is_error
+            assert p.deliver(Delivery { target:"telegram", message:long.clone(), job_id:"../bad" }).is_error
+            assert !p.deliver(Delivery { target:"telegram",message:"${marker}." }).is_error
+            assert !p.deliver(Delivery { target:"telegram",message:"no_reply here" }).is_error
+            let raw = p.clone()
+            raw.config = std.json.Value.parse(r#"{"gateway":{"filter_silence_narration":false}}"#)?
+            assert !raw.deliver(Delivery { target:"telegram",message:"(silent)" }).is_error
+        }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.sent.len() == 6 && log.sent[0].text == "text [REDACTED]"
+        assert log.sent[3].text.len() == 65 && log.sent[4].text == "no_reply here" && log.sent[5].text == "(silent)"
+        assert log.sent[0].source.chat_id == "Case" && log.sent[0].source.thread_id == "Topic"
+        assert log.sent[1].text == "..." && log.sent[2].text.char_count() == 4000
+        let text = log.sent[2].text
+        let path = text.split_once("saved to ")?.after
+        assert std.sys.Fs.read_text(path[0..path.len()-1].clone())? == long
+    }
+}
+
+test "one voice clip is transcribed echoed and spoken through the selected web providers" {
+    let c = http.ClientStubConfig { routes: [
+        http.StubRoute.text(.Post,.Exact("/v1/audio/transcriptions"),200,r#"{"text":"Hallo"}"#),
+        http.StubRoute.text(.Post,.Exact("/v1/audio/speech"),200,"OggSvoice-bytes"),
+    ] }
+    provide { ChatDefaults, std.sys.Host, std.tasks.Tasks.Deterministic, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly, http.Client.Stub(move c), tls.Disabled, http.LiteralLookup, hermes.socket.Sockets.Live, WebSpeech } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let p = Profile { name:"default", home:temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7")
+        p.env.insert("OPENAI_API_KEY","fixture")
+        p.config = std.json.Value.parse(r#"{"stt":{"provider":"openai"},"tts":{"provider":"openai"}}"#)?
+        std.sys.Fs.make_dir_all(temp.join("cache/audio")?)?
+        let m = message("1","7","")
+        m.voice = true
+        for file in ["clip.wav","again.wav"] {
+            let item = hermes.core.Obj.new()
+            let path = temp.join("cache/audio/$file")?
+            std.sys.write_text(path,"RIFFaudio")?
+            item.text("path",path)
+            item.text("mime","audio/wav")
+            m.attachments.push(hermes.core.Obj.done(move item))
+        }
+        let script = std.sync.Shared.new_mutex(Script { inbox: [.Message(message("1","7","/voice on")), .Message(m.clone())] })
+        defer std.sync.Shared.release_mutex(move script)
+        let state = std.sync.Shared.new_mutex(Gateway { profile:p.clone() })
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chat(script), Messages(script), ChatStage(state), Host(script) } { assert run_with_speech(state) == 0 }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.calls.len() == 1 && log.calls[0].text == "\"Hallo\"\n[User sent audio: ${temp.path()}/cache/audio/clip.wav]" && log.calls[0].attachments.is_empty()
+        assert log.sent.len() == 4 && log.sent[1].text == "🎙️ \"Hallo\""
+        assert log.sent[2].media[0].kind == .Voice && std.sys.Fs.read_text(log.sent[2].media[0].at)? == "OggSvoice-bytes"
+        assert log.sent[3].text == "ab!"
+        assert http.ClientStubCtrl.requests().len() == 2
+        assert p.voice_mode(m.source) == "voice_only"
+        m.source.chat_id = "2"
+        assert p.voice_mode(m.source) == "off"
+    }
+}
+
+test "shutdown never starts a pending turn or promotes a running turn's followups" {
+    provide { ChatDefaults, std.sys.Host, std.tasks.Tasks.Deterministic, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = Profile { name:"default", home:temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7")
+        let m = message("1","7","queued before shutdown")
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let g = Gateway { profile:p, closing:true, active:[Active { key:"k",message:m.clone(),session_id:"s",id:"t",steer:[m.clone()],queue:[m.clone()] }] }
+        provide { Chat(script) } {
+            g.finish("t",hermes.core.TurnReport { ending:.Answered,text:"done" })
+            assert g.pending.is_empty()
+        }
+        g.pending.push(m)
+        let state = std.sync.Shared.new_mutex(move g)
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chat(script), Messages(script), ChatStage(state), Host(script) } { assert run(state) == 0 }
+        assert std.sync.Shared.with_mutex(script) { mut data => data.calls.is_empty() }
+    }
+}
+
+test "explicit queue and steer keep FIFO attachments and acknowledge each command" {
+    provide { ChatDefaults, std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = Profile { name:"default", home:temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7")
+        p.env.insert("HERMES_GATEWAY_BUSY_ACK_ENABLED","false")
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let g = Gateway { profile:p }
+        provide { Chat(script) } {
+            g.receive(message("1","7","/steer"))
+            g.receive(message("1","7","/queue"))
+            g.receive(message("1","7","/queue first"))
+            let .Some(first) = g.claim() else { fail std.sys.io(.Invalid,"first") }
+            assert first.text == "first"
+            g.receive(message("1","7","/queue second"))
+            let media = message("1","7","/steer")
+            let path = temp.join("cache/images/p.png")?
+            std.sys.Fs.make_dir_all(temp.join("cache/images")?)?
+            std.sys.write_text(path,"pixels")?
+            let file = hermes.core.Obj.new()
+            file.text("mime","image/png")
+            file.text("path",path)
+            media.attachments.push(hermes.core.Obj.done(move file))
+            g.receive(media)
+            g.receive(message("1","7","/steer change"))
+            assert (g.active[0].take_steer(g.profile) ?? "").ends_with("change")
+            let report = hermes.core.TurnReport { ending:.Answered,text:"done" }
+            g.finish(first.turn_id,report)
+            let .Some(second) = g.claim() else { fail std.sys.io(.Invalid,"second") }
+            assert second.text == "second"
+            g.finish(second.turn_id,report)
+            let .Some(third) = g.claim() else { fail std.sys.io(.Invalid,"third") }
+            assert third.attachments.len() == 1 && g.active[0].message.message_id == media.message_id
+        }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.sent[0].text == "Usage: /steer <prompt>  (no agent is running; sending as a normal message)"
+        assert log.sent[1].text == "Usage: /queue <prompt>"
+        assert log.sent[2].text == "Queued for the next turn."
+        assert log.sent[3].text == "Queued for the next turn. (2 queued)"
+        assert log.sent[4].text == "⏩ Steer queued into current run — arrives after the next tool call: 'change'"
+    }
+}
+
+test "plan learn and installed bundles become prompts only for the granted profile" {
+    provide { ChatDefaults, std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = Profile { name:"default",home:temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7,8")
+        p.config = std.json.Value.parse(r#"{"platforms":{"telegram":{"extra":{"allow_admin_from":["7"],"user_allowed_commands":["one"]}}}}"#)?
+        let home = p.home.clone()
+        for name in ["one","two"] {
+            std.sys.Fs.make_dir_all("$home/skills/$name")?
+            std.sys.write_text("$home/skills/$name/SKILL.md","---\nname: $name\n---\nInstructions $name")?
+        }
+        let g = Gateway { profile:p }
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        provide { Chat(script) } {
+            g.receive(message("1","7","/bundles"))
+            std.sys.Fs.make_dir_all("$home/skill-bundles")?
+            std.sys.write_text("$home/skill-bundles/both.yaml","name: both\nskills: [one, two]\ndescription: Pair")?
+            g.receive(message("1","7","/bundles"))
+            g.receive(message("1","7","/both task"))
+            g.receive(message("1","7","/learn this"))
+            g.receive(message("1","7","/plan this"))
+            g.receive(message("1","8","/one /two task"))
+            g.receive(message("1","8","/one task"))
+            assert g.pending.len() == 4
+            assert g.pending[0].text.contains("Skills loaded: one, two")
+            assert g.pending[1].text == hermes.skills.learn("this",60)
+            assert g.pending[2].text.contains("Task to plan:\nthis\n")
+            assert g.pending[3].text.contains("Instructions one") && !g.pending[3].text.contains("Instructions two")
+        }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.sent[0].text.contains("No skill bundles installed.")
+        assert log.sent[1].text == "**Skill Bundles** (1 installed):\n\n• `/both` — Pair _(2 skills)_\n    · one\n    · two\n\nInvoke a bundle with `/<slug>` to load all its skills."
+        assert log.sent[2].text == "Learning a skill from what you described…"
+        assert log.sent[3].text == "Planning: this"
+    }
+}
+
+test "status reports the current chat and hides it from egress only grants" {
+    provide { ChatDefaults, std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = Profile { name:"default",home:temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7,8")
+        p.config = std.json.Value.parse(r#"{"model":{"default":"scripted","provider":"test"},"platforms":{"telegram":{"extra":{"allow_admin_from":["7"],"user_allowed_commands":["status-egress"]}}}}"#)?
+        let m = message("1","7","/status")
+        let id = p.route(m.source,false)?
+        let db = hermes.store.open(temp.join("state.db")?)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec_params("UPDATE sessions SET title='Secret title',input_tokens=1220,output_tokens=14 WHERE id=?",[bsqlite.OwnedVal.text(id)])?
+        let g = Gateway { profile:p.clone(),active:[Active { key:p.session_key(m.source),id:"t",session_id:id.clone(),message:m.clone(),queue:[m.clone()] }] }
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        provide { Chat(script) } {
+            g.sweep(["telegram","discord"])
+            g.receive(m)
+            g.receive(message("1","8","/status"))
+        }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.sent[0].text.contains("**Session ID:** `$id`\n**Title:** Secret title")
+        assert log.sent[0].text.contains("**Model:** `scripted` (test)")
+        assert log.sent[0].text.contains("**Lifetime tokens billed:** 1,234")
+        assert log.sent[0].text.contains("**Agent Running:** Yes ⚡\n**Queued follow-ups:** 1")
+        assert log.sent[0].text.ends_with("**Connected Platforms:** telegram, discord")
+        assert log.sent[1].text == "Egress proxy status is not ported yet."
+    }
+}
+
+test "the host sees stable native admission IDs for redelivery and a distinct ID for an edit" {
+    provide { ChatDefaults, std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = Profile { name:"work",home:temp.path() }
+        p.env.insert("SLACK_ALLOWED_USERS","u")
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let raw = hermes.platforms.kit.Inbound {
+            source:hermes.platforms.kit.Source { platform:"slack",chat_id:"c",user_id:.Some("u"),message_id:.Some("slack:private:handle") }
+            text:"please help", message_id:"m"
+        }
+        let session = ""
+        provide { Chat(script) } {
+            for id in ["m","m","m:edit:2"] {
+                let g = Gateway { profile:p.clone() }
+                if id != "m" { raw.edit_revision = .Some("2") }
+                let .Message(m) = incoming("work",.Message(raw.clone())) else { fail std.sys.io(.Invalid,"message") }
+                g.receive(m)
+                let .Some(next) = g.claim_for_host() else { fail std.sys.io(.Invalid,"claim") }
+                assert next.principal_id == r#"messaging:["work","slack","c",null,"u"]"#
+                assert next.request_id == id && next.turn.text == "please help"
+                if session.is_empty() { session = next.turn.session_id.clone() }
+                assert next.turn.session_id == session
+                assert g.active[0].message.reply_target() == "slack:private:handle"
+            }
+        }
+    }
+}
+
+test "Signal hashes only model metadata and steer origins while routing keeps original identifiers" {
+    provide { ChatDefaults, std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = Profile { name:"work",home:temp.path(),config:std.json.Value.parse(r#"{"privacy":{"redact_pii":true}}"#)? }
+        p.env.insert("SIGNAL_ALLOWED_USERS","+15550000001")
+        let s = Source { profile:"work",platform:"signal",user_id:"+15550000001",chat_id:"group:+15550000002",
+            thread_id:"topic",scope_id:"scope",user_id_alt:"alt-8",message_id:"native-source" }
+        let m = Inbound { source:s.clone(),message_id:"native-7",text:"hello" }
+        let g = Gateway { profile:p.clone() }
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        provide { Chat(script) } {
+            g.receive(m)
+            let .Some(turn) = g.claim() else { fail std.sys.io(.Invalid,"claim") }
+            assert turn.system.contains("DM with user_8e89f1d43d07")
+            assert turn.system.contains("group:cf7bd9df7ceb") && !turn.system.contains("+1555")
+            let bot = m.clone()
+            bot.source.is_bot = true
+            let origin = bot.steer_text(p)
+            assert origin.contains(r#""from_bot":true"#) && origin.contains("fa0e8fc88463") && !origin.contains("native-source")
+            assert origin.contains("user_8e89f1d43d07") && origin.contains("user_1588b95e45e5")
+            assert origin.contains("group:cf7bd9df7ceb") && origin.contains("23d611a6f6f8")
+            assert origin.contains("0df2d9a17ae4") && origin.contains("5f161c914988") && origin.contains("00e13ed7af55")
+            assert !origin.contains("+1555") && origin.ends_with("hello")
+            assert g.active[0].key.contains("group:+15550000002") && g.active[0].message.source.user_id == s.user_id
+            g.finish(turn.turn_id,hermes.core.TurnReport { ending:.Answered,text:"answer" })
+        }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.sent[0].source.chat_id == s.chat_id && log.sent[0].reply_to == "native-7"
+        p.pii_safe_platforms.push("custom")
+        for platform in ["custom","bluebubbles","telegram","whatsapp"] {
+            s.platform = platform.clone()
+            assert p.model_source(s).user_id == "user_8e89f1d43d07"
+        }
+        s.platform = "discord"
+        assert p.model_source(s).user_id == s.user_id
+        p.config = .Null
+        assert m.steer_text(p).contains("+15550000001")
+    }
+}
+
+test "stop distinguishes pending and idle work and reaches only authorized runs in the same thread" {
+    provide { ChatDefaults, std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = Profile { name:"default",home:temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7,8")
+        p.config = std.json.Value.parse(r#"{"thread_sessions_per_user":true}"#)?
+        let g = Gateway { profile:p.clone() }
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        provide { Chat(script) } {
+            g.receive(message("1","7","hello"))
+            g.receive(message("1","7","/stop"))
+            assert g.pending.is_empty()
+            g.receive(message("1","7","/stop"))
+            let stop = message("-42","7","/stop")
+            stop.source.chat_type = "group"
+            stop.source.thread_id = "T"
+            for (chat,thread) in [("-42","T"),("-42","T2"),("-43","T"),("-42","")] {
+                let item = message(chat,"8","run")
+                item.source.chat_type = "group"
+                item.source.thread_id = thread.clone()
+                g.receive(item)
+                assert g.claim().is_some()
+            }
+            let refused = stop.clone()
+            refused.source.user_id = "9"
+            g.receive(refused)
+            assert !g.active.any({ a => a.stopped })
+            g.receive(stop)
+            assert g.active[0].stopped && !g.active[1].stopped && !g.active[2].stopped && !g.active[3].stopped
+            stop.source.thread_id = ""
+            g.receive(stop)
+            assert g.active[1].stopped && !g.active[2].stopped && g.active[3].stopped
+            g.receive(message("1","7","/v"))
+        }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.sent[0].text == "⚡ Stopped. The agent hadn't started yet — you can continue this session."
+        assert log.sent[1].text == "No active task to stop."
+        assert log.sent[2].text == "⚡ Stopped. You can continue this session."
+        assert log.sent[4].text == "Hermes Agent v${hermes.cli.VERSION} (${hermes.cli.DATE})"
+    }
+}
+
+test "yolo rechecks admins and single sender scope persists per session and stops at reset" {
+    provide { ChatDefaults, std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = Profile { name:"default",home:temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7,8")
+        p.config = std.json.Value.parse(r#"{"approvals":{"timeout":0,"destructive_slash_confirm":false},"platforms":{"telegram":{"extra":{"allow_admin_from":["7"],"user_allowed_commands":["yolo"]}}}}"#)?
+        let log = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move log)
+        let g = Gateway { profile:p.clone() }
+        provide { Chat(log) } {
+            g.receive(message("1","8","/yolo"))
+            let shared = message("1","7","/yolo")
+            shared.source.shared_session = true
+            g.receive(shared)
+            shared.source.shared_session = false
+            shared.source.chat_type = "group"
+            shared.source.thread_id = "T"
+            g.receive(shared)
+            g.receive(message("1","7","/yolo"))
+            let sent = std.sync.Shared.with_mutex(log) { mut data => data.sent.clone() }
+            assert sent[0].text == "Only gateway admins can turn on YOLO mode."
+            assert sent[1].text.starts_with("YOLO mode can't") && sent[2].text == sent[1].text
+            assert sent[3].text.starts_with("⚡ YOLO mode **ON**")
+            let restarted = Gateway { profile:p.clone() }
+            restarted.receive(message("1","7","one"))
+            let .Some(first) = restarted.claim() else { fail std.sys.io(.Invalid,"first") }
+            restarted.receive(message("2","7","two"))
+            let .Some(second) = restarted.claim() else { fail std.sys.io(.Invalid,"second") }
+            let state = std.sync.Shared.new_mutex(move restarted)
+            defer std.sync.Shared.release_mutex(move state)
+            provide { ChatStage(state) } {
+                assert hermes.core.Stage.approve(first.turn_id,"test","rule","why") == .Once
+                assert hermes.core.Stage.approve(second.turn_id,"test","rule","why") == .Deny
+                std.sync.Shared.with_mutex(state) { mut live => live.receive(message("1","7","/yolo")) }
+                assert hermes.core.Stage.approve(first.turn_id,"test","rule","why") == .Deny
+            }
+            g.receive(message("1","7","/yolo"))
+            g.receive(message("1","7","/reset"))
+            g.receive(message("1","7","after"))
+            assert g.claim().is_some() && !g.active[0].yolo
+        }
+    }
+}
+
+test "destructive new reset and undo wait for the requester button or typed approve always and cancel" {
+    provide { ChatDefaults, std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = Profile { name:"default",home:temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7,8")
+        p.config = std.json.Value.parse(r#"{"approvals":{"approvers":[]}}"#)?
+        let log = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move log)
+        let g = Gateway { profile:p.clone() }
+        let m = message("1","7","/new Example")
+        let first = p.route(m.source,false)?
+        provide { Chat(log) } {
+            g.receive(m)
+            assert p.route(m.source,false)? == first && g.confirmations.len() == 1
+            g.receive(message("1","8","/approve"))
+            assert g.confirmations.len() == 1
+            let press = hermes.platforms.kit.Press {
+                source: hermes.platforms.kit.Source { platform:"telegram",chat_id:"1",user_id:.Some("7") }
+                kind:.Confirm,prompt_id:g.confirmations[0].id.clone(),value:"once"
+            }
+            g.receive(message("1","7","/cancel"))
+            assert p.route(m.source,false)? == first && g.confirmations.is_empty()
+            g.receive(m)
+            let .Message(stale) = incoming("default",.Pressed(press.clone())) else { fail std.sys.io(.Invalid,"press") }
+            g.receive(stale)
+            assert g.confirmations.len() == 1 && p.route(m.source,false)? == first
+            press.prompt_id = g.confirmations[0].id.clone()
+            let .Message(once) = incoming("default",.Pressed(press)) else { fail std.sys.io(.Invalid,"press") }
+            g.receive(once)
+            let id = p.route(m.source,false)?
+            assert id != first && p.title(m.source,"").ends_with("Title: **Example**")
+            let db = hermes.store.open(p.database())?
+            defer bsqlite.Database.close(move db)
+            let _ = hermes.store.append_batch(mut db,id,[hermes.core.Message.text(.User,"question"),hermes.core.Message.text(.Assistant,"answer")])?
+            g.receive(message("1","7","/undo"))
+            assert g.confirmations[0].command == "undo"
+            g.receive(message("1","7","/approve"))
+            assert p.undo(m.source,"") == "Nothing to undo."
+            g.receive(message("1","7","/reset"))
+            assert g.confirmations[0].command == "new" && p.route(m.source,false)? == id
+            g.receive(message("1","7","/always"))
+            assert p.route(m.source,false)? != id
+            let loaded = load_profile("default",temp.path(),p.env)?
+            assert hermes.core.flag_at(loaded.setting("approvals"),"destructive_slash_confirm") == .Some(false)
+            g.receive(m)
+            assert g.confirmations.is_empty()
+            let sent = std.sync.Shared.with_mutex(log) { mut data => data.sent.clone() }
+            assert sent[0].card is .Some(card) && card.kind == .Confirm && card.buttons.len() == 3
+            assert sent[1].text == "Only 7 can answer this approval."
+            assert sent[2].text == "🟡 /new cancelled. Conversation unchanged."
+            assert sent[6].text.starts_with("↩️ Undid 1 turn(s) (2 message(s)).\nBacked up to: \"question\"")
+        }
+    }
+}
+
+test "resume scopes listing search numbers titles and IDs to the caller and clears overrides" {
+    provide { ChatDefaults, std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = Profile { name:"default",home:temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7,8")
+        let log = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move log)
+        let g = Gateway { profile:p.clone() }
+        let s = message("1","7","").source
+        let other = message("2","8","").source
+        provide { Chat(log) } {
+            g.receive(message("1","7","/sessions"))
+            let sent = std.sync.Shared.with_mutex(log) { mut data => data.sent.clone() }
+            assert sent[0].text == "`/sessions` is now `/resume`."
+            let first = p.route(s,false)?
+            assert p.title(s,"Project A").ends_with("**Project A**")
+            let foreign = p.route(other,false)?
+            assert p.title(other,"Other user").ends_with("**Other user**")
+            let second = p.route(s,true)?
+            let list = g.resume(s,"")
+            assert list.contains("1. **Project A** — `$first`") && list.contains("• **—** (current) — `$second`")
+            assert !list.contains(foreign) && !g.resume(s,"all").contains("Other user")
+            assert g.resume(s,foreign).starts_with("No session found") && g.resume(s,"Other user").starts_with("No session found")
+            assert p.route(s,false)? == second
+            assert g.resume(s,"search Project").contains("Project A")
+            assert g.resume(s,"search") == "Usage: `/resume search <query>`"
+            assert g.resume(s,"2").starts_with("Resume index 2 is out of range.")
+            assert g.yolo(s).starts_with("⚡")
+            g.receive(message("1","7","/resume 1"))
+            assert p.route(s,false)? == first
+            let (entry,_) = p.route_info(s,false,false)?
+            assert !yolo_enabled(entry)
+            assert g.resume(s,"full").contains(second) && !g.resume(s,"").contains(second)
+            assert g.resume(s,second).starts_with("↻ Resumed session")
+            assert g.resume(s,"\"Project A\"") == "↻ Resumed session **Project A**. Conversation restored."
+            assert p.route(s,false)? == first && p.route(other,false)? == foreign
+            g.profile.config = std.json.Value.parse(r#"{"platforms":{"telegram":{"extra":{"allow_admin_from":["7"]}}}}"#)?
+            assert g.resume(s,"all").contains("Other user")
+            assert !g.resume(other,"all").contains("Project A")
+        }
+    }
+}
+
+test "model validates declared choices before applying session one turn reset and global switches" {
+    provide { std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly, http.Client.Stub(.empty()), Models.Live, hermes.core.HostMethods.None, hermes.core.SideModel.None } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = Profile { name:"default",home:temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7")
+        p.env.insert("DEEPSEEK_API_KEY","fake-credential")
+        p.env.insert("HERMES_MANAGED_DIR",temp.join("managed")?)
+        p.config = std.json.Value.parse(r#"{"model":{"default":"base","provider":"deepseek"},"providers":{"deepseek":{"models":["base","first","second"]}}}"#)?
+        let log = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move log)
+        let g = Gateway { profile:p.clone() }
+        let s = message("1","7","").source
+        provide { Chat(log) } {
+            g.receive(message("1","7","/model first --session --reasoning high"))
+            assert g.model(s,"").starts_with("Current: `first`")
+            assert !std.sys.Fs.read_text(temp.join("sessions/sessions.json")?)?.contains("fake-credential")
+            let restored = Gateway { profile:p.clone() }
+            assert restored.model(s,"").starts_with("Current: `first`")
+            assert g.model(s,"second --once --reasoning low").contains("next turn only")
+            g.receive(message("1","7","one"))
+            let .Some(first) = g.claim() else { fail std.sys.io(.Invalid,"one") }
+            assert first.model == "second" && first.provider == "deepseek" && first.effort == .Some("low")
+            g.receive(message("1","7","/model second --global"))
+            g.finish(first.turn_id,hermes.core.TurnReport { ending:.Answered,text:"received" })
+            g.receive(message("1","7","two"))
+            let .Some(second) = g.claim() else { fail std.sys.io(.Invalid,"two") }
+            assert second.model == "first" && second.effort == .Some("high")
+            g.finish(second.turn_id,hermes.core.TurnReport { ending:.Answered,text:"received" })
+            assert g.model(s,"reset") == "Session model override cleared — now using `base` (the channel/global default). Conversation history kept."
+            assert g.model(s,"second --global").contains("Saved to config.yaml")
+            assert load_profile("default",temp.path(),p.env)?.default_model().model == "second"
+            g.receive(message("1","7","after save"))
+            let .Some(saved) = g.claim() else { fail std.sys.io(.Invalid,"after save") }
+            assert saved.model == "second" && saved.effort.is_none()
+            assert http.ClientStubCtrl.request_count() == 0
+            assert g.model(s,"first --once --global").starts_with("Error: /model --once")
+        }
+    }
+}
+
+priv layer Commands(calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>): hermes.core.HostMethods {
+    fn call(method: str, params: std.json.Value) -> hermes.core.MethodReply {
+        if method != "command.dispatch" { return .NotMine }
+        let name = hermes.core.text_or(params, "name", "")
+        let arg = hermes.core.text_or(params, "arg", "")
+        std.sync.Shared.with_mutex(calls) { mut log => log.push("$name $arg") }
+        if arg == "unknown" { return .NotMine }
+        if arg == "refused" { return .Refused { code: 400, message: "Unavailable", data: .Null } }
+        let reply = hermes.core.Obj.new()
+        reply.text("output", "Handled $arg")
+        .Done(hermes.core.Obj.done(move reply))
+    }
+}
+
+test "only authorized command callers reach host dispatch for personality pause and rollback" {
+    provide { std.sys.Host, hermes.core.CommandGuard.AskUnlessReadOnly, hermes.core.Hooks.None } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let calls = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move calls)
+        let p = Profile { name: "default", home: temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS", "7,8")
+        p.config = std.json.Value.parse(r#"{"platforms":{"telegram":{"extra":{"allow_admin_from":["7"],"user_allowed_commands":[]}}}}"#)?
+        let g = Gateway { profile: p }
+        provide { Chat(script), Commands(calls), Models.Off, hermes.core.SideModel.None } {
+            for cmd in ["/personality pirate", "/pause off", "/rollback diff 2"] {
+                g.receive(message("1", "9", cmd))
+                g.receive(message("1", "8", cmd))
+            }
+            assert std.sync.Shared.with_mutex(calls) { mut log => log.is_empty() }
+            std.sync.Shared.with_mutex(script) { mut log => log.sent.clear() }
+            g.receive(message("1", "7", "/personality pirate"))
+            g.receive(message("1", "7", "/pause off"))
+            g.receive(message("1", "7", "/rollback diff 2"))
+            g.receive(message("1", "7", "/pause refused"))
+            g.receive(message("1", "7", "/rollback unknown"))
+        }
+        let log = std.sync.Shared.with_mutex(calls) { mut data => data.clone() }
+        assert log.len() == 5 && log[0] == "personality pirate" && log[1] == "pause off" && log[2] == "rollback diff 2"
+        let sent = std.sync.Shared.with_mutex(script) { mut data => data.sent.clone() }
+        assert sent.len() == 5 && sent[0].text == "Handled pirate" && sent[1].text == "Handled off" && sent[2].text == "Handled diff 2"
+        assert sent[3].text == "Unavailable" && sent[4].text == "/rollback is not ported yet."
+        assert g.pending.is_empty()
+    }
+}
+
+test "kit reactions follow channel settings exclude private replies and cancel or fail on the original message" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let p = Profile { name:"default",home:"/home" }
+        assert p.reactions("discord") && p.reactions("slack") && p.reactions("signal") && !p.reactions("telegram")
+        p.config = std.json.Value.parse(r#"{"platforms":{"telegram":{"extra":{"reactions":true}},"discord":{"extra":{"reactions":false}}}}"#)?
+        assert p.reactions("telegram") && !p.reactions("discord")
+        p.env.insert("DISCORD_REACTIONS","true")
+        p.env.insert("SLACK_REACTIONS","false")
+        p.env.insert("TELEGRAM_REACTIONS","no")
+        assert p.reactions("discord") && !p.reactions("slack") && !p.reactions("telegram")
+        let m = message("1","7","steered")
+        let g = Gateway { profile:p, active:[Active { id:"turn",key:"key",session_id:"s",message:m,original_id:"first" }] }
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let updates = std.sync.Channel.unbounded<Option<Output>>()
+        defer std.sync.Channel.release(move updates)
+        provide { hermes.platforms.kit.Inbox.Queue, Transport(script), Platform("default") } {
+            g.react(updates,"turn",.None)
+            g.profile.env.insert("TELEGRAM_REACTIONS","true")
+            g.react(updates,"turn",.Some(.Failed))
+            g.react(updates,"turn",.Some(.Interrupted))
+            g.active[0].stopped = true
+            g.react(updates,"turn",.Some(.Answered))
+            g.active[0].message.private_reply = .Some("opaque")
+            g.react(updates,"turn",.None)
+            let _ = updates.send(.None)
+            reactions(updates)
+        }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.sent.is_empty() && log.reactions.len() == 3
+        let (_,id,failed) = log.reactions[0]
+        let (_,_,cancelled) = log.reactions[1]
+        let (_,_,late) = log.reactions[2]
+        assert id == "first" && failed == .Failure && cancelled == .Cancelled && late == .Cancelled
+    }
+}
+
+test "durable gateway recovers a chat FIFO across epochs without rerunning the interrupted turn or redeliveries" {
+    provide { ChatDefaults, std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let p = Profile { name:"default",home:temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7")
+        p.env.insert("HERMES_GATEWAY_BUSY_INPUT_MODE","queue")
+        let db = hermes.store.open(p.database())?
+        defer bsqlite.Database.close(move db)
+        let old = Gateway { profile:p.clone(),authority_epoch:hermes.store.begin_epoch(mut db,"old")? }
+        provide { Chat(script) } {
+            let first = message("1","7","first")
+            let second = message("1","7","second")
+            second.context = "original context\n"
+            old.receive(message("1","8","no"))
+            old.receive(first)
+            old.receive(first)
+            assert old.pending.len() == 1
+            let .Some(started) = old.claim() else { fail std.sys.io(.Invalid,"first") }
+            old.receive(second)
+            old.receive(second)
+            assert old.active[0].queue.len() == 1
+            let interrupted = old.active[0].message.admission_id.clone()
+            let queued = old.active[0].queue[0].admission_id.clone()
+            let principal = first.source.principal()
+            let epoch = hermes.store.begin_epoch(mut db,"replacement")?
+            let .Some(prior) = hermes.store.receipt(mut db,principal,interrupted)? else { fail std.sys.io(.Invalid,"prior") }
+            assert prior.status == "terminal" && prior.outcome == .Some("interrupted")
+            let other = Gateway { profile:p.clone(),authority_epoch:epoch }
+            other.profile.name = "other"
+            other.recover()?
+            assert other.pending.is_empty()
+            let g = Gateway { profile:p.clone(),authority_epoch:epoch }
+            g.recover()?
+            g.recover()?
+            g.sweep(["slack"])
+            assert g.claim(true).is_none() && g.pending.len() == 1
+            g.sweep(["telegram"])
+            g.receive(second)
+            g.receive(message("1","7","third"))
+            assert g.pending.len() == 2 && g.pending[0].admission_id == queued
+            old.finish(started.turn_id,hermes.core.TurnReport { ending:.Answered,text:"stale" })
+            let .Some(next) = g.claim() else { fail std.sys.io(.Invalid,"second") }
+            assert next.session_id == started.session_id && next.text == "original context\nsecond"
+            g.finish(next.turn_id,hermes.core.TurnReport { ending:.Answered,text:"received second" })
+            let .Some(last) = g.claim() else { fail std.sys.io(.Invalid,"third") }
+            assert last.text == "third" && last.session_id == started.session_id
+            g.finish(last.turn_id,hermes.core.TurnReport { ending:.Answered,text:"received third" })
+            let .Some(done) = hermes.store.receipt(mut db,principal,queued)? else { fail std.sys.io(.Invalid,"done") }
+            assert done.status == "terminal" && done.outcome == .Some("completed")
+            g.receive(first)
+            g.receive(second)
+            assert g.claim().is_none()
+            assert db.query("SELECT admission_id FROM session_admissions")?.len() == 3
+        }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        let sent = log.sent.filter { o => o.frame == .Final }
+        assert sent.len() == 2 && sent[0].text == "received second" && sent[0].reply_to == "m-second"
+        assert sent[1].text == "received third" && sent[1].reply_to == "m-third"
+    }
+}
+
+test "durable gateway settles consumed steering and cancels pending and busy messages on stop" {
+    provide { ChatDefaults, std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let p = Profile { name:"default",home:temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7")
+        let db = hermes.store.open(p.database())?
+        defer bsqlite.Database.close(move db)
+        let g = Gateway { profile:p.clone(),authority_epoch:hermes.store.begin_epoch(mut db,"first")? }
+        provide { Chat(script) } {
+            g.receive(message("1","7","hello"))
+            let .Some(turn) = g.claim() else { fail std.sys.io(.Invalid,"claim") }
+            g.receive(message("1","7","/steer please"))
+            assert (g.active[0].take_steer(p) ?? "").ends_with("please")
+            g.finish(turn.turn_id,hermes.core.TurnReport { ending:.Answered,text:"steered" })
+            assert g.claim().is_none()
+            g.receive(message("1","7","again"))
+            let .Some(run) = g.claim() else { fail std.sys.io(.Invalid,"again") }
+            g.receive(message("1","7","/queue queued"))
+            g.receive(message("1","7","/steer waiting"))
+            g.receive(message("1","7","/stop"))
+            g.finish(run.turn_id,hermes.core.TurnReport { ending:.Interrupted })
+            g.receive(message("1","7","not started"))
+            g.receive(message("1","7","/stop"))
+            let replacement = Gateway { profile:p.clone(),authority_epoch:hermes.store.begin_epoch(mut db,"second")? }
+            replacement.recover()?
+            assert replacement.pending.is_empty() && replacement.claim().is_none()
+            assert db.query("SELECT admission_id FROM session_admissions WHERE outcome='steered'")?.len() == 1
+            assert db.query("SELECT admission_id FROM session_admissions WHERE outcome='cancelled'")?.len() == 3
+        }
+    }
+}
+
+priv layer Questions: hermes.core.Turns needs { hermes.core.Stage } {
+    fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        let first = hermes.core.Stage.clarify(turn.turn_id,"Choose a color",["red","blue"]) ?? "missing"
+        let second = hermes.core.Stage.clarify(turn.turn_id,"Choose a size",["small","large"]) ?? "missing"
+        hermes.core.TurnReport { ending:.Answered,text:"$first $second" }
+    }
+}
+
+priv layer Replies(script: std.sync.Shared<std.sync.Mutex<Script>>): Inbox needs { std.sys.Clock } {
+    fn next(_timeout_ms: u64) -> Input {
+        std.sys.Clock.sleep(std.time.millis(5))
+        std.sync.Shared.with_mutex(script) { mut log =>
+            if log.sent.is_empty() { return if log.inbox.len() == 2 { log.inbox.remove(0) ?? Input.Tick } else { Input.Tick } }
+            if log.sent.len() == 1 {
+                let click = hermes.platforms.kit.Press {
+                    source:hermes.platforms.kit.Source { platform:"telegram",chat_id:"1",user_id:.Some("7") }
+                    kind:.Clarify,prompt_id:log.sent[0].message_id.clone(),value:"1"
+                }
+                return incoming("default",.Pressed(click))
+            }
+            if log.sent.len() == 2 { return log.inbox.remove(0) ?? Input.Tick }
+            Input.Shutdown
+        }
+    }
+}
+
+test "clarification cards accept only the requesting sender and map button and typed numbers to choices" {
+    provide { ChatDefaults, std.sys.Host, std.tasks.PoolTasks, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = Profile { name:"default",home:temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7,8")
+        p.config = std.json.Value.parse(r#"{"agent":{"clarify_timeout":3}}"#)?
+        let script = std.sync.Shared.new_mutex(Script { inbox:[.Message(message("1","7","go")),.Message(message("1","7","1"))] })
+        defer std.sync.Shared.release_mutex(move script)
+        let state = std.sync.Shared.new_mutex(Gateway { profile:p.clone() })
+        defer std.sync.Shared.release_mutex(move state)
+        provide { Chat(script), Replies(script), ChatStage(state), Questions } {
+            let a = Active { key:"k",session_id:"s",id:"turn",message:message("1","7","ask"),prompt:"q",question:.Some(Question { choices:["A"] }) }
+            let narrow = p.clone()
+            narrow.config = std.json.Value.parse(r#"{"approvals":{"approvers":[]}}"#)?
+            assert !a.answer(narrow,message("1","8","1"))
+            let .Some(q) = a.question else { fail std.sys.io(.Invalid,"question") }
+            assert q.answer.is_none() && !a.answer(p,message("1","7","/stop"))
+            assert run(state) == 0
+        }
+        let log = std.sync.Shared.with_mutex(script) { mut data => data.clone() }
+        assert log.sent.len() == 3 && log.sent[2].text == "blue small"
+        assert log.sent[0].message_id != log.sent[1].message_id && log.sent[0].text.contains("Choose a color")
+        assert log.sent[1].text.contains("Choose a size")
+    }
+}
+
+test "verbose is opt-in cycles per platform and persists explicit modes in the served home" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let g = Gateway { profile:Profile { name:"default",home:temp.path() } }
+        g.profile.env.insert("HERMES_MANAGED_DIR",temp.join("managed")?)
+        assert g.visible_command("verbose").is_none()
+        assert g.profile.save("display.tool_progress_command",.Bool(true))
+        assert g.visible_command("verbose").is_some()
+        for mode in ["new","all","verbose","log","off"] {
+            let text = g.profile.verbose("telegram","")
+            assert text.starts_with("⚙️ Tool progress: **${std.text.ascii_upper_str(mode)}**")
+            assert text.ends_with("_(saved for **telegram** — takes effect on next message)_")
+            let loaded = load_profile("default",temp.path(),g.profile.env)?
+            assert loaded.display("telegram","tool_progress").as_str() == .Some(mode.clone())
+            assert loaded.display("slack","tool_progress").as_str() == .Some("off")
+        }
+        assert g.profile.verbose("telegram","all").starts_with("⚙️ Tool progress: **ALL**")
+        assert g.profile.verbose("telegram","typo").starts_with("Usage:")
+        assert g.profile.display("telegram","tool_progress").as_str() == .Some("all")
+    }
+}
+
+priv layer LedgerTransport(script: std.sync.Shared<std.sync.Mutex<Script>>, path: str): Adapter
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    fn send(output: Output) -> Receipt {
+        let db = hermes.store.open(path,.Reader) ?? return .Refused
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("SELECT content FROM delivery_obligations WHERE state='attempting'") ?? return .Refused
+        if rows.len() != 1 || rows.rows[0].vals[0].as_str() != .Some(output.text.clone()) { return .Refused }
+        std.sync.Shared.with_mutex(script) { mut data => data.sent.push(output.clone()) }
+        match output.text {
+            "partly sent" => .Ambiguous,
+            "permanent" => .Permanent("forbidden"),
+            _ => .Sent("sent"),
+        }
+    }
+}
+
+test "reply ledger recovers only dead owners on connected channels and marks the first send before IO" {
+    provide { ChatDefaults, std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = Profile { name:"default",home:temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7")
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let db = hermes.store.open(p.database())?
+        defer bsqlite.Database.close(move db)
+        let pid = std.sys.Process.pid().to_u64()
+        let owner = hermes.store.Owner { pid:pid.to_i64(),started:(start_time(pid) ?? 0).to_i64() }
+        let dead = hermes.store.Owner { pid:pid.to_i64(),started:owner.started+1 }
+        let old = Gateway { profile:p.clone(),authority_epoch:hermes.store.begin_epoch(mut db,"first")?,owner:.Some(dead) }
+        provide { LedgerTransport(script,p.database()) } {
+            old.receive(message("1","7","first"))
+            let .Some(turn) = old.claim() else { fail std.sys.io(.Invalid,"claim") }
+            let delivery = old.delivery(old.active[0],"reply")
+            assert delivery.is_some() && old.active[0].settle(p,.Answered,delivery)
+            let g = Gateway { profile:p.clone(),authority_epoch:hermes.store.begin_epoch(mut db,"replacement")?,owner:.Some(owner) }
+            g.recover()?
+            assert g.pending.is_empty() && !turn.turn_id.is_empty()
+            g.sweep(["slack"])
+            assert std.sync.Shared.with_mutex(script) { mut data => data.sent.is_empty() }
+            g.sweep(["telegram"])
+            g.retry_replies("telegram",true)?
+            assert std.sync.Shared.with_mutex(script) { mut data => data.sent.len() } == 1
+            g.receive(message("1","7","first"))
+            assert g.claim().is_none()
+            for text in ["success","partly sent","permanent"] {
+                g.receive(message("1","7",text))
+                let .Some(next) = g.claim() else { fail std.sys.io(.Invalid,"again") }
+                g.finish(next.turn_id,hermes.core.TurnReport { ending:.Answered,text:text.clone() })
+            }
+            assert db.query("SELECT 1 FROM delivery_obligations WHERE state='delivered'")?.len() == 2
+            assert db.query("SELECT 1 FROM delivery_obligations WHERE state='abandoned'")?.len() == 1
+            assert db.query("SELECT 1 FROM delivery_obligations WHERE state='failed' AND content='partly sent'")?.len() == 1
+            g.retry_replies("telegram",false)?
+            let log = std.sync.Shared.with_mutex(script) { mut data => data.sent.clone() }
+            assert log.len() == 4 && log[0].text == "reply" && log[0].reply_to == "m-first" && log[0].source.chat_id == "1"
+        }
+    }
+}
+
+priv layer Refusals(calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Adapter {
+    fn send(output: Output) -> Receipt {
+        std.sync.Shared.with_mutex(calls) { mut data => data.push(output.text.clone()) }
+        if output.text == "ok" { return .Sent("sent") }
+        .Permanent(output.text.clone())
+    }
+}
+
+test "only whole chat failures block repeated deliveries until a trusted inbound or a successful reply" {
+    provide { ChatDefaults, std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = Profile { name:"default",home:temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7")
+        let calls = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move calls)
+        let g = Gateway { profile:p.clone() }
+        provide { Refusals(calls) } {
+            let m = message("1","7","hi")
+            for reason in ["not_found","forbidden","chat_not_found"] {
+                assert p.deliver(Delivery { target:"telegram:1:thread",message:reason.clone() }).is_error
+                if reason == "not_found" { assert !p.unreachable(m.source); continue }
+                assert p.unreachable(m.source)
+                let skipped = p.deliver(Delivery { target:"telegram:1",message:"blocked" })
+                assert skipped.is_error && skipped.text.contains("dead_target")
+                if reason == "forbidden" {
+                    g.receive(message("1","8","unknown"))
+                    assert p.unreachable(m.source)
+                    g.receive(m)
+                } else {
+                    assert p.send_final(m,"ok","") is .Sent(_)
+                }
+                assert !p.unreachable(m.source)
+            }
+            assert !p.deliver(Delivery { target:"telegram:1",message:"ok" }).is_error
+            assert std.sync.Shared.with_mutex(calls) { mut data => !data.contains("blocked") }
+        }
+    }
+}
+
+test "a mid-turn Telegram start ping stays silent and unconsumed steering becomes the next turn once" {
+    provide { ChatDefaults, std.sys.Host, hermes.core.Hooks.None, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = Profile { name:"default",home:temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS","7")
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        let g = Gateway { profile:p }
+        provide { Chat(script) } {
+            g.receive(message("1","7","first"))
+            let .Some(first) = g.claim() else { fail std.sys.io(.Invalid,"first") }
+            g.receive(message("1","7","/start payload"))
+            assert std.sync.Shared.with_mutex(script) { mut data => data.sent.is_empty() }
+            assert !g.active[0].stopped && g.active[0].steer.is_empty() && g.active[0].queue.is_empty()
+            g.receive(message("1","7","/steer last"))
+            assert g.active[0].steer.len() == 1
+            g.finish(first.turn_id,hermes.core.TurnReport { ending:.Answered,text:"one" })
+            let .Some(last) = g.claim() else { fail std.sys.io(.Invalid,"last") }
+            assert last.session_id == first.session_id && last.text == "last"
+            g.finish(last.turn_id,hermes.core.TurnReport { ending:.Answered,text:"two" })
+            assert g.claim().is_none()
+        }
+    }
+}
+
+test "a waiting message gets one stall warning per idle episode and never interrupts the turn" {
+    provide { std.sys.Host, hermes.core.CommandGuard.AskUnlessReadOnly, hermes.core.Hooks.None } {
+        let p = Profile { name:"default",home:"" }
+        let a = Active { key:"k",id:"turn",session_id:"s",message:message("1","7","first") }
+        let state = std.sync.Shared.new_mutex(Gateway { profile:p,active:[a] })
+        defer std.sync.Shared.release_mutex(move state)
+        let script = std.sync.Shared.new_mutex(Script {})
+        defer std.sync.Shared.release_mutex(move script)
+        provide { Chat(script),ChatStage(state) } {
+            let second = 1000000000u64
+            hermes.core.Stage.emit("turn",.TurnStarted("s"))
+            std.sync.Shared.with_mutex(state) { mut g =>
+                let start = g.active[0].activity.last_ns ?? 0
+                g.check_stalls(start + 300*second)
+                g.active[0].queue.push(message("1","7","waiting"))
+                g.check_stalls(start + 299*second)
+            }
+            assert std.sync.Shared.with_mutex(script) { mut data => data.sent.is_empty() }
+            std.sync.Shared.with_mutex(state) { mut g =>
+                let start = g.active[0].activity.last_ns ?? 0
+                g.check_stalls(start + 300*second)
+                g.check_stalls(start + 330*second)
+            }
+            assert std.sync.Shared.with_mutex(script) { mut data => data.sent.len() } == 1
+            hermes.core.Stage.emit("turn",.Reasoning("thinking"))
+            std.sync.Shared.with_mutex(state) { mut g =>
+                let fresh = g.active[0].activity.last_ns ?? 0
+                g.profile.config = std.json.Value.parse(r#"{"agent":{"session_stall_timeout":60}}"#) ?? .Null
+                g.check_stalls(fresh + 20*second)
+                g.check_stalls(fresh + 60*second)
+                g.profile.config = .Null
+                g.profile.env.insert("HERMES_SESSION_STALL_TIMEOUT","0")
+                g.check_stalls(fresh + 600*second)
+                g.profile.env.insert("HERMES_SESSION_STALL_TIMEOUT","120")
+                g.check_stalls(fresh + 90*second)
+                g.check_stalls(fresh + 120*second)
+            }
+            assert !hermes.core.Stage.stopped("turn")
+        }
+        let sent = std.sync.Shared.with_mutex(script) { mut data => data.sent.clone() }
+        assert sent.len() == 3 && sent[0].reply_to == "m-waiting"
+        assert sent[0].text == "⚠️ I seem to be stuck (no activity for 5 min). Send /stop to cancel the current task, or /new to start a fresh conversation."
+        assert sent[1].text.contains("for 1 min") && sent[2].text.contains("for 2 min")
+    }
+}

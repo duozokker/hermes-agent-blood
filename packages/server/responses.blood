@@ -1,0 +1,562 @@
+/// `POST /v1/responses`: one turn in the OpenAI Responses shape, whole or as events, kept so that the
+/// next request can continue it.
+namespace hermes.server
+
+/// `truncation: auto` keeps this many of the newest messages.
+priv const AUTO_TRUNCATION: u64 = 100
+priv const AUDIO_GONE: str = "[audio omitted: not kept after the request settled]"
+
+/// What a finished response needs besides the turn itself.
+pub struct Exchanged {
+    pub id: str
+    pub created: u64
+    pub model: str
+    /// The model the client chose, when it did.
+    pub selection: str = ""
+    pub session_id: str
+    pub conversation: str = ""
+    pub instructions: str = ""
+    /// The messages before this turn, and the message that started it, in the chat shape.
+    pub history: Vec<std.json.Value> = []
+    pub user: std.json.Value = .Null
+    pub store: bool = true
+    /// Longest tool output kept in the stored transcript; 0 keeps all of it.
+    pub tool_chars: u64 = 0
+}
+
+priv struct OpenReasoning { id: str, index: u64, text: str }
+priv struct OpenCall { step: Step, item_id: str, index: u64 }
+
+pub struct ResponsesFlow {
+    pub x: Exchanged
+    priv sequence: u64 = 0
+    /// Output items announced so far.
+    priv opened: u64 = 0
+    priv message: Option<(str, u64)> = .None
+    priv reasoning: Option<OpenReasoning> = .None
+    priv calls: Vec<OpenCall> = []
+    priv items: Vec<std.json.Value> = []
+    priv text: str = ""
+    /// The closing event, held back until the response is stored.
+    priv last: Option<(str, std.json.Value)> = .None
+}
+
+priv fn item_id(response: str, prefix: str, n: u64) -> str {
+    "${prefix}_${std.enc.hex_str(std.crypto.sha256("$response/$prefix/$n"))[0..24]}"
+}
+
+priv fn typed(kind: str) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    o.text("type", kind)
+    o
+}
+
+priv fn text_item(kind: str, text: str) -> std.json.Value {
+    let o = typed(kind)
+    o.text("text", text)
+    hermes.core.Obj.done(move o)
+}
+
+priv fn message_item(text: str) -> std.json.Value {
+    let o = typed("message")
+    o.text("role", "assistant")
+    o.list("content", [text_item("output_text", text)])
+    hermes.core.Obj.done(move o)
+}
+
+priv fn responses_usage(u: hermes.core.Usage) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.uint("input_tokens", u.input)
+    o.uint("output_tokens", u.output)
+    o.uint("total_tokens", u.input + u.output)
+    hermes.core.Obj.done(move o)
+}
+
+priv fn Exchanged.envelope(x: Exchanged, status: str, move output: Vec<std.json.Value>) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    o.text("id", x.id)
+    o.text("object", "response")
+    o.text("status", status)
+    o.uint("created_at", x.created)
+    o.text("model", x.model)
+    o.list("output", move output)
+    o
+}
+
+/// The object `GET /v1/responses/{id}` answers from and the next request continues.
+priv fn Exchanged.record(x: Exchanged, response: std.json.Value, history: Vec<std.json.Value>) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.put("response", response.clone())
+    o.list("conversation_history", history.clone())
+    if x.instructions.is_empty() { o.null("instructions") } else { o.text("instructions", x.instructions) }
+    o.text("session_id", x.session_id)
+    hermes.core.Obj.done(move o)
+}
+
+priv fn status_of(v: Verdict, r: hermes.core.TurnReport) -> str {
+    if v.completed { "completed" } else if r.reason == "max_turns" { "incomplete" } else if r.ending == .Interrupted { "cancelled" } else { "failed" }
+}
+
+priv fn cap(text: str, keep: u64) -> str {
+    let head = hermes.core.clip(text, keep)
+    "$head...[${text.len() - head.len()} more chars]"
+}
+
+/// Tool arguments with every long text value cut to `keep`.
+priv fn cap_arguments(raw: str, keep: u64) -> str {
+    if raw.len() <= keep { return raw.clone() }
+    let args = std.json.Value.parse(raw) catch { _ => return raw.clone() }
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(args) { k, v =>
+        if v is .Str(s) && s.len() > keep { o.text(k, cap(s, keep)) } else { o.put(k, v.clone()) }
+    }
+    if args.is_object() { hermes.core.Obj.encode(move o) } else { raw.clone() }
+}
+
+/// The transcript to store: what came before, the user's message, the tool steps and the answer.
+pub fn Exchanged.transcript(x: Exchanged, tale: Tale, answer: str) -> Vec<std.json.Value> {
+    let out = x.history.clone()
+    let user = hermes.core.Obj.new()
+    user.text("role", "user")
+    user.put("content", x.user.clone())
+    out.push(without_audio(hermes.core.Obj.done(move user)))
+    for s in tale.steps {
+        let output = s.output ?? ""
+        let limit = if x.tool_chars == 0 { std.u64.MAX } else { x.tool_chars }
+        let call = hermes.core.ToolCall { id: s.call_id.clone(), name: s.name.clone(), arguments: if x.tool_chars == 0 { s.arguments.clone() } else { cap_arguments(s.arguments, limit) } }
+        out.push(hermes.core.Message { role: .Assistant, content: .Empty, tool_calls: [call] }.to_json())
+        out.push(hermes.core.Message.tool_result(s.call_id, s.name, if output.len() > limit { cap(output, limit) } else { output }).to_json())
+    }
+    let last = hermes.core.Message.text(.Assistant, answer)
+    if !tale.reasoning.is_empty() { last.reasoning = .Some(tale.reasoning.clone()) }
+    out.push(last.to_json())
+    out
+}
+
+/// A message with its inline audio replaced by a note: the model has already answered about the clip.
+priv fn without_audio(message: std.json.Value) -> std.json.Value {
+    let .Some(.List(parts)) = hermes.core.at(message, "content") else { return message.clone() }
+    let kept: Vec<std.json.Value> = []
+    for p in parts.view_of() { kept.push(if part_type(p) == "input_audio" { text_part(AUDIO_GONE) } else { p.clone() }) }
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(message) { k, v => if k != "content" { o.put(k, v.clone()) } }
+    o.list("content", move kept)
+    hermes.core.Obj.done(move o)
+}
+
+// ---- the stream
+
+priv fn ResponsesFlow.send(mut f: ResponsesFlow, kind: str, move fields: hermes.core.Obj, mut out: str) {
+    let o = typed(kind)
+    hermes.core.each_field(hermes.core.Obj.done(move fields)) { k, v => o.put(k, v.clone()) }
+    o.uint("sequence_number", f.sequence)
+    f.sequence += 1
+    push_event(mut out, kind, hermes.core.Obj.done(move o))
+}
+
+/// Announces an output item and answers its index.
+priv fn ResponsesFlow.open(mut f: ResponsesFlow, item: std.json.Value, mut out: str) -> u64 {
+    let index = f.opened
+    f.opened += 1
+    f.item_event("response.output_item.added", index, item, mut out)
+    index
+}
+
+priv fn ResponsesFlow.item_event(mut f: ResponsesFlow, kind: str, index: u64, item: std.json.Value, mut out: str) {
+    let o = hermes.core.Obj.new()
+    o.uint("output_index", index)
+    o.put("item", item.clone())
+    f.send(kind, move o, mut out)
+}
+
+pub fn ResponsesFlow.begin(mut f: ResponsesFlow, mut out: str) {
+    let o = hermes.core.Obj.new()
+    o.put("response", hermes.core.Obj.done(f.x.envelope("in_progress", [])))
+    f.send("response.created", move o, mut out)
+}
+
+priv fn reasoning_item(id: str, status: str, text: str) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("id", id)
+    o.text("type", "reasoning")
+    o.text("status", status)
+    o.list("summary", if status == "completed" { [text_item("summary_text", text)] } else { [] })
+    hermes.core.Obj.done(move o)
+}
+
+priv fn summary_fields(r: OpenReasoning) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    o.text("item_id", r.id)
+    o.uint("output_index", r.index)
+    o.uint("summary_index", 0)
+    o
+}
+
+priv fn ResponsesFlow.close_reasoning(mut f: ResponsesFlow, mut out: str) {
+    let .Some(r) = std.mem.replace(mut f.reasoning, .None) else { return }
+    let done = summary_fields(r)
+    done.text("text", r.text)
+    f.send("response.reasoning_summary_text.done", move done, mut out)
+    let part = summary_fields(r)
+    part.put("part", text_item("summary_text", r.text))
+    f.send("response.reasoning_summary_part.done", move part, mut out)
+    let item = reasoning_item(r.id, "completed", r.text)
+    f.items.push(item.clone())
+    f.item_event("response.output_item.done", r.index, item, mut out)
+}
+
+priv fn call_item(id: str, status: str, step: Step) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("id", id)
+    o.text("type", "function_call")
+    o.text("status", status)
+    o.text("name", step.name)
+    o.text("call_id", step.call_id)
+    o.text("arguments", step.arguments)
+    hermes.core.Obj.done(move o)
+}
+
+priv fn text_fields(id: str, index: u64, key: str, text: str) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    o.text("item_id", id)
+    o.uint("output_index", index)
+    o.uint("content_index", 0)
+    o.text(key, text)
+    o.list("logprobs", [])
+    o
+}
+
+priv fn ResponsesFlow.add_text(mut f: ResponsesFlow, text: str, mut out: str) {
+    if text.is_empty() { return }
+    f.close_reasoning(mut out)
+    if f.message is .None {
+        let id = item_id(f.x.id, "msg", 0)
+        let o = hermes.core.Obj.new()
+        o.text("id", id)
+        o.text("type", "message")
+        o.text("status", "in_progress")
+        o.text("role", "assistant")
+        o.list("content", [])
+        let index = f.open(hermes.core.Obj.done(move o), mut out)
+        f.message = .Some((id, index))
+    }
+    f.text.push(text)
+    let .Some((id, index)) = f.message.clone() else { return }
+    f.send("response.output_text.delta", text_fields(id, index, "delta", text), mut out)
+}
+
+pub fn ResponsesFlow.show(mut f: ResponsesFlow, event: hermes.core.Event, mut out: str) {
+    match event {
+        .Text { value } => f.add_text(value, mut out),
+        .Reasoning { value } => {
+            if value.is_empty() { return }
+            if f.reasoning is .None {
+                let id = item_id(f.x.id, "rs", f.opened)
+                let index = f.open(reasoning_item(id, "in_progress", ""), mut out)
+                let opened = OpenReasoning { id, index, text: "" }
+                let o = summary_fields(opened)
+                o.put("part", text_item("summary_text", ""))
+                f.send("response.reasoning_summary_part.added", move o, mut out)
+                f.reasoning = .Some(opened)
+            }
+            let .Some(r) = std.mem.replace(mut f.reasoning, .None) else { return }
+            r.text.push(value)
+            let o = summary_fields(r)
+            o.text("delta", value)
+            f.reasoning = .Some(r)
+            f.send("response.reasoning_summary_text.delta", move o, mut out)
+        },
+        .ToolStarted { call_id, name, arguments } => {
+            f.close_reasoning(mut out)
+            let step = Step { call_id: call_id.clone(), name: name.clone(), arguments: arguments.clone() }
+            let id = item_id(f.x.id, "fc", f.opened)
+            let index = f.open(call_item(id, "in_progress", step), mut out)
+            let kept = typed("function_call")
+            kept.text("name", name)
+            kept.text("arguments", trim_arguments(arguments))
+            kept.text("call_id", call_id)
+            f.items.push(hermes.core.Obj.done(move kept))
+            f.calls.push(OpenCall { step, item_id: id, index })
+        },
+        .ToolFinished { call_id, name: _, output, is_error: _, ms: _ } => {
+            let .Some(at) = f.calls.find_index({ c => c.step.call_id == call_id }) else { return }
+            let call = f.calls[at].clone()
+            f.calls.retain({ c => c.index != call.index })
+            f.item_event("response.output_item.done", call.index, call_item(call.item_id, "completed", call.step), mut out)
+            let o = hermes.core.Obj.new()
+            o.text("id", item_id(f.x.id, "fco", f.opened))
+            o.text("type", "function_call_output")
+            o.text("call_id", call_id)
+            o.list("output", [text_item("input_text", output)])
+            o.text("status", "completed")
+            let item = hermes.core.Obj.done(move o)
+            let index = f.open(item, mut out)
+            f.item_event("response.output_item.done", index, item, mut out)
+            let kept = typed("function_call_output")
+            kept.text("call_id", call_id)
+            kept.list("output", [text_item("input_text", if output.len() > 1000 { cap(output, 500) } else { output.clone() })])
+            f.items.push(hermes.core.Obj.done(move kept))
+        },
+        .Notice { value } => push_status("warn", value, mut out),
+        .Status { value } => push_status("lifecycle", value, mut out),
+        _ => {},
+    }
+}
+
+/// Long arguments as a note: the client has had them already.
+priv fn trim_arguments(raw: str) -> str {
+    let args = std.json.Value.parse(raw) catch { _ => return raw.clone() }
+    if !args.is_object() { return raw.clone() }
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(args) { k, v =>
+        let long = k == "content" || k == "query" || k == "pattern" || k == "old_string" || k == "new_string"
+        if long && v is .Str(s) && s.len() > 500 {
+            o.text(k, "[${s.len()} chars — truncated for response.completed]")
+        } else {
+            o.put(k, v.clone())
+        }
+    }
+    hermes.core.Obj.encode(move o)
+}
+
+/// Closes the open items and answers what to store. `close` sends the last event. `left` means the
+/// client did not wait for the end.
+pub fn ResponsesFlow.end(mut f: ResponsesFlow, r: hermes.core.TurnReport, tale: Tale, left: bool, mut out: str) -> std.json.Value {
+    let v = judge(r)
+    if f.text.is_empty() { f.add_text(r.text, mut out) }
+    f.close_reasoning(mut out)
+    if f.message is .Some((id, index)) {
+        let text = f.text.clone()
+        f.send("response.output_text.done", text_fields(id, index, "text", text), mut out)
+        let o = hermes.core.Obj.new()
+        o.text("id", id)
+        o.text("type", "message")
+        o.text("status", "completed")
+        o.text("role", "assistant")
+        o.list("content", [text_item("output_text", text)])
+        f.item_event("response.output_item.done", index, hermes.core.Obj.done(move o), mut out)
+    }
+    let answer = if f.text.is_empty() { r.error.clone() } else { f.text.clone() }
+    let status = if left { "incomplete" } else { status_of(v, r) }
+    let output = f.items.clone()
+    output.push(message_item(answer))
+    let env = f.x.envelope(status, move output)
+    if status == "failed" { env.put("error", f.x.failure(r, "server_error")) }
+    env.put("usage", responses_usage(r.usage))
+    let response = hermes.core.Obj.done(move env)
+    let o = hermes.core.Obj.new()
+    o.put("response", response.clone())
+    f.last = .Some(("response.$status", hermes.core.Obj.done(move o)))
+    f.x.record(response, f.x.transcript(tale, answer))
+}
+
+pub fn ResponsesFlow.close(mut f: ResponsesFlow, mut out: str) {
+    let .Some((kind, body)) = std.mem.replace(mut f.last, .None) else { return }
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(body) { k, v => o.put(k, v.clone()) }
+    f.send(kind, move o, mut out)
+}
+
+/// The error object of a failed response.
+priv fn Exchanged.failure(x: Exchanged, r: hermes.core.TurnReport, kind: str) -> std.json.Value {
+    if r.reason == "model_not_found" && !x.selection.is_empty() { return hermes.core.at(model_missing(x.selection).body(), "error") ?? .Null }
+    let e = hermes.core.Obj.new()
+    e.text("message", if r.error.is_empty() { "The admitted turn failed." } else { r.error })
+    e.text("type", kind)
+    hermes.core.Obj.done(move e)
+}
+
+// ---- requests
+
+priv fn read_history(raw: std.json.Value) -> Vec<std.json.Value> fails { Refused } {
+    let .List(items) = raw else { fail refuse(400, "'conversation_history' must be an array of message objects") }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if hermes.core.text_or(items[i], "type", "") == "reasoning" { continue }
+        let .Some(content) = hermes.core.at(items[i], "content") else { fail bad_entry(i) }
+        let .Some(role) = hermes.core.text_at(items[i], "role") else { fail bad_entry(i) }
+        out.push(chat_row(role, read_content(content, "conversation_history[$i].content")?))
+    }
+    out
+}
+
+priv fn bad_entry(i: u64) -> Refused { refuse(400, "conversation_history[$i] must have 'role' and 'content' fields") }
+
+/// Responses `input`: a string or a list of strings and message items.
+priv fn read_input(raw: std.json.Value) -> Vec<std.json.Value> fails { Refused } {
+    match raw {
+        .Str(s) => [chat_row("user", .Text(s.clone()))],
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                if items[i] is .Str(s) { out.push(chat_row("user", .Text(s.clone()))); continue }
+                // A client that replays earlier output sends its reasoning items too; they carry no message.
+                if !items[i].is_object() || hermes.core.text_or(items[i], "type", "") == "reasoning" { continue }
+                let content = read_content(hermes.core.at(items[i], "content") ?? .Str(""), "input[$i].content")?
+                out.push(chat_row(hermes.core.text_or(items[i], "role", "user"), content))
+            }
+            out
+        },
+        _ => fail refuse(400, "'input' must be a string or array"),
+    }
+}
+
+priv fn content_value(c: hermes.core.Content) -> std.json.Value {
+    match c {
+        .Empty => .Str(""),
+        .Text(s) => .Str(s.clone()),
+        .Parts(items) => hermes.core.list(items.clone()),
+    }
+}
+
+priv fn chat_row(role: str, content: hermes.core.Content) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("role", role)
+    o.put("content", content_value(content))
+    hermes.core.Obj.done(move o)
+}
+
+pub fn create_response(site: ApiSite, hub: Hub, meta: http.RequestMeta, req: http.Request) -> http.Outcome
+    needs { hermes.core.Turns, hermes.core.CommandGuard, Shelf, std.sys.Clock, std.sys.Random }
+    fails { Refused }
+{
+    let key = session_key(req)?
+    let body = body_object(req)?
+    if (hermes.core.at(body, "input") ?? .Null) is .Null { fail refuse(400, "Missing 'input' field") }
+    if !clean_text(body, "conversation").is_empty() && !clean_text(body, "previous_response_id").is_empty() {
+        fail refuse(400, "Cannot use both 'conversation' and 'previous_response_id'")
+    }
+    let is_stream = wants(body, "stream", false)
+    // Before the conversation's name is looked up: it stands for something else once the first request is through.
+    let once = ticket(site, req, "responses", body, key)
+    match hub.earlier(once, is_stream, meta.request_id)? {
+        .Nothing => {},
+        .Running { number, session_id } => return .Pull { head: stream_head(session_id, key), flight: http.FlightId.new(number) },
+        .Done(s) => {
+            let x = Exchanged { id: s.id.clone(), created: s.created, model: s.model.clone(), selection: s.selection.clone(), session_id: s.session_id.clone(), store: false }
+            return .Reply(if is_stream { s.stream(key) } else { whole_response(x, key, s.report(), s.tale()) })
+        },
+    }
+    match (try respond(site, hub, meta, body, key, once)) {
+        .Ok(o) => move o,
+        .Err(e) => {
+            hub.give_up(once)
+            fail e
+        },
+    }
+}
+
+priv fn respond(site: ApiSite, hub: Hub, meta: http.RequestMeta, body: std.json.Value, key: str, once: Ticket) -> http.Outcome
+    needs { hermes.core.Turns, hermes.core.CommandGuard, Shelf, std.sys.Clock, std.sys.Random }
+    fails { Refused }
+{
+    let raw = hermes.core.at(body, "input") ?? .Null
+    let previous = clean_text(body, "previous_response_id")
+    let conversation = clean_text(body, "conversation")
+    if !conversation.is_empty() { previous = Shelf.latest(conversation) ?? "" }
+    let messages = read_input(raw)?
+    let instructions = hermes.core.text_at(body, "instructions")
+    let session_id = ""
+    let history: Vec<std.json.Value> = match hermes.core.at(body, "conversation_history") {
+        .Some(h) if !(h is .Null) => read_history(h)?,
+        _ => [],
+    }
+    if history.is_empty() && !previous.is_empty() {
+        let .Some(stored) = Shelf.get(previous) else { fail refuse(404, "Previous response not found: $previous") }
+        history = hermes.core.items_at(stored, "conversation_history")
+        session_id = hermes.core.text_or(stored, "session_id", "")
+        if instructions is .None { instructions = hermes.core.text_at(stored, "instructions") }
+    }
+    let .Ok(last) = try messages.pop() else { fail refuse(400, "No user message found in input") }
+    for m in messages { history.push(m.clone()) }
+    let content = hermes.core.at(last, "content") ?? .Null
+    let message = read_content(content, "input")?
+    if !is_visible(message) { fail refuse(400, "No user message found in input") }
+    if clean_text(body, "truncation") == "auto" && history.len() > AUTO_TRUNCATION {
+        history = history[history.len() - AUTO_TRUNCATION..history.len()].to_vec()
+    }
+    if session_id.is_empty() {
+        session_id = if key.is_empty() { new_id("", 32) } else { "api-${std.enc.hex_str(std.crypto.sha256("key\0$key"))[0..16]}" }
+    }
+    let pick = select_model(site, body, site.direct_models)
+    let x = Exchanged {
+        id: new_id("resp_", 28), created: unix_seconds(), model: pick.label.clone(), selection: pick.chosen.clone()
+        session_id: session_id.clone(), conversation, instructions: instructions ?? "", history: history.clone()
+        user: content, store: wants(body, "store", true), tool_chars: site.history_tool_chars
+    }
+    let past: Vec<hermes.core.Message> = []
+    for h in history { if hermes.core.Message.from_json(h) is .Some(m) { past.push(m.clone()) } }
+    let turn = hermes.core.TurnRequest {
+        turn_id: x.id.clone(), session_id: session_id.clone(), text: content_text(message), platform: "api_server"
+        model: pick.model.clone(), provider: pick.provider.clone(), effort: pick.effort.clone()
+        content: if message is .Parts(_) { .Some(message.clone()) } else { .None }
+        system: x.instructions.clone(), history: .Some(past)
+    }
+    if wants(body, "stream", false) {
+        if x.store {
+            // Stored before its id goes out: a client that reads it back at once must find it.
+            let begun = x.history.clone()
+            begun.push(without_audio(chat_row("user", message)))
+            Shelf.put(x.id, x.record(hermes.core.Obj.done(x.envelope("in_progress", [])), begun), x.conversation)
+        }
+        let admission = hub.start(turn, meta.request_id, .Responses(ResponsesFlow { x: x.clone() }), site.max_runs, once)
+        let .Admitted(number) = admission else {
+            if x.store { let _ = Shelf.delete(x.id) }
+            hub.give_up(once)
+            return .Reply(not_admitted(admission, site.max_runs))
+        }
+        return .Pull { head: stream_head(session_id, key), flight: http.FlightId.new(number) }
+    }
+    match hub.run(turn, meta.request_id, site.max_runs, .Responses(ResponsesFlow { x: x.clone() }), once) {
+        .Ok((report, tale)) => .Reply(whole_response(x, key, report, tale)),
+        .Err(admission) => {
+            hub.give_up(once)
+            .Reply(not_admitted(admission, site.max_runs))
+        },
+    }
+}
+
+priv fn whole_response(x: Exchanged, key: str, r: hermes.core.TurnReport, tale: Tale) -> http.Response needs { Shelf } {
+    if r.reason == "model_not_found" && !x.selection.is_empty() { return model_missing(x.selection).reply(404) }
+    let answer = first_text([r.text.clone(), r.error.clone(), "(No response generated)"])
+    let output: Vec<std.json.Value> = []
+    if !tale.reasoning.trim().is_empty() { output.push(reasoning_item(item_id(x.id, "rs", 0), "completed", tale.reasoning)) }
+    for i in 0..tale.steps.len() {
+        output.push(call_item(item_id(x.id, "fc", i), "completed", tale.steps[i]))
+        let o = hermes.core.Obj.new()
+        o.text("id", item_id(x.id, "fco", i))
+        o.text("type", "function_call_output")
+        o.text("status", "completed")
+        o.text("call_id", tale.steps[i].call_id)
+        o.text("output", tale.steps[i].output ?? "")
+        output.push(hermes.core.Obj.done(move o))
+    }
+    output.push(message_item(answer))
+    let status = status_of(judge(r), r)
+    let env = x.envelope(status, move output)
+    env.put("usage", responses_usage(r.usage))
+    if status == "failed" {
+        let e = hermes.core.Obj.new()
+        e.text("code", "agent_error")
+        e.text("message", if r.error.is_empty() { "The admitted turn failed." } else { r.error })
+        env.put("error", hermes.core.Obj.done(move e))
+    }
+    let response = hermes.core.Obj.done(move env)
+    if x.store { Shelf.put(x.id, x.record(response, x.transcript(tale, answer)), x.conversation) }
+    let reply = json_reply(200, response).with_header("X-Hermes-Session-Id", x.session_id)
+    if key.is_empty() { reply } else { reply.with_header("X-Hermes-Session-Key", key) }
+}
+
+pub fn read_response(id: str) -> http.Response needs { Shelf } fails { Refused } {
+    let .Some(stored) = Shelf.get(id) else { fail refuse(404, "Response not found: $id") }
+    json_reply(200, hermes.core.at(stored, "response") ?? .Null)
+}
+
+pub fn delete_response(id: str) -> http.Response needs { Shelf } fails { Refused } {
+    if !Shelf.delete(id) { fail refuse(404, "Response not found: $id") }
+    let o = hermes.core.Obj.new()
+    o.text("id", id)
+    o.text("object", "response")
+    o.flag("deleted", true)
+    json_reply(200, hermes.core.Obj.done(move o))
+}

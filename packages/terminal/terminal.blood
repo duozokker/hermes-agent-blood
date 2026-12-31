@@ -1,0 +1,503 @@
+/// The `terminal` tool.
+namespace hermes.terminal
+
+pub const DESCRIPTION: str = "Run shell commands on the OS/shell/backend named in your environment section. The cwd and env persist between calls: activate a virtualenv or export once. Output is truncated, full text saved to a file; never pipe through head/tail just to shorten output.\n\nForeground (default) returns when done; to wait a fixed time, sleep in the foreground, never a background or polling loop. Health-check background servers separately; use process_manage for jobs. Trust the result's \"cwd\" after a cd."
+
+priv const PARAMETERS: str = r#"{"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean","description":"Only for commands that must keep running after this call returns; returns a session_id.","default":false},"timeout":{"type":"integer","description":"Max seconds (default 180, foreground max 600). Finishing early returns at once, so set it generously. Above 600s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it).","minimum":1},"workdir":{"type":"string","description":"Absolute working directory for this command only."},"pty":{"type":"boolean","description":"With background=true: pseudo-terminal for interactive CLIs (REPLs, coding agents); drive it with process_manage write/submit. Local backend only.","default":false},"notify":{"description":"With background=true. true: one notification on exit; use it for anything that ends (builds, tests, deploys), or the job runs silently. ['pattern', ...]: notify when a line matches, only for one-shot readiness on processes that never exit; rate-limited. Omit for servers/daemons.","anyOf":[{"type":"boolean"},{"type":"array","items":{"type":"string"}}]},"heartbeat":{"type":"integer","minimum":0,"default":0,"description":"With background=true: also notify every N seconds (min 60) with new output; quiet ticks are skipped. For bounded jobs you must react to mid-run, never servers. Implies notify=true; 0 = off."},"persist_on_release":{"type":"boolean","default":false,"description":"With background=true: survive session end, /new, compression and other cleanup (not host exit). Only for jobs the user explicitly wants to outlive the conversation."}},"required":["command"]}"#
+
+pub fn terminal_spec() -> hermes.core.ToolSpec {
+    hermes.core.ToolSpec {
+        name: "terminal", description: DESCRIPTION, parameters: std.json.Value.parse(PARAMETERS) ?? .Null
+    }
+}
+
+/// The error envelope: no output, a code, the reason and usually a status.
+priv fn refused(error: str, code: i64, status: str) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    o.text("output", "")
+    o.int("exit_code", code)
+    o.text("error", error)
+    if status.len() > 0 { o.text("status", status) }
+    o
+}
+
+pub fn answer(move body: hermes.core.Obj) -> hermes.core.ToolOutput {
+    hermes.core.ToolOutput { text: hermes.core.python_json(hermes.core.Obj.done(move body)) }
+}
+
+pub fn failed(move body: hermes.core.Obj) -> hermes.core.ToolOutput {
+    let out = answer(move body)
+    out.is_error = true
+    out
+}
+
+/// `{"error": message}`.
+pub fn refusal(message: str) -> hermes.core.ToolOutput {
+    let o = hermes.core.Obj.new()
+    o.text("error", message)
+    failed(move o)
+}
+
+priv const DENIED: str = "BLOCKED: Command denied by user. The user has NOT consented to this action. Do NOT retry this command, do NOT rephrase it, and do NOT attempt the same outcome via a different command. Stop the current workflow and wait for the user to respond before taking any further destructive or irreversible action."
+
+/// Why something may not run: for the model, and in one sentence for the person who said no.
+priv struct Blocked {
+    why: str
+    summary: Option<str> = .None
+}
+
+/// Asks the rules and, if they say so, the user. The note goes into the result.
+priv fn ask_first(command: str, backend: str) -> Result<Option<str>, Blocked>
+    needs { hermes.core.CommandGuard, hermes.core.Front }
+{
+    match hermes.core.CommandGuard.check(command, backend) {
+        .Allow => .Ok(.None),
+        .Refuse { why } => .Err(Blocked { why: why.clone() }),
+        .Ask { rule, why } => {
+            if hermes.core.Front.approve(command, rule, why) is .Deny {
+                return .Err(Blocked { why: DENIED, summary: .Some("You denied this command — it did not run.") })
+            }
+            .Ok(.Some("Command required approval ($why) and was approved by the user."))
+        },
+    }
+}
+
+/// The arguments of one call, checked.
+pub struct Call {
+    command: str
+    workdir: str
+    timeout: Option<u64>
+}
+
+priv fn setting_or_env(own: [EnvVar], name: str, path: str, fallback: u64) -> u64 needs { hermes.core.Settings } {
+    std.text.parse_u64(env_get(own, name)) ?? hermes.core.setting_uint(path, fallback)
+}
+
+/// Where shells keep their state: the configured folder, the system's, else Hermes's own cache.
+priv fn temp_root(own: [EnvVar]) -> str needs { hermes.core.Settings, std.sys.Fs } {
+    let wanted = env_get(own, "TERMINAL_TEMP_DIR")
+    if wanted.len() == 0 { wanted = hermes.core.setting_text("terminal.temp_dir", "") }
+    if wanted.starts_with("/") && (std.sys.Fs.exists(wanted) ?? false) { return wanted }
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        let dir = env_get(own, name)
+        if dir.starts_with("/") { return dir }
+    }
+    std.path.join(home_of(own), "cache/terminal")
+}
+
+/// The files a login shell of this user reads that `bash -l` alone would miss.
+priv fn init_files(own: [EnvVar]) -> Vec<str> needs { hermes.core.Settings, std.sys.Fs } {
+    let wanted: Vec<str> = []
+    if hermes.core.Settings.value("terminal.shell_init_files") is .Some(.List { items }) {
+        for i in 0..items.len() { if items.get(i) is .Str(s) { wanted.push(s.clone()) } }
+    }
+    if wanted.len() == 0 && hermes.core.setting_flag("terminal.auto_source_bashrc", true) {
+        wanted = ["~/.profile", "~/.bash_profile", "~/.bashrc"]
+    }
+    let out: Vec<str> = []
+    for w in wanted {
+        let path = expand_home(w, own)
+        if std.sys.Fs.exists(path) ?? false { out.push(path) }
+    }
+    out
+}
+
+priv fn expand_home(path: str, own: [EnvVar]) -> str {
+    let home = env_get(own, "HOME")
+    let p = path.replace("$${HOME}", home).replace("$$HOME", home)
+    if p == "~" { return home }
+    if p.starts_with("~/") { return std.path.join(home, p[2..p.len()].clone()) }
+    p
+}
+
+/// `bash` for one script on this machine.
+priv fn local_bash(script: str, login: bool, env: Vec<EnvVar>) -> std.sys.Command {
+    let cmd = std.sys.command("bash")
+    cmd.args = if login { ["-l", "-c", RUN_COMMAND_ENV] } else { ["-c", RUN_COMMAND_ENV] }
+    // The script enters its own folder; this one always exists.
+    cmd.cwd = "/"
+    let lines = env_lines(env)
+    lines.push("$COMMAND_ENV=$script")
+    cmd.env = .Some(lines)
+    cmd
+}
+
+priv const LOGIN_MS: u64 = 30_000
+
+/// The session's shell on the chosen backend, started on first use.
+priv fn open_shell(shells: std.sync.Mutex<Vec<Shell>>, own: [EnvVar], ctx: hermes.core.ToolContext) -> Result<Shell, Trouble>
+    needs {
+        http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, hermes.core.Front, hermes.core.Settings
+    }
+{
+    let key = (ctx.task_id ?? ctx.session_id).clone()
+    let backend = backend_of(own)
+    let far = backend is "daytona" | "vercel_sandbox"
+    if far {
+        while !begin_opening(shells) {
+            if hermes.core.Front.stopped() { return .Err(Trouble { reason: STOPPED }) }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
+    defer { if far { drop_shell(shells, OPENING) } }
+    let stood: Option<str> = .None
+    if find_shell(shells, key) is .Some(shell) {
+        if shell.place.backend == backend {
+            let .Some(c) = shell.place.cloud else { return .Ok(shell) }
+            match c.pulse() {
+                .Awake => return .Ok(shell),
+                .Trouble { why } => return .Err(Trouble { reason: "the $backend sandbox does not answer: $why", hint: "Retry in a moment, $LOCAL_WAY_OUT" }),
+                .Gone => stood = .Some(shell.cwd.clone()),
+            }
+            drop_shell(shells, key)
+        } else {
+            // The user chose another backend meanwhile.
+            drop_shell(shells, key)
+            close_shell(shell, is_shared(shells, shell))
+        }
+    }
+    let place = match backend {
+        "docker" => match docker_place(own, ctx) {
+            .Ok(p) => p.clone(),
+            .Err(t) => return .Err(t.clone()),
+        },
+        "ssh" => match ssh_place(own) {
+            .Ok(p) => p.clone(),
+            .Err(t) => return .Err(t.clone()),
+        },
+        "daytona" | "vercel_sandbox" => match cloud_place(shells, backend, own, ctx) {
+            .Ok(p) => p.clone(),
+            .Err(t) => return .Err(t.clone()),
+        },
+        _ => Place { cwd: ctx.workdir.clone() },
+    }
+    let here = place.is_local()
+    let id = token(6)
+    let root = if here { temp_root(own) } else { "/tmp" }
+    let dir = std.path.join(root, "hermes-shell-$id")
+    let before = ""
+    if here {
+        if (try std.sys.Fs.make_dir_all(root)) is .Err(e) { return .Err(Trouble { reason: "$e" }) }
+        if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) { return .Err(Trouble { reason: "$e" }) }
+    } else if !far {
+        before = "(umask 077; mkdir $dir) || exit 1\n"
+        let sweep = place.client.clone()
+        if place.backend == "docker" { for a in ["exec", place.container.clone(), "rm", "-rf", dir.clone()] { sweep.push(a.clone()) } }
+        else { sweep.push(posix_line("rm -rf $dir", "sh -c", false)) }
+        let closing: Vec<Vec<str>> = [sweep]
+        for c in place.closing { closing.push(c.clone()) }
+        place.closing = closing
+    }
+    let replaced = stood is .Some(_)
+    let cwd = (stood ?? place.cwd).clone()
+    let shell = Shell { key, id: id.clone(), dir: dir.clone(), ready: false, cwd, replaced, place }
+    let env: Vec<EnvVar> = if here { child_env(own, ctx) } else { [] }
+    let init: Vec<str> = if here { init_files(own) } else { [] }
+    let script = login_script(id, std.path.join(dir, "snapshot"), shell.cwd, env_get(env, "PATH"), init)
+    if run_at(shell, "$before$script", true, env, LOGIN_MS, 10_000) is .Ok(ran) {
+        shell.ready = ran.code == 0
+        if shell.ready && here { shell.cwd = read_markers(id, ran.capture.start()).cwd ?? shell.cwd }
+    }
+    // A parallel call may have been first; one session has one shell.
+    if find_shell(shells, shell.key) is .Some(other) {
+        close_shell(shell, is_shared(shells, shell))
+        return .Ok(other)
+    }
+    let known = shell.clone()
+    known.replaced = false
+    put_shell(shells, known)
+    .Ok(shell)
+}
+
+/// The rented sandbox for this session: the one another session of the same task is in, or its own.
+priv fn cloud_place(shells: std.sync.Mutex<Vec<Shell>>, backend: str, own: [EnvVar], ctx: hermes.core.ToolContext) -> Result<Place, Trouble>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, hermes.core.Settings, hermes.core.Front }
+{
+    let task = cloud_task(own, ctx, option_flag(own, "container_persistent", true))
+    for p in find_sandboxes(shells, backend, task) {
+        if p.cloud is .Some(c) { if c.pulse() is .Awake { return .Ok(p.clone()) } }
+    }
+    if backend == "daytona" { daytona_place(own, ctx) } else { vercel_place(own, ctx) }
+}
+
+/// Runs a script in the shell's place to its end.
+priv fn run_at(shell: Shell, script: str, login: bool, env: Vec<EnvVar>, timeout_ms: u64, window: u64) -> Result<Ran, str>
+    needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Front }
+{
+    if shell.place.cloud is .Some(c) {
+        return match (try run_there(c, shell.dir, script, login, timeout_ms, window)) {
+            .Ok(ran) => .Ok(ran.clone()),
+            .Err(no) => .Err(no.why),
+        }
+    }
+    match (try run_sent(shell.place.send(script, login, false, env), .None, timeout_ms, window)) {
+        .Ok(ran) => .Ok(ran.clone()),
+        .Err(e) => .Err("$e"),
+    }
+}
+
+/// A command that did not run because its backend was not there.
+priv fn unreachable(t: Trouble) -> hermes.core.ToolOutput needs { hermes.core.Settings } {
+    if t.hint.len() == 0 || hermes.core.setting_text("terminal.degraded_mode", "warn") == "fail" {
+        return failed(refused("Failed to execute command: ${t.reason}", -1, "error"))
+    }
+    let o = hermes.core.Obj.new()
+    o.text("output", "")
+    o.int("exit_code", -1)
+    o.text("status", "degraded")
+    o.text("reason", t.reason)
+    o.text("retry_hint", t.hint)
+    o.text("error", "Terminal backend degraded: ${t.reason}")
+    failed(move o)
+}
+
+/// The text after the output that says how a command was ended.
+priv fn ending_line(ending: Ending, timeout: u64) -> str {
+    match ending {
+        .Exited => "",
+        .TimedOut => "\n[Command timed out after ${timeout}s]",
+        .Interrupted => "\n[Command interrupted]",
+    }
+}
+
+priv fn same_folder(a: str, b: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.resolve(a) ?? a.clone()) == (std.sys.Fs.resolve(b) ?? b.clone())
+}
+
+/// `ran` is `command` or `script`.
+priv fn moved_note(wanted: str, used: str, ran: str) -> str {
+    let remedy = if ran == "script" { "use absolute paths, or `os.chdir()` to the intended directory in the script" } else { "`cd` to the intended directory explicitly" }
+    "Working directory $wanted no longer exists or is not accessible; this $ran ran in $used instead, so relative paths resolved there. Check where you are before anything destructive and $remedy."
+}
+
+priv const RECREATED: str = "The execution environment was recreated while running this command (the previous container/sandbox was gone). Persistent files were restored where the backend supports it, but background processes and any files outside persisted paths from earlier commands may be lost — verify state before relying on prior work."
+
+/// The full result of a foreground command, keys in upstream's order.
+priv fn report(call: Call, shell: Shell, from: str, ran: Ran, timeout: u64, note: Option<str>, own: [EnvVar], recreated: bool)
+    -> hermes.core.ToolOutput
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hermes.core.CommandGuard, hermes.core.Settings }
+{
+    // Past the kept part the marker lines are at the end of the rolling rest.
+    let said = read_markers(shell.id, ran.capture.start())
+    let last = read_markers(shell.id, ran.capture.end())
+    let cwd = if last.cwd is .Some(_) { last.cwd.clone() } else { said.cwd.clone() }
+    let max = hermes.core.setting_uint("tool_output.max_bytes", 50_000)
+    let shown = show(said.output, last.output, ran.capture, max, std.path.join(home_of(own), "cache/terminal-output"))
+    let text = shown.text.clone()
+    text.push(ending_line(ran.ending, timeout))
+    let o = hermes.core.Obj.new()
+    o.text("output", text.trim())
+    o.int("exit_code", ran.code)
+    o.null("error")
+    if cwd is .Some(at) { if at != from && !(shell.place.is_local() && same_folder(at, from)) { o.text("cwd", at) } }
+    if recreated { o.text("environment_recreated", RECREATED) }
+    if said.fallback is .Some(used) {
+        o.text("cwd_fallback", moved_note(from, used, "command"))
+    }
+    if shown.cut {
+        let total = thousands(shown.total)
+        o.uint("output_total_chars", shown.total)
+        match shown.saved {
+            .None => o.text("truncation_note", "Output exceeded the capture window (head+tail shown). Full output unavailable in this sandbox."),
+            .Some(path) => {
+                o.text("full_output_path", path)
+                if shown.capped {
+                    o.flag("full_output_capped", true)
+                    o.text("truncation_note", "Output exceeded the capture window and the saved spill file hit its hard cap, so it holds only a capped prefix of the $total-char stream: $path — treat it as partial output when searching it with search_files or paging it with read_file.")
+                } else {
+                    o.text("truncation_note", "Output exceeded the capture window (head+tail shown). Full output ($total chars) saved to $path — search it with search_files or page it with read_file instead of re-running the command.")
+                }
+            },
+        }
+    }
+    if note is .Some(n) {
+        o.text("approval", if ran.ending is .Interrupted { "${n[0..n.len() - 1]}, then interrupted." } else { n.clone() })
+    }
+    let meaning = exit_code_meaning(call.command, ran.code)
+    o.text_opt("exit_code_meaning", meaning)
+    if ran.code == 0 { o.text_opt("hint", masked_success(call.command, text)) }
+    else if meaning is .None { o.text_opt("hint", failure_hint(ran.code, text)) }
+    answer(move o)
+}
+
+/// Runs a command to its end in the session's shell.
+priv fn run_foreground(shells: std.sync.Mutex<Vec<Shell>>, own: [EnvVar], ctx: hermes.core.ToolContext, call: Call, note: Option<str>)
+    -> hermes.core.ToolOutput
+    needs {
+        http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, hermes.core.Front,
+        hermes.core.Settings, hermes.core.CommandGuard
+    }
+{
+    let timeout = call.timeout ?? setting_or_env(own, "TERMINAL_TIMEOUT", "terminal.timeout", 180)
+    let recreated = false
+    let stood: Option<str> = .None
+    loop {
+        let shell = match open_shell(shells, own, ctx) {
+            .Ok(s) => s.clone(),
+            .Err(t) => return unreachable(t),
+        }
+        if stood is .Some(at) { shell.cwd = at.clone() }
+        if shell.replaced { recreated = true }
+        shell.replaced = false
+        let from = if call.workdir.len() > 0 { call.workdir.clone() } else { shell.cwd.clone() }
+        let snap: Option<str> = if shell.ready { .Some(std.path.join(shell.dir, "snapshot")) } else { .None }
+        let script = command_script(call.command, shell.id, snap, from, call.workdir.len() == 0)
+        let env: Vec<EnvVar> = if shell.place.is_local() { child_env(own, ctx) } else { [] }
+        match run_at(shell, script, !shell.ready, env, timeout.saturating_mul(1000), 50_000) {
+            .Err(e) => return failed(refused("Command execution failed: $e", -1, "")),
+            .Ok(ran) => {
+                if shell.place.backend == "docker" && ran.code != 0 && !recreated && container_gone(ran.capture.start(), shell.place.container) {
+                    recreated = true
+                    stood = .Some(shell.cwd.clone())
+                    drop_shell(shells, shell.key)
+                    continue
+                }
+                if call.workdir.len() == 0 {
+                    let ended = read_markers(shell.id, if ran.capture.overflowed() { ran.capture.end() } else { ran.capture.start() }).cwd
+                    if ended is .Some(at) {
+                        shell.cwd = at.clone()
+                        put_shell(shells, shell)
+                    }
+                }
+                return report(call, shell, from, ran, timeout, note, own, recreated)
+            },
+        }
+    }
+}
+
+/// The longest a foreground command may run.
+priv fn foreground_cap(own: [EnvVar]) -> u64 { std.text.parse_u64(env_get(own, "TERMINAL_MAX_FOREGROUND_TIMEOUT")) ?? 600 }
+
+/// Whether the rules say the same about both: then a yes for one covers the other.
+priv fn same_verdict(a: str, b: str) -> bool needs { hermes.core.CommandGuard } {
+    match hermes.core.CommandGuard.check(a, "local") {
+        .Allow => hermes.core.CommandGuard.check(b, "local") is .Allow,
+        .Refuse { .. } => false,
+        .Ask { rule, .. } => match hermes.core.CommandGuard.check(b, "local") {
+            .Ask { rule: other, .. } => rule == other,
+            _ => false,
+        },
+    }
+}
+
+/// What the arguments say about background work, or why they contradict each other.
+priv fn read_launch(args: std.json.Value) -> Result<Launch, str> {
+    let background = hermes.core.flag_at(args, "background") ?? false
+    let launch = Launch {
+        notify: hermes.core.flag_at(args, "notify_on_complete") ?? false
+        persist: hermes.core.flag_at(args, "persist_on_release") ?? false
+        tty: hermes.core.flag_at(args, "pty") ?? false
+    }
+    for p in hermes.core.items_at(args, "watch_patterns") { if p is .Str(s) { launch.patterns.push(s.clone()) } }
+    match hermes.core.at(args, "heartbeat") {
+        .None | .Some(.Null) => (),
+        .Some(v) => match v.as_u64() {
+            .Some(n) => launch.heartbeat = n,
+            .None => return .Err("heartbeat must be a whole number of seconds (0 disables; positive values are clamped to min 60)."),
+        },
+    }
+    let notify = hermes.core.at(args, "notify")
+    if notify is .Some(.Null) { notify = .None }
+    if !background {
+        let asked = match notify {
+            .None | .Some(.Bool(false)) => false,
+            .Some(.List { items }) => items.len() > 0,
+            _ => true,
+        }
+        if asked || launch.notify || launch.patterns.len() > 0 {
+            return .Err("notify only applies to background commands (foreground results return directly). Either drop it, or run as terminal(command=..., background=true, notify=...).")
+        }
+        if launch.tty {
+            return .Err("pty requires background=true (a PTY session is interacted with via process_manage(action='write'/'submit'), which needs a tracked background process). Retry as terminal(command=..., background=true, pty=true).")
+        }
+        if launch.persist {
+            return .Err("persist_on_release only applies to background commands (a foreground process is awaited inline and has nothing to persist). Retry as terminal(command=..., background=true, persist_on_release=true).")
+        }
+        return .Ok(Launch {})
+    }
+    match notify {
+        .None => (),
+        .Some(.Bool(yes)) => {
+            launch.notify = yes
+            launch.patterns = []
+        },
+        .Some(.List { items }) => {
+            launch.notify = false
+            launch.patterns = []
+            for i in 0..items.len() { if items.get(i) is .Str(s) { launch.patterns.push(s.clone()) } }
+        },
+        _ => return .Err("notify must be true/false (notify on exit) or a list of strings (notify on output pattern match)."),
+    }
+    if launch.heartbeat > 0 { launch.notify = true }
+    .Ok(launch)
+}
+
+/// One `terminal` call.
+pub fn terminal(shells: std.sync.Mutex<Vec<Shell>>, jobs: std.sync.Mutex<Vec<Tracked>>, own: [EnvVar], args: std.json.Value, ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput
+    needs {
+        http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, hermes.core.Front,
+        hermes.core.Settings, hermes.core.CommandGuard, pty.PtySys, std.os.Libc
+    }
+{
+    let given = hermes.core.at(args, "command")
+    if given is .None && hermes.core.at(args, "code") is .Some(_) {
+        return refusal("terminal received a 'code' parameter, but it requires a shell command in 'command'. Use execute_code(code=...) for Python; for shell, retry as terminal(command=...).")
+    }
+    let launch = match read_launch(args) {
+        .Ok(l) => l.clone(),
+        .Err(why) => return refusal(why),
+    }
+    if malformed(given) is .Some(why) { return failed(refused(why, -1, "error")) }
+    let timeout: Option<u64> = .None
+    if int_at(args, "timeout") is .Some(n) {
+        if n <= 0 { return refusal("timeout must be a positive number of seconds (got $n).") }
+        timeout = .Some(n.to_u64())
+    }
+    let call = Call {
+        command: hermes.core.text_or(args, "command", ""), workdir: hermes.core.text_or(args, "workdir", ""), timeout
+    }
+    let background = hermes.core.flag_at(args, "background") ?? false
+    if !background {
+        let job = trailing_job(call.command)
+        if job is .Some(plain) && same_verdict(plain, call.command) {
+            call.command = plain.clone()
+            launch.converted = true
+            background = true
+        } else if background_guidance(call.command) is .Some(why) {
+            return failed(refused(why, -1, "error"))
+        } else if (timeout ?? 0) > foreground_cap(own) {
+            launch.promoted = timeout
+            launch.notify = true
+            background = true
+        }
+    }
+    if bad_workdir(call.workdir) is .Some(why) { return failed(refused(why, -1, "blocked")) }
+    if backend_of(own) == "local" && call.workdir.len() > 0 && !is_folder(expand_home(call.workdir, own)) {
+        let o = refused("workdir ${call.workdir} does not exist or is not accessible; the command did not run. Create it first or pass an existing directory.", 126, "error")
+        o.flag("executed", false)
+        return failed(move o)
+    }
+    let backend = backend_of(own)
+    if cannot_run_on(backend) is .Some(why) {
+        let o = refused(why, -1, "error")
+        o.flag("executed", false)
+        return failed(move o)
+    }
+    let note = match ask_first(call.command, rules_of(own)) {
+        .Err(no) => {
+            let o = refused(no.why, -1, "blocked")
+            o.text_opt("user_summary", no.summary)
+            return failed(move o)
+        },
+        .Ok(n) => n.clone(),
+    }
+    if hermes.core.Front.stopped() {
+        let o = refused("The command did not run: a stop was requested before it started.", 130, "interrupted")
+        o.flag("executed", false)
+        return failed(move o)
+    }
+    if background { return run_background(shells, jobs, own, ctx, call, launch, note) }
+    run_foreground(shells, own, ctx, call, note)
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.list(path)) is .Ok(_) }

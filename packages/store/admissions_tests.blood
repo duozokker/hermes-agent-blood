@@ -1,0 +1,268 @@
+namespace hermes.store
+
+test "admission retries are idempotent and fenced by epoch generation and queue holds" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("admit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open(std.path.join(tmp.path(),"state.db"))?
+        defer bsqlite.Database.close(move db)
+        create(mut db,NewSession { id: "s" })?
+        let epoch = begin_epoch(mut db,"first")?
+        let a = Admission { principal: "owner", session_id: "s", request_id: "one",
+            input: std.json.Value.parse(r#"{"text":"hi","surface_v1":{"client":"v1","surface":"cli"}}"#)? }
+        assert fingerprint(a) == "8ec007f4a8dc81d5b973a49a90a8a0f7723ea846baac5d86d511b2673a21826e"
+        let first = admit(mut db,epoch,a)?
+        a.input = std.json.Value.parse(r#"{"text":"hi"}"#)?
+        assert admit(mut db,epoch,a)? == first
+        a.input = .Str("different")
+        let conflict=admit(mut db,epoch,a) catch {
+            Error.Invalid(code) => {
+                assert code=="admission_conflict"
+                admission_detail(Error.Invalid(code.clone())).encode()
+            },
+            _ => ?,
+        }
+        assert conflict==r#"{"field":"request_id","detail":"this request id was already admitted with another payload"}"#
+        hold_queue(mut db,epoch,"s",true)?
+        let held: Option<Option<Claim>> = try claim(mut db,epoch,"s")
+        assert held.is_none()
+        a.request_id = "two"
+        a.intent = "redirect"
+        let redirect = admit(mut db,epoch,a)?
+        let turn = claim(mut db,epoch,"s")? ?? fail Error.Invalid("missing")
+        assert turn.admission_id == redirect
+        let latest = begin_epoch(mut db,"replacement")?
+        let stale: Option<()> = try settle(mut db,turn,"completed")
+        assert stale.is_none() && !resolve_unknown(mut db,latest,"other",redirect,false)?
+        assert resolve_unknown(mut db,latest,"owner",redirect,false)?
+        let next = claim(mut db,latest,"s")? ?? fail Error.Invalid("missing")
+        assert next.admission_id == first
+        next.generation += 1
+        let wrong: Option<()> = try settle(mut db,next,"completed")
+        assert wrong.is_none()
+        next.generation -= 1
+        settle(mut db,next,"completed")?
+        for i in 0..32u64 {
+            a.request_id = "batch-$i"
+            let _ = admit(mut db,latest,a)?
+        }
+        a.request_id = "excess"
+        let full: Option<str> = try admit(mut db,latest,a)
+        assert full.is_none()
+    }
+}
+
+test "one FIFO spans compression, steering, return before dispatch and atomic batch settlement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fifo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(),"state.db")
+        let db = open(path)?
+        defer bsqlite.Database.close(move db)
+        let other = open(path)?
+        defer bsqlite.Database.close(move other)
+        create(mut db,NewSession { id: "s" })?
+        let e = begin_epoch(mut db,"gateway")?
+        let a = Admission { principal: "owner",session_id: "s",request_id: "a",input: .Str("first") }
+        let one = admit(mut db,e,a)?
+        compress_into(mut db,"s","tip")?
+        a.session_id="tip"
+        assert admit(mut other,e,a,true)?==one
+        a.request_id="b"
+        let refused: Option<str> = try admit(mut db,e,a,true)
+        assert refused.is_none()
+        let two = admit(mut other,e,a)?
+        assert claim(mut db,e,"tip",[two.clone(),one.clone()])?.is_none()
+        let initial = claim(mut db,e,"tip",[one.clone(),two.clone()])? ?? fail Error.Invalid("no batch")
+        assert initial.tip=="tip" && initial.session_id=="s" && initial.inputs.len()==1
+        assert claim(mut other,e,"s")?.is_none()
+        return_unstarted(mut db,initial)?
+        let turn = claim(mut other,e,"s",[one.clone(),two.clone()])? ?? fail Error.Invalid("lost return")
+        let stale: Option<()> = try settle(mut db,initial,"completed")
+        let blocked: Option<Vec<i64>> = try append_claimed(mut db,initial,[hermes.core.Message.text(.User,"stale")])
+        assert blocked.is_none()
+        assert stale.is_none()
+        a.request_id="c"
+        let c = admit(mut db,e,a)?
+        assert steer_input(mut db,e,c,turn.generation)? && !steer_input(mut other,e,c,turn.generation)?
+        a.request_id="d"
+        let d = admit(mut db,e,a)?
+        assert steer_input(mut db,e,d,turn.generation)?
+        assert (receipt(mut other,"owner",c)? ?? fail Error.Invalid("missing")).outcome==.Some("steering")
+        a.request_id="later"
+        let later=admit(mut db,e,a)?
+        let reply = std.json.Value.parse(r#"{"result":{"final_response":"ok"}}"#)?
+        settle(mut db,turn,"completed",reply,[c.clone()],[hermes.core.Message.text(.Assistant,"ok")])?
+        assert receipt(mut other,"other",one)?.is_none()
+        for id in [one,two] {
+            let item = receipt(mut other,"owner",id)? ?? fail Error.Invalid("lost receipt")
+            assert item.result.encode()==reply.encode() && item.outcome==.Some("completed")
+        }
+        assert (receipt(mut other,"owner",c)? ?? fail Error.Invalid("lost steer")).outcome==.Some("steered")
+        assert transcript(mut other,"tip",.Active,0)?.len()==1
+        let front=claim(mut db,e,"s")? ?? fail Error.Invalid("missing requeue")
+        assert front.admission_id==d
+        return_unstarted(mut db,front)?
+        assert cancel_input(mut other,e,"owner",d)?
+        assert (receipt(mut db,"owner",d)? ?? fail Error.Invalid("missing")).outcome==.Some("cancelled")
+        assert cancel_input(mut db,e,"owner",later)?
+        assert claim(mut db,e,"tip")?.is_none()
+    }
+}
+
+test "a dead owner pauses interactive work and closes unattended turns without replay" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("restart")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open(std.path.join(tmp.path(),"state.db"))?
+        defer bsqlite.Database.close(move db)
+        let e = begin_epoch(mut db,"lost")?
+        for id in ["user","cron-owner","chat"] {
+            create(mut db,NewSession { id: id.clone() })?
+            let a = Admission { principal: id.clone(),session_id: id.clone(),request_id: "a",input: .Str("hi") }
+            if id=="chat" { a.input=std.json.Value.parse(r#"{"native_text_v1":{}}"#)? }
+            let _ = admit(mut db,e,a)?
+            let turn = claim(mut db,e,id)? ?? fail Error.Invalid("missing claim")
+            let _ = append_claimed(mut db,turn,[hermes.core.Message.text(.User,"held")])?
+            a.request_id="b"
+            let _ = admit(mut db,e,a)?
+        }
+        let next = begin_epoch(mut db,"new")?
+        let blocked: Option<Option<Claim>> = try claim(mut db,next,"user")
+        assert blocked.is_none()
+        let original = admit(mut db,next,Admission { principal: "user",session_id: "user",request_id: "a",input: .Str("hi") })?
+        let cancelled: Option<bool> = try cancel_input(mut db,next,"user",original)
+        assert cancelled.is_none()
+        assert resolve_unknown(mut db,next,"operator",original,true,.Some(1))?
+        for id in ["user","cron-owner","chat"] {
+            let history = transcript(mut db,id,.Active,0)?
+            assert history.len()==2 && hermes.core.text_at(history[1].to_json(),"display_kind")==.Some("failed_turn")
+            let second = claim(mut db,next,id)? ?? fail Error.Invalid("blocked after restart")
+            assert second.generation==2 && second.admission_id!=original
+            settle(mut db,second,"completed")?
+            assert claim(mut db,next,id)?.is_none()
+        }
+    }
+}
+
+test "the latest send-next wins after Stop, without changing submission identity" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("priority")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open(std.path.join(tmp.path(),"state.db"))?
+        defer bsqlite.Database.close(move db)
+        create(mut db,NewSession { id: "s" })?
+        let e = begin_epoch(mut db,"first")?
+        let a = Admission { principal:"owner",session_id:"s",request_id:"one",input:.Str("one"),intent:"steer" }
+        let one = admit(mut db,e,a)?
+        let idle: Option<bool> = try steer_input(mut db,e,one,1)
+        assert idle.is_none()
+        let two = admit_cron(mut db,e,"s","job","run",.Str("two"))?
+        send_next(mut db,e,one)?
+        hold_queue(mut db,e,"s",true)?
+        let next = begin_epoch(mut db,"second")?
+        let blocked: Option<Option<Claim>> = try claim(mut db,next,"s")
+        assert blocked.is_none()
+        send_next(mut db,next,two)?
+        assert admit_cron(mut db,next,"s","job","run",.Str("two"))?==two
+        let first = claim(mut db,next,"s")? ?? fail Error.Invalid("missing redirect")
+        assert first.admission_id==two
+        let cancel: Option<bool> = try cancel_input(mut db,next,"cron-owner",two)
+        let started: Option<bool> = try steer_input(mut db,next,two,1)
+        assert cancel.is_none() && started.is_none()
+        assert steer_input(mut db,next,one,1)?
+        settle(mut db,first,"failed",.Null,[one.clone()])?
+        assert (receipt(mut db,"owner",one)? ?? fail Error.Invalid("missing")).outcome==.Some("interrupted")
+        assert db.query("SELECT admission_id FROM session_admissions WHERE principal_id='cron-owner' AND request_id='cron:job:run' AND outcome='failed'")?.len()==1
+        a.request_id="later"
+        let _ = admit(mut db,next,a)?
+        let later = claim(mut db,next,"s")? ?? fail Error.Invalid("missing")
+        settle(mut db,later,"rejected")?
+    }
+}
+
+priv fn check_missing_reader(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Error } {
+    let db=open(path,.Reader)?
+    bsqlite.Database.close(move db)
+}
+
+test "one process lock owns the epoch while read-only viewers cannot create or mutate" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("owner")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let path = std.path.join(home,"state.db")
+        let missing: Option<()> = try check_missing_reader(path)
+        assert missing.is_none()
+        assert !std.sys.Fs.exists(path)?
+        let previous = with_authority(home,|mut db: bsqlite.Database,e: i64| -> i64 {
+            create(mut db,NewSession { id:"s" })?
+            let contender: Option<i64> = try std.sys.Fs.with_lock(std.path.join(home,"gateway.lock"),.ExclusiveNonBlocking) { 0i64 }
+            assert contender.is_none()
+            let reader = open(path,.Reader)?
+            defer bsqlite.Database.close(move reader)
+            assert resolve_id(mut reader,"s")? == .Some("s")
+            assert (try reader.exec("DELETE FROM sessions")) is .Err(_)
+            e
+        })?
+        assert with_authority(home,|mut _db: bsqlite.Database,n: i64| -> i64 { n })?==previous+1
+    }
+}
+
+test "a captured reply belongs only to its epoch and a held sibling blocks resolution" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("captured")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open(std.path.join(tmp.path(),"state.db"))?
+        defer bsqlite.Database.close(move db)
+        create(mut db,NewSession { id:"s" })?
+        let e = begin_epoch(mut db,"first")?
+        let a = Admission { principal:"p",session_id:"s",request_id:"a",input:.Str("first") }
+        let one=admit(mut db,e,a)?
+        a.request_id="b"
+        let two=admit(mut db,e,a)?
+        let t=claim(mut db,e,"s",[one.clone(),two.clone()])? ?? fail Error.Invalid("missing")
+        mark_unknown(mut db,t)?
+        let key="gateway.detached_worker_hold.v1.admission-worker:$one"
+        save_meta(mut db,key,.Bool(true))?
+        let held: Option<bool> = try resolve_unknown(mut db,e,"p",two,false,.Some(t.generation),.Str("answer"))
+        assert held.is_none()
+        let _=db.exec_params("DELETE FROM state_meta WHERE key=?",[bsqlite.OwnedVal.text(key)])?
+        assert resolve_unknown(mut db,e,"p",two,false,.Some(t.generation),.Str("answer"))?
+        assert resolve_unknown(mut db,e,"p",one,false,.Some(t.generation),.Str("late"))?
+        assert (receipt(mut db,"p",one)? ?? fail Error.Invalid("missing")).result.as_str()==.Some("answer")
+        a.request_id="c"
+        let three=admit(mut db,e,a)?
+        let _=claim(mut db,e,"s")?
+        let next=begin_epoch(mut db,"second")?
+        assert resolve_unknown(mut db,next,"p",three,false,.Some(2),.Str("wrong owner"))?
+        assert (receipt(mut db,"p",three)? ?? fail Error.Invalid("missing")).result.is_null()
+    }
+}
+
+test "the exact reply survives seven days, pruning releases the receipt without reopening a deleted id" {
+    provide { std.sys.Host } {
+        let tmp=std.r#test.TempDir.with_prefix("tombstone")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db=open(std.path.join(tmp.path(),"state.db"))?
+        defer bsqlite.Database.close(move db)
+        let e=begin_epoch(mut db,"first")?
+        create(mut db,NewSession { id:"s" })?
+        let a=Admission { principal:"p",session_id:"s",request_id:"1",input:.Str("prompt") }
+        let id=admit(mut db,e,a)?
+        let t=claim(mut db,e,"s")? ?? fail Error.Invalid("no claim")
+        let answer=std.json.Value.parse(r#"{"result":{"final_response":"two\nlines ⭐"}}"#)?
+        settle(mut db,t,"completed",answer)?
+        let _=delete_sessions(mut db,e,"default",["s"])?
+        let tomb=meta_value(mut db,"gateway.terminal_admission.v1.$id")?
+        let when=(hermes.core.at(tomb,"retired_at") ?? .Null).as_f64() ?? fail Error.Invalid("no stamp")
+        prune_tombstones(mut db,when+604799.0)?
+        assert admit(mut db,e,a)?==id
+        let replay=(receipt(mut db,"p",id)? ?? fail Error.Invalid("missing")).result
+        assert hermes.core.text_at(hermes.core.at(replay,"result") ?? .Null,"final_response")==.Some("two\nlines ⭐")
+        assert replay.encode()==r#"{"result":{"final_response":"two\nlines ⭐","messages":[]}}"#
+        prune_tombstones(mut db,when+604801.0)?
+        assert receipt(mut db,"p",id)?.is_none() && retired(mut db,"s")?
+        assert meta_value(mut db,identity_key("p","s","1"))?.is_null()
+    }
+}

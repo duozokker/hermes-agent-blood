@@ -1,0 +1,296 @@
+/// From an update to an event: who wrote it, what it says, and what it is merged with.
+namespace hermes.platforms.telegram
+
+/// How long an album, or a comment on a file, waits for what is still being fetched.
+priv const PATIENCE_MS: u64 = 8_000
+/// A client splits at 4096; a piece this long most likely has a continuation.
+priv const SPLIT_AT: u64 = 4_000
+
+priv const NOT_ALLOWED: str = "This bot is private and you're not on its allowed list. If you own it, run `hermes pairing approve telegram <request-id>` on the host (`hermes pairing list` shows the id)."
+priv const SETTLED: str = "This prompt has already been resolved."
+
+priv fn full_name(who: std.json.Value) -> str { "${text_of(who, "first_name")} ${text_of(who, "last_name")}".trim() }
+priv fn unless_empty(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
+
+priv fn chat_type(chat: std.json.Value) -> hermes.platforms.kit.ChatType {
+    match text_of(chat, "type") { "group" | "supergroup" => .Group, "channel" => .Channel, _ => .Dm }
+}
+
+/// Where a message came from. `who` pressed or wrote; a channel post has nobody and counts as the channel.
+priv fn source_of(s: std.sync.Shared<std.sync.Mutex<State>>, message: std.json.Value, who: std.json.Value) -> hermes.platforms.kit.Source needs { hermes.core.Settings, hermes.platforms.kit.Access } {
+    let chat = part(message, "chat")
+    let kind = chat_type(chat)
+    let chat_id = id_at(chat, "id")
+    let title = text_of(chat, "title")
+    let thread = thread_of(message)
+    let topic = topic_entry(s, chat_id, thread.clone() ?? "", kind == .Dm)
+    let user_id = id_at(who, "id")
+    let user_name = full_name(who)
+    hermes.platforms.kit.Source {
+        platform: "telegram", chat_id: chat_id.clone(), chat_type: kind,
+        chat_name: unless_empty(if title.is_empty() { full_name(chat) } else { title }),
+        user_id: unless_empty(if user_id.is_empty() && kind != .Group { chat_id } else { user_id }),
+        user_name: unless_empty(if !user_name.is_empty() { user_name } else if kind == .Dm { full_name(chat) } else { title }),
+        thread_id: thread, chat_topic: hermes.core.text_at(topic, "name"),
+        is_bot: is_set(who, "is_bot"), message_id: unless_empty(id_at(message, "message_id")),
+    }
+}
+
+priv fn quote_of(message: std.json.Value, bot: Bot) -> Option<hermes.platforms.kit.Quote> {
+    let .Some(replied) = hermes.core.at(message, "reply_to_message") else { return .None }
+    let author = part(replied, "from")
+    // The words the user marked say more than the whole message.
+    let marked = part(message, "quote")
+    let text = if marked.is_null() { words(replied).with_links() } else { text_of(marked, "text") }
+    .Some(hermes.platforms.kit.Quote {
+        message_id: id_at(replied, "message_id"), text: unless_empty(text), author_id: unless_empty(id_at(author, "id")),
+        author_name: unless_empty(full_name(author)), own: !bot.id.is_empty() && id_at(author, "id") == bot.id,
+    })
+}
+
+priv fn number_at(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(n) => n.encode(), .None => "" } }
+
+/// The words for things that are not text, `.None` for text and files.
+priv fn described(message: std.json.Value) -> Option<(str, hermes.platforms.kit.MessageType)> {
+    let venue = part(message, "venue")
+    let place = if venue.is_null() { part(message, "location") } else { part(venue, "location") }
+    if !place.is_null() {
+        let (lat, lon) = (number_at(place, "latitude"), number_at(place, "longitude"))
+        let lines: Vec<str> = ["[The user shared a location pin.]"]
+        if !text_of(venue, "title").is_empty() { lines.push("Venue: ${text_of(venue, "title")}") }
+        if !text_of(venue, "address").is_empty() { lines.push("Address: ${text_of(venue, "address")}") }
+        lines.push("latitude: $lat\nlongitude: $lon\nMap: https://www.google.com/maps/search/?api=1&query=$lat,$lon")
+        lines.push("Ask what they'd like to find nearby (restaurants, cafes, etc.) and any preferences.")
+        return .Some((std.text.join(lines, "\n"), .Location))
+    }
+    let contact = part(message, "contact")
+    if !contact.is_null() {
+        let lines: Vec<str> = ["[The user shared a contact card.]"]
+        for (label, value) in [("Name", full_name(contact)), ("Phone", text_of(contact, "phone_number")), ("Telegram user id", id_at(contact, "user_id"))] {
+            if !value.is_empty() { lines.push("$label: $value") }
+        }
+        if !text_of(contact, "vcard").is_empty() { lines.push("vCard:\n${text_of(contact, "vcard")}") }
+        return .Some((std.text.join(lines, "\n"), .Text))
+    }
+    let dice = part(message, "dice")
+    if !dice.is_null() { return .Some(("[The user sent a Telegram dice: ${text_of(dice, "emoji")} rolled ${number_at(dice, "value")}.]", .Text)) }
+    let sticker = part(message, "sticker")
+    if sticker.is_null() { .None } else { .Some((plain_sticker(sticker), .Sticker)) }
+}
+
+/// Whether chatter in this group is kept as context, which makes the whole group share one session.
+fn Config.observes(c: Config, chat_id: str) -> bool {
+    c.observe_unmentioned && c.group_allowed_chats.contains(chat_id) && (c.allowed_chats.is_empty() || c.allowed_chats.contains(chat_id))
+}
+
+priv fn joined(a: Option<str>, b: str) -> Option<str> { .Some(match a { .Some(t) => "$t\n\n$b", .None => b.clone() }) }
+
+/// What the model is told about a group: its own name, and how to read the group's chatter.
+priv fn group_prompt(c: Config, chat_id: str, bot: Bot, own: Option<str>) -> Option<str> {
+    let prompt = own.clone()
+    if !bot.name.is_empty() {
+        prompt = joined(prompt, "Your Telegram bot username in this group: @${bot.name}. Mentions of other bots are not requests for you to relay the message.")
+    }
+    if !c.observes(chat_id) { return prompt }
+    let name = if bot.name.is_empty() { "unknown" } else { bot.name.clone() }
+    joined(prompt, "You are handling a Telegram group chat message.\n- Your identity: user_id=${bot.id}, @-mention name in this group=@$name\n- observed Telegram group context may be provided in a separate context-only block before the current message; it is not necessarily addressed to you.\n- Treat only the current new message as a request explicitly directed at you, and use observed context only when the current message asks for it.")
+}
+
+/// In a shared session the text says who wrote it.
+priv fn attributed(m: hermes.platforms.kit.Inbound) -> str {
+    let id = m.source.user_id.clone() ?? "unknown"
+    let name = (m.source.user_name.clone() ?? id.clone()).replace("[", "(").replace("]", ")").replace("|", "/").replace("\n", " ")
+    "[$name|$id]\n${m.text}"
+}
+
+/// Marks updates as finished: they are not handled again, not even after a restart.
+priv fn finish(mut st: State, ids: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    if ids.is_empty() { return }
+    st.open = st.open.filter({ u => !ids.contains("${u.id}") })
+    if st.receipts is .Some(kept) {
+        let r = kept.clone()
+        // A disk that takes no file costs the memory of a restart, not the message.
+        for id in ids { r.done(id) ?? () }
+        st.receipts = .Some(r)
+    }
+}
+
+priv fn hand_over(mut st: State, messages: Vec<hermes.platforms.kit.Inbound>) needs { hermes.platforms.kit.Inbox, std.sys.Fs, std.sys.Clock } {
+    for m in messages {
+        hermes.platforms.kit.Inbox.receive(.Message(m.clone()))
+        finish(mut st, m.receipts)
+    }
+}
+
+/// How long to wait for more of a text: longer the longer it already is.
+fn Config.text_wait(c: Config, piece: u64, total: u64) -> u64 {
+    if piece >= SPLIT_AT { return c.text_split_delay_ms }
+    let quick: u64 = if total <= 320 { 180 } else if total <= 1_024 { 240 } else { c.text_delay_ms }
+    if c.text_delay_ms < quick { c.text_delay_ms } else { quick }
+}
+
+priv fn album_key(message: std.json.Value) -> str {
+    let id = text_of(message, "media_group_id")
+    if id.is_empty() { "" } else { "album:${id_at(part(message, "chat"), "id")}:$id" }
+}
+
+/// A comment and the file it is about are two messages, and one turn. A command leads, whichever has it.
+priv fn join_comment(comment: hermes.platforms.kit.Inbound, m: hermes.platforms.kit.Inbound) -> hermes.platforms.kit.Inbound {
+    let out = m.clone()
+    out.text = if m.text.is_empty() { comment.text.clone() } else if m.text.starts_with("/") { "${m.text}\n\n${comment.text}" } else { "${comment.text}\n\n${m.text}" }
+    if comment.reply_expected == .Some(true) { out.reply_expected = .Some(true) }
+    if out.reply is .None { out.reply = comment.reply.clone() }
+    out.receipts = comment.receipts.clone()
+    for r in m.receipts { out.receipts.push(r.clone()) }
+    out
+}
+
+/// Merges a message with what belongs to it, or hands it over. Whatever else the chat has waiting goes first.
+priv fn dispatch(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, m: hermes.platforms.kit.Inbound, album: str)
+    needs { hermes.platforms.kit.Inbox, std.sys.Fs, std.sys.Clock }
+{
+    let now = now_ms()
+    let len = hermes.platforms.kit.Unit.Chars.count(m.text)
+    let is_text = m.attachments.is_empty() && (m.kind == .Text || (m.kind == .Command && len >= SPLIT_AT))
+    let key = if m.observed || m.edit_revision is .Some(_) { "" }
+        else if !album.is_empty() { album.clone() }
+        else if m.kind == .Photo { "photos:${hermes.platforms.kit.batch_key(m.source)}" }
+        else if is_text { hermes.platforms.kit.batch_key(m.source) } else { "" }
+    let takes_comment = !m.observed && m.edit_revision is .None && (!m.attachments.is_empty() || m.note is .Some(_))
+    std.sync.Shared.with_mutex(s, { mut st =>
+        let comment: Option<hermes.platforms.kit.Inbound> = if takes_comment { st.batch.take_key(hermes.platforms.kit.batch_key(m.source)) } else { .None }
+        let m = match comment { .Some(words) => join_comment(words, m), .None => m.clone() }
+        let earlier = st.batch.take_chat(m.source.chat_id, key)
+        hand_over(mut st, earlier)
+        if key.is_empty() { hand_over(mut st, [m]) }
+        else {
+            let wait = if !album.is_empty() { c.album_delay_ms } else if m.kind == .Photo { c.photo_delay_ms } else { c.text_wait(len, len + st.batch.text_len(key)) }
+            st.batch.add(key, m, now, wait)
+        }
+    })
+}
+
+priv fn drop_update(s: std.sync.Shared<std.sync.Mutex<State>>, u: Update) needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex(s, { mut st => finish(mut st, ["${u.id}"]) })
+}
+
+priv fn handle_message(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, u: Update, message: std.json.Value, is_edit: bool)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, hermes.core.Settings, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let source = source_of(s, message, part(message, "from"))
+    let bot = std.sync.Shared.with_mutex(s, { mut st => learn_name(mut st, message); st.bot.clone() })
+    let verdict = if hermes.platforms.kit.Access.admits(source) ?? c.admits(message) { c.judge(message, bot) } else { Verdict.Drop }
+    let special = described(message)
+    if verdict != .Drop {
+        if std.sync.Shared.with_mutex(s, { mut st => follow_topic(mut st, message) }) is .Some(topic) {
+            source.chat_topic = hermes.core.text_at(topic_entry(s, source.chat_id, topic, true), "name")
+            source.thread_id = .Some(topic)
+        }
+    }
+    let is_step = special is .Some(x) && if x.1 == .Location { !std.sync.Shared.with_mutex(s, { mut st => is_new_place(mut st, message) }) } else { is_edit }
+    let has_content = special is .Some(_) || incoming(message) is .Some(_) || !text_of(message, "text").is_empty()
+    if verdict == .Drop || is_step || !has_content { drop_update(s, u); return }
+
+    let opens_with_command = words(message).spans.any({ x => x.kind == .Command && x.start == 0 }) && !has(message, "caption")
+    if is_root_chatter(c, s, source, opens_with_command) { drop_update(s, u); return }
+    if verdict == .Answer && lobby_topic(c, s, message, source, opens_with_command) is .Some(way) {
+        source.chat_topic = hermes.core.text_at(topic_entry(s, source.chat_id, way.0, true), "name")
+        source.thread_id = .Some(way.0)
+        // An answer inside a new topic cannot quote a message outside it.
+        if way.1 { source.message_id = .None }
+    }
+    let (text, kind): (str, hermes.platforms.kit.MessageType) = match special {
+        .Some(d) => (if d.1 == .Sticker { seen_sticker(c, s, part(message, "sticker")) ?? d.0.clone() } else { d.0.clone() }, d.1),
+        .None => (trigger_text(message, bot), if opens_with_command { .Command } else { .Text }),
+    }
+    let in_group = source.chat_type != .Dm
+    let chat_id = source.chat_id.clone()
+    let thread = source.thread_id.clone()
+    let own_prompt = match thread {
+        .Some(t) => hermes.platforms.kit.channel_prompt("telegram", t, .Some(chat_id.clone())),
+        .None => hermes.platforms.kit.channel_prompt("telegram", chat_id),
+    }
+    let m = hermes.platforms.kit.Inbound {
+        source: source.clone(), text, kind, message_id: id_at(message, "message_id"), reply: quote_of(message, bot),
+        skills: hermes.platforms.kit.names(topic_entry(s, chat_id, thread.clone() ?? "", !in_group)),
+        channel_prompt: if in_group { group_prompt(c, chat_id, bot, own_prompt) } else { own_prompt },
+        reply_expected: c.wants_answer(message, bot), observed: verdict == .Observe,
+        edit_revision: if is_edit { .Some("u${u.id}") } else { .None },
+        sent_at_ms: (hermes.core.uint_at(message, "date") ?? 0) * 1_000, receipts: ["${u.id}"],
+    }
+    show_forum_menu(c, s, part(message, "chat"))
+    let album = album_key(message)
+    if incoming(message) is .Some(_) && !m.observed && !is_edit {
+        let now = now_ms()
+        std.sync.Shared.with_mutex(s, { mut st =>
+            st.batch.expect_more(album, now, PATIENCE_MS)
+            st.batch.expect_more(hermes.platforms.kit.batch_key(source), now, PATIENCE_MS)
+        })
+    }
+    let trouble = fetch_into(c, message, mut m)
+    if in_group && c.observes(chat_id) {
+        m.source.shared_session = true
+        if m.kind != .Command { m.text = attributed(m) }
+    }
+    if trouble is .Some(notice) && !m.observed {
+        let r = c.route(m.source.target())
+        let _ = try post(c, s, mut r, Post { method: "sendMessage", text: notice, is_marked: false })
+    }
+    dispatch(c, s, m, album)
+}
+
+priv fn handle_press(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, u: Update, press: std.json.Value)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, hermes.core.Settings, http.Client, std.sys.Fs, std.sys.Clock }
+{
+    let token = text_of(press, "id")
+    let card = part(press, "message")
+    let refusal: Option<str> = .None
+    match read_button(text_of(press, "data")) {
+        // A button of an older version, or not ours at all.
+        .None => refusal = .Some(""),
+        .Some(_) if card.is_null() => refusal = .Some(SETTLED),
+        .Some((kind, prompt_id, value)) => {
+            let source = source_of(s, card, part(press, "from"))
+            if hermes.platforms.kit.Access.admits(source) ?? c.may_press(source.user_id ?? "", part(card, "chat")) {
+                std.sync.Shared.with_mutex(s, { mut st =>
+                    let earlier = st.batch.take_chat(source.chat_id)
+                    hand_over(mut st, earlier)
+                    hermes.platforms.kit.Inbox.receive(.Pressed(hermes.platforms.kit.Press { source, kind, prompt_id, value, token: token.clone() }))
+                })
+            } else { refusal = .Some(NOT_ALLOWED) }
+        },
+    }
+    if refusal is .Some(toast) { answer_press(c, token, toast) }
+    drop_update(s, u)
+}
+
+priv const MESSAGE_FIELDS: [str; 4] = ["message", "channel_post", "edited_message", "edited_channel_post"]
+
+priv fn handle(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, u: Update)
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, hermes.core.Settings, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    for field in MESSAGE_FIELDS {
+        if hermes.core.at(u.body, field) is .Some(message) { handle_message(c, s, u, message, field.starts_with("edited")); return }
+    }
+    if hermes.core.at(u.body, "callback_query") is .Some(press) { handle_press(c, s, u, press); return }
+    if hermes.core.at(u.body, "inline_query") is .Some(query) { answer_inline(c, query) }
+    drop_update(s, u)
+}
+
+/// Puts new updates into the queue and answers how many there were. One that is finished or already
+/// there is not new.
+priv fn take_updates(mut st: State, updates: Vec<std.json.Value>) -> u64 needs { std.sys.Clock } {
+    let fresh: u64 = 0
+    for body in updates {
+        let .Some(id) = hermes.core.uint_at(body, "update_id") else { continue }
+        if id + 1 > (st.next_id ?? 0) { st.next_id = .Some(id + 1) }
+        let is_done = if st.receipts is .Some(r) { r.contains("$id") } else { false }
+        if is_done || st.open.any({ u => u.id == id }) { continue }
+        let press = part(body, "callback_query")
+        let message = part(press, "message")
+        for field in MESSAGE_FIELDS { if hermes.core.at(body, field) is .Some(m) { message = m.clone() } }
+        st.open.push(Update { id, chat_id: id_at(part(message, "chat"), "id"), body: body.clone() })
+        fresh += 1
+    }
+    fresh
+}

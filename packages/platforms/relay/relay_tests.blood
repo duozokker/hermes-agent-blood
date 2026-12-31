@@ -1,0 +1,181 @@
+namespace hermes.platforms.relay
+
+test "connector vector and multiple identities" {
+    let c=Config {url:"wss://relay.invalid/relay",gateway_id:"gw-instance-1",secret:"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"}
+    assert dial(c,-300).headers[0].1=="Bearer Z3ctaW5zdGFuY2UtMTowOjM3YWE3YjE0NWU4NzY0ZDQwM2JhOWM2MzlmMjMwZGQ2M2RlOGVkOTliODhmZWQzNmFhMDI2MjVhOGE3ZTM1NjQ"
+    assert hello(c,("slack","bot"))=="{\"type\":\"hello\",\"platform\":\"slack\",\"botId\":\"bot\"}\n"
+    assert hello(c,("discord","app")).contains("command_manifest")
+}
+
+test "explicit disable overrides URL and descriptors normalize unsafe limits" {
+    let env=std.sys.EnvMap.from([("GATEWAY_RELAY_URL","wss://test.invalid")])?
+    provide {std.sys.Env.Fixed(move env),hermes.core.Settings.Of([("platforms.relay.enabled",.Bool(false))])} {
+        assert configured().is_none()
+    }
+    provide {std.sys.Env.Empty,hermes.core.Settings.Of([("gateway.relay_url",.Str("wss://test.invalid"))])} {
+        assert configured() is .Some(_)
+    }
+    for raw in ["0","-1","null","\"oops\""] {
+        let d=descriptor(std.json.Value.parse("{\"max_message_length\":$raw}")?)
+        assert d.info.max_length==4096 && d.ops.contains("send") && !d.ops.contains("delete")
+    }
+    let d=descriptor(std.json.Value.parse(r#"{"len_unit":"utf16","max_message_length":42,"supports_edit":true,"supports_threads":true,"supports_draft_streaming":true,"markdown_dialect":"html","supported_ops":["edit",7,""]}"#)?)
+    assert d.info.unit.count("🔥")==2 && d.info.max_length==42 && d.info.can_edit && d.threads && d.drafts
+    assert d.ops.len()==1 && d.markdown=="html"
+}
+
+test "fresh token revocation, expired tokens and stable connection backoff" {
+    let r=Redial {}
+    assert r.closed(4401,"",0)
+    assert r.closed(4401,"",0)
+    r.handshake=true
+    assert r.closed(4401,"expired",0)
+    assert r.closed(4401,"",0)
+    assert !r.closed(4401,"",0)
+    for window in [5000u64,10000u64,20000u64,40000u64,60000u64,60000u64] {
+        assert r.window_ms==window
+        assert r.delay(123456)<=window
+    }
+    assert r.closed(1006,"",60000) && r.window_ms==5000
+}
+
+priv fn wire(line:str) -> std.bytes.Bytes {
+    let data=std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut data,true,1,std.bytes.of_str("$line\n"),.None)
+    data
+}
+
+priv fn connector(listener:std.os.Fd,drop:bool) -> str
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,tls.Tls}
+    fails {std.sys.IoError,tls.Error,std.io.TooLong,std.Malformed} {
+    let until=http.read_deadline(std.sys.Clock.now(),10000)
+    let sock=http.Socket.from_fd(std.sys.Net.accept(listener)?)?
+    defer sock.close_before(until)
+    let key=""
+    loop {
+        let .Some(line)=sock.read_line_str(4096,until)? else {return "no request"}
+        if line.is_empty() {break}
+        if line.starts_with("Sec-WebSocket-Key: ") {key=line[19..line.len()].clone()}
+    }
+    sock.write_all("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n",until)?
+    let rx=std.bytes.Bytes.new()
+    let record=""
+    loop {
+        let chunk=std.bytes.Bytes.new()
+        if sock.read(mut chunk,4096,until)?==0 {return record}
+        rx.push_bytes(chunk.view_of())
+        loop {
+            let .Frame {frame:f,consumed}=http.ws_decode_frame(rx.view_of(),65536) else {break}
+            let raw=f.payload.to_str()?
+            rx.consume(consumed)
+            if f.opcode==8 {return record}
+            let v=std.json.Value.parse(raw) ?? .Null
+            let kind=text(v,"type")
+            record.push("$kind ")
+            if kind=="hello" {
+                sock.write_all(wire(r#"{"type":"descriptor","descriptor":{"platform":"slack","max_message_length":100,"supports_draft_streaming":true,"supported_ops":["send","edit","delete","typing","follow_up","draft","send_media","prompt","react","thread_create","thread_rename"]}}"#).view_of(),until)?
+                sock.write_all(wire(r#"{"type":"inbound","bufferId":"b","event":{"source":{"platform":"slack","chat_id":"C","user_id":"U"},"message_id":"m","text":"hello"}}"#).view_of(),until)?
+                if drop { return record }
+                sock.write_all(wire(r#"{"type":"inbound","bufferId":"z","event":{"source":{"platform":"discord","chat_id":"C"},"text":"wrong platform"}}"#).view_of(),until)?
+            }
+            if kind=="inbound_ack" && text(v,"bufferId")=="z" {
+                sock.write_all(wire(r#"{"type":"inbound","bufferId":"n","event":{"source":{"platform":"slack","chat_id":"C"},"message_id":"second","text":"ready"}}"#).view_of(),until)?
+            }
+            if kind=="outbound" {
+                let action=v.get("action") ?? .Null
+                let op=text(action,"op")
+                let valid=match op {
+                    "send"=>if text(action,"chat_id")=="saved" {
+                        let meta=hermes.core.at(action,"metadata") ?? .Null
+                        text(v,"platform")=="slack" && text(meta,"user_id")=="prior" && text(meta,"thread_id")=="th" &&
+                            meta.get_view("_interim_send").is_none() && text(action,"content").ends_with("lost reply")
+                    } else {text(action,"content")=="reply"},
+                    "edit"=>text(action,"content")=="change" && text(action,"message_id")=="answer",
+                    "delete"=>text(action,"message_id")=="answer",
+                    "typing"=>true,
+                    "draft"=>hermes.core.flag_at(action,"final")==.Some(true) && hermes.core.uint_at(action,"draft_id")==.Some(3),
+                    "follow_up"=>text(action,"session_key")=="slack:dm:C" && text(action,"kind")=="job" && action.get_view("chat_id").is_none(),
+                    "thread_create"=>text(action,"thread_name")=="handoff",
+                    "thread_rename"=>text(action,"thread_name")=="new name" && hermes.core.flag_at(action,"only_if_connector_created")==.Some(true),
+                    "send_media"=>text(action,"source_url")=="https://cdn.invalid/file" && text(action,"media_kind")=="document",
+                    "prompt"=>text(action,"prompt_kind")=="approval" && !text(action,"prompt_id").is_empty(),
+                    "react"=>text(action,"emoji")=="👀" && hermes.core.flag_at(action,"remove")==.Some(false),
+                    _=>false,
+                }
+                if !valid {return "bad action $op"}
+                record.push("$op ")
+                let id=text(v,"requestId")
+                sock.write_all(wire("{\"type\":\"outbound_result\",\"requestId\":\"$id\",\"result\":{\"success\":true,\"message_id\":\"answer\"}}").view_of(),until)?
+            }
+            if kind=="going_idle" {
+                sock.write_all(wire(r#"{"type":"going_idle_ack"}"#).view_of(),until)?
+                return record
+            }
+        }
+    }
+}
+
+priv fn read_message() -> str needs { hermes.platforms.kit.InboxReader } {
+    match hermes.platforms.kit.InboxReader.next(9000) { .Some(.Message(m))=>m.text.clone(),_=>"" }
+}
+
+test "a dropped socket replays one buffer without double delivery and outbound waits for ack" {
+    provide {std.sys.Host,tls.Unaudited,http.LiteralLookup,std.tasks.PoolTasks,hermes.socket.Sockets.Live,hermes.platforms.kit.Inbox.Queue,hermes.platforms.kit.Access.Unknown,ToInbox} {
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+        defer std.sys.Net.close_quiet(move listener)
+        let config=Config {url:"ws://127.0.0.1:${std.sys.Net.local_port(listener)?}/relay",local:true,identities:[("slack","bot")]}
+        let tmp=std.r#test.TempDir.with_prefix("relay-replay")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db=hermes.store.open(std.path.join(tmp.path(),"state.db"))?
+        defer bsqlite.Database.close(move db)
+        let owner=hermes.store.Owner {pid:123,started:1}
+        let peer=hermes.store.Peer {source:"slack",key:"test",chat:"saved",thread:"th"}
+        for id in ["saved","missing"] {
+            let route=if id=="saved" {r#"{"user_id":"prior","_interim_send":true}"#} else {"{}"}
+            hermes.store.record_reply(mut db,hermes.store.Reply {id:id.clone(),peer:peer.clone(),content:"lost reply",routing:.Some(route)},owner)?
+            assert hermes.store.mark_reply(mut db,id,owner,.Failed("send_path_degraded"))?
+        }
+        provide { Media.Disabled,Relay(config) } {
+            scope {
+                let server=fork {
+                    let first=connector(listener,true) ?? "failed"
+                    let second=connector(listener,false) ?? "failed"
+                    "$first|$second"
+                }
+                let reader=fork { (try hermes.platforms.kit.Adapter.listen()).is_ok() }
+                let connected=hermes.platforms.kit.InboxReader.next(9000)
+                let first=read_message()
+                let reconnected=hermes.platforms.kit.InboxReader.next(9000)
+                let second=read_message()
+                let replayed=if reconnected is .Some(.Connected(name)) {replay_replies(mut db,name,"default",owner) ?? 0} else {0}
+                let again=replay_replies(mut db,"slack","default",owner) ?? 1
+                let denied=(try hermes.platforms.kit.Adapter.send(hermes.platforms.kit.Target {chat_id:"unknown"},"no")).is_err()
+                let sent=hermes.platforms.kit.Adapter.send(hermes.platforms.kit.Target {chat_id:"C"},"reply") ?? hermes.platforms.kit.Sent {}
+                let to=hermes.platforms.kit.Target {chat_id:"C"}
+                let edited=try hermes.platforms.kit.Adapter.edit(to,"answer","change",true)
+                let deleted=try hermes.platforms.kit.Adapter.delete(to,"answer")
+                hermes.platforms.kit.Adapter.typing(to)
+                let draft=try RelayOps.draft_frame(to,3,"stream",true)
+                let follow=try RelayOps.follow_up(to,"slack:dm:C","job","done")
+                let thread=try RelayOps.thread_create(to,"")
+                let rename=try RelayOps.thread_rename(to,"thread","new  name",true)
+                let files=try hermes.platforms.kit.Adapter.send_files(to,[hermes.platforms.kit.OutFile {at:"https://cdn.invalid/file",kind:.Document}])
+                let prompt=try hermes.platforms.kit.Adapter.ask(to,hermes.platforms.kit.confirm_prompt("key","Title","question"))
+                hermes.platforms.kit.Adapter.react(to,"answer",.Working)
+                hermes.platforms.kit.Adapter.stop()
+                let ended=std.tasks.Task.join_ok(move reader)
+                let trace=std.tasks.Task.join_ok(move server)
+                assert connected is .Some(.Connected(name)) && name=="slack"
+                assert reconnected is .Some(.Connected(name)) && name=="slack"
+                assert replayed==1 && again==0
+                assert first=="hello" && second=="ready"
+                assert denied && sent.last()==.Some("answer") && ended
+                assert edited.is_ok() && deleted.is_ok() && draft.is_ok() && follow.is_ok()
+                assert thread.is_ok() && rename.is_ok() && files.is_ok() && prompt.is_ok()
+                assert trace=="hello |hello inbound_ack inbound_ack inbound_ack outbound send outbound send outbound edit outbound delete outbound typing outbound draft outbound follow_up outbound thread_create outbound thread_rename outbound send_media outbound prompt outbound react going_idle "
+            }
+        }
+        assert db.query("SELECT 1 FROM delivery_obligations WHERE obligation_id='missing' AND state='failed' AND attempts=0")?.len()==1
+        assert db.query("SELECT 1 FROM delivery_obligations WHERE obligation_id='saved' AND state='delivered' AND attempts=1")?.len()==1
+    }
+}

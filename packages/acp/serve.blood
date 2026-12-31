@@ -1,0 +1,591 @@
+/// The ACP server. One task reads the editor's requests, one follows the session host and one writes,
+/// so a prompt stays open while others are answered.
+namespace hermes.acp
+
+/// The longest line an editor may send; an image travels inside one.
+priv const LINE_MAX: u64 = 52428800
+priv const READ_BYTES: u64 = 65536
+priv const PAGE: u64 = 50
+priv const CLOSE_WAIT_MS: u64 = 10_000
+
+/// What the program knows and the session host does not.
+pub struct Setup {
+    pub version: str
+    /// The profile's folder; images of a prompt are kept in its cache.
+    pub home: str
+    /// The provider whose credentials resolve, or empty while none is set up.
+    pub provider: str = ""
+}
+
+priv struct Server {
+    setup: Setup
+    desk: std.sync.Shared<std.sync.Mutex<Desk>>
+    out: std.sync.Channel<str>
+}
+
+/// An answer to a request, and what the editor hears right after it.
+priv struct Answer {
+    /// `.None` when the answer comes later.
+    result: Option<std.json.Value>
+    after: Vec<std.json.Value> = []
+}
+
+priv fn Server.send(s: Server, frames: Vec<std.json.Value>) { for f in frames { let _ = s.out.send(f.encode()) } }
+
+/// Serves one editor until it closes stdin. Nothing else may write to stdout.
+pub fn serve(setup: Setup)
+    needs {
+        hermes.core.SessionHost, hermes.core.Settings, hermes.core.CommandGuard
+        std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+    }
+{
+    let s = Server { setup: setup.clone(), desk: std.sync.Shared.new_mutex<Desk>(Desk {}), out: std.sync.Channel.new<str>(1024) }
+    defer {
+        let Server { desk: d, out: o, .. } = move s
+        std.sync.Shared.release_mutex(move d)
+        std.sync.Channel.release(move o)
+    }
+    scope {
+        let writer = fork { write_lines(s.out) }
+        let events = fork { follow(s) }
+        read_lines(s)
+        hermes.core.SessionHost.close()
+        events.join_ok()
+        std.sync.Channel.close(s.out)
+        writer.join_ok()
+    }
+}
+
+/// Keeps taking lines after the editor is gone, so nobody waits for a full channel.
+priv fn write_lines(out: std.sync.Channel<str>) needs { std.sys.Stdio } {
+    let is_gone = false
+    loop {
+        let line = try { out.recv()? } catch { std.sync.ChannelClosed {} => return }
+        if !is_gone && (try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$line\n"))) is .Err(_) { is_gone = true }
+    }
+}
+
+priv fn read_lines(s: Server)
+    needs {
+        hermes.core.SessionHost, hermes.core.Settings, hermes.core.CommandGuard
+        std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random
+    }
+{
+    let buf = std.bytes.Bytes.with_capacity(READ_BYTES)
+    let seen: u64 = 0
+    loop {
+        if (std.sys.Stdio.read_in_max(mut buf, READ_BYTES) ?? 0) == 0 { return }
+        let start: u64 = 0
+        while std.bytes.find_byte_opt(buf.view_range(seen, buf.len()), '\n') is .Some(n) {
+            let line = std.text.from_utf8_lossy(buf.view_range(start, seen + n))
+            start = seen + n + 1
+            seen = start
+            if !line.trim().is_empty() { s.on_line(line) }
+        }
+        buf.consume(start)
+        // What is left has no line end; it is not searched again.
+        seen = buf.len()
+        if seen > LINE_MAX {
+            std.sys.Stdio.eprintln("hermes acp: a message of more than $LINE_MAX bytes ends the connection")
+            return
+        }
+    }
+}
+
+/// Shows the editor what happens in its sessions.
+priv fn follow(s: Server)
+    needs { hermes.core.SessionHost, hermes.core.Settings, hermes.core.CommandGuard, std.sys.Clock, std.sys.Random }
+{
+    while hermes.core.SessionHost.next() is .Some(event) {
+        if event is .Ask { request_id, ask: .Secret { .. }, .. } {
+            let _ = try hermes.core.SessionHost.answer(request_id, "")
+            continue
+        }
+        let news = with_totals(event)
+        s.send(std.sync.Shared.with_mutex(s.desk) { mut d => frames_of(mut d, news) })
+    }
+}
+
+/// The end of a turn with the session's token counts in place of the turn's.
+priv fn with_totals(event: hermes.core.HostEvent) -> hermes.core.HostEvent needs { hermes.core.SessionHost } {
+    if event is .Turn { session_id, event: .Extra { kind, data } } && kind == "message.complete" {
+        if (try hermes.core.SessionHost.call("session.usage", one("session_id", .Str(session_id.clone())))) is .Ok(usage) {
+            let o = hermes.core.Obj.new()
+            hermes.core.each_field(data) { k, v => o.put(k, v.clone()) }
+            o.put("usage", usage)
+            return .Turn { session_id: session_id.clone(), event: .Extra { kind: kind.clone(), data: hermes.core.Obj.done(move o) } }
+        }
+    }
+    event.clone()
+}
+
+priv fn Server.on_line(s: Server, line: str)
+    needs {
+        hermes.core.SessionHost, hermes.core.Settings, hermes.core.CommandGuard
+        std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random
+    }
+{
+    let frame = std.json.Value.parse(line) ?? {
+        std.sys.Stdio.eprintln("hermes acp: a line that is no JSON was left out")
+        return
+    }
+    let id = hermes.core.at(frame, "id")
+    let .Some(method) = hermes.core.text_at(frame, "method") else {
+        if id is .Some(i) && i.as_u64() is .Some(ours) { s.on_reply(ours, frame) }
+        return
+    }
+    let params = hermes.core.at(frame, "params") ?? empty()
+    let answer: Result<Answer, Refusal> = try s.on_request(id ?? .Null, method, params)
+    let .Some(rpc) = id else {
+        // A notification has no answer; a refusal only shows in the log.
+        if answer is .Err(why) { std.sys.Stdio.eprintln("hermes acp: $method: ${why.data.encode()}") }
+        return
+    }
+    match answer {
+        .Ok(a) => {
+            if a.result is .Some(result) { s.send([reply(rpc, result)]) }
+            s.send(a.after)
+        },
+        .Err(why) => s.send([refuse(rpc, why)]),
+    }
+}
+
+/// The editor answered one of our cards.
+priv fn Server.on_reply(s: Server, rpc: u64, frame: std.json.Value) needs { hermes.core.SessionHost } {
+    let found: Option<Card> = std.sync.Shared.with_mutex(s.desk) { mut d =>
+        for i in 0..d.cards.len() {
+            if d.cards[i].rpc != rpc { continue }
+            let card = d.cards[i].clone()
+            let _ = try d.cards.remove(i)
+            return .Some(card)
+        }
+        .None
+    }
+    let .Some(card) = found else { return }
+    let verdict = verdict_of(card, hermes.core.at(frame, "result") ?? .Null)
+    if !card.call_id.is_empty() { s.send([update(card.session, settled(card.call_id, verdict.is_allowed))]) }
+    // Without an answer the question stays open until the host gives up on it.
+    if verdict.answer is .Some(text) { let _ = try hermes.core.SessionHost.answer(card.question, text) }
+}
+
+priv fn Server.on_request(s: Server, rpc: std.json.Value, method: str, params: std.json.Value) -> Answer
+    needs {
+        hermes.core.SessionHost, hermes.core.Settings, hermes.core.CommandGuard
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random
+    }
+    fails { Refusal }
+{
+    match method {
+        "initialize" => {
+            let forms = has_forms(params)
+            std.sync.Shared.with_mutex(s.desk) { mut d => d.has_forms = forms }
+            Answer { result: .Some(initialized(s.setup.version, s.setup.provider)) }
+        },
+        // Credentials are the host's business; an unknown method gets the same empty answer upstream gives.
+        "authenticate" => Answer { result: .Some(empty()) },
+        "session/new" => s.create(needed(params, "cwd")?, hermes.core.items_at(params, "mcpServers"))?,
+        "session/load" | "session/resume" => s.load(needed(params, "sessionId")?, needed(params, "cwd")?, hermes.core.items_at(params, "mcpServers"))?,
+        "session/fork" => s.fork_session(needed(params, "sessionId")?, needed(params, "cwd")?)?,
+        "session/list" => Answer { result: .Some(listed(hermes.core.text_or(params, "cursor", ""), hermes.core.text_or(params, "cwd", ""))?) },
+        "session/close" => s.close(needed(params, "sessionId")?)?,
+        "session/cancel" => {
+            let id = needed(params, "sessionId")?
+            let _ = info_of(s, id)?
+            s.cancel(id)
+            Answer { result: .Some(empty()) }
+        },
+        "session/prompt" => s.prompt(rpc, needed(params, "sessionId")?, hermes.core.items_at(params, "prompt"))?,
+        "session/set_mode" => {
+            s.set_mode(needed(params, "sessionId")?, needed(params, "modeId")?)?
+            Answer { result: .Some(empty()) }
+        },
+        "session/set_model" => {
+            let id = needed(params, "sessionId")?
+            set_model(s, id, needed(params, "modelId")?)?
+            Answer { result: .Some(empty()) }
+        },
+        "session/set_config_option" => s.set_option(needed(params, "sessionId")?, needed(params, "configId")?, hermes.core.at(params, "value") ?? .Null)?,
+        _ => fail Refusal { code: METHOD_MISSING, message: "Method not found", data: one("method", .Str(method.clone())) },
+    }
+}
+
+priv fn needed(params: std.json.Value, key: str) -> str fails { Refusal } {
+    hermes.core.text_at(params, key) ?? fail Refusal { code: PARAMS_WRONG, message: "Invalid params", data: one("details", .Str("$key is required")) }
+}
+
+/// A call to the host. Its refusal is ours.
+priv fn hosted(method: str, params: std.json.Value) -> std.json.Value needs { hermes.core.SessionHost } fails { Refusal } {
+    match (try hermes.core.SessionHost.call(method, params)) {
+        .Ok(v) => v,
+        .Err(e) => fail refused(e.message),
+    }
+}
+
+/// What is known about a session the editor has open.
+priv fn info_of(s: Server, id: str) -> std.json.Value fails { Refusal } {
+    let info: Option<std.json.Value> = std.sync.Shared.with_mutex(s.desk) { mut d =>
+        match chat_at(d, id) { .Some(i) => .Some(d.chats[i].info.clone()), .None => .None }
+    }
+    info ?? fail refused("not_found")
+}
+
+/// Subscribes to a session, or renews it: the host's snapshot without the messages.
+priv fn Server.attach(s: Server, id: str) -> std.json.Value needs { hermes.core.SessionHost } fails { Refusal } {
+    let ask = hermes.core.Obj.new()
+    ask.text("session_id", id)
+    ask.flag("omit_messages", true)
+    let found = hosted("session.resume", hermes.core.Obj.done(move ask))?
+    s.adopt(found)
+    found
+}
+
+priv fn Server.adopt(s: Server, found: std.json.Value) needs { hermes.core.SessionHost } {
+    let id = hermes.core.text_or(found, "session_id", "")
+    let info = hermes.core.at(found, "info") ?? .Null
+    let subscription = hermes.core.text_or(found, "subscription_id", "")
+    std.sync.Shared.with_mutex(s.desk) { mut d => follow_chat(mut d, id, info, subscription) }
+    // The host streams thoughts only to a session somebody asked them for.
+    let o = hermes.core.Obj.new()
+    o.text("session_id", id)
+    o.text("key", "show_reasoning")
+    o.text("value", "1")
+    let _ = try hermes.core.SessionHost.call("config.set", hermes.core.Obj.done(move o))
+}
+
+/// The pickers of a session, as every way of opening one answers them.
+priv fn opened(info: std.json.Value) -> hermes.core.Obj needs { hermes.core.Settings } {
+    let o = hermes.core.Obj.new()
+    o.put("configOptions", config_options(info))
+    if models(info) is .Some(m) { o.put("models", m) }
+    if modes(info) is .Some(m) { o.put("modes", m) }
+    o
+}
+
+priv fn Server.create(s: Server, cwd: str, servers: Vec<std.json.Value>) -> Answer
+    needs { hermes.core.SessionHost, hermes.core.Settings, std.sys.Env, std.sys.Random } fails { Refusal }
+{
+    let plain = hermes.core.Obj.new()
+    plain.text("request_id", message_id())
+    plain.text("source", "acp")
+    plain.text("cwd", local_cwd(cwd))
+    let editor = hermes.core.Obj.new()
+    editor.list("mcp_servers", servers.clone())
+    editor.text(EDIT_POLICY, "ask")
+    let full = hermes.core.Obj.new()
+    let basic = hermes.core.Obj.done(move plain)
+    hermes.core.each_field(basic) { k, v => full.put(k, v.clone()) }
+    full.put("editor", hermes.core.Obj.done(move editor))
+    let notes: Vec<str> = []
+    // A host that cannot ask about edits or start the editor's servers says so; the session opens
+    // without them and the user is told.
+    let made = match (try hermes.core.SessionHost.call("session.create", hermes.core.Obj.done(move full))) {
+        .Ok(v) => v,
+        .Err(_) => {
+            notes.push("File edits are not asked about in this session: the edit approval mode is not ported yet.")
+            if !servers.is_empty() { notes.push(NO_EDITOR_SERVERS.clone()) }
+            hosted("session.create", basic)?
+        },
+    }
+    s.adopt(made)
+    let id = hermes.core.text_or(made, "session_id", "")
+    let o = opened(info_of(s, id)?)
+    o.put("_meta", provenance(id))
+    o.text("sessionId", id)
+    let after: Vec<std.json.Value> = [update(id, commands_update())]
+    for n in notes { after.push(told(id, n)) }
+    Answer { result: .Some(hermes.core.Obj.done(move o)), after }
+}
+
+priv const NO_EDITOR_SERVERS: str = "The MCP servers of this editor are not started: that is not ported yet. Servers from Hermes' own config work."
+
+priv fn Server.load(s: Server, held: str, cwd: str, servers: Vec<std.json.Value>) -> Answer
+    needs {
+        hermes.core.SessionHost, hermes.core.Settings, hermes.core.CommandGuard
+        std.sys.Fs, std.sys.Env, std.sys.Random
+    }
+    fails { Refusal }
+{
+    let id = hermes.core.text_or(s.attach(held)?, "session_id", held)
+    let old = hermes.core.text_or(info_of(s, id)?, "cwd", "")
+    let new = local_cwd(cwd)
+    if !old.is_empty() && real_path(old) != real_path(new) {
+        mutate(s, id, "workspace", one("cwd", .Str(new.clone())))?
+        let _ = s.attach(id)?
+    }
+    // Also puts the open questions before the editor again.
+    let view = match (try hermes.core.SessionHost.open(id)) {
+        .Ok(v) => v,
+        .Err(e) => fail refused(e.message),
+    }
+    for u in replayed(view.history) { s.send([update(id, u)]) }
+    // `open` took the subscription over; closing the session needs the current one.
+    let _ = s.attach(id)?
+    let after: Vec<std.json.Value> = [update(id, commands_update())]
+    if !servers.is_empty() { after.push(told(id, NO_EDITOR_SERVERS)) }
+    Answer { result: .Some(hermes.core.Obj.done(opened(info_of(s, id)?))), after }
+}
+
+priv fn Server.fork_session(s: Server, held: str, cwd: str) -> Answer
+    needs { hermes.core.SessionHost, hermes.core.Settings, std.sys.Fs, std.sys.Env, std.sys.Random } fails { Refusal }
+{
+    let made = mutate(s, held, "branch", empty())?
+    let id = hermes.core.text_or(made, "branched_session_id", "")
+    let new = local_cwd(cwd)
+    if real_path(hermes.core.text_or(hermes.core.at(s.attach(id)?, "info") ?? .Null, "cwd", new)) != real_path(new) {
+        mutate(s, id, "workspace", one("cwd", .Str(new.clone())))?
+        let _ = s.attach(id)?
+    }
+    let o = opened(info_of(s, id)?)
+    o.text("sessionId", id)
+    Answer { result: .Some(hermes.core.Obj.done(move o)), after: [update(id, commands_update())] }
+}
+
+/// A change of the session itself. It names the state it was decided on; when that moved on, it is
+/// decided again.
+priv fn mutate(s: Server, id: str, operation: str, payload: std.json.Value) -> std.json.Value
+    needs { hermes.core.SessionHost, std.sys.Random } fails { Refusal }
+{
+    let left: u64 = 3
+    loop {
+        let now = s.attach(id)?
+        let o = hermes.core.Obj.new()
+        o.text("session_id", id)
+        o.text("request_id", message_id())
+        o.text("operation", operation)
+        o.put("payload", payload.clone())
+        o.uint("expected_revision", hermes.core.uint_at(now, "revision") ?? 0)
+        o.uint("expected_generation", hermes.core.uint_at(now, "execution_generation") ?? 0)
+        left -= 1
+        match (try hermes.core.SessionHost.call("session.mutate", hermes.core.Obj.done(move o))) {
+            .Ok(v) => return v.clone(),
+            .Err(e) if left > 0 && (e.message == "revision_conflict" || e.message == "stale_generation") => {},
+            .Err(e) => fail refused(e.message),
+        }
+    }
+}
+
+/// The page of editor sessions after `cursor`, latest activity first.
+priv fn listed(cursor: str, cwd: str) -> std.json.Value
+    needs { hermes.core.SessionHost, std.sys.Fs, std.sys.Env } fails { Refusal }
+{
+    let rows: Vec<std.json.Value> = []
+    let here = if cwd.is_empty() { "" } else { real_path(local_cwd(cwd)) }
+    let at = ""
+    loop {
+        let ask = hermes.core.Obj.new()
+        ask.text("scope", "stored")
+        ask.uint("limit", 200)
+        if !at.is_empty() { ask.text("cursor", at) }
+        let page = hosted("session.list", hermes.core.Obj.done(move ask))?
+        for r in hermes.core.items_at(page, "sessions") {
+            if hermes.core.text_or(r, "source", "") != "acp" || (hermes.core.uint_at(r, "message_count") ?? 0) == 0 { continue }
+            if !here.is_empty() && real_path(hermes.core.text_or(r, "cwd", ".")) != here { continue }
+            rows.push(r.clone())
+        }
+        at = hermes.core.text_or(page, "next_cursor", "")
+        if at.is_empty() { break }
+    }
+    rows.sort_by_key({ r => 0 - (active_at(r) * 1000.0).to_i64() })
+    let from: u64 = 0
+    if !cursor.is_empty() {
+        from = rows.len()
+        for i in 0..rows.len() { if hermes.core.text_or(rows[i], "session_id", "") == cursor { from = i + 1 } }
+    }
+    let shown: Vec<std.json.Value> = []
+    let last = ""
+    for i in from..rows.len() {
+        if shown.len() == PAGE { break }
+        last = hermes.core.text_or(rows[i], "session_id", "")
+        let folder = hermes.core.text_or(rows[i], "cwd", ".")
+        shown.push(texts([
+            ("cwd", folder.clone()), ("sessionId", last.clone()), ("title", title_of(rows[i], folder))
+            ("updatedAt", std.time.format_rfc3339(std.time.Timestamp { ns: (active_at(rows[i]) * 1.0e9).to_i64() })),
+        ]))
+    }
+    let o = hermes.core.Obj.new()
+    o.list("sessions", shown)
+    if rows.len() > from + PAGE { o.text("nextCursor", last) }
+    hermes.core.Obj.done(move o)
+}
+
+priv fn active_at(row: std.json.Value) -> f64 {
+    match hermes.core.at(row, "last_active_at") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+}
+
+priv fn title_of(row: std.json.Value, cwd: str) -> str {
+    for key in ["title", "preview"] {
+        let text = hermes.core.text_or(row, key, "").trim()
+        if !text.is_empty() { return text }
+    }
+    let leaf = ""
+    for part in cwd.replace("\\", "/").split("/") { if !part.is_empty() { leaf = part.clone() } }
+    if leaf.is_empty() || leaf == "." { "New thread" } else { leaf }
+}
+
+/// The editor's folder as this machine names it: an editor on Windows talks to Hermes inside WSL.
+priv fn local_cwd(cwd: str) -> str needs { std.sys.Env } {
+    let in_wsl = (std.sys.Env.var("WSL_DISTRO_NAME") ?? "").len() > 0 || (std.sys.Env.var("WSL_INTEROP") ?? "").len() > 0
+    if !in_wsl { return cwd.clone() }
+    let path = cwd.replace("\\", "/")
+    for host in ["//wsl.localhost/", "//wsl$$/"] {
+        if !std.text.ascii_lower_str(path).starts_with(host) { continue }
+        return match (try path[host.len()..].clone().split_once("/")) { .Ok(cut) => "/${cut.after}", .Err(_) => "/" }
+    }
+    if is_drive(path, 0) { local_path(path) ?? path } else { cwd.clone() }
+}
+
+/// The folder with its links followed, so two spellings of it compare equal.
+priv fn real_path(path: str) -> str needs { std.sys.Fs } {
+    let text = path.trim()
+    while text.len() > 1 && text.ends_with("/") { text = text[0..text.len() - 1].clone() }
+    std.sys.Fs.resolve(text) ?? text
+}
+
+/// Takes back this editor's prompts, the queued ones first so none of them starts.
+priv fn Server.cancel(s: Server, id: str) needs { hermes.core.SessionHost } {
+    let mine: Vec<str> = std.sync.Shared.with_mutex(s.desk) { mut d =>
+        let out: Vec<str> = []
+        if chat_at(d, id) is .Some(i) { for w in d.chats[i].waiting { out.push(w.admission.clone()) } }
+        out
+    }
+    while (try mine.pop()) is .Ok(admission) {
+        let o = hermes.core.Obj.new()
+        o.text("session_id", id)
+        o.text("admission_id", admission)
+        let .Ok(receipt) = try hermes.core.SessionHost.call("prompt.cancel", hermes.core.Obj.done(move o)) else { continue }
+        // A running turn answers when it has stopped; a queued one never had a turn that could.
+        if hermes.core.text_or(receipt, "status", "") != "terminal" { continue }
+        let over = texts([("outcome", "cancelled")])
+        let done: Option<std.json.Value> = std.sync.Shared.with_mutex(s.desk) { mut d =>
+            let i = chat_at(d, id)?
+            for w in 0..d.chats[i].waiting.len() {
+                if d.chats[i].waiting[w].admission != admission { continue }
+                let rpc = d.chats[i].waiting[w].rpc.clone()
+                let _ = try d.chats[i].waiting.remove(w)
+                return .Some(ending(rpc, over))
+            }
+            .None
+        }
+        if done is .Some(f) { s.send([f]) }
+    }
+}
+
+/// The editor is done with a session: its work there stops, the conversation stays.
+priv fn Server.close(s: Server, id: str) -> Answer needs { hermes.core.SessionHost, std.sys.Clock } fails { Refusal } {
+    let _ = info_of(s, id)?
+    s.cancel(id)
+    let left = CLOSE_WAIT_MS / 20
+    while left > 0 && s.has_work(id) {
+        std.sys.Clock.sleep(std.time.millis(20))
+        left -= 1
+    }
+    let gone: Option<Chat> = std.sync.Shared.with_mutex(s.desk) { mut d =>
+        let i = chat_at(d, id)?
+        let chat = d.chats[i].clone()
+        let _ = try d.chats.remove(i)
+        let others: Vec<Card> = []
+        for c in d.cards { if c.session != id { others.push(c.clone()) } }
+        d.cards = others
+        .Some(chat)
+    }
+    let .Some(chat) = gone else { return Answer { result: .Some(empty()) } }
+    for w in chat.waiting { s.send([refuse(w.rpc, refused("session_closed"))]) }
+    let _ = try hermes.core.SessionHost.call("session.detach", texts([("session_id", id.clone()), ("subscription_id", chat.subscription.clone())]))
+    Answer { result: .Some(empty()) }
+}
+
+priv fn Server.has_work(s: Server, id: str) -> bool {
+    std.sync.Shared.with_mutex(s.desk) { mut d =>
+        match chat_at(d, id) { .Some(i) => !d.chats[i].waiting.is_empty(), .None => false }
+    }
+}
+
+priv fn Server.prompt(s: Server, rpc: std.json.Value, id: str, blocks: Vec<std.json.Value>) -> Answer
+    needs { hermes.core.SessionHost, hermes.core.Settings, std.sys.Fs, std.sys.Random } fails { Refusal }
+{
+    let _ = info_of(s, id)?
+    let message = staged(blocks, s.setup.home)?
+    let text = message.text.clone()
+    if message.images.is_empty() {
+        match run_slash(s, id, text)? {
+            .Said(said) => {
+                s.send([told(id, said)])
+                return Answer { result: .Some(texts([("stopReason", "end_turn")])) }
+            },
+            .Send(other) => text = other.clone(),
+        }
+    }
+    let o = hermes.core.Obj.new()
+    o.text("session_id", id)
+    o.text("text", text)
+    o.text("submission_id", message_id())
+    if !message.images.is_empty() { o.list("attachments", message.images.clone()) }
+    let receipt = hosted("prompt.submit", hermes.core.Obj.done(move o))?
+    let admission = hermes.core.text_or(receipt, "admission_id", "")
+    let over = std.sync.Shared.with_mutex(s.desk) { mut d => await_turn(mut d, id, rpc, admission) }
+    if over is .Some(f) { s.send([f]) }
+    Answer { result: .None }
+}
+
+priv fn Server.set_mode(s: Server, id: str, mode: str) needs { hermes.core.SessionHost, std.sys.Random } fails { Refusal } {
+    let _ = info_of(s, id)?
+    for (name, policy, _, _) in MODES {
+        if name != mode { continue }
+        let _ = mutate(s, id, "edit_policy", one("policy", .Str(policy.clone())))?
+        return
+    }
+    fail refused("invalid_params")
+}
+
+/// Switches the model. `choice` is a picker's id or what somebody typed after `/model`.
+priv fn set_model(s: Server, id: str, choice: str) -> std.json.Value
+    needs { hermes.core.SessionHost, hermes.core.Settings, std.sys.Random } fails { Refusal }
+{
+    let (_, current) = model_of(info_of(s, id)?)
+    let (model, provider) = parse_choice(choice, current)
+    if model.is_empty() { fail refused("invalid_params") }
+    mutate(s, id, "model", texts([("model", model), ("provider", provider)]))?
+}
+
+/// Model and provider of `provider:model`. A colon counts only behind a provider: `qwen3:8b` is a model.
+priv fn parse_choice(choice: str, current: str) -> (str, str) needs { hermes.core.Settings } {
+    let text = choice.trim()
+    if !current.is_empty() && text.starts_with("$current:") { return (text[current.len() + 1..].trim(), current.clone()) }
+    let .Ok(cut) = try text.split_once(":") else { return (text, current.clone()) }
+    let provider = std.text.ascii_lower_str(cut.before.trim())
+    if provider == "custom" {
+        if (try cut.after.split_once(":")) is .Ok(named) {
+            let name = std.text.ascii_lower_str(named.before.trim())
+            if hermes.core.Settings.value("providers.$name") is .Some(_) { return (named.after.trim(), "custom:$name") }
+        }
+        return (cut.after.trim(), "custom")
+    }
+    if hermes.llm.provider(provider) is .Some(p) { return (cut.after.trim(), p.id.clone()) }
+    if hermes.core.Settings.value("providers.$provider") is .Some(_) { return (cut.after.trim(), provider) }
+    (text, current.clone())
+}
+
+priv fn Server.set_option(s: Server, id: str, option: str, value: std.json.Value) -> Answer
+    needs { hermes.core.SessionHost, hermes.core.Settings, std.sys.Random } fails { Refusal }
+{
+    let _ = info_of(s, id)?
+    let word = value.as_str() ?? ""
+    match option {
+        "edit_approval_policy" => {
+            let mode = ""
+            for (name, policy, _, _) in MODES { if policy == word { mode = name.clone() } }
+            s.set_mode(id, mode)?
+        },
+        "model" => { let _ = set_model(s, id, word)? },
+        "reasoning_effort" => {
+            if !EFFORTS.to_vec().contains(word) { fail refused("invalid_params") }
+            // `default` hands the level back to the configuration.
+            let level = if word == "default" { hermes.core.setting_text("agent.reasoning_effort", "medium") } else { word.clone() }
+            let _ = mutate(s, id, "reasoning", one("reasoning", .Str(level)))?
+        },
+        // Editors write options of their own; failing would break them.
+        _ => {},
+    }
+    let _ = s.attach(id)?
+    Answer { result: .Some(one("configOptions", config_options(info_of(s, id)?))) }
+}

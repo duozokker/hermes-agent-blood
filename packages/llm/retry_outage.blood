@@ -1,0 +1,147 @@
+namespace hermes.llm
+
+/// Atomic state_meta access. None as the expected value means insert only if absent.
+/// Key: provider_outage:<session_id>:<first 16 lowercase hex digits of SHA256(provider + NUL + base_url + NUL + model)>.
+/// Value: compact JSON {"closed_at":null,"closed_reason":null,"deadline_at":3600.0,"first_outage_at":0.0,
+/// "last_attempt_at":0.0,"outage_id":"<32 hex>","remaining_attempts":4,"route":{"base_url":"...","model":"...","provider":"..."},
+/// "session_id":"...","total_attempts":5,"v":1}. Times are Unix seconds. A close sets closed_at and
+/// closed_reason ("recovered", "stopped", "expired" or "exhausted"). Compare the original string verbatim.
+pub shareable service OutageStore default OutageStore.None {
+    fn read(key: str) -> Option<str>;
+    fn replace(key: str, expected: Option<str>, value: str) -> bool;
+}
+
+pub layer OutageStore.None: OutageStore {
+    fn read(_key: str) -> Option<str> { .None }
+    fn replace(_key: str, _expected: Option<str>, _value: str) -> bool { false }
+}
+
+pub fn outage_key(r: ResolvedRoute) -> str {
+    let identity = "${r.provider}\0${r.route.base_url}\0${r.model}"
+    "provider_outage:${r.route.session}:${hermes.core.clip(std.enc.hex_str(std.crypto.sha256(identity)),16)}"
+}
+
+pub struct Outage {
+    pub id: str
+    pub first: f64
+    pub deadline: f64
+    pub last: f64
+    pub total: u64
+    pub left: u64
+    pub reason: str = ""
+    pub closed: f64 = 0.0
+}
+
+priv fn encode(r: ResolvedRoute, record: Outage) -> str {
+    let route = hermes.core.Obj.new()
+    route.text("base_url",r.route.base_url)
+    route.text("model",r.model)
+    route.text("provider",r.provider)
+    let o = hermes.core.Obj.new()
+    if record.reason == "" { o.null("closed_at"); o.null("closed_reason") }
+    else { o.float("closed_at",record.closed); o.text("closed_reason",record.reason) }
+    o.float("deadline_at",record.deadline)
+    o.float("first_outage_at",record.first)
+    o.float("last_attempt_at",record.last)
+    o.text("outage_id",record.id)
+    o.uint("remaining_attempts",record.left)
+    o.put("route",hermes.core.Obj.done(move route))
+    o.text("session_id",r.route.session)
+    o.uint("total_attempts",record.total)
+    o.uint("v",1)
+    hermes.core.Obj.encode(move o)
+}
+
+priv fn decode(r: ResolvedRoute, raw: str, now: f64) -> Option<Outage> {
+    let .Ok(v) = try std.json.Value.parse(raw) else { return .None }
+    let route = hermes.core.at(v,"route") ?? .Null
+    if hermes.core.uint_at(v,"v") != .Some(1) || hermes.core.text_or(v,"session_id","") != r.route.session ||
+        hermes.core.text_or(route,"model","") != r.model || hermes.core.text_or(route,"base_url","") != r.route.base_url ||
+        hermes.core.text_or(route,"provider","") != r.provider { return .None }
+    let .Some(total) = hermes.core.uint_at(v,"total_attempts") else { return .None }
+    let .Some(left) = hermes.core.uint_at(v,"remaining_attempts") else { return .None }
+    let .Some(first) = (hermes.core.at(v,"first_outage_at") ?? .Null).as_f64() else { return .None }
+    let .Some(deadline) = (hermes.core.at(v,"deadline_at") ?? .Null).as_f64() else { return .None }
+    let last = (hermes.core.at(v,"last_attempt_at") ?? .Null).as_f64() ?? first
+    let closed = (hermes.core.at(v,"closed_at") ?? .Null).as_f64() ?? 0.0
+    if left > total || deadline < first { return .None }
+    let shift = if first > now { std.num.max(first,std.num.max(last,closed))-now } else { 0.0 }
+    .Some(Outage { first:first-shift, deadline:deadline-shift, total, left, last:std.num.min(now,last),
+        closed:std.num.min(now,closed), reason:hermes.core.text_or(v,"closed_reason",""), id:hermes.core.text_or(v,"outage_id","") })
+}
+
+pub fn outage_now() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64()/1000000000.0 }
+
+pub enum OutageAction { Charge, Stop, Recovered, Recheck { id: str } }
+
+/// The lock belongs to the store. On contention read the new record before spending another cycle.
+pub fn outage_step(r: ResolvedRoute, total: u64, action: OutageAction) -> Option<Outage>
+    needs { OutageStore, std.sys.Clock, std.sys.Process }
+{
+    if r.route.session == "" { return .None }
+    let key = outage_key(r)
+    let now = outage_now()
+    for _ in 0..4 {
+        let raw = OutageStore.read(key)
+        let stored = decode(r,raw.clone() ?? "",now)
+        let record = stored.clone() ?? Outage { first:now, deadline:now+3600.0, last:now, total, left:total, id:"" }
+        match action {
+            .Recovered | .Stop => {
+                if stored.is_none() || record.reason == "recovered" || record.reason == "stopped" { return .None }
+                record.reason = if action is .Recovered { "recovered" } else { "stopped" }
+            },
+            .Recheck(id) => {
+                if stored.is_none() || id != record.id || record.reason == "recovered" { return .None }
+                if record.reason != "" { return .Some(record) }
+                if now < record.deadline { return .None }
+                record.reason = "expired"
+            },
+            .Charge => {
+                if (record.reason == "expired" || record.reason == "exhausted") && now < record.closed+3600.0 {
+                    if record.closed == now { let _ = OutageStore.replace(key,raw,encode(r,record)) }
+                    return .Some(record)
+                }
+                if record.reason != "" || now-record.last >= 3600.0 {
+                    record = Outage { first:now, deadline:now+3600.0, last:now, total, left:total, id:"" }
+                }
+                if record.id == "" {
+                    let seed = "$key:${std.sys.Process.pid()}:${std.sys.Clock.wall().ns}:${std.sys.Clock.now()}"
+                    record.id = hermes.core.clip(std.enc.hex_str(std.crypto.sha256(seed)),32)
+                }
+                if now >= record.deadline { record.reason = "expired" }
+                else if record.left == 0 { record.reason = "exhausted" }
+                else { record.left -= 1; record.last = now }
+            },
+        }
+        if record.reason != "" { record.closed = now }
+        if OutageStore.replace(key,raw,encode(r,record)) { return .Some(record) }
+    }
+    .None
+}
+
+pub layer PersistentFallbackModel(routes: Vec<ResolvedRoute>): hermes.core.Model
+    needs { OutageStore, std.sys.Fs, std.sys.Process, Wire, hermes.core.Settings, std.sys.Clock, hermes.core.Front }
+{
+    let cache: std.sync.Shared<std.sync.Mutex<RouteState>> = std.sync.Shared.new_mutex<RouteState>(RouteState.new())
+    fn send(req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        recover_turn(cache,routes,req,on)?
+    }
+}
+
+priv fn outage_time(first: f64) -> str needs { std.sys.Clock } {
+    let start = std.time.Timestamp { ns:(first*1000000000.0).to_i64() }
+    std.time.format_civil(std.time.at_offset(start,std.sys.Clock.zone_offset(start) ?? 0),"%H:%M")
+}
+
+pub fn exhausted_notice(first: f64, total: u64) -> str needs { std.sys.Clock } {
+    "⏳ Automatic recovery gave up after $total cycles — the provider is still unavailable (since ${outage_time(first)})."
+}
+
+pub fn refusal_notice(record: Outage) -> str needs { std.sys.Clock } {
+    if record.reason == "expired" {
+        let since = outage_time(record.first)
+        return "⏳ Automatic recovery stopped — the provider has been unavailable since $since and the 60-minute outage budget ran out."
+    }
+    if record.reason == "stopped" { return "⏳ Automatic recovery stopped — the wait was cancelled." }
+    exhausted_notice(record.first,record.total)
+}

@@ -1,0 +1,148 @@
+namespace hermes.store
+
+priv fn required(value: std.json.Value, key: str) -> str fails { Error } {
+    let v = hermes.core.text_or(value,key,"")
+    if v.is_empty() { fail Error.Invalid("invalid_params") }
+    v
+}
+
+pub fn retired(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !db.query_params("SELECT 1 FROM state_meta WHERE key=?",[bsqlite.OwnedVal.text("gateway.retired_session.v1.$id")])?.is_empty()
+}
+
+/// Accept the host's resolved launch policy. Raw client environment and credentials stay at the edge.
+pub fn reserve_local(mut db: bsqlite.Database, epoch: i64, session: str, principal: str, profile: str, request_id: str,
+    route_key: str, entry: std.json.Value, policy: std.json.Value, created_source: Option<str> = .None)
+    -> (std.json.Value,bool) needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error } {
+    if principal.is_empty() || profile.is_empty() || request_id.is_empty() || route_key.is_empty() || required(entry,"session_id")?!=session {
+        fail Error.Invalid("invalid_params")
+    }
+    let origin = hermes.core.at(entry,"origin") ?? fail Error.Invalid("invalid_params")
+    let chat = required(origin,"chat_id")?
+    let source = required(policy,"source")?
+    let request = std.json.Value.parse(required(policy,"request_json")?) ?? fail Error.Invalid("invalid_params")
+    if !request.is_object() || request.get_view("client_env").is_some() || policy.get_view("client_env").is_some() { fail Error.Invalid("invalid_params") }
+    let key = "gateway.local_policy.v1:$session"
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> (std.json.Value,bool) {
+        fence(mut tx,epoch)?
+        let prior = meta_value(mut tx,key)?
+        if !prior.is_null() {
+            if required(prior,"profile_id")?!=profile || required(prior,"principal_id")?!=principal || required(prior,"request_id")?!=request_id ||
+                required(prior,"session_id")?!=session || required(prior,"route")?!=route_key { fail Error.Invalid("invalid_params") }
+            let saved = hermes.core.at(prior,"policy") ?? fail Error.Invalid("storage_unavailable")
+            let previous = std.json.Value.parse(required(saved,"request_json")?) ?? fail Error.Invalid("storage_unavailable")
+            if hermes.agent.canonical(previous)!=hermes.agent.canonical(request) { fail Error.Invalid("invalid_params") }
+            return (prior,false)
+        }
+        if retired(mut tx,session)? { fail Error.Invalid("not_found") }
+        if !tx.query_params("SELECT 1 FROM sessions WHERE id=?",[bsqlite.OwnedVal.text(session)])?.is_empty() { fail Error.Invalid("storage_unavailable") }
+        if route(mut tx,"",route_key)?.is_some() { fail Error.Invalid("admission_conflict") }
+        let cwd = hermes.core.text_or(request,"row_cwd",hermes.core.text_or(policy,"cwd",""))
+        let _ = tx.exec_params("""
+            INSERT INTO sessions(id,source,created_source,user_id,session_key,chat_id,chat_type,model,cwd,profile_name,origin_json,started_at,project_id)
+            VALUES(?,?,?,?,?,?,'dm',?,?,?,?,?,?)
+            """,[bsqlite.OwnedVal.text(session),bsqlite.OwnedVal.text(source),nullable(created_source),bsqlite.OwnedVal.text(principal),
+            bsqlite.OwnedVal.text(route_key),bsqlite.OwnedVal.text(chat),nullable(hermes.core.text_at(policy,"model")),
+            if cwd.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(cwd) },bsqlite.OwnedVal.text(profile),
+            bsqlite.OwnedVal.text(origin.encode()),.Real(now()),nullable(hermes.core.text_at(request,"project_id"))])?
+        save_route(mut tx,"",route_key,entry)?
+        let item = hermes.core.Obj.new()
+        item.text("profile_id",profile)
+        item.text("principal_id",principal)
+        item.text("request_id",request_id)
+        item.text("session_id",session)
+        item.text("route",route_key)
+        item.put("entry",entry.clone())
+        item.put("policy",policy.clone())
+        let value = hermes.core.Obj.done(move item)
+        save_meta(mut tx,key,value)?
+        (value,true)
+    })?
+}
+
+pub fn api_generation_id(session: str, generation: u64) -> str {
+    if generation==0 { return session.clone() }
+    let digest = hermes.agent.sha256_hex("$session\x00$generation")
+    "api-${digest[0..16]}"
+}
+
+pub enum RouteIdentity {
+    Api { base: str },
+    Room { install: str, room: str, member: str, profile: str },
+}
+
+pub fn RouteIdentity.derive(identity: RouteIdentity, generation: u64) -> str {
+    match identity {
+        .Api(base) => api_generation_id(base,generation),
+        .Room { install, room, member, profile } => {
+            let suffix = if generation==0 { "" } else { "\x00$generation" }
+            let digest = hermes.agent.sha256_hex("$install\x00$room\x00$member\x00$profile$suffix")
+            "room_${digest[0..32]}"
+        },
+    }
+}
+
+pub fn next_generation(mut db: bsqlite.Database, identity: RouteIdentity) -> (u64,str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n=0u64
+    loop {
+        let id=identity.derive(n)
+        if !retired(mut db,id)? { return (n,id) }
+        n+=1
+    }
+}
+
+/// Called by the authenticated API edge with its prepared binding receipt.
+pub fn bind_api(mut db: bsqlite.Database, epoch: i64, identity: RouteIdentity, binding: std.json.Value, title: Option<str> = .None)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error } {
+    let id = required(binding,"session_id")?
+    let profile = required(binding,"profile_id")?
+    let key = required(binding,"route")?
+    let entry = hermes.core.at(binding,"entry") ?? fail Error.Invalid("invalid_params")
+    let origin = hermes.core.at(entry,"origin") ?? fail Error.Invalid("invalid_params")
+    let user = required(origin,"user_id")?
+    let source = hermes.core.text_or(binding,"storage_source","api_server")
+    let room = identity is .Room { .. }
+    if required(entry,"session_id")?!=id || (room && (source!="bot_room" || title.is_none())) || (!room && source!="api_server") {
+        fail Error.Invalid("invalid_params")
+    }
+    let declared = hermes.core.text_at(binding,"declared_key")
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> std.json.Value {
+        fence(mut tx,epoch)?
+        let (n,candidate)=next_generation(mut tx,identity)?
+        if candidate!=id { fail Error.Invalid("chain_moved") }
+        for i in 0..n {
+            let _ = tx.exec_params("UPDATE state_meta SET value=json_remove(value,'$.expires') WHERE key=? AND json_valid(value)",
+                [bsqlite.OwnedVal.text("gateway.retired_session.v1.${identity.derive(i)}")])?
+        }
+        let name = "gateway.api.binding.v1.$id"
+        let old = meta_value(mut tx,name)?
+        if !old.is_null() {
+            if required(old,"profile_id")?!=profile || hermes.core.text_or(old,"storage_source","api_server")!=source { fail Error.Invalid("permission_denied") }
+            if declared.is_some() && hermes.core.text_at(old,"declared_key")!=declared { fail Error.Invalid("admission_conflict") }
+            return old
+        }
+        if declared is .Some(k) {
+            let alias = bsqlite.OwnedVal.text("gateway.api.conversation.v1.$k")
+            let owner = tx.query_params("SELECT value FROM state_meta WHERE key=?",[alias.clone()])?
+            if !owner.is_empty() && owner.rows[0].vals[0].as_str()!=.Some(id.clone()) { fail Error.Invalid("admission_conflict") }
+            let _ = tx.exec_params("INSERT OR IGNORE INTO state_meta(key,value) VALUES(?,?)",[alias,bsqlite.OwnedVal.text(id)])?
+        }
+        if route(mut tx,"",key)? is .Some(held) && required(held,"session_id")?!=id { fail Error.Invalid("admission_conflict") }
+        let rows = tx.query_params("SELECT source,session_key,title,profile_name FROM sessions WHERE id=?",[bsqlite.OwnedVal.text(id)])?
+        if !rows.is_empty() {
+            let v=rows.rows[0].vals
+            if v[0].as_str()!=.Some(source.clone()) || (v[3].as_str() ?? profile.clone())!=profile { fail Error.Invalid("permission_denied") }
+            let prior=v[1].as_str() ?? ""
+            if (!prior.is_empty() && prior!=key && declared!=.Some(prior)) || (room && v[2].as_str()!=title) { fail Error.Invalid("admission_conflict") }
+        } else {
+            if room && !tx.query_params("SELECT 1 FROM sessions WHERE title=?",[nullable(title)])?.is_empty() { fail Error.Invalid("admission_conflict") }
+            let _ = tx.exec_params("INSERT INTO sessions(id,source,title,hidden,profile_name,started_at) VALUES(?,?,?,?,?,?)",
+                [bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(source),nullable(title),bsqlite.OwnedVal.bool(room),bsqlite.OwnedVal.text(profile),.Real(now())])?
+        }
+        let _ = tx.exec_params("UPDATE sessions SET session_key=?,chat_id=id,user_id=?,chat_type='dm',origin_json=? WHERE id=?",
+            [bsqlite.OwnedVal.text(key),bsqlite.OwnedVal.text(user),bsqlite.OwnedVal.text(origin.encode()),bsqlite.OwnedVal.text(id)])?
+        save_route(mut tx,"",key,entry)?
+        save_meta(mut tx,name,binding)?
+        binding.clone()
+    })?
+}

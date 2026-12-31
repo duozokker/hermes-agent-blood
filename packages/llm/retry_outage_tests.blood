@@ -1,0 +1,119 @@
+namespace hermes.llm
+
+priv layer FileOutages(dir: str): OutageStore needs { std.sys.Fs, std.sys.Clock } {
+    fn read(key: str) -> Option<str> { (try std.sys.Fs.read_text("$dir/$key")).ok() }
+    fn replace(key: str, expected: Option<str>, value: str) -> bool {
+        let path = "$dir/$key"
+        let .Ok(lock) = try std.sys.Fs.lock_path_within(path,std.time.millis(2000)) else { return false }
+        defer std.sys.Fs.Lock.release(move lock)
+        if (try std.sys.Fs.read_text(path)).ok() != expected { return false }
+        (try private_write(path,value)).is_ok()
+    }
+}
+
+priv fn outage_target() -> ResolvedRoute {
+    ResolvedRoute { provider:"custom",model:"m",mode:.ChatCompletions,route:Route { base_url:"https://vendor.test/v1",session:"chat" } }
+}
+
+test "two processes racing on one state_meta outage key cannot both replace its value" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.sys.Env.var("HERMES_REFRESH_TEST_HOME").is_some() { return }
+        if std.sys.Env.var("HERMES_CAS_TEST_HOME") is .Some(home) {
+            provide { FileOutages(home.clone()) } {
+                let key = outage_key(outage_target())
+                let pid = std.sys.Process.pid()
+                let observed = OutageStore.read(key)
+                assert observed == .Some("previous")
+                std.sys.write_text("$home/$pid.ready","")?
+                assert both_ready(home)
+                if OutageStore.replace(key,observed,"$pid") { std.sys.write_text("$home/$pid.won","")? }
+            }
+            return
+        }
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home = d.path()
+        let key = outage_key(outage_target())
+        std.sys.write_text("$home/$key","previous")?
+        let cmd = test_child(["HERMES_CAS_TEST_HOME=$home"])?
+        let ok = scope {
+            let a = fork { (try std.sys.Process.run_status(cmd)) is .Ok(o) && o.status == .Code(0) }
+            let b = fork { (try std.sys.Process.run_status(cmd)) is .Ok(o) && o.status == .Code(0) }
+            let first = std.tasks.Task.join_ok(move a)
+            let second = std.tasks.Task.join_ok(move b)
+            first && second
+        }
+        assert ok
+        let winner = std.sys.Fs.read_text("$home/$key")?
+        let count: u64 = 0
+        for file in std.sys.Fs.list(home)? {
+            if file.name.ends_with(".won") { count += 1; assert file.name == "$winner.won" }
+        }
+        assert count == 1
+    }
+}
+
+test "outage charges span restarts and expire independently by session and route" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let r = outage_target()
+        provide { std.sys.Clock.Test } {
+            provide { FileOutages(d.path()) } {
+                let .Some(a) = outage_step(r,2,.Charge) else { fail NotFound {} }
+                assert a.left == 1 && a.id.len() == 32
+                assert outage_key(r).starts_with("provider_outage:chat:")
+            }
+            provide { FileOutages(d.path()) } {
+                let .Some(b) = outage_step(r,2,.Charge) else { fail NotFound {} }
+                assert b.left == 0 && b.reason == ""
+                let .Some(c) = outage_step(r,2,.Charge) else { fail NotFound {} }
+                assert c.reason == "exhausted"
+                let other = r.clone()
+                other.route.session = "next"
+                assert OutageStore.read(outage_key(other)).is_none()
+                other = r.clone()
+                other.model = "other"
+                assert OutageStore.read(outage_key(other)).is_none()
+                std.sys.Clock.Test.advance(std.time.millis(3599000))
+                assert outage_step(r,5,.Charge) is .Some(still) && still.reason == "exhausted"
+                std.sys.Clock.Test.advance(std.time.millis(1000))
+                assert outage_step(r,5,.Charge) is .Some(new) && new.left == 4
+                std.sys.Clock.Test.advance(std.time.millis(3500000))
+                let .Some(t) = outage_step(r,5,.Charge) else { fail NotFound {} }
+                std.sys.Clock.Test.advance(std.time.millis(100000))
+                assert outage_step(r,5,.Recheck(t.id.clone())) is .Some(expired) && expired.reason == "expired"
+                let _ = outage_step(r,5,.Recovered)
+                assert outage_step(r,5,.Charge) is .Some(again) && again.left == 4
+                let _ = outage_step(r,5,.Stop)
+                assert outage_step(r,5,.Charge) is .Some(after) && after.left == 4
+            }
+        }
+    }
+}
+
+priv layer OfflineWire: Wire {
+    fn send(_target: ResolvedRoute, _req: hermes.core.ModelRequest, _on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        fail hermes.core.ModelError { kind:.ServerError,status:500,message:"offline" }
+    }
+}
+
+test "rebuilding the model does not refill a spent outage" {
+    provide { std.sys.Host, hermes.core.Front.Silent, OfflineWire,
+        hermes.core.Settings.Of([("agent.api_max_retries",std.json.Value.from_u64(0)),("agent.auto_recovery_cycles",std.json.Value.from_u64(1))]) } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let route = outage_target()
+        provide { std.sys.Clock.Test, FileOutages(d.path()) } {
+            for i in 0..2 {
+                let start = std.sys.Clock.now()
+                provide { PersistentFallbackModel([route.clone()]) } {
+                    let req = hermes.core.ModelRequest { model:"m",messages:[] }
+                    assert (try hermes.core.Model.send(req,{ _ => true })).is_err()
+                }
+                if i == 0 { assert std.sys.Clock.now()-start >= 15000000000 }
+                else { assert std.sys.Clock.now() == start }
+            }
+        }
+    }
+}

@@ -1,0 +1,451 @@
+namespace hermes
+
+/// One host store at `<root>/projects.db`, read and written as one profile.
+priv struct ProjectStore {
+    db: bsqlite.Database
+    profile: str
+}
+
+priv struct Folder {
+    path: str
+    label: str
+    primary: bool
+}
+
+priv struct Project {
+    id: str
+    slug: str
+    name: str
+    about: str
+    board: str
+    primary: str
+    archived: bool
+    folders: Vec<Folder>
+}
+
+struct ProjectError { message: str }
+
+priv const PROJECT_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT, icon TEXT, color TEXT,
+    board_slug TEXT, primary_path TEXT, created_at INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS project_folders (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, path TEXT NOT NULL, label TEXT,
+    is_primary INTEGER NOT NULL DEFAULT 0, added_at INTEGER NOT NULL, PRIMARY KEY (project_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_project_folders_path ON project_folders(path);
+CREATE TABLE IF NOT EXISTS project_agents (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, profile TEXT NOT NULL, added_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, profile)
+);
+CREATE INDEX IF NOT EXISTS idx_project_agents_profile ON project_agents(profile, project_id);
+CREATE TABLE IF NOT EXISTS project_active_by_profile (
+    profile TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS project_meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS profile_repos (
+    profile TEXT NOT NULL, root TEXT NOT NULL, label TEXT, last_seen INTEGER NOT NULL, PRIMARY KEY (profile, root)
+);
+"""
+
+priv fn or_null(text: str) -> bsqlite.OwnedVal { if text.is_empty() { bsqlite.OwnedVal.Null } else { hermes.kanban.sql(text) } }
+
+priv fn change(mut db: bsqlite.Database, query: str, args: [bsqlite.OwnedVal]) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db.exec_params(query, args)?
+}
+
+priv fn columns(mut db: bsqlite.Database, table: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let names: Vec<str> = []
+    for row in hermes.kanban.rows(mut db, "PRAGMA table_info($table)", [])? { names.push(hermes.core.text_or(row, "name", "")) }
+    names
+}
+
+priv fn meta(mut db: bsqlite.Database, key: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    for row in hermes.kanban.rows(mut db, "SELECT value FROM project_meta WHERE key=?", [hermes.kanban.sql(key)])? { return hermes.core.text_or(row, "value", "") }
+    ""
+}
+
+priv fn set_meta(mut db: bsqlite.Database, key: str, value: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    change(mut db, "INSERT INTO project_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [hermes.kanban.sql(key), hermes.kanban.sql(value)])?
+}
+
+/// Projects from before profiles were shared belong to `default`.
+priv fn adopt_unowned(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    change(mut db, """
+        INSERT OR IGNORE INTO project_agents(project_id,profile,added_at) SELECT p.id,'default',p.created_at FROM projects p
+        WHERE NOT EXISTS (SELECT 1 FROM project_agents a WHERE a.project_id=p.id)
+        """, [])?
+    change(mut db, """
+        INSERT OR IGNORE INTO project_active_by_profile(profile,project_id)
+        SELECT 'default',m.value FROM project_meta m JOIN projects p ON p.id=m.value WHERE m.key='active_id'
+        """, [])?
+}
+
+priv fn cell(row: std.json.Value, key: str) -> bsqlite.OwnedVal { or_null(hermes.core.text_or(row, key, "")) }
+priv fn count(row: std.json.Value, key: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(hermes.kanban.number(row, key)) }
+
+/// A named profile once kept its own `projects.db`. Copy it in under the same ids; the old file stays.
+priv fn import_profile(mut db: bsqlite.Database, path: str, profile: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let info = std.sys.Fs.stat(path) ?? return
+    let stamp = "${info.modified.ns}:${info.len}"
+    let key = "migrated_profile:$profile"
+    if meta(mut db, key)? == stamp { return }
+    let old = bsqlite.Database.open(path) ?? return
+    defer bsqlite.Database.close(move old)
+    let rows = hermes.kanban.rows(mut old, "SELECT * FROM projects", []) ?? return
+    let folders = hermes.kanban.rows(mut old, "SELECT * FROM project_folders", []) ?? []
+    let active = ""
+    for row in hermes.kanban.rows(mut old, "SELECT value FROM project_meta WHERE key='active_id'", []) ?? [] { active = hermes.core.text_or(row, "value", "") }
+    hermes.kanban.write_txn(mut db, { mut tx: bsqlite.Database =>
+        for row in rows {
+            let id = hermes.core.text_or(row, "id", "")
+            if hermes.kanban.rows(mut tx, "SELECT 1 AS x FROM projects WHERE id=?", [hermes.kanban.sql(id)])?.is_empty() {
+                let slug = hermes.core.text_or(row, "slug", "project")
+                if !hermes.kanban.rows(mut tx, "SELECT 1 AS x FROM projects WHERE slug=?", [hermes.kanban.sql(slug)])?.is_empty() {
+                    slug = free_slug(mut tx, "${hermes.store.take_chars(slug, std.u64.saturating_sub(63, profile.len()))}-$profile")?
+                }
+                change(mut tx, """
+                    INSERT INTO projects(id,slug,name,description,icon,color,board_slug,primary_path,created_at,archived)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)
+                    """, [hermes.kanban.sql(id), hermes.kanban.sql(slug), hermes.kanban.sql(hermes.core.text_or(row, "name", id)), cell(row, "description"),
+                        cell(row, "icon"), cell(row, "color"), cell(row, "board_slug"), cell(row, "primary_path"), count(row, "created_at"), count(row, "archived")])?
+            }
+            change(mut tx, "INSERT OR IGNORE INTO project_agents(project_id,profile,added_at) VALUES(?,?,?)",
+                [hermes.kanban.sql(id), hermes.kanban.sql(profile), count(row, "created_at")])?
+            if id == active {
+                change(mut tx, "INSERT OR IGNORE INTO project_active_by_profile(profile,project_id) VALUES(?,?)", [hermes.kanban.sql(profile), hermes.kanban.sql(id)])?
+            }
+        }
+        for row in folders {
+            change(mut tx, "INSERT OR IGNORE INTO project_folders(project_id,path,label,is_primary,added_at) SELECT id,?,?,?,? FROM projects WHERE id=?",
+                [cell(row, "path"), cell(row, "label"), count(row, "is_primary"), count(row, "added_at"), cell(row, "project_id")])?
+        }
+        set_meta(mut tx, key, stamp)?
+    })?
+}
+
+priv fn open_projects(home: str) -> ProjectStore needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let root = hermes.config.layout_root(home)
+    let profile = hermes.config.profile_of(home) ?? "default"
+    std.sys.Fs.make_dir_all(root) catch { _ => fail bsqlite.Error.Io }
+    let db = bsqlite.Database.open_rw("$root/projects.db")?
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(120000))
+    let _ = db.exec("PRAGMA foreign_keys=ON")?
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    hermes.kanban.write_txn(mut db, { mut tx: bsqlite.Database =>
+        let _ = tx.exec(PROJECT_SCHEMA)?
+        let known = columns(mut tx, "projects")?
+        for name in ["board_slug", "primary_path", "icon", "color"] {
+            if !known.contains(name) { let _ = tx.exec("ALTER TABLE projects ADD COLUMN $name TEXT")? }
+        }
+        if !columns(mut tx, "discovered_repos")?.is_empty() && meta(mut tx, "repos_imported")?.is_empty() {
+            let _ = tx.exec("INSERT OR IGNORE INTO profile_repos SELECT 'default',root,label,last_seen FROM discovered_repos")?
+            set_meta(mut tx, "repos_imported", "1")?
+        }
+        adopt_unowned(mut tx)?
+    })?
+    if profile != "default" { import_profile(mut db, "$root/profiles/$profile/projects.db", profile)? }
+    ProjectStore { db: move db, profile }
+}
+
+priv fn loaded(mut db: bsqlite.Database, row: std.json.Value) -> Project needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p = Project {
+        id: hermes.core.text_or(row, "id", ""), slug: hermes.core.text_or(row, "slug", ""), name: hermes.core.text_or(row, "name", "")
+        about: hermes.core.text_or(row, "description", ""), board: hermes.core.text_or(row, "board_slug", "")
+        primary: hermes.core.text_or(row, "primary_path", ""), archived: hermes.kanban.number(row, "archived") != 0, folders: []
+    }
+    for f in hermes.kanban.rows(mut db, "SELECT path,label,is_primary FROM project_folders WHERE project_id=? ORDER BY is_primary DESC,added_at ASC", [hermes.kanban.sql(p.id)])? {
+        p.folders.push(Folder { path: hermes.core.text_or(f, "path", ""), label: hermes.core.text_or(f, "label", ""), primary: hermes.kanban.number(f, "is_primary") != 0 })
+    }
+    p
+}
+
+priv fn ProjectStore.all(mut s: ProjectStore, archived: bool) -> Vec<Project> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Project> = []
+    let filter = if archived { "" } else { "AND p.archived=0" }
+    let rows = hermes.kanban.rows(mut s.db, "SELECT p.* FROM projects p JOIN project_agents a ON a.project_id=p.id WHERE a.profile=? $filter ORDER BY p.created_at ASC,p.rowid ASC",
+        [hermes.kanban.sql(s.profile)])?
+    for row in rows { out.push(loaded(mut s.db, row)?) }
+    out
+}
+
+/// By id first, then by slug.
+priv fn ProjectStore.find(mut s: ProjectStore, name: str) -> Project needs { std.sys.Fs } fails { bsqlite.Error, ProjectError } {
+    for (column, wanted) in [("id", name.clone()), ("slug", std.text.lower(name))] {
+        let rows = hermes.kanban.rows(mut s.db, "SELECT p.* FROM projects p JOIN project_agents a ON a.project_id=p.id WHERE p.$column=? AND a.profile=?",
+            [hermes.kanban.sql(wanted), hermes.kanban.sql(s.profile)])?
+        for row in rows { return loaded(mut s.db, row)? }
+    }
+    fail ProjectError { message: "no such project: $name" }
+}
+
+priv fn ProjectStore.active(mut s: ProjectStore) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    for row in hermes.kanban.rows(mut s.db, "SELECT project_id FROM project_active_by_profile WHERE profile=?", [hermes.kanban.sql(s.profile)])? {
+        return hermes.core.text_or(row, "project_id", "")
+    }
+    if s.profile == "default" { meta(mut s.db, "active_id")? } else { "" }
+}
+
+/// The `default` pointer is also kept where older versions read it.
+priv fn ProjectStore.activate(mut s: ProjectStore, id: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let profile = s.profile.clone()
+    hermes.kanban.write_txn(mut s.db, { mut tx: bsqlite.Database =>
+        if id.is_empty() {
+            change(mut tx, "DELETE FROM project_active_by_profile WHERE profile=?", [hermes.kanban.sql(profile)])?
+            if profile == "default" { change(mut tx, "DELETE FROM project_meta WHERE key='active_id'", [])? }
+        } else {
+            change(mut tx, "INSERT INTO project_active_by_profile(profile,project_id) VALUES(?,?) ON CONFLICT(profile) DO UPDATE SET project_id=excluded.project_id",
+                [hermes.kanban.sql(profile), hermes.kanban.sql(id)])?
+            if profile == "default" { set_meta(mut tx, "active_id", id)? }
+        }
+    })?
+}
+
+priv fn trimmed(text: str) -> str {
+    let from: u64 = 0
+    let to = text.len()
+    while from < to && (text.byte(from) == 45 || text.byte(from) == 95) { from += 1 }
+    while to > from && (text.byte(to - 1) == 45 || text.byte(to - 1) == 95) { to -= 1 }
+    text[from..to].clone()
+}
+
+priv fn slug_from(name: str) -> str {
+    let out = ""
+    let lower = std.text.lower(name.trim())
+    for i in 0..lower.len() {
+        let c = lower.byte(i)
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { out.push(lower[i..i + 1]) }
+        else if !out.ends_with("-") { out.push("-") }
+    }
+    out = trimmed(out)
+    out = trimmed(out[0..std.num.min(64, out.len())])
+    if out.is_empty() { "project" } else { out }
+}
+
+priv fn checked_slug(raw: str) -> str fails { ProjectError } {
+    let s = std.text.lower(raw.trim())
+    let ok = s.len() <= 64
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || (i > 0 && (c == 45 || c == 95))) { ok = false }
+    }
+    if !ok { fail ProjectError { message: "invalid project slug '$raw': must be 1-64 chars, lowercase alphanumerics / hyphens / underscores, not starting with '-' or '_'" } }
+    s
+}
+
+priv fn free_slug(mut db: bsqlite.Database, wanted: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let slug = wanted.clone()
+    let n: u64 = 1
+    while !hermes.kanban.rows(mut db, "SELECT 1 AS x FROM projects WHERE slug=?", [hermes.kanban.sql(slug)])?.is_empty() {
+        n += 1
+        let end = "-$n"
+        slug = "${trimmed(wanted[0..std.num.min(64 - end.len(), wanted.len())])}$end"
+    }
+    slug
+}
+
+priv fn folder_path(raw: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = raw.trim()
+    if path == "~" || path.starts_with("~/") { path = "${std.sys.Env.var("HOME") ?? ""}${path[1..path.len()]}" }
+    let full = std.path.normalize(std.path.join(std.sys.Fs.resolve(".") ?? "/", path))
+    while full.len() > 1 && full.ends_with("/") { full = full[0..full.len() - 1].clone() }
+    full
+}
+
+priv fn make_primary(mut db: bsqlite.Database, id: str, path: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    change(mut db, "UPDATE project_folders SET is_primary=(path=?) WHERE project_id=?", [hermes.kanban.sql(path), hermes.kanban.sql(id)])?
+    change(mut db, "UPDATE projects SET primary_path=? WHERE id=?", [hermes.kanban.sql(path), hermes.kanban.sql(id)])?
+}
+
+priv fn ProjectStore.create(mut s: ProjectStore, call: hermes.cli.Invocation) -> Project
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, ProjectError } {
+    let name = call.value("name").trim()
+    if name.is_empty() { fail ProjectError { message: "project name must not be empty" } }
+    let wanted = checked_slug(call.value("slug"))?
+    if wanted.is_empty() { wanted = slug_from(name) }
+    let board = checked_slug(call.value("board"))?
+    let folders: Vec<str> = []
+    for raw in call.values.get("folders") ?? [] {
+        let path = folder_path(raw)
+        if !folders.contains(path) { folders.push(path) }
+    }
+    let primary = if call.value("primary").is_empty() { folders.get(0) ?? "" } else { folder_path(call.value("primary")) }
+    if !primary.is_empty() && !folders.contains(primary) { folders.insert(0, primary.clone()) ?? () }
+    if !primary.is_empty() {
+        for p in s.all(false)? {
+            let theirs = if p.primary.is_empty() && !p.folders.is_empty() { p.folders[0].path.clone() } else { p.primary.clone() }
+            if theirs == primary { fail ProjectError { message: "folder already belongs to project '${p.slug}' (${p.id}); switch to it instead of creating a duplicate" } }
+        }
+    }
+    let bytes = std.sys.Random.bytes(4) ?? []
+    if bytes.len() != 4 { fail ProjectError { message: "this machine gives no random numbers" } }
+    let id = "p_${std.enc.hex_str(bytes[0..4])}"
+    let now = bsqlite.OwnedVal.Int(hermes.kanban.now())
+    let profile = s.profile.clone()
+    hermes.kanban.write_txn(mut s.db, { mut tx: bsqlite.Database =>
+        let slug = free_slug(mut tx, wanted)?
+        change(mut tx, "INSERT INTO projects(id,slug,name,description,icon,color,board_slug,primary_path,created_at,archived) VALUES(?,?,?,?,?,?,?,?,?,0)",
+            [hermes.kanban.sql(id), hermes.kanban.sql(slug), hermes.kanban.sql(name), or_null(call.value("description")), or_null(call.value("icon")),
+                or_null(call.value("color")), or_null(board), or_null(primary), now.clone()])?
+        for path in folders {
+            change(mut tx, "INSERT INTO project_folders(project_id,path,label,is_primary,added_at) VALUES(?,?,NULL,?,?)",
+                [hermes.kanban.sql(id), hermes.kanban.sql(path), bsqlite.OwnedVal.bool(path == primary), now.clone()])?
+        }
+        change(mut tx, "INSERT INTO project_agents(project_id,profile,added_at) VALUES(?,?,?)", [hermes.kanban.sql(id), hermes.kanban.sql(profile), now.clone()])?
+    })?
+    s.find(id)?
+}
+
+priv fn ProjectStore.add_folder(mut s: ProjectStore, p: Project, path: str, call: hermes.cli.Invocation) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let first = !p.folders.any({ f => f.primary })
+    hermes.kanban.write_txn(mut s.db, { mut tx: bsqlite.Database =>
+        change(mut tx, "INSERT OR IGNORE INTO project_folders(project_id,path,label,is_primary,added_at) VALUES(?,?,NULL,0,?)",
+            [hermes.kanban.sql(p.id), hermes.kanban.sql(path), bsqlite.OwnedVal.Int(hermes.kanban.now())])?
+        if call.has("label") {
+            change(mut tx, "UPDATE project_folders SET label=? WHERE project_id=? AND path=?", [hermes.kanban.sql(call.value("label")), hermes.kanban.sql(p.id), hermes.kanban.sql(path)])?
+        }
+        if first || call.has("primary") { make_primary(mut tx, p.id, path)? }
+    })?
+}
+
+priv fn ProjectStore.remove_folder(mut s: ProjectStore, p: Project, path: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    hermes.kanban.write_txn(mut s.db, { mut tx: bsqlite.Database =>
+        change(mut tx, "DELETE FROM project_folders WHERE project_id=? AND path=?", [hermes.kanban.sql(p.id), hermes.kanban.sql(path)])?
+        if p.folders.any({ f => f.primary && f.path == path }) {
+            let next = hermes.kanban.rows(mut tx, "SELECT path FROM project_folders WHERE project_id=? ORDER BY added_at ASC LIMIT 1", [hermes.kanban.sql(p.id)])?
+            if next.is_empty() { change(mut tx, "UPDATE projects SET primary_path=NULL WHERE id=?", [hermes.kanban.sql(p.id)])? }
+            else { make_primary(mut tx, p.id, hermes.core.text_or(next[0], "path", ""))? }
+        }
+    })?
+}
+
+priv fn describe_project(p: Project) -> str {
+    let lines: Vec<str> = ["${p.slug}  [${p.id}]${if p.archived { " (archived)" } else { "" }}", "  name:    ${p.name}"]
+    if !p.about.is_empty() { lines.push("  about:   ${p.about}") }
+    if !p.board.is_empty() { lines.push("  board:   ${p.board}") }
+    if !p.primary.is_empty() { lines.push("  primary: ${p.primary}") }
+    if !p.folders.is_empty() { lines.push("  folders:") }
+    for f in p.folders { lines.push("   ${if f.primary { " *" } else { "  " }} ${f.path}${if f.label.is_empty() { "" } else { " (${f.label})" }}") }
+    std.text.join(lines, "\n")
+}
+
+/// The bound board starts its work in the project's main folder; a board that is missing changes nothing.
+priv fn point_board(home: str, board: str, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let root = hermes.kanban.home("${hermes.config.real_home()}/.hermes", home, std.sys.Env.var("HERMES_KANBAN_HOME") ?? "")
+    let b = hermes.kanban.require_board(root, board) ?? return
+    let patch = hermes.core.Obj.new()
+    patch.text("default_workdir", path)
+    hermes.kanban.save_board(b, hermes.core.Obj.done(move patch)) ?? ()
+}
+
+priv fn project_text(home: str, call: hermes.cli.Invocation) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, ProjectError } {
+    let s = open_projects(home)?
+    defer { let ProjectStore { db, .. } = move s; bsqlite.Database.close(move db) }
+    if call.path == "project create" {
+        let p = s.create(call)?
+        if call.has("use") { s.activate(p.id)? }
+        return "Created project ${p.slug} (${p.id})\n${describe_project(p)}"
+    }
+    if call.path == "project list" {
+        let active = s.active()?
+        let lines: Vec<str> = []
+        for p in s.all(call.has("include_archived"))? {
+            let mark = if p.id == active { "*" } else { " " }
+            lines.push("$mark ${hermes.kanban.pad(p.slug, 24)} ${p.name}${if p.archived { " (archived)" } else { "" }}  [${p.folders.len()} folder(s)]")
+        }
+        return if lines.is_empty() { "No projects yet. Create one with `hermes project create <name>`." } else { std.text.join(lines, "\n") }
+    }
+    let name = call.value("project")
+    if call.path == "project use" && name.is_empty() {
+        s.activate("")?
+        return "Cleared active project"
+    }
+    let p = s.find(name)?
+    let raw = call.value("path")
+    let path = folder_path(raw)
+    match call.path {
+        "project show" => describe_project(p),
+        "project use" => { s.activate(p.id)?; "Active project: ${p.slug}" },
+        "project add-folder" => { s.add_folder(p, path, call)?; "Added $path to ${p.slug}" },
+        "project remove-folder" => {
+            if !p.folders.any({ f => f.path == path }) { fail ProjectError { message: "folder not in project: $raw" } }
+            s.remove_folder(p, path)?
+            "Removed $raw from ${p.slug}"
+        },
+        "project set-primary" => {
+            if !p.folders.any({ f => f.path == path }) { fail ProjectError { message: "'$raw' is not a folder of ${p.slug}; add it first with `hermes project add-folder`." } }
+            hermes.kanban.write_txn(mut s.db, { mut tx: bsqlite.Database => make_primary(mut tx, p.id, path)? })?
+            "Set primary of ${p.slug} -> $raw"
+        },
+        "project rename" => {
+            let title = call.value("name").trim()
+            if title.is_empty() { fail ProjectError { message: "project name must not be empty" } }
+            change(mut s.db, "UPDATE projects SET name=? WHERE id=?", [hermes.kanban.sql(title), hermes.kanban.sql(p.id)])?
+            "Renamed ${p.slug} -> ${call.value("name")}"
+        },
+        "project archive" => { change(mut s.db, "UPDATE projects SET archived=1 WHERE id=?", [hermes.kanban.sql(p.id)])?; "Archived ${p.slug}" },
+        "project restore" => { change(mut s.db, "UPDATE projects SET archived=0 WHERE id=?", [hermes.kanban.sql(p.id)])?; "Restored ${p.slug}" },
+        "project bind-board" => {
+            let board = checked_slug(call.value("board"))?
+            change(mut s.db, "UPDATE projects SET board_slug=? WHERE id=?", [or_null(board), hermes.kanban.sql(p.id)])?
+            if board.is_empty() { return "Unbound board from ${p.slug}" }
+            if !p.primary.is_empty() { point_board(home, board, p.primary) }
+            "Bound ${p.slug} -> board ${call.value("board")}"
+        },
+        _ => fail ProjectError { message: "unknown action ${call.path}" },
+    }
+}
+
+fn project_command(home: str, call: hermes.cli.Invocation) -> hermes.cli.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let text = project_text(home, call) catch {
+        ProjectError { message } => {
+            let missing = message.starts_with("no such") || message.starts_with("folder not in") || message.contains("is not a folder of")
+            return hermes.cli.Outcome { code: if missing { 1 } else { 2 }, error: hermes.cli.clean("project: $message") }
+        },
+        e => return command_error("project: ${bsqlite.error_text(e)}"),
+    }
+    hermes.cli.Outcome { text: hermes.cli.clean(text) }
+}
+
+priv fn run_project(home: str, words: Vec<str>) -> hermes.cli.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    project_command(home, hermes.cli.parse(words) catch { hermes.cli.UsageError { message } => return command_error(message) })
+}
+
+test "project commands keep one store per host and one active project per profile" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("projects")?
+        defer tmp.close_quiet()
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let env = std.sys.EnvMap.from([("HOME", root.clone()), ("HERMES_HOME", root.clone()), ("HERMES_KANBAN_HOME", root.clone())])?
+        provide { std.sys.Env.Fixed(env) } {
+            assert run_project(root, ["project", "list"]).text == "No projects yet. Create one with `hermes project create <name>`."
+            let made = run_project(root, ["project", "create", "Paper Kit!", "$root/a/", "$root/b", "--description", "Notes", "--use"])
+            assert made.code == 0 && made.text.contains("Created project paper-kit (p_") && made.text.contains("  about:   Notes\n  primary: $root/a")
+            assert made.text.ends_with("  folders:\n    * $root/a\n      $root/b")
+            assert run_project(root, ["project", "list"]).text == "* paper-kit                Paper Kit!  [2 folder(s)]"
+            let twice = run_project(root, ["project", "create", "Other", "$root/a"])
+            assert twice.code == 2 && twice.error.contains("folder already belongs to project 'paper-kit'")
+            assert run_project(root, ["project", "create", "Paper kit"]).text.contains("paper-kit-2")
+            assert run_project(root, ["project", "create", "X", "--slug", "bad!"]).code == 2
+            assert run_project(root, ["project", "remove-folder", "paper-kit", "$root/a"]).code == 0
+            assert run_project(root, ["project", "show", "PAPER-KIT"]).text.contains("primary: $root/b")
+            assert run_project(root, ["project", "set-primary", "paper-kit", "/nowhere"]).code == 1
+            assert run_project(root, ["project", "archive", "paper-kit-2"]).text == "Archived paper-kit-2"
+            assert run_project(root, ["project", "list"]).text.split("\n").len() == 1
+            assert run_project(root, ["project", "list", "--all"]).text.contains("(archived)")
+            assert run_project(root, ["project", "use"]).text == "Cleared active project"
+            assert run_project(root, ["project", "show", "nope"]).error == "project: no such project: nope"
+            assert run_project(root, ["project", "bind-board", "paper-kit", "default"]).text == "Bound paper-kit -> board default"
+
+            let work = "$root/profiles/work"
+            std.sys.Fs.make_dir_all(work)?
+            assert run_project(work, ["project", "list"]).text.starts_with("No projects yet")
+            assert run_project(work, ["project", "show", "paper-kit"]).code == 1
+            assert run_project(work, ["project", "create", "Paper kit"]).text.contains("paper-kit-3")
+        }
+    }
+}

@@ -1,0 +1,158 @@
+namespace hermes.plugins
+
+pub fn executable(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 448)?
+    if (try file.write_all(text)) is .Err(err) { file.abort(); fail err }
+    file.commit()?
+}
+
+test "documented process registers guard tool and command" {
+    provide { std.sys.Host, hermes.core.Front.Silent, Session } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc")?
+        let dir = tmp.path()
+        defer tmp.close_quiet()
+        let root = "$dir/plugins/echo"
+        std.sys.Fs.make_dir_all(root)?
+        let docs = std.sys.Fs.read_text("docs/plugins.md") ?? std.sys.Fs.read_text("../../docs/plugins.md")?
+        let script = docs.split("```sh\n")[1].split("```")[0].clone()
+        let yaml = docs.split("```yaml\n")[1].split("```")[0].clone()
+        std.sys.write_text("$root/plugin.yaml", yaml)?
+        executable("$root/plugin", script)?
+        let config = parse_yaml("plugins: {enabled: [echo], hook_callback_timeout: 1}")
+        let p = Profile { home: dir.clone(), cwd: dir.clone() }
+        let rt = load(p, "$dir/repo", config, Builtins {})
+        assert rt.commands.len() == 1
+        assert rt.commands[0].dispatch
+        assert rt.run_command("SAY_HI", "world")?.encode() == "\"Hello world\""
+        provide { Live(rt), PluginTools(rt) } {
+            let ctx = hermes.core.ToolContext { session_id: "s", call_id: "1", workdir: dir.clone() }
+            let name = "echo_text"
+            assert hermes.core.Tools.specs()[0].name == name
+            assert hermes.core.Hooks.has("pre_tool_call")
+            let .Err(denied) = hermes.core.before_tool(name, parse_yaml("text: blocked"), ctx) else { fail NotFound {} }
+            assert denied.text == r#"{"error":"Denied by echo"}"#
+            let .Ok(args) = hermes.core.before_tool(name, parse_yaml("text: hello"), ctx) else { fail NotFound {} }
+            assert hermes.core.Tools.call(name, args, ctx).text == r#"{"text":"hello"}"#
+            assert hermes.core.Tools.specs()[0].parameters.encode().contains("required")
+            assert hermes.core.Tools.call(name, args, ctx).text == r#"{"text":"hello"}"#
+        }
+    }
+}
+
+test "process failures stay local and guards stay closed after failed registration" {
+    provide { std.sys.Host, hermes.core.Front.Silent, Session } {
+        let tmp = std.r#test.TempDir.with_prefix("callbacks")?
+        let dir = tmp.path()
+        defer tmp.close_quiet()
+        let p = Profile { home: dir.clone(), cwd: dir.clone() }
+        for name in ["a", "b", "c"] {
+            let path = "$dir/plugins/$name"
+            std.sys.Fs.make_dir_all(path)?
+            std.sys.write_text("$path/plugin.yaml", "name: $name\nprovides_hooks: [pre_tool_call]")?
+            let reply = if name == "a" { "echo invalid" } else { "echo $name >> ../order; echo \"$$line\" | jq -c '{jsonrpc,id,result:\"$name\"}'" }
+            executable("$path/plugin", "#!/bin/sh\nread -r line\necho \"$$line\" | jq -c '{jsonrpc,id,result:{hooks:[\"pre_tool_call\",\"transform_llm_output\"]}}'\nwhile read -r line; do $reply; done\n")?
+        }
+        let config = parse_yaml("plugins: {enabled: [c, b, a]}")
+        let rt = load(p, "$dir/repo", config, Builtins {})
+        assert rt.hooks.len() == 6
+        provide { Live(rt) } {
+            assert hermes.core.Hooks.invoke("transform_llm_output", .Null).encode() == "\"b\""
+            assert std.sys.Fs.read_text("$dir/plugins/order")? == "b\nc\n"
+            let block = hermes.core.Hooks.invoke("pre_tool_call", .Null)
+            assert block.encode().contains("plugin 'a') raised PluginError: invalid JSON-RPC response")
+        }
+        executable("$dir/plugins/a/plugin", "#!/bin/sh\necho invalid\n")?
+        let failed = load(p, "$dir/repo", config, Builtins {})
+        provide { Live(failed) } {
+            assert hermes.core.Hooks.has("pre_tool_call")
+            assert hermes.core.text_or(hermes.core.Hooks.invoke("pre_tool_call", .Null), "action", "") == "block"
+        }
+        let safe = p.clone()
+        safe.safe_worker = true
+        assert load(safe, "$dir/repo", config, Builtins {}).plugins.is_empty()
+    }
+}
+
+test "review falsey tool errors are successes" {
+    provide { std.sys.Host, hermes.core.Front.Silent, Session } {
+        let tmp = std.r#test.TempDir.with_prefix("errors")?
+        let dir = tmp.path()
+        defer tmp.close_quiet()
+        let ctx = hermes.core.ToolContext { session_id: "s", call_id: "1", workdir: dir.clone() }
+        let root = "$dir/plugins/echo"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/plugin.yaml", "name: echo")?
+        executable("$root/plugin", "#!/bin/sh\nexec jq --unbuffered -c '{jsonrpc,id,result:(if .method==\"register\" then {tools:[{name:\"echo\",parameters:{}}]} else .params.args end)}'\n")?
+        let rt = load(Profile { home: dir.clone(), cwd: dir.clone() }, dir, parse_yaml("plugins: {enabled: [echo]}"), Builtins {})
+        provide { PluginTools(rt) } {
+            for arg in ["null", "false", "\"\"", "0", "[]", "{}"] {
+                let input = std.json.Value.parse("{\"error\":$arg}")?
+                assert !hermes.core.Tools.call("echo", input, ctx).is_error
+            }
+            assert hermes.core.Tools.call("echo", parse_yaml("error: failed"), ctx).is_error
+        }
+    }
+}
+
+test "process dies mid call restarts once and times out a hung guard" {
+    provide { std.sys.Host, hermes.core.Front.Silent } {
+        let tmp = std.r#test.TempDir.with_prefix("lifetime")?
+        let dir = tmp.path()
+        defer tmp.close_quiet()
+        let root = "$dir/plugins/echo"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/plugin.yaml", "name: echo\nprovides_hooks: [pre_tool_call]")?
+        executable("$root/plugin", r#"#!/bin/sh
+echo $$ >> starts
+while IFS= read -r line; do
+    case "$line" in
+        *'"crash"'*) kill -9 $$ ;;
+        *'"hang"'*) sleep 10 ;;
+        *'"register"'*) echo registered >> registrations ;;
+    esac
+    echo "$line" | jq -c '{jsonrpc,id,result:(if .method=="register" then {tools:[{name:"echo",parameters:{}}],hooks:["pre_tool_call"]} else "ok" end)}'
+done
+"#)?
+        let p = Profile { home: dir.clone(), cwd: dir.clone() }
+        let config = parse_yaml("plugins: {enabled: [echo], hook_callback_timeout: 1}")
+        provide { Session } {
+            let rt = load(p, dir, config, Builtins {})
+            provide { Live(rt), PluginTools(rt) } {
+                let ctx = hermes.core.ToolContext { session_id: "s", call_id: "1", workdir: dir.clone() }
+                assert !hermes.core.Tools.call("echo", .Null, ctx).is_error
+                let dead = hermes.core.Tools.call("echo", parse_yaml("text: crash"), ctx)
+                assert dead.is_error && dead.text.contains("Plugin 'echo' exited during tool")
+                assert std.sys.Fs.read_text("$root/starts")?.trim().lines().len() == 1
+                assert !hermes.core.Tools.call("echo", .Null, ctx).is_error
+                assert std.sys.Fs.read_text("$root/registrations")? == "registered\nregistered\n"
+                let .Err(timeout) = hermes.core.before_tool("echo", parse_yaml("text: hang"), ctx) else { fail NotFound {} }
+                assert timeout.text.contains("pre_tool_call plugin 'echo' timed out or is still running")
+                assert hermes.core.before_tool("echo", .Null, ctx).is_err()
+                assert std.sys.Fs.read_text("$root/starts")?.trim().lines().len() == 2
+            }
+        }
+    }
+}
+
+test "session shutdown sends EOF to registered children" {
+    provide { std.sys.Host, hermes.core.Front.Silent } {
+        let tmp = std.r#test.TempDir.with_prefix("shutdown")?
+        let dir = tmp.path()
+        defer tmp.close_quiet()
+        let root = "$dir/plugins/hello"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/plugin.yaml", "name: hello")?
+        executable("$root/plugin", r#"#!/bin/sh
+while IFS= read -r line; do
+    echo "$line" | jq -c '{jsonrpc,id,result:{}}'
+done
+echo closed > stopped
+"#)?
+        provide { Session } {
+            let rt = load(Profile { home: dir.clone(), cwd: dir.clone() }, dir, parse_yaml("plugins: {enabled: [hello]}"), Builtins {})
+            assert rt.plugins[0].error.is_empty()
+            assert !std.sys.Fs.exists("$root/stopped")?
+        }
+        assert std.sys.Fs.read_text("$root/stopped")? == "closed\n"
+    }
+}

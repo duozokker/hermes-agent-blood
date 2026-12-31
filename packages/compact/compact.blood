@@ -1,0 +1,759 @@
+/// Decides before every model request whether the conversation has to be compacted, and does it.
+namespace hermes.compact
+
+const COOLDOWN: u64 = 600
+const SHORT_COOLDOWN: u64 = 30
+const RATE_COOLDOWN: u64 = 60
+const BACKOFF: u64 = 300
+const RETRY_AFTER: u64 = 300
+const STRIKES: u64 = 2
+const OVERLOADS: u64 = 3
+const MAX_DEFERRALS: u64 = 2
+const REFILLS: u64 = 3
+/// How the side model says that its answer stopped at the output limit.
+pub const TRUNCATED: str = "finish_reason=length"
+const COMPACTING: str = "🗜️ Compacting context — summarizing earlier conversation so I can continue..."
+const COMPACTED: str = "✓ Context compaction complete — continuing turn..."
+pub const WOULD_GROW: str = "⚠️ Compression refused: the generated summary would have GROWN the conversation instead of shrinking it. No messages were dropped — conversation continues unchanged."
+
+/// Notices compactions that free so little that the next few calls fill the window again.
+@derive(Copy)
+struct Refill {
+    armed: bool = false
+    marginal: bool = false
+    large_step: bool = false
+    calls: u64 = 0
+    reading: u64 = 0
+    floor: u64 = 0
+    strikes: u64 = 0
+    tripped: bool = false
+    calls_at_trip: u64 = 0
+}
+
+/// What a session remembers between requests. Keep one per session and pass it to every call.
+pub struct State {
+    /// Compactions of this session.
+    pub compactions: u64 = 0
+    /// The window a provider stated when it refused a request.
+    priv stated: Option<u64> = .None
+    priv attempts: u64 = 0
+    priv requests: u64 = 0
+    priv model: str = ""
+    /// The provider's newest count, and how many rows of the conversation it covers.
+    priv reading: u64 = 0
+    priv covers: u64 = 0
+    /// What the provider counted for an image so far, or the usual guess.
+    image_price: u64 = IMAGE_TOKENS
+    priv priced: bool = false
+    /// The next usage reading says whether the last compaction helped.
+    priv verify: bool = false
+    priv cooldown_until: u64 = 0
+    priv backoff_until: u64 = 0
+    priv backoff_rows: u64 = 0
+    priv ineffective: u64 = 0
+    priv recover_at: u64 = 0
+    priv timeouts: u64 = 0
+    priv truncations: u64 = 0
+    priv overloads: u64 = 0
+    priv fallbacks: u64 = 0
+    priv probe_at: u64 = 0
+    priv refill: Refill = Refill {}
+    priv warned: str = ""
+    priv warned_error: str = ""
+    priv error: str = ""
+    /// What the last compaction left, by the rough count.
+    priv left: u64 = 0
+    /// This program holds the session's lock until the result is stored.
+    locked: bool = false
+    /// This turn's summary could not be stored, because the stored conversation is another one.
+    priv unread: bool = false
+    priv rereads: Rereads = Rereads {}
+    /// The last remark about a summarizer that is too small.
+    priv remark: str = ""
+    /// Refused requests in a row that had to wait for that.
+    priv deferrals: u64 = 0
+    /// The last answer to a refused request does not show that the conversation cannot shrink.
+    priv inconclusive: bool = false
+}
+
+/// Nothing learned about one model holds for the next.
+pub fn State.follow(mut s: State, model: str) {
+    if s.model != model { s = State { model: model.clone(), compactions: s.compactions } }
+}
+
+priv fn State.guard(s: State) -> Guard {
+    Guard { cooldown_until: s.cooldown_until, error: s.error.clone(), ineffective: s.ineffective, recover_at: s.recover_at, fallbacks: s.fallbacks, overloads: s.overloads, compactions: s.compactions }
+}
+
+/// Wall time, because deadlines outlive the program.
+priv fn seconds() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1_000_000_000 }
+
+priv fn Refill.note_reading(mut r: Refill, tokens: u64, threshold: u64) {
+    if !r.armed { return }
+    if tokens.saturating_sub(r.reading) >= threshold / 4 { r.large_step = true }
+    r.calls += 1
+    r.reading = tokens
+}
+
+priv fn Refill.note_cleared(mut r: Refill, tokens: u64, threshold: u64) {
+    r.armed = true
+    r.calls = 0
+    r.reading = tokens
+    r.large_step = false
+    r.marginal = threshold - tokens < threshold / 10
+    if r.marginal {
+        r.floor = tokens
+    } else {
+        r.strikes = 0
+        r.tripped = false
+    }
+}
+
+priv fn Refill.note_over(mut r: Refill, tokens: u64, threshold: u64, window: u64) {
+    if r.armed {
+        r.armed = false
+        // One large new input is not refill pressure.
+        if !r.large_step && tokens.saturating_sub(r.reading) < threshold / 4 {
+            if r.marginal && r.calls <= REFILLS { r.strikes += 1 } else { r.strikes = 0 }
+            if r.strikes >= REFILLS && !r.tripped {
+                r.tripped = true
+                r.calls_at_trip = r.calls
+            }
+        }
+    }
+    // A request past the window cannot be sent, so pausing would only end the turn.
+    if r.tripped && tokens >= window {
+        r.strikes = 0
+        r.tripped = false
+    }
+}
+
+/// Takes in a new usage reading: whether the last compaction brought the request under the
+/// threshold is judged by the provider's count alone.
+priv fn State.read_usage(mut s: State, tokens: u64, threshold: u64) {
+    let under = tokens < threshold
+    if under { s.ineffective = 0 }
+    if !s.verify {
+        s.refill.note_reading(tokens, threshold)
+    } else if under {
+        s.refill.note_cleared(tokens, threshold)
+    } else {
+        s.ineffective += 1
+        s.refill.armed = false
+        if !s.refill.tripped { s.refill.strikes = 0 }
+    }
+    s.verify = false
+}
+
+/// Learns from `tokens`, what the provider counted for these rows. What their text does not explain
+/// is the price of their images, unless it cannot be one.
+priv fn State.price_images(mut s: State, rows: Vec<hermes.core.Message>, tokens: u64) {
+    let count: u64 = 0
+    for m in rows { count += images(m) }
+    if count == 0 { return }
+    let each = tokens.saturating_sub(messages_tokens(rows, 0)) / count
+    if each < 64 || each > 32_768 { return }
+    s.image_price = if s.priced { (s.image_price + each) / 2 } else { each }
+    s.priced = true
+}
+
+/// The size of the next request: what the provider counted for an earlier one plus the rows added
+/// since. Without a count the provider gets to judge the request first, unless it never counts.
+fn State.pressure(mut s: State, req: hermes.core.ShrinkRequest, threshold: u64) -> Option<u64> {
+    let history = req.messages
+    let used = req.used
+    let first = s.requests == 0
+    s.requests += 1
+    if used > 0 && used != s.reading {
+        // The count covers everything in front of the reply it came with.
+        let at = history.len()
+        while at > 0 && history[at - 1].role != .Assistant { at -= 1 }
+        if at > 0 {
+            if s.reading > 0 && at - 1 > s.covers { s.price_images(history.slice(s.covers, at - 1), used.saturating_sub(s.reading)) }
+            s.reading = used
+            s.covers = at - 1
+            s.deferrals = 0
+            s.read_usage(used, threshold)
+        }
+    }
+    if s.reading > 0 && s.covers <= history.len() { return .Some(s.reading + messages_tokens(history.slice(s.covers, history.len()), s.image_price)) }
+    if first { .None } else { .Some(request_tokens(history, req.tools)) }
+}
+
+/// Why an automatic compaction may not run now. A request the provider refused gets past the
+/// breakers that only save money.
+fn State.blocked(mut s: State, now: u64, rows: u64, refused: bool) -> Option<str> {
+    if rows > s.backoff_rows { s.backoff_until = 0 }
+    if s.unread { return .Some("unread_rows") }
+    if !refused && s.cooldown_until > now { return .Some("cooldown:${s.cooldown_until - now}") }
+    if s.backoff_until > now { return .Some("structural_backoff:${s.backoff_until - now}") }
+    if s.ineffective >= STRIKES {
+        if !refused {
+            if s.recover_at == 0 || s.recover_at > now + RETRY_AFTER { s.recover_at = now + RETRY_AFTER }
+            if now < s.recover_at { return .Some("ineffective") }
+        }
+        s.ineffective = STRIKES - 1
+        s.recover_at = 0
+        return .None
+    }
+    s.recover_at = 0
+    if s.refill.tripped && !refused { .Some("rapid_refill") } else { .None }
+}
+
+/// Says once why nothing happens although the conversation is over the threshold.
+fn State.warn_blocked(mut s: State, reason: str, tokens: u64, threshold: u64) needs { hermes.core.Front } {
+    let kind = (try reason.split_once(":")).ok().map({ move p => p.before.clone() }) ?? reason.clone()
+    if s.warned == kind { return }
+    s.warned = kind
+    let text = if s.warned == "rapid_refill" {
+        "⚠ Automatic summaries keep refilling: the last $REFILLS each left ~${thousands(s.refill.floor)} of ${thousands(threshold)} tokens in use (system prompt, tools and recent turns kept verbatim), and context crossed the threshold again within ${s.refill.calls_at_trip} call(s). Pausing automatic summaries; overflow recovery still runs. Run /compress <topic> for a narrower summary, or /new for a fresh handoff."
+    } else {
+        "⚠ Context is over the compression threshold (~${thousands(tokens)} tokens >= ${thousands(threshold)}) but compression is currently blocked ($reason). The model may stop responding. Run /new to start a fresh session or /compress to retry immediately."
+    }
+    hermes.core.Front.emit(.Notice(text))
+}
+
+/// How one attempt ended.
+pub enum Outcome {
+    /// Nothing between the protected ends can go.
+    Nothing,
+    /// The user stopped it.
+    Stopped,
+    /// Another program compacts this session right now.
+    Busy,
+    /// No summary; the conversation is unchanged.
+    Aborted { error: str },
+    /// The result would have been larger.
+    Grew,
+    /// `error` is set when a plain summary had to stand in for the model's.
+    Done { history: Vec<hermes.core.Message>, error: str, dropped: u64 },
+}
+
+/// Books a failed summary and says whether the conversation must stay as it is. A plain summary
+/// loses detail, so it only stands in when waiting would not help.
+priv fn State.book_failure(mut s: State, e: hermes.core.ModelError, now: u64, policy: Policy) -> bool {
+    let wait: u64 = RATE_COOLDOWN
+    let keep = policy.abort_on_failure
+    match e.kind {
+        // Half a summary would silently cut the conversation's memory.
+        _ if e.message.contains(TRUNCATED) => {
+            s.truncations += 1
+            wait = rung(s.truncations)
+            keep = true
+        },
+        .Timeout | .RateLimit => {
+            s.timeouts += 1
+            wait = rung(s.timeouts)
+            if e.kind == .Timeout { wait = std.num.max(wait, policy.patience) }
+        },
+        .ModelNotFound => if e.status == 0 { wait = COOLDOWN },
+        .Overloaded => {
+            s.overloads += 1
+            if s.overloads < OVERLOADS { keep = true }
+        },
+        .Network | .Malformed | .ContentPolicy => {
+            wait = SHORT_COOLDOWN
+            keep = true
+        },
+        .Auth | .Billing | .ServerError => keep = true,
+        _ => {},
+    }
+    s.cooldown_until = std.num.max(s.cooldown_until, now + wait)
+    keep
+}
+
+priv fn rung(strikes: u64) -> u64 { if strikes <= 1 { 60 } else if strikes == 2 { 300 } else { 900 } }
+
+priv fn drop_echoes(rows: Vec<hermes.core.Message>) -> Vec<hermes.core.Message> {
+    let .Some(user) = last_user(rows, 0) else { return rows.clone() }
+    let end = user + 1
+    while end < rows.len() && is_blank_user(rows[end]) { end += 1 }
+    if end == user + 1 || end >= rows.len() || rows[end].role != .Assistant { return rows.clone() }
+    let out = rows.slice(0, user + 1)
+    for i in end..rows.len() { out.push(rows[i].clone()) }
+    out
+}
+
+/// The window's rows without requests that are restated behind the summary: quoting them there too
+/// would repeat them in every compaction.
+priv fn quoted_rows(window: Window, lost: Vec<Request>) -> Window {
+    let rows = window.rows.clone()
+    let older = window.older
+    for r in lost {
+        let i = rows.len()
+        while i > 0 {
+            i -= 1
+            if (user_words(rows[i]) ?? "") != r.text { continue }
+            let _ = (try rows.remove(i)).ok()
+            if i < older { older -= 1 }
+            break
+        }
+    }
+    Window { rows, older }
+}
+
+/// One compaction attempt. `forced` is a request by the user: it ignores cooldowns and never
+/// skips the model.
+pub fn compact(mut s: State, session_id: str, policy: Policy, history: Vec<hermes.core.Message>, searchable: bool, focus: Option<str>, forced: bool) -> Outcome
+    needs { hermes.core.SideModel, hermes.core.Front, hermes.core.CommandGuard, Archive, std.sys.Clock }
+{
+    if hermes.core.Front.stopped() { return .Stopped }
+    if policy.needs_checkpoint { return .Aborted(NO_CHECKPOINT) }
+    let now = seconds()
+    if forced {
+        s.cooldown_until = 0
+        s.backoff_until = 0
+    }
+    let rows = drop_echoes(history)
+    let plan = prune(rows, policy)
+    // Opening rows are protected only until a summary covers them.
+    let system: u64 = if rows.len() > 0 && rows[0].role == .System { 1 } else { 0 }
+    let resumed = false
+    for i in system..std.num.min(system + policy.protect_first + 4, rows.len()) { if is_summary(rows[i]) { resumed = true } }
+    let head = head_end(plan, if s.compactions > 0 || resumed { 0 } else { policy.protect_first })
+    // The opening stays word for word, unless it alone is larger than the window.
+    if messages_tokens(rows.slice(0, head)) <= policy.context_length { for i in 0..head { plan[i] = rows[i].clone() } }
+    let cut = Cut { head_end: head, tail_start: head }
+    if rows.len() > head + 4 { cut = plan_window(plan, row_prices(plan), policy, head, true) }
+    let fold = read_fold(rows, cut)
+    if cut.head_end >= cut.tail_start || fold.window.rows.is_empty() {
+        s.backoff_until = now + BACKOFF
+        s.backoff_rows = history.len()
+        return .Nothing
+    }
+    let size = messages_tokens(fold.window.rows)
+    let input = SummaryInput {
+        quoted: quoted_rows(fold.window, lost_requests(rows, fold.end))
+        window: Window { rows: fold.window.rows.clone(), older: fold.window.older }
+        previous: fold.previous.clone()
+        focus: if focus.is_some() { focus.clone() } else { auto_focus(rows) }
+        budget: policy.summary_budget(size)
+        has_user: fold.has_user
+        lean: policy.lean
+        session_id: session_id.clone()
+        searchable
+    }
+    // After a strike a small middle is not worth a model call, and a model that failed twice in a
+    // row is asked again only once per recovery window.
+    let benched = s.fallbacks >= STRIKES && now < s.probe_at
+    let small = s.ineffective > 0 && size < policy.threshold / 10
+    let error = ""
+    let summary = ""
+    if forced || !(benched || small) {
+        match (try write_summary(input)) {
+            .Ok(text) => summary = text,
+            .Err(e) => {
+                if e.kind == .Cancelled || hermes.core.Front.stopped() { return .Stopped }
+                error = hermes.core.CommandGuard.redact(if e.message.trim() == "" { "${e.kind}" } else { hermes.core.clip(e.message.trim(), 220) })
+                s.error = error.clone()
+                if s.book_failure(e, now, policy) { return .Aborted(error) }
+            },
+        }
+    }
+    let plain = summary == ""
+    if plain { summary = plain_summary(input, error) }
+    let saved = keep_originals(rows, mut plan, cut.head_end, fold.end, session_id)
+    if policy.lean { demote_tail(mut plan, fold.end, session_id, searchable) }
+    let kept = plan.slice(0, cut.head_end)
+    for m in plan.slice(fold.end, plan.len()) { kept.push(m.clone()) }
+    summary.push(archive_list(saved, kept, summary))
+    let out = with_tasks(assemble(rows, plan, fold, summary), rows)
+    if messages_tokens(out) > messages_tokens(history) {
+        s.ineffective += 1
+        return .Grew
+    }
+    if error != "" && s.warned_error != error {
+        s.warned_error = error.clone()
+        hermes.core.Front.emit(.Notice("⚠ Compression summary failed: $error. Inserted a fallback context marker."))
+    }
+    s.warned = ""
+    s.compactions += 1
+    s.left = messages_tokens(out)
+    s.deferrals = 0
+    s.verify = true
+    // The count from before says nothing about the new conversation.
+    s.reading = 0
+    s.requests = 0
+    if plain {
+        s.fallbacks += 1
+        s.probe_at = now + RETRY_AFTER
+    } else {
+        s.fallbacks = 0
+        s.timeouts = 0
+        s.truncations = 0
+        s.overloads = 0
+        s.cooldown_until = 0
+        s.error = ""
+    }
+    hermes.core.Front.emit(.Status(COMPACTED.clone()))
+    .Done { history: out, error, dropped: fold.window.rows.len() }
+}
+
+/// `compact` under the session's lock. Whoever stores the result gives the lock back.
+pub fn locked(mut s: State, session_id: str, policy: Policy, history: Vec<hermes.core.Message>, searchable: bool, focus: Option<str>, forced: bool) -> Outcome
+    needs { hermes.core.SideModel, hermes.core.Front, hermes.core.CommandGuard, Archive, Guards, std.sys.Clock }
+{
+    if !Guards.lock(session_id, policy.lapse) { return .Busy }
+    s.locked = true
+    compact(mut s, session_id, policy, history, searchable, focus, forced)
+}
+
+pub fn aborted_notice(error: str) -> str {
+    "⚠ Compression aborted: $error. No messages were dropped — conversation continues unchanged. Run /compress to retry, or /new to start a fresh session."
+}
+
+priv fn can_search(tools: Vec<hermes.core.ToolSpec>) -> bool { tools.any({ t => t.name == "session_search" }) }
+
+/// Seconds between the newest stored row and this turn's message.
+priv fn idle_seconds(history: Vec<hermes.core.Message>, now: u64) -> u64 {
+    let newest: u64 = 0
+    for i in 0..history.len() - 1 {
+        for (key, value) in history[i].carry {
+            if key == "timestamp" && value.as_f64() is .Some(at) && at > 0.0 { newest = std.num.max(newest, at.to_u64()) }
+        }
+    }
+    if newest == 0 { 0 } else { now.saturating_sub(newest) }
+}
+
+/// The opt-in compaction of a session that comes back after a pause: its size, and how long it was
+/// idle. What the last compaction left has to grow first, or every return would summarize it again.
+priv fn State.idle_due(mut s: State, req: hermes.core.ShrinkRequest, policy: Policy) -> Option<(u64, u64)> needs { std.sys.Clock } {
+    if policy.idle_after == 0 { return .None }
+    let idle = idle_seconds(req.messages, seconds())
+    if idle < policy.idle_after || s.blocked(seconds(), req.messages.len(), false) is .Some(_) { return .None }
+    let tokens = request_tokens(req.messages, req.tools)
+    let floor = if s.left > 0 { s.left + policy.idle_floor } else { policy.idle_floor }
+    if tokens > floor { .Some((tokens, idle)) } else { .None }
+}
+
+/// Asked before every request: compacts when the conversation has reached the threshold. Until it
+/// answers `Shorter`, what was already sent stays byte for byte the same. A failed attempt answers
+/// `NotNeeded`, so the loop asks again before the next request.
+priv fn State.routine(mut s: State, req: hermes.core.ShrinkRequest, policy: Policy) -> hermes.core.Shrunk
+    needs { hermes.core.SideModel, hermes.core.Front, hermes.core.CommandGuard, Archive, Guards, std.sys.Clock }
+{
+    let history = req.messages
+    let opens_turn = history.len() > 0 && history[history.len() - 1].role == .User
+    let idle: Option<(u64, u64)> = .None
+    if opens_turn && req.used == 0 {
+        s.attempts = 0
+        s.unread = false
+        s.rereads = Rereads {}
+        idle = s.idle_due(req, policy)
+    }
+    s.rereads.observe(history)
+    let status = ""
+    if idle is .Some(due) {
+        status = "💤 Resumed after ${due.1}s idle — compacting ~${thousands(due.0)} tokens before continuing."
+    } else {
+        let .Some(tokens) = s.pressure(req, policy.threshold) else { return .NotNeeded }
+        if tokens < policy.threshold {
+            s.warned = ""
+            return .NotNeeded
+        }
+        s.refill.note_over(tokens, policy.threshold, policy.context_length)
+        if s.blocked(seconds(), history.len(), false) is .Some(reason) {
+            s.warn_blocked(reason, tokens, policy.threshold)
+            return .NotNeeded
+        }
+        if s.attempts >= policy.max_attempts || (s.rereads.paused && tokens < policy.input_window) { return .NotNeeded }
+        status = if opens_turn {
+            "📦 Preflight compression: ~${thousands(tokens)} tokens >= ${thousands(policy.threshold)} threshold. This may take a moment."
+        } else {
+            "📦 Pre-API compression: ~${thousands(tokens)} tokens near the context/output limit. Compacting before the next model call."
+        }
+    }
+    hermes.core.Front.emit(.Status(status))
+    hermes.core.Front.emit(.Status(COMPACTING.clone()))
+    match locked(mut s, req.session_id, policy, history, can_search(req.tools), .None, false) {
+        .Done { history: shorter, .. } => {
+            s.attempts += 1
+            if s.rereads.note_compaction(shorter.len(), false) is .Some(warning) { hermes.core.Front.emit(.Notice(warning)) }
+            return .Shorter(shorter.clone())
+        },
+        .Aborted(error) => if s.warned_error != error {
+            s.warned_error = error.clone()
+            hermes.core.Front.emit(.Notice(aborted_notice(error)))
+        },
+        .Grew => hermes.core.Front.emit(.Notice(WOULD_GROW.clone())),
+        _ => {},
+    }
+    .NotNeeded
+}
+
+/// No memory provider of this program can take such a checkpoint, so the setting always refuses.
+const NO_CHECKPOINT: str = "BLOCKED_MISSING_PREREQUISITE: required pre-compress checkpoint unavailable: no active provider implements checkpoint API v2. Recover by set compression.checkpoint_required: false, or switch to a memory provider that implements checkpoint API v2"
+const RUNNING: str = "Context compression is already running for this session. Please retry in a moment — your next message will be processed once the concurrent compression finishes."
+const PAUSED: str = "Context compression is temporarily paused after a recent failed attempt. Please retry in a moment — compression will resume automatically (or run /compress to force a retry now)."
+
+/// Whether the newest message of the user makes up at least half of the conversation's bytes.
+priv fn request_dominates(history: Vec<hermes.core.Message>) -> bool {
+    let all: u64 = 0
+    let newest: u64 = 0
+    for m in history {
+        let size = m.to_json().encode().len()
+        all += size
+        if m.role == .User { newest = size }
+    }
+    newest * 2 >= all
+}
+
+/// The provider refused the request, so waiting is no longer an option.
+priv fn State.refused(mut s: State, req: hermes.core.ShrinkRequest, policy: Policy) -> hermes.core.Shrunk
+    needs { hermes.core.SideModel, hermes.core.Front, hermes.core.CommandGuard, Archive, Guards, std.sys.Clock }
+{
+    let history = req.messages
+    let bytes = req.cause == .PayloadTooLarge
+    s.inconclusive = true
+    if s.blocked(seconds(), history.len(), true) is .Some(reason) {
+        if s.unread {
+            // This one does not lapse by itself, so it may not put a turn off for ever.
+            s.deferrals += 1
+            if s.deferrals > MAX_DEFERRALS {
+                s.inconclusive = false
+                return .Unable("The conversation is too long for the model and automatic compression is blocked ($reason).")
+            }
+        }
+        return .Unable(PAUSED.clone())
+    }
+    hermes.core.Front.emit(.Status(COMPACTING.clone()))
+    let outcome = locked(mut s, req.session_id, policy, history, can_search(req.tools), .None, false)
+    if outcome is .Done { .. } || outcome is .Grew || outcome is .Nothing { s.inconclusive = bytes && request_dominates(history) }
+    match outcome {
+        .Done { history: shorter, .. } => {
+            let _ = s.rereads.note_compaction(shorter.len(), true)
+            .Shorter(shorter.clone())
+        },
+        .Aborted(error) => .Unable(aborted_notice(error)),
+        .Grew => .Unable(WOULD_GROW.clone()),
+        .Stopped => .Unable("Compression was interrupted."),
+        .Busy => .Unable(RUNNING.clone()),
+        .Nothing => {
+            // Old attachments can be the whole problem of a request with too many bytes.
+            let lighter = strip_old_media(history)
+            if bytes && messages_tokens(lighter) < messages_tokens(history) { return .Shorter(lighter) }
+            .Unable(if bytes { "Payload too large and cannot compress further." } else { "Context length exceeded and cannot compress further." })
+        },
+    }
+}
+
+/// The policy the summarizer can follow. Says so once, when a request first gets as large as the
+/// smallest window a summarizer may have: before that no summarizer is too small.
+fn State.fit(mut s: State, req: hermes.core.ShrinkRequest, policy: Policy, setup: Setup) -> Policy needs { hermes.core.Front } {
+    let out = policy.within(setup.summarizer_window)
+    if out.threshold == policy.threshold {
+        s.remark = ""
+    } else if std.num.max(req.used, messages_tokens(req.messages)) >= MIN_CONTEXT {
+        let text = small_summarizer(policy, req.model, setup)
+        if s.remark != text { hermes.core.Front.emit(.Notice(text.clone())) }
+        s.remark = text
+    }
+    out
+}
+
+/// Answers one question of the turn loop. `state` belongs to the session and is passed every time.
+pub fn shrink(mut state: State, req: hermes.core.ShrinkRequest, setup: Setup = Setup {}) -> hermes.core.Shrunk
+    needs { hermes.core.Settings, hermes.core.SideModel, hermes.core.Front, hermes.core.CommandGuard, Archive, Guards, std.sys.Clock }
+{
+    state.follow(req.model)
+    let policy = Policy.load(req.model, req.provider, req.window, state.stated)
+    if !policy.enabled { return .Off }
+    let limited = state.fit(req, policy, setup)
+    if req.cause == .Routine { return state.routine(req, limited) }
+    if stated_window(req.detail) is .Some(window) && window < policy.context_length {
+        hermes.core.Front.emit(.Status("🗜️ Context reduced to ${thousands(window)} tokens (was ${thousands(policy.context_length)}), retrying..."))
+        state.stated = .Some(window)
+        limited = Policy.load(req.model, req.provider, req.window, state.stated).within(setup.summarizer_window)
+    }
+    state.refused(req, limited)
+}
+
+/// Where a compacted conversation is kept. The app answers it from the store; the old rows stay
+/// there, out of the model's sight but searchable.
+pub shareable service History {
+    /// Makes `messages`, without a system message, the session's conversation. `false` means they
+    /// could not be stored, and then nothing has changed.
+    fn replace(session_id: str, messages: Vec<hermes.core.Message>) -> bool;
+}
+
+const NOT_STORED: str = "The compressed conversation could not be saved, so nothing was changed."
+
+pub fn store(session_id: str, rows: Vec<hermes.core.Message>) -> bool needs { History } {
+    let kept = rows.clone()
+    kept.retain({ m => m.role != .System })
+    History.replace(session_id, kept)
+}
+
+/// Tells the front, and through it the hook `session:compress`, that a compacted conversation is stored.
+priv fn announce(session_id: str, compactions: u64) needs { hermes.core.Front } {
+    let data = hermes.core.Obj.new()
+    data.text("session_id", session_id)
+    data.text("old_session_id", "")
+    data.put("in_place", .Bool(true))
+    data.put("compression_count", std.json.Value.from_u64(compactions))
+    hermes.core.Front.emit(.Extra { kind: "session:compress", data: hermes.core.Obj.done(move data) })
+    if compactions >= 2 { hermes.core.Front.emit(.Notice("⚠️  Session compressed $compactions times — accuracy may degrade. Consider /new to start fresh.")) }
+}
+
+/// One question of the turn loop for a session in `memory`, with what it learned kept.
+pub fn answer(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>, req: hermes.core.ShrinkRequest, setup: Setup = Setup {}) -> hermes.core.Shrunk
+    needs { hermes.core.Settings, hermes.core.SideModel, hermes.core.Front, hermes.core.CommandGuard, History, Guards, Archive, std.sys.Clock }
+{
+    let first = std.sync.Shared.with_mutex(memory) { mut all => all.is_empty() }
+    if first && !hermes.core.setting_flag("compression.in_place", true) { hermes.core.Front.emit(.Notice(ALWAYS_IN_PLACE.clone())) }
+    let state = resume(memory, req)
+    state.follow(req.model)
+    let before = state.clone()
+    let answer = shrink(mut state, req, setup)
+    let held = state.locked
+    state.locked = false
+    if !(answer is .Shorter(_)) {
+    } else if answer is .Shorter(messages) && store(req.session_id, messages) {
+        if state.compactions > before.compactions { announce(req.session_id, state.compactions) }
+    } else {
+        hermes.core.Front.emit(.Notice(NOT_STORED.clone()))
+        state = before.clone()
+        state.unread = true
+        state.cooldown_until = std.num.max(state.cooldown_until, seconds() + RATE_COOLDOWN)
+        state.error = NOT_STORED.clone()
+        if req.cause != .Routine { state.inconclusive = true }
+        answer = if req.cause == .Routine { .NotNeeded } else { .Unable(NOT_STORED.clone()) }
+    }
+    settle_state(memory, req.session_id, before, state)
+    if held { Guards.unlock(req.session_id) }
+    answer
+}
+
+const ALWAYS_IN_PLACE: str = "compression.in_place: false is deprecated and ignored; compaction now always runs in-place. Remove compression.in_place from config.yaml to silence this warning."
+
+/// Whether a turn that ended for `reason` (the turn loop's: `context_overflow`, `payload_too_large`)
+/// proved that this conversation cannot shrink any more, so that a chat has to start a new session. A
+/// summary that failed, was stopped or has to wait proves nothing.
+pub fn exhausted(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>, session_id: str, reason: str) -> bool {
+    (reason == "context_overflow" || reason == "payload_too_large") && !recall(memory, session_id).inconclusive
+}
+
+/// Compaction for the turn loop. `memory` is what the running sessions remember between requests:
+/// the app makes one and keeps it as long as it runs.
+pub layer Folding(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>): hermes.core.Compactor
+    needs { hermes.core.Settings, hermes.core.SideModel, hermes.core.Front, hermes.core.CommandGuard, History, std.sys.Fs, std.sys.Clock }
+{
+    fn shrink(req: hermes.core.ShrinkRequest) -> hermes.core.Shrunk { provide { Guards.None, Archive.Home("", "") } { answer(memory, req) } }
+}
+
+/// The same with a memory that survives a restart, and with what `setup` says.
+pub layer Folding.In(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>, setup: Setup): hermes.core.Compactor
+    needs { hermes.core.Settings, hermes.core.SideModel, hermes.core.Front, hermes.core.CommandGuard, History, Guards, std.sys.Fs, std.sys.Clock }
+{
+    fn shrink(req: hermes.core.ShrinkRequest) -> hermes.core.Shrunk { provide { Archive.Home(setup.home, setup.user_home) } { answer(memory, req, setup) } }
+}
+
+/// The state of a session, from the stored guard when this program has not seen it yet.
+pub fn resume(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>, req: hermes.core.ShrinkRequest) -> State needs { Guards } {
+    let known = std.sync.Shared.with_mutex(memory) { mut all => (try all.get(req.session_id)).ok() }
+    if known is .Some(state) { return state.clone() }
+    let g = Guards.load_guard(req.session_id) ?? return State {}
+    State {
+        model: req.model.clone(), compactions: g.compactions, cooldown_until: g.cooldown_until, error: g.error.clone()
+        ineffective: g.ineffective, recover_at: g.recover_at, fallbacks: g.fallbacks, overloads: g.overloads
+    }
+}
+
+/// Keeps the state for the next request, and its guard for the next program.
+pub fn settle_state(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>, session_id: str, before: State, state: State) needs { Guards } {
+    if state.guard() != before.guard() { Guards.save_guard(session_id, state.guard()) }
+    remember(memory, session_id, state)
+}
+
+pub fn recall(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>, session_id: str) -> State {
+    std.sync.Shared.with_mutex(memory) { mut all => (try all.get(session_id)).ok() } ?? State {}
+}
+
+pub fn remember(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>, session_id: str, state: State) {
+    std.sync.Shared.with_mutex(memory) { mut all =>
+        let _ = all.insert(session_id.clone(), state.clone())
+    }
+}
+
+test "the guard's order: cooldown, backoff, ineffective, refill" {
+    for bits in 0..32 {
+        let cooling = bits % 2 == 1
+        let backing = bits / 2 % 2 == 1
+        let struck = bits / 4 % 2 == 1
+        let refilled = bits / 8 % 2 == 1
+        let refused = bits / 16 == 1
+        let s = State { cooldown_until: if cooling { 160 } else { 90 }, backoff_until: if backing { 200 } else { 0 }, backoff_rows: 10, ineffective: if struck { 2 } else { 1 } }
+        s.refill.tripped = refilled
+        let expected = if cooling && !refused { "cooldown:60" } else if backing { "structural_backoff:100" } else if refused { "" } else if struck { "ineffective" } else if refilled { "rapid_refill" } else { "" }
+        assert (s.blocked(100, 10, refused) ?? "") == expected
+    }
+}
+
+test "after the recovery window one probe is allowed, even with a refill pause" {
+    let s = State { ineffective: 3 }
+    s.refill.tripped = true
+    assert s.blocked(1_000, 5, false) == .Some("ineffective") && s.recover_at == 1_300
+    assert s.blocked(1_299, 5, false) is .Some(_)
+    // A clock set back never makes the wait longer than one window.
+    assert s.blocked(400, 5, false) is .Some(_) && s.recover_at == 700
+    assert s.blocked(700, 5, false) is .None
+    assert s.ineffective == 1 && s.recover_at == 0
+}
+
+test "a backoff ends early when the conversation has grown" {
+    let s = State { backoff_until: 500, backoff_rows: 8 }
+    assert s.blocked(100, 8, true) is .Some(_)
+    assert s.blocked(100, 9, false) is .None
+}
+
+const MARK: u64 = 10_000
+
+/// One compaction, the count after it, `calls` more counts, then the next check.
+priv fn cycle(mut s: State, cleared: u64, calls: u64, due: u64) -> str {
+    s.verify = true
+    s.read_usage(cleared, MARK)
+    for i in 0..calls { s.read_usage(cleared + 100 * (i + 1), MARK) }
+    s.refill.note_over(due, MARK, 40_960)
+    s.blocked(0, 0, false) ?? ""
+}
+
+test "one large input is not refill pressure" {
+    let s = State {}
+    for _ in 0..2 { assert cycle(mut s, 9_600, 1, 10_050) == "" }
+    assert cycle(mut s, 9_600, 0, 13_600) == ""
+    // The same when the provider reports the jump before the check.
+    s.verify = true
+    s.read_usage(9_600, MARK)
+    s.read_usage(13_600, MARK)
+    s.refill.note_over(13_600, MARK, 40_960)
+    assert s.blocked(0, 0, false) is .None
+    assert cycle(mut s, 9_600, 1, 10_050) == "rapid_refill"
+}
+
+test "a compaction that did not help is a strike and ends the streak of refills" {
+    let s = State {}
+    for _ in 0..2 { let _ = cycle(mut s, 9_600, 1, 10_050) }
+    s.verify = true
+    s.read_usage(10_500, MARK)
+    assert s.ineffective == 1 && s.refill.strikes == 0
+    assert cycle(mut s, 9_600, 1, 10_050) == "" && s.refill.strikes == 1
+}
+
+test "failures in a row wait 60, 300 and 900 seconds, a timeout never less than it took" {
+    let policy = Policy { threshold: 100, tail_budget: 10 }
+    let cases: Vec<(hermes.core.ModelErrorKind, str, Vec<u64>, bool)> = [
+        (.RateLimit, "", [60, 300, 900, 900], false)
+        (.Timeout, "", [300, 300, 900, 900], false)
+        (.Malformed, "the summary was truncated ($TRUNCATED)", [60, 300, 900, 900], true)
+    ]
+    for (kind, message, waits, keeps) in cases {
+        let s = State {}
+        for wait in waits {
+            assert s.book_failure(hermes.core.ModelError { kind, message: message.clone() }, 1_000, policy) == keeps
+            assert s.cooldown_until == 1_000 + wait
+        }
+        // A later, shorter pause never ends a longer one early.
+        let _ = s.book_failure(hermes.core.ModelError { kind: .Network, message: "" }, 1_100, policy)
+        assert s.cooldown_until == 1_900
+    }
+}

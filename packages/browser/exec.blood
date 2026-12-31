@@ -1,0 +1,343 @@
+namespace hermes.browser
+
+pub struct Harness {
+    priv dir: std.r#test.TempDir
+    priv daemon: std.sys.IoChild
+    priv python: str
+}
+
+priv fn python_command(path: str, root: str, module: str) -> std.sys.Command {
+    let cmd = std.sys.command(path)
+    cmd.args = ["-I", "-B", "-m", "browser_harness.$module"]
+    cmd.cwd = root.clone()
+    cmd.env = .Some(["HOME=$root", "PATH=/usr/bin:/bin", "BH_RUNTIME_DIR=$root", "BH_TMP_DIR=$root/tmp",
+        "BH_AGENT_WORKSPACE=$root/workspace", "BU_NAME=default", "BH_OWNER=hermes",
+        "BH_TELEMETRY=0", "BH_UPDATE_CHECK=0", "BU_CAPTCHA_SOLVER=off", "BH_REQUIRE_EXISTING_DAEMON=1"])
+    cmd
+}
+
+/// Probe the interpreter with an empty home. Importing the CLI loads workspace helpers.
+pub fn harness_python(terminal: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !terminal { return .None }
+    let python = std.sys.which("python3", .BinaryOnly) ?? return .None
+    let dir = std.r#test.TempDir.with_prefix("bh") ?? return .None
+    defer dir.close_quiet()
+    let cmd = python_command(python, dir.path(), "run")
+    cmd.args.push("--version")
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.Process.run(cmd) ?? return .None
+    if out.status is .Code { code: 0 } { return .Some(python) }
+    .None
+}
+
+pub fn Harness.open(python: str, endpoint: str) -> Harness
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, hermes.core.Front } fails { Error } {
+    let dir = std.r#test.TempDir.with_prefix("bh") ?? fail Error { message: "Cannot create browser workspace" }
+    errdefer dir.close_quiet()
+    let root = dir.path()
+    let cmd = python_command(python, root, "daemon")
+    let env = cmd.env.take() ?? []
+    env.push("BU_CDP_WS=$endpoint")
+    cmd.env = .Some(env)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stdout = .Null
+    opts.stderr = .Null
+    let daemon = std.sys.spawn_io(cmd, opts) ?? fail Error { message: "Could not start browser-harness" }
+    errdefer finish_child(move daemon)
+    for _ in 0..500 {
+        if hermes.core.Front.stopped() { fail Error { message: "Stopped" } }
+        if (daemon.try_wait() ?? .None).is_some() { fail Error { message: "browser-harness daemon exited before startup" } }
+        if std.sys.Fs.exists("$root/bu-default.sock") ?? false {
+            return Harness { dir, daemon, python: python.clone() }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail Error { message: "Timed out waiting for browser-harness" }
+}
+
+pub fn Harness.close(move h: Harness) needs { std.sys.Fs, std.sys.Process } {
+    let Harness { dir, daemon, .. } = move h
+    finish_child(move daemon)
+    dir.close_quiet()
+}
+
+pub fn exec_name(args: std.json.Value) -> str fails { Error } {
+    let name = hermes.core.text_or(args, "session", "")
+    if !name.is_empty() {
+        let pattern = regex.Matcher.compile("^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", regex.CompileOptions {}) ?? fail Error { message: "Invalid session pattern" }
+        if !regex.is_match(pattern, name) {
+            fail Error { message: "Invalid session name '$name': use 1-64 letters, digits, dashes, or underscores (e.g. 'r7k2')." }
+        }
+    }
+    name
+}
+
+priv fn stopped() needs { hermes.core.Front } fails { Error } {
+    if hermes.core.Front.stopped() { fail Error { message: "browser_exec did not run: a stop was requested before it started." } }
+}
+
+priv fn exec_code(args: std.json.Value) -> str needs { Guard, hermes.core.Front, hermes.core.CommandGuard } fails { Error } {
+    let code = hermes.core.text_or(args, "code", "")
+    if code.trim().is_empty() {
+        fail Error { message: "No code provided. Pass Python that uses the pre-imported helpers, e.g. new_tab(\"https://example.com\") then print(page_info())." }
+    }
+    stopped()?
+    if hermes.core.flag_at(args, "local") ?? false { fail Error { message: "Real-profile browsing is not ported yet" } }
+    check_params("browser_exec", .Str(code.clone()))?
+    match hermes.core.CommandGuard.check(code, "local") {
+        .Refuse { why } => fail Error { message: why.clone() },
+        .Ask { why, .. } => {
+            if hermes.core.Front.approve(code, "browser_exec", why) is .Deny {
+                fail Error { message: "browser_exec blocked by approval guard." }
+            }
+        },
+        .Allow => (),
+    }
+    stopped()?
+    code
+}
+
+priv fn stderr_text(raw: str) -> str needs { hermes.core.CommandGuard } {
+    let value = hermes.core.CommandGuard.redact(raw.trim())
+    let clipped = clip_chars(value, 4000)
+    if clipped.len() < value.len() { return "$clipped\n… (stderr truncated)" }
+    clipped
+}
+
+priv fn read_output(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216) ?? fail Error { message: "Cannot read browser_exec output or output too large" }
+    bytes.to_str() ?? fail Error { message: "Invalid UTF-8 in browser_exec output" }
+}
+
+/// Only attach fresh files from the private harness directory, even if a page
+/// prints a path that happens to exist elsewhere on this computer.
+priv fn printed_image(stdout: str, root: str, since: i64) -> str needs { std.sys.Fs } {
+    let pattern = regex.Matcher.compile(r#"/[^\s"']+?\.([pP][nN][gG]|[jJ][pP][eE]?[gG]|[wW][eE][bB][pP])"#, regex.CompileOptions {}) ?? return ""
+    let found = ""
+    let spans = regex.find_all(pattern, stdout)
+    for i in 0..spans.len() {
+        let span = spans.get(i)
+        let path = stdout[span.lo..span.hi].clone()
+        if !path.starts_with("$root/") { continue }
+        let resolved = std.sys.Fs.resolve(path) ?? continue
+        if !resolved.starts_with("$root/") { continue }
+        let info = std.sys.Fs.lstat(path) ?? continue
+        if info.kind is .File && info.modified.ns >= since - 1000000000 { found = path.clone() }
+    }
+    found
+}
+
+priv fn exec_result(exit: std.sys.Exit, root: str, output_dir: str, name: str, vision: bool, since: i64, fallback: str = "") -> hermes.core.ToolOutput
+    needs { std.sys.Fs, hermes.core.CommandGuard } fails { Error } {
+    let stdout = read_output("$output_dir/out")?
+    let stderr = stderr_text(read_output("$output_dir/err")?)
+    let o = hermes.core.Obj.new()
+    o.flag("success", exit is .Code { code: 0 })
+    match exit {
+        .Code { code } => o.uint("exit_code", code.to_u64()),
+        .Signal { number } => o.int("exit_code", -number.to_i64()),
+        .Unknown => o.int("exit_code", -1),
+    }
+    o.text("output", hermes.core.CommandGuard.redact(stdout))
+    o.text("workspace", "$root/workspace")
+    if !fallback.is_empty() { o.text("cloud_fallback", fallback) }
+    if !name.is_empty() { o.text("session", name) }
+    if !stderr.is_empty() { o.text("stderr", stderr) }
+    let parts: Vec<std.json.Value> = []
+    let path = printed_image(stdout, root, since)
+    if !path.is_empty() {
+        o.text("screenshot_path", path)
+        if vision {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216) ?? fail Error { message: "Cannot read screenshot" }
+            let image = std.enc.base64_str(bytes.view_of(), .Standard)
+            let part = hermes.core.Obj.new()
+            part.text("type", "image_url")
+            let mime = if path.lower().ends_with(".png") { "png" } else if path.lower().ends_with(".webp") { "webp" } else { "jpeg" }
+            part.put("image_url", field("url", "data:image/$mime;base64,$image"))
+            parts.push(hermes.core.Obj.done(move part))
+        }
+    }
+    hermes.core.ToolOutput { text: hermes.core.Obj.encode(move o), parts }
+}
+
+priv fn exec_timeout(args: std.json.Value) -> u64 {
+    let n = (hermes.core.at(args, "timeout_s") ?? .Null).as_i64() ?? 300
+    std.num.clamp(n, 5, 1800).to_u64()
+}
+
+pub struct Script {
+    priv name: str
+    priv code: str
+    priv timeout: u64
+}
+
+pub fn approve_script(args: std.json.Value) -> Script needs { Guard, hermes.core.Front, hermes.core.CommandGuard } fails { Error } {
+    Script { name: exec_name(args)?, code: exec_code(args)?, timeout: exec_timeout(args) }
+}
+
+pub fn Script.session(script: Script) -> str { script.name.clone() }
+
+/// Read the daemon's current target without opening or focusing another tab.
+priv fn driven_target(root: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock, hermes.core.Front } {
+    let peer = std.sys.Unix.connect("$root/bu-default.sock") ?? return ""
+    defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.set_nonblocking(peer, true) ?? return ""
+    std.sys.Net.send(peer, "{\"meta\":\"connection_status\",\"owner\":\"hermes\"}\n") ?? return ""
+    let buffer = std.bytes.Bytes.new()
+    let deadline = http.read_deadline(std.sys.Clock.now(), 2000)
+    while buffer.len() < 65536 && std.sys.Clock.now() < deadline && !hermes.core.Front.stopped() {
+        let n = std.sys.Net.recv_upto(peer, mut buffer, 4096) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(10))
+                continue
+            },
+            std.sys.IoError { .. } => return "",
+        }
+        if n == 0 { break }
+        if buffer.view_of()[buffer.len()-1] == 10 {
+            let response = params(buffer.to_str() ?? return "")
+            return hermes.core.text_or(response, "target_id", "")
+        }
+    }
+    ""
+}
+
+pub fn Session.exec(mut s: Session, script: Script, python: str, vision: bool = false) -> hermes.core.ToolOutput
+    needs { std.sys.Unix, std.sys.Net, hermes.socket.Sockets, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, Guard, hermes.core.Front, hermes.core.CommandGuard } fails { Error } {
+    if Guard.human_has_control() { return takeover() }
+    let Script { name, code, timeout } = script
+    s.recover()?
+    if s.pages.is_empty() { s.attach()? }
+    s.enable_exec(python)?
+    let .Some(h) = s.harness else { fail Error { message: "No browser harness" } }
+    let root = h.dir.path()
+    let cmd = python_command(h.python, root, "run")
+    let downloads = "$root/downloads"
+    if !s.scripted_endpoint && !(std.sys.Fs.exists(downloads) ?? false) {
+        std.sys.Fs.create_dir_mode(downloads, 448) ?? fail Error { message: "Cannot create download directory" }
+        s.allow_downloads(downloads)?
+    }
+    cmd.cwd = "$root/workspace"
+    let files = std.r#test.TempDir.new_in(root, "call") ?? fail Error { message: "Cannot create output directory" }
+    defer files.close_quiet()
+    let out = files.path()
+    prepare_workspace(mut cmd, out, code)?
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdout = .File { path: "$out/out" }
+    opts.stderr = .File { path: "$out/err" }
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout * 1000)
+    let since = std.sys.Clock.wall().ns
+    s.driven_target = ""
+    let child = std.sys.spawn_io(cmd, opts) ?? fail Error { message: "Could not start browser-harness" }
+    defer finish_child(move child)
+    child.write_all(code) ?? fail Error { message: "Could not send Python to browser-harness" }
+    child.close_stdin()
+    loop {
+        if (child.try_wait() ?? fail Error { message: "browser-harness disconnected" }) is .Some(exit) {
+            let target = driven_target(root)
+            if !target.is_empty() && (try s.attach(target)).is_ok() {
+                s.driven_target = target
+                if (try s.prune_tabs()).is_err() {
+                    hermes.core.Front.emit(.Notice { value: "Could not close idle browser tabs." })
+                }
+            }
+            return exec_result(exit, root, out, name, vision, since, s.fallback)?
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail Error { message: "browser-use exec timed out after ${timeout}s. Clicks, typing or submits may already have taken effect, and the daemon may still be working. Check the page for confirmation; an unchanged page does not prove failure. Do not repeat an action that could have a second effect while its outcome is unknown. For longer work use a larger timeout_s (max 1800), or split it into several calls that append to workspace files — anything already written to the workspace is preserved." }
+        }
+        s.pump(20)?
+    }
+}
+
+priv layer StoppedBeforeExec: hermes.core.Front {
+    fn emit(_event: hermes.core.Event) {}
+    fn approve(_command: str, _rule: str, _why: str) -> hermes.core.Approval { .Once }
+    fn stopped() -> bool { true }
+}
+
+test "browser_exec gates scripts, scans literals and honors stop before startup" {
+    provide { http.LiteralLookup, hermes.core.Settings.None, Policy(false, []), hermes.core.CommandGuard.AskUnlessReadOnly } {
+        provide { hermes.core.Front.Silent } {
+            for code in ["new_tab('//127.0.0.1:8000/')", "goto_url('http://[::1]:8000/')", "new_tab('//[::1]/')"] {
+                let .Err(e) = try exec_code(field("code", code)) else { fail NotFound {} }
+                assert e.message.contains("Blocked:")
+            }
+            let .Err(e) = try exec_code(field("code", "print(page_info())")) else { fail NotFound {} }
+            assert e.message == "browser_exec blocked by approval guard."
+        }
+        provide { StoppedBeforeExec } {
+            let .Err(e) = try exec_code(field("code", "print(page_info())")) else { fail NotFound {} }
+            assert e.message == "browser_exec did not run: a stop was requested before it started."
+        }
+        let letters = ""
+        for _ in 0..4000 { letters.push("é") }
+        assert stderr_text("${letters}X") == "$letters\n… (stderr truncated)"
+    }
+}
+
+test "browser_exec schema variants, session names and timeouts" {
+    let spec = browser_exec_spec(true)
+    assert spec.name == "browser_exec"
+    let digest = spec.description.split("HELPERS (pre-imported): ")[1]
+    assert digest.starts_with("new_tab(url) opens/navigates")
+    for (desc, variant) in [(spec.description.clone(), "Screenshots are attached to your context automatically"),
+                            (browser_exec_spec(false).description, "Screenshots are not attached to this tool's results"),
+                            (browser_exec_spec(true, true).description, "The local engine is Lightpanda")] {
+        assert desc.starts_with("Drive a real browser for JS pages, logins, forms and clicks (Browser Use CLI).")
+        assert desc.contains(variant)
+        assert desc.ends_with("HELPERS (pre-imported): $digest")
+    }
+    let props = hermes.core.at(spec.parameters, "properties") ?? .Null
+    assert props.get_view("local").is_none()
+    assert (hermes.core.at(browser_exec_spec(true, false, true).parameters, "properties") ?? .Null).get_view("local").is_some()
+    assert exec_name(field("session", "a_23-B"))? == "a_23-B"
+    for name in ["_leading", "a.b", "../a", "12345678901234567890123456789012345678901234567890123456789012345"] {
+        let .Err(err) = try exec_name(field("session", name)) else { fail NotFound {} }
+        assert err.message == "Invalid session name '$name': use 1-64 letters, digits, dashes, or underscores (e.g. 'r7k2')."
+    }
+    assert exec_timeout(.Null) == 300
+    assert exec_timeout(params(r#"{"timeout_s":-2}"#)) == 5
+    assert exec_timeout(params(r#"{"timeout_s":9000}"#)) == 1800
+}
+
+priv layer ScriptGuard: hermes.core.CommandGuard {
+    fn check(command: str, backend: str) -> hermes.core.Verdict {
+        if command == "print(1)" && backend == "local" { return .Allow }
+        .Refuse { why: "script refused" }
+    }
+    fn redact(text: str) -> str { text.replace("fixture-secret", "[redacted]") }
+}
+
+test "browser_exec uses the local script guard and redacts both output streams" {
+    provide { http.LiteralLookup, hermes.core.Settings.None, Policy(true, []), hermes.core.Front.Silent, ScriptGuard, std.sys.MemFs } {
+        assert exec_code(field("code", "print(1)"))? == "print(1)"
+        let .Err(err) = try exec_code(field("code", "print(2)")) else { fail NotFound {} }
+        assert err.message == "script refused"
+        std.sys.Fs.make_dir_all("/fixture")?
+        std.sys.Fs.write_atomic("/fixture/out", "result fixture-secret")?
+        std.sys.Fs.write_atomic("/fixture/err", "error fixture-secret")?
+        let out = exec_result(.Code { code: 0 }, "/fixture", "/fixture", "named", false, 0)?
+        assert out.text == r#"{"success":true,"exit_code":0,"output":"result [redacted]","workspace":"/fixture/workspace","session":"named","stderr":"error [redacted]"}"#
+    }
+}
+
+test "browser_exec selects only the last fresh image printed inside its workspace" {
+    provide { std.sys.Host, ScriptGuard } {
+        let dir = std.r#test.TempDir.with_prefix("images")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let since = std.sys.Clock.wall().ns
+        std.sys.Fs.make_dir_all("$root/workspace")?
+        std.sys.Fs.write_atomic("$root/out", "['$root/workspace/first.png', '$root/workspace/second.jpg', '$root/../outside.png']")?
+        std.sys.Fs.write_atomic("$root/err", "")?
+        std.sys.Fs.write_atomic("$root/workspace/first.png", "one")?
+        std.sys.Fs.write_atomic("$root/workspace/second.jpg", "two")?
+        let out = exec_result(.Code { code: 0 }, root, root, "", true, since)?
+        assert hermes.core.text_or(params(out.text), "screenshot_path", "") == "$root/workspace/second.jpg"
+        assert out.parts.len() == 1 && out.parts[0].encode().contains("data:image/jpeg;base64,dHdv")
+        assert exec_result(.Code { code: 0 }, root, root, "", false, since)?.parts.is_empty()
+        assert printed_image("$root/workspace/first.png", root, std.sys.Clock.wall().ns + 2000000000).is_empty()
+    }
+}

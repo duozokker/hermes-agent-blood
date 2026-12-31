@@ -1,0 +1,195 @@
+namespace hermes.rooms
+
+/// The HTTP handler is an observer. Only the owner calls advance() or
+/// handles a generation-scoped interruption, even after the caller disconnects.
+pub struct ApiRun {
+    pub request_id:str
+    pub text:str
+    pub owner_scope:str
+    pub if_busy:str="queue"
+    pub model:str=""
+    pub provider:str=""
+    pub instructions:str=""
+    pub image_urls:Vec<str> = []
+}
+
+pub struct Submitted {
+    pub id:str
+    pub delivery:str
+}
+
+pub shareable service Running {
+    fn interrupt(session:str,generation:i64) -> bool;
+}
+
+pub fn api_client(mut db:bsqlite.Database,epoch:i64,profile:str,identity:hermes.store.RouteIdentity,binding:std.json.Value,home:str="") -> Client
+    needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error,hermes.store.Error} {
+    if field(binding,"profile_id")!=profile {fail hermes.store.Error.Invalid("profile_mismatch")}
+    let stored=hermes.store.bind_api(mut db,epoch,identity,binding)?
+    Client {home:home.clone(),profile:profile.clone(),session:field(stored,"session_id"),principal:"api",epoch}
+}
+
+priv fn api_payload(run:ApiRun,home:str) -> std.json.Value needs {std.sys.Fs} fails {hermes.store.Error} {
+    if !["queue","steer","interrupt"].to_vec().contains(run.if_busy) {fail hermes.store.Error.Invalid("'if_busy' must be one of: queue, steer, interrupt")}
+    if run.owner_scope.len()!=64 {fail hermes.store.Error.Invalid("invalid_params")}
+    for ch in run.owner_scope.chars() {
+        if !(ch>='a' && ch<='f') && !(ch>='0' && ch<='9') {fail hermes.store.Error.Invalid("invalid_params")}
+    }
+    let settings=hermes.core.Obj.new()
+    for (k,v) in [("ephemeral_system_prompt",run.instructions.clone()),("requested_model",run.model.clone()),("requested_provider",run.provider.clone())] {
+        if !v.is_empty() {settings.text(k,v)} else {settings.null(k)}
+    }
+    let turn=hermes.core.Obj.new()
+    turn.null("history")
+    turn.put("settings",hermes.core.Obj.done(move settings))
+    turn.text("run_owner_scope",run.owner_scope)
+    let o=hermes.core.Obj.new()
+    if run.image_urls.is_empty() {o.text("text",run.text)} else {
+        turn.list("media",commit_images(home,run.image_urls)?)
+        let parts:Vec<std.json.Value> = []
+        if !run.text.is_empty() {
+            let item=hermes.core.Obj.new()
+            item.text("type","text")
+            item.text("text",run.text)
+            parts.push(hermes.core.Obj.done(move item))
+        }
+        for url in run.image_urls {
+            let item=hermes.core.Obj.new()
+            item.text("type","image_url")
+            item.put("image_url",hermes.store.replace_field(.Null,"url",.Some(.Str(url.clone()))))
+            parts.push(hermes.core.Obj.done(move item))
+        }
+        o.list("text",move parts)
+    }
+    o.put("api_turn_v1",hermes.core.Obj.done(move turn))
+    hermes.core.Obj.done(move o)
+}
+
+pub fn Client.run_api(c:Client,mut db:bsqlite.Database,run:ApiRun) -> Submitted
+    needs {std.sys.Fs,std.sys.Random,Running} fails {bsqlite.Error,hermes.store.Error} {
+    if c.principal!="api" {fail hermes.store.Error.Invalid("permission_denied")}
+    hermes.store.fence(mut db,c.epoch)?
+    let payload=api_payload(run,c.home)?
+    let old=c.find_input(mut db,run.request_id)?
+    let receipt=c.submit(mut db,run.request_id,payload)?
+    let id=receipt.id
+    let delivery=if receipt.status=="queued" {"queued"} else if receipt.outcome==.Some("steering") || receipt.outcome==.Some("steered") {"steered"} else {"started"}
+    if receipt.status=="queued" && old.is_none() {
+        let action:Option<str> = try decide(mut db,c,run,id,payload)
+        delivery=action ?? "queued"
+    }
+    Submitted {id:id.clone(),delivery}
+}
+
+priv fn decide(mut db:bsqlite.Database,c:Client,run:ApiRun,id:str,payload:std.json.Value) -> str
+    needs {std.sys.Fs,Running} fails {bsqlite.Error,hermes.store.Error} {
+    let root=hermes.store.queue_root(mut db,c.session)?
+    let heads=db.query_params("""
+        SELECT principal_id,status,generation,payload_json FROM session_admissions
+        WHERE target_session_id=? AND seq<(SELECT seq FROM session_admissions WHERE admission_id=?)
+          AND status IN ('queued','started','unknown') ORDER BY seq LIMIT 1
+        """,[bsqlite.OwnedVal.text(root),bsqlite.OwnedVal.text(id)])?
+    if heads.is_empty() {return "started"}
+    let row=heads.rows[0].vals
+    if row[0].as_str()!=.Some("api") || row[1].as_str()!=.Some("started") {return "queued"}
+    let current=std.json.Value.parse(row[3].as_str() ?? "") ?? .Null
+    let head=hermes.core.at(current,"api_turn_v1") ?? .Null
+    if field(head,"run_owner_scope")!=run.owner_scope {return "queued"}
+    let generation=row[2].as_i64() ?? 0
+    if run.if_busy=="interrupt" && Running.interrupt(root,generation) {return "interrupted"}
+    let incoming=hermes.core.at(payload,"api_turn_v1") ?? .Null
+    if run.if_busy=="steer" && run.image_urls.is_empty() && hermes.store.ascii_json(hermes.core.at(head,"settings") ?? .Null)==hermes.store.ascii_json(hermes.core.at(incoming,"settings") ?? .Null) {
+        if hermes.store.steer_input(mut db,c.epoch,id,generation)? {return "steered"}
+    }
+    "queued"
+}
+
+priv fn owned(mut db:bsqlite.Database,c:Client,id:str,scope_id:str,queued:bool)
+    -> bool needs {std.sys.Fs} fails {bsqlite.Error,hermes.store.Error} {
+    if scope_id.is_empty() || c.principal!="api" {return false}
+    let root=hermes.store.queue_root(mut db,c.session)?
+    let rows=db.query_params("SELECT payload_json,status FROM session_admissions WHERE admission_id=? AND target_session_id=? AND principal_id='api'",
+        [bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(root)])?
+    if rows.is_empty() || (queued && rows.rows[0].vals[1].as_str()!=.Some("queued")) {return false}
+    let payload=std.json.Value.parse(rows.rows[0].vals[0].as_str() ?? "") ?? .Null
+    field(hermes.core.at(payload,"api_turn_v1") ?? .Null,"run_owner_scope")==scope_id
+}
+
+pub fn Client.observe_api(c:Client,path:str,id:str,scope_id:str) -> Option<hermes.store.Receipt>
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Random} fails {bsqlite.Error,hermes.store.Error} {
+    let db=hermes.store.open(path,.Reader)?
+    defer bsqlite.Database.close(move db)
+    if !owned(mut db,c,id,scope_id,false)? {return .None}
+    hermes.store.receipt(mut db,c.principal,id)?
+}
+
+pub fn Client.withdraw(c:Client,mut db:bsqlite.Database,id:str,scope_id:str) -> bool
+    needs {std.sys.Fs} fails {bsqlite.Error,hermes.store.Error} {
+    if !owned(mut db,c,id,scope_id,true)? {return false}
+    hermes.store.cancel_input(mut db,c.epoch,c.principal,id)?
+}
+
+/// Drain one admitted turn, independently of any connected viewer.
+pub fn advance(mut db:bsqlite.Database,epoch:i64,session:str) -> Option<hermes.store.Receipt>
+    needs {hermes.core.Turns,std.sys.Fs,std.sys.Clock,std.sys.Random} fails {bsqlite.Error,hermes.store.Error} {
+    let .Some(turn)=hermes.store.claim(mut db,epoch,session)? else {return .None}
+    let rows=db.query_params("SELECT principal_id FROM session_admissions WHERE admission_id=?",[bsqlite.OwnedVal.text(turn.admission_id)])?
+    let owner=rows.rows[0].vals[0].as_str() ?? ""
+    let api=hermes.core.at(turn.payload,"api_turn_v1") ?? .Null
+    let cli=hermes.core.at(turn.payload,"cli_turn_v1") ?? .Null
+    let settings=hermes.core.at(api,"settings") ?? .Null
+    let model=hermes.core.at(cli,"model_override") ?? .Null
+    let native=hermes.core.at(turn.payload,"native_text_v1") ?? .Null
+    let preset=field(hermes.core.at(native,"moa_turn_v1") ?? .Null,"preset")
+    let media=hermes.core.at(turn.payload,"attachments_v1") ?? (if !api.is_null() {api.clone()} else {native.clone()})
+    let files=restored_files(media)
+    let text=hermes.core.text_or(cli,"api_text",field(turn.payload,"text"))
+    let hints:Vec<str> = []
+    let index=0u64
+    for part in hermes.core.items_at(turn.payload,"text") {
+        if field(part,"type")=="text" {text=field(part,"text");continue}
+        let url=field(hermes.core.at(part,"image_url") ?? .Null,"url")
+        if url.starts_with("data:") || url.starts_with("hermes-retained:") {
+            if files is .Some(refs) && index<refs.len() {hints.push("[Image attached at: ${field(refs[index],"path")}]")}
+            index+=1
+        } else {hints.push("[Image attached: $url]")}
+    }
+    if !hints.is_empty() {
+        if text.is_empty() {text="What do you see in this image?"}
+        text.push("\n\n${std.text.join(hints,"\n")}")
+    }
+    let request=hermes.core.TurnRequest {
+        attachments:files.clone() ?? [],
+        turn_id:turn.admission_id.clone(),session_id:turn.tip.clone(),
+        text,
+        system:field(settings,"ephemeral_system_prompt"),
+        platform:if !api.is_null() {"api_server"} else if !native.is_null() {field(hermes.core.at(native,"source") ?? .Null,"platform")} else {"cli"},
+        model:if !preset.is_empty() {preset.clone()} else {hermes.core.text_or(model,"model",field(settings,"requested_model"))},
+        provider:if !preset.is_empty() {"moa"} else {hermes.core.text_or(model,"provider",field(settings,"requested_provider"))},
+        effort:hermes.core.text_at(model,"reasoning")}
+    let result=if files.is_some() {hermes.core.Turns.run(request)} else {
+        hermes.core.TurnReport {ending:.Failed,error:"attachment bytes unavailable"}
+    }
+    let outcome=match result.ending {.Answered=>"completed",.Failed=>"failed",.Interrupted=>"interrupted"}
+    let reply=hermes.core.Obj.new()
+    reply.text("final_response",result.text)
+    if !result.error.is_empty() {reply.text("error",result.error)}
+    finish_claim(mut db,turn,outcome,hermes.core.Obj.done(move reply))?
+    hermes.store.receipt(mut db,owner,turn.admission_id)?
+}
+
+/// A settlement failure cannot publish an answer. Persist the uncertainty
+/// before attempting cleanup so a second failure still leaves the turn fenced.
+pub fn finish_claim(mut db:bsqlite.Database,turn:hermes.store.Claim,outcome:str,result:std.json.Value)
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Random} fails {bsqlite.Error,hermes.store.Error} {
+    hermes.store.settle(mut db,turn,outcome,result) catch {
+        e=>{
+            hermes.store.mark_unknown(mut db,turn)?
+            db.transaction_immediate(|mut tx:bsqlite.Database| {
+                hermes.store.fence(mut tx,turn.epoch)?
+                hermes.store.recover_queue(mut tx,turn.epoch)?
+            })?
+            fail e
+        }
+    }
+}

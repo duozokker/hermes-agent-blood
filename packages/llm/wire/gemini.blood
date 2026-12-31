@@ -1,0 +1,120 @@
+/// The native Gemini wire: Google AI Studio and Vertex AI express mode.
+namespace hermes.llm.wire
+
+/// Reads a `generateContent` answer, streamed or whole: both have the same shape.
+pub struct GeminiStream {
+    priv speech: Speech = Speech.new()
+    priv calls: Vec<hermes.core.ToolCall> = []
+    priv signature: Option<str> = .None
+    priv finish: str = ""
+    priv usage: std.json.Value = .Null
+    priv served: Option<str> = .None
+}
+
+pub fn GeminiStream.new() -> GeminiStream { GeminiStream {} }
+
+priv fn google_extra(signature: str) -> std.json.Value { single("google", single("thought_signature", .Str(signature.clone()))) }
+
+priv fn GeminiStream.called(mut s: GeminiStream, f: std.json.Value, signature: str, on: hermes.core.Delta -> bool) -> Flow {
+    let name = hermes.core.text_or(f, "name", "")
+    let arguments = match hermes.core.at(f, "args") { .Some(a) if a.is_object() => a.encode(), _ => "{}" }
+    let index = s.calls.len()
+    let id = hermes.core.text_or(f, "id", "")
+    if id.is_empty() { id = call_digest(name, arguments, index) }
+    let carry: Vec<(str, std.json.Value)> = []
+    if !signature.is_empty() { carry.push(("extra_content", google_extra(signature))) }
+    let go = s.speech.quiet(on) && on(.Tool { index, name: .Some(name.clone()), arguments: arguments.clone() })
+    s.calls.push(hermes.core.ToolCall { id, name, arguments, carry })
+    if go { .Go } else { .Stopped }
+}
+
+/// Takes one `data:` payload.
+pub fn GeminiStream.feed(mut s: GeminiStream, data: str, on: hermes.core.Delta -> bool) -> Flow fails { hermes.core.ModelError } {
+    if data.trim().is_empty() { return .Go }
+    let .Ok(v) = try std.json.Value.parse(data) else {
+        fail malformed("The provider sent a stream chunk that is not JSON: ${hermes.core.clip(data, 200)}")
+    }
+    if hermes.core.at(v, "error") is .Some(e) && !e.is_null() { fail hermes.llm.stream_failure(v) }
+    if hermes.core.at(v, "usageMetadata") is .Some(u) { s.usage = u }
+    if hermes.core.text_at(v, "modelVersion") is .Some(m) { s.served = .Some(m) }
+    let blocked = hermes.core.text_or(hermes.core.at(v, "promptFeedback") ?? .Null, "blockReason", "")
+    if !blocked.is_empty() { fail hermes.core.ModelError { kind: .ContentPolicy, message: "Gemini blocked the prompt: $blocked" } }
+    let candidates = hermes.core.items_at(v, "candidates")
+    if candidates.is_empty() { return .Go }
+    let c = candidates[0].clone()
+    for p in hermes.core.items_at(hermes.core.at(c, "content") ?? .Null, "parts") {
+        let signature = hermes.core.text_or(p, "thoughtSignature", "")
+        let text = hermes.core.text_or(p, "text", "")
+        let flow: Flow = if hermes.core.at(p, "functionCall") is .Some(f) { s.called(f, signature, on) }
+            else if hermes.core.flag_at(p, "thought") == .Some(true) { s.speech.think(text, on) }
+            else {
+                if !signature.is_empty() { s.signature = .Some(signature) }
+                s.speech.say(text, on)
+            }
+        if flow != .Go { return flow }
+    }
+    if hermes.core.text_at(c, "finishReason") is .Some(f) { s.finish = f }
+    .Go
+}
+
+pub fn GeminiStream.finish(move s: GeminiStream, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+    s.speech.end()
+    if s.finish.is_empty() && !s.speech.is_runaway { fail malformed("The Gemini stream ended before a finish reason; the answer is incomplete") }
+    if one_of(s.finish, ["MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"]) { fail malformed("Gemini could not finish its tool call (${s.finish})") }
+    let _ = s.speech.release(on)
+    let finish: hermes.core.Finish = if s.speech.is_runaway || s.finish == "MAX_TOKENS" { .Length }
+        else if one_of(s.finish, ["SAFETY", "RECITATION", "LANGUAGE", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY"]) { .ContentFilter }
+        else if s.calls.is_empty() { .Stop }
+        else { .ToolCalls }
+    let carry: Vec<(str, std.json.Value)> = []
+    if s.signature is .Some(x) {
+        let d = typed(hermes.llm.TURN_SIGNATURE)
+        d.put("extra_content", google_extra(x))
+        carry.push(("reasoning_details", hermes.core.list([hermes.core.Obj.done(move d)])))
+    }
+    let thought = hermes.core.uint_at(s.usage, "thoughtsTokenCount") ?? 0
+    hermes.core.ModelReply {
+        message: hermes.core.Message {
+            role: .Assistant
+            content: if s.speech.text.is_empty() { .Empty } else { .Text(s.speech.text.clone()) }
+            tool_calls: if finish == .ToolCalls { s.calls.clone() } else { [] }
+            reasoning: if s.speech.thoughts.is_empty() { .None } else { .Some(s.speech.thoughts.clone()) }
+            carry
+        }
+        finish
+        usage: hermes.core.Usage {
+            input: hermes.core.uint_at(s.usage, "promptTokenCount") ?? 0
+            output: (hermes.core.uint_at(s.usage, "candidatesTokenCount") ?? 0) + thought
+            cache_read: hermes.core.uint_at(s.usage, "cachedContentTokenCount") ?? 0
+            reasoning: thought
+        }
+        served_model: s.served.clone()
+    }
+}
+
+/// Sends requests to one Gemini endpoint.
+pub layer GeminiModel(route: hermes.llm.Route): hermes.core.Model needs { http.Client, std.sys.Clock } {
+    fn send(req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        if route.api_key.is_empty() { fail hermes.core.ModelError { kind: .Auth, message: "Gemini native client requires an API key" } }
+        let url = "${gemini_base(route.base_url)}/models/${bare_gemini(req.model)}:streamGenerateContent?alt=sse"
+        let request = hermes.llm.wire_request_with(route, url, gemini_body(route.base_url, req).encode(), [("x-goog-api-key", route.api_key.clone())])?
+        read_gemini(request, GeminiStream.new(), on)?
+    }
+}
+
+priv fn read_gemini(request: http.ClientRequest, move state: GeminiStream, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply
+    needs { http.Client, std.sys.Clock }
+    fails { hermes.core.ModelError }
+{
+    let stream = hermes.llm.EventStream.open(request)?
+    defer hermes.llm.EventStream.close(move stream)
+    loop {
+        let .Some(event) = stream.next()? else { break () }
+        match state.feed(event.data, on)? {
+            .Go => {},
+            .Done => break (),
+            .Stopped => fail hermes.llm.stopped(),
+        }
+    }
+    GeminiStream.finish(move state, on)?
+}

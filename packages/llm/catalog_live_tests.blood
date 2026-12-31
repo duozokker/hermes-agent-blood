@@ -1,0 +1,182 @@
+namespace hermes.llm
+
+test "model probes isolate accounts on disk and use alternate version paths" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let catalog = ModelCatalog {}
+        let target = ResolvedRoute { provider:"custom", model:"vendor/m", mode:.ChatCompletions,
+            route: Route { base_url:"https://models.test/v1/", api_key:"fake-private" } }
+        http.ClientStubCtrl.on_get("/v1/models",404,"")
+        http.ClientStubCtrl.on_get("/models",200,r#"{"data":[{"id":"vendor/m","max_model_len":65536}]}"#)
+        let models = catalog.models(d.path(),target)?
+        assert hermes.core.uint_at(hermes.core.at(models,"m") ?? .Null,"context_length") == .Some(65536)
+        assert catalog.models(d.path(),target)? == models
+        let cold = ModelCatalog {}
+        assert cold.models(d.path(),target)? == models
+        assert http.ClientStubCtrl.request_count() == 2
+        let disk = std.sys.Fs.read_text(d.join("cache/endpoint_model_metadata.json")?)?
+        assert !disk.contains("fake-private") && disk.contains("sha256:")
+        target.route.api_key = "another-key"
+        let _ = cold.models(d.path(),target)?
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "OpenRouter prices are per token and the public catalog needs no key" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let target = ResolvedRoute { provider:"openrouter", model:"v/m", mode:.ChatCompletions,
+            route: Route { base_url:"https://openrouter.ai/api/v1", api_key:"fake-private" } }
+        http.ClientStubCtrl.on_get("/api/v1/models",200,r#"{"data":[{"id":"v/m","canonical_slug":"v/new","pricing":{"prompt":"0.001","completion":"0.002"}}]}"#)
+        let catalog = ModelCatalog {}
+        let models = catalog.models(d.path(),target)?
+        assert hermes.core.at(models,"new").is_some()
+        assert http.ClientStubCtrl.requests()[0].headers.get("Authorization").is_none()
+        let raw = std.json.Value.parse(r#"{"prompt_tokens":12,"completion_tokens":4}"#)?
+        assert usage_cost("openrouter","v/m",.ChatCompletions,raw,models).label == r"~$0.02"
+        assert std.sys.Fs.exists(d.join("cache/openrouter_model_metadata.json")?)?
+    }
+}
+
+test "models dev quarantines corruption and revalidates the stored ETag" {
+    provide { std.sys.Host, hermes.core.Settings.Of([("models_dev.url",.Str("https://mirror.test/api.json"))]) } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        std.sys.write_text(d.join("models_dev_cache.json")?,"broken")?
+        let body = r#"{"google":{"models":{"demo":{"limit":{"context":64000},"cost":{"input":1,"output":2}}}}}"#
+        provide { http.Client.Stub(.empty()) } {
+            let headers = http.ClientHeaders.new()
+            headers.set("ETag","v2")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get,.Exact("/api.json"),200,move headers,std.bytes.of_str(body)))
+            let reg = models_dev(d.path())
+            assert !reg.stale && std.sys.Fs.exists(d.join("models_dev_cache.json.corrupt")?)?
+            assert registry_entry(reg.data,"gemini","demo").encode().contains("64000")
+            assert models_dev(d.path()).data == reg.data
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/api.json",304,"")
+            assert !models_dev(d.path(),true).stale
+            assert http.ClientStubCtrl.requests()[0].headers.get("If-None-Match") == .Some("v2")
+        }
+    }
+}
+
+test "the command identity selects a catalog without minting on memory or disk hits" {
+    provide { std.sys.Host, hermes.core.Settings.None, http.Client.Stub(.empty()) } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home = d.path()
+        let vars = std.sys.EnvMap.from([("HOME",home.clone())])?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let cmd = CommandKey.new("fake",r#"test ! -e "$HOME/minted" || exit 1; : > "$HOME/minted"; echo fake-first"#)
+            let r = ResolvedRoute { provider:"custom", model:"m", mode:.ChatCompletions, command:.Some(cmd), route:Route { base_url:"https://fake.test/v1" } }
+            http.ClientStubCtrl.on_get("/v1/models",200,r#"{"data":[{"id":"m"}]}"#)
+            let c = ModelCatalog {}
+            let result = c.models(home,r)?
+            assert hermes.core.at(result,"m").is_some() && c.models(home,r)? == result
+            let cold = ModelCatalog {}
+            assert cold.models(home,r)? == result
+            r.command = .Some(CommandKey.new("fake","echo fake-second"))
+            let _ = cold.models(home,r)?
+            let calls = http.ClientStubCtrl.requests()
+            assert calls.len() == 2 && calls[1].headers.get("Authorization") == .Some("Bearer fake-second")
+            let disk = std.sys.Fs.read_text(d.join("cache/endpoint_model_metadata.json")?)?
+            assert disk.contains("source:sha256:") && !disk.contains("fake-first") && !disk.contains("minted")
+        }
+    }
+}
+
+test "catalog overrides patch named models and use the default only on a catalog miss" {
+    let source = std.json.Value.parse(r#"{"local":{"models":{"a":{"limit":{"context":512,"output":123},"modalities":{"input":["text","image"]}},"b":{"family":"original"}}}}"#)?
+    let overrides = std.json.Value.parse(r#"{"a":{"context_window":64000,"supports_tools":true,"supports_vision":false,"supports_reasoning":true,"model_family":"patched"},"_default":{"supports_vision":true,"model_family":"missing"}}"#)?
+    provide { hermes.core.Settings.Of([("model_overrides.local",overrides)]) } {
+        let a = model_metadata(source,"local","a")
+        let limits = hermes.core.at(a,"limit") ?? .Null
+        assert hermes.core.uint_at(limits,"output") == .Some(123) && hermes.core.uint_at(limits,"context") == .Some(64000)
+        assert hermes.core.items_at(hermes.core.at(a,"modalities") ?? .Null,"input").len() == 1
+        for flag in ["reasoning","tool_call"] { assert hermes.core.flag_at(a,flag) == .Some(true) }
+        assert hermes.core.flag_at(a,"attachment") == .Some(false)
+        for (model,family) in [("a","patched"),("b","original"),("c","missing")] {
+            assert hermes.core.text_or(model_metadata(source,"local",model),"family","") == family
+        }
+    }
+}
+
+test "connect timeout suppresses all probes to that host for thirty seconds" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { std.sys.Clock.Test } {
+            let target = ResolvedRoute { provider:"custom",model:"m",mode:.ChatCompletions,route:Route { base_url:"https://vendor.test/v1" } }
+            let catalog = ModelCatalog {}
+            http.ClientStubCtrl.on_error(.Get,.Exact { path:"/v1/models" },.Timeout { phase:.Connect })
+            for seconds in [0i64,29,1] {
+                std.sys.Clock.sleep(std.time.millis(seconds*1000))
+                let _ = catalog.models(d.path(),target)?
+                assert http.ClientStubCtrl.request_count() == (if seconds == 1 { 2u64 } else { 1u64 })
+            }
+        }
+    }
+}
+
+test "curated picker verifies cache identity, revalidates the issuing host and serves stale data offline" {
+    let v = r#"{"version":1,"providers":{"nous":{"models":[{"id":"demo/one","label":"A, B"}]}}}"#
+    provide { std.sys.Host, hermes.core.Settings.Of([("model_catalog.url",.Str("https://mirror.test/master"))]) } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { http.Client.Stub(.empty()) } {
+            let h = http.ClientHeaders.new()
+            h.set("ETag","fixture")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get,.Exact("/master"),200,move h,std.bytes.of_str(v)))
+            for _ in 0..2 {
+                let rows = curated_models(d.path(),"nous")
+                assert search_models(rows,"").contains("demo/one")
+            }
+            assert http.ClientStubCtrl.request_count() == 1
+            let stamp = read_object(d.join("cache/model_catalog.confirmed.json")?)
+            assert hermes.core.text_or(stamp,"sha256","") == "2c26430a4c6577aafff9ee2f05553fc79a18bcb4aa9cf7bc910d3ca3bf79e93a"
+        }
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/master",304,"")
+            assert search_models(curated_models(d.path(),"nous",true),"").contains("demo/one")
+            assert http.ClientStubCtrl.requests()[0].headers.get("If-None-Match") == .Some("fixture")
+        }
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/master",200,r#"{"version":99,"providers":{}}"#)
+            assert search_models(curated_models(d.path(),"nous",true),"").contains("demo/one")
+            let calls = http.ClientStubCtrl.requests()
+            assert calls.len() == 4 && calls[1].headers.get("If-None-Match").is_none()
+        }
+        provide { http.Client.Stub(.empty()), hermes.core.Settings.Of([("model_catalog.providers.nous.url",.Str("https://override.test/local"))]) } {
+            http.ClientStubCtrl.on_get("/local",200,v)
+            assert search_models(curated_models(d.path(),"nous"),"").len() == 1
+            assert http.ClientStubCtrl.requests()[0].url == "https://override.test/local"
+        }
+    }
+}
+
+test "context cache accepts upstream YAML, isolates endpoints and revokes stale Bedrock limits" {
+    provide { std.sys.Host, hermes.core.Settings.None } {
+        let d = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path = d.join("context_length_cache.yaml")?
+        save_context_length(d.path(),"m","https://a",0)?
+        assert !std.sys.Fs.exists(path)?
+        private_write(path,"context_lengths:\n  m@https://b/: 64000\n  m@https://c: '128'\n  m@https://d: -1\n")?
+        let data = load_context_cache(d.path())
+        assert context_length("custom","m","https://b",data) == 64000
+        assert cached_window(data,"m","https://c",false) == 0
+        assert cached_window(data,"m","https://d",false) == 0
+        save_context_length(d.path(),"m","https://a///",128000,true)?
+        let fresh = load_context_cache(d.path())
+        assert cached_window(fresh,"m","https://a",true) == 128000
+        assert cached_window(fresh,"m","https://b",false) == 64000
+        save_context_length(d.path(),"m","https://a",32000)?
+        let updated = load_context_cache(d.path())
+        assert cached_window(updated,"m","https://a/",true) == 0
+        assert cached_window(updated,"m","https://a/",false) == 32000
+    }
+}

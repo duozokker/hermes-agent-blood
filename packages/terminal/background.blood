@@ -1,0 +1,163 @@
+/// `terminal(background=true)`: starting a process that outlives the call.
+namespace hermes.terminal
+
+priv const SILENT: str = "background=true without notify_on_complete=true means this process runs SILENTLY — you will not be told when it exits. If this is a bounded task (test suite, build, CI poller, deploy, anything with a defined end), you almost certainly wanted notify_on_complete=true so the system pings you on exit. Re-launch with notify_on_complete=true, or block on it with process_manage(action='wait', session_id=..., timeout=...) to learn the outcome. Only ignore this hint for genuine long-lived processes that never exit (servers, watchers, daemons)."
+
+priv const CI_POLLER: str = r#"This looks like a homebrewed CI poller built from `gh pr view --json statusCheckRollup` and/or `gh pr checks | jq`. That shape has burned us repeatedly in hermes-agent dev work (PRs #31329, #31448, #31695, #31709, #31745, #32264, #33131) — stdout buffering kills output capture, jq null-key edge cases silently exit the loop, conclusion-vs-status field confusion exits early with bogus all-green verdicts, TTY-only summary banners never appear when piped. Use the canonical snippets in the green-ci-policy skill instead: the exit-code-driven `gh pr checks $PR >/dev/null` (rc 0 = green, 8 = pending, else fail) for exit-on-first-fail behavior, or the column-2 awk-on-tabs poller (`awk -F"\t" "$2==\"pending\""`) for sharded matrices. Load skill_view(name='github/hermes-agent-dev', file_path='references/green-ci-policy.md') for the verbatim snippets. If you must roll a custom loop with rich structured output, write each tick to a known file (`tee -a $TMPDIR/ci.log`) and rely on `process_manage(action='log')` to read THAT file — do not rely on background-process stdout capture for line-buffered shell loops."#
+
+priv const CONVERTED: str = "Ran in the background (the trailing & was converted to background=true; Hermes tracks the process). Do NOT re-run it. Use process_manage (poll/log/wait/kill, session_id above) to check it."
+
+priv const NO_NOTICE: str = "notify_on_complete / watch_patterns are not available in this session — it cannot receive an async completion after the turn ends (a one-shot runner such as `hermes -z`, a /bg background task, a cron job, a Kanban worker, a hosted agent, or a stateless HTTP endpoint). The process is running in the background; block on its result with process_manage(action='wait', session_id=..., timeout=120), repeating the wait while it runs, instead of polling."
+
+priv const SUBAGENT: str = "You are a subagent: this process's completion notice will NOT reach your parent, and the process is killed when you finish. Before you finish, either wait for it (process_manage wait), kill it, or hand it to your parent with process_manage(action='handoff', session_id=..., data='<purpose>') so the parent receives its completion. For CI watchers prefer returning the fact (PR number, SHA) and letting the parent watch."
+
+priv const NO_TTY: str = "PTY disabled for this command because it expects piped stdin/EOF (for example gh auth login --with-token). For local background processes, call process_manage(action='close') after writing so it receives EOF."
+
+/// Finished jobs are forgotten after this long, or when there are too many.
+priv const FINISHED_MS: u64 = 1_800_000
+priv const MAX_JOBS: u64 = 64
+
+/// What a call asked for besides the command.
+pub struct Launch {
+    pub notify: bool = false
+    pub patterns: Vec<str> = []
+    pub heartbeat: u64 = 0
+    pub persist: bool = false
+    pub tty: bool = false
+    /// The call was a foreground `command &`.
+    pub converted: bool = false
+    /// The foreground timeout that was too long to wait for.
+    pub promoted: Option<u64> = .None
+}
+
+priv fn is_ci_poller(c: str) -> bool {
+    let gh = c.contains("gh pr view") || c.contains("gh pr checks")
+    let jq = c.contains(" jq ") || c.contains("| jq") || c.contains("$$(jq")
+    c.contains("statusCheckRollup") || (gh && jq)
+}
+
+/// It waits for the end of a pipe; on a terminal it would wait for ever.
+priv fn wants_pipe(command: str) -> bool {
+    let words = command.split_whitespace()
+    let plain = std.text.ascii_lower_str(std.text.join(words, " "))
+    plain.starts_with("gh auth login") && plain.contains("--with-token")
+}
+
+/// `dir`, or its nearest parent that exists.
+priv fn nearest_folder(dir: str) -> str needs { std.sys.Fs } {
+    let at = dir.clone()
+    while !is_folder(at) {
+        let up = std.path.parent(at) ?? "/"
+        if up == at { return at }
+        at = up.clone()
+    }
+    at
+}
+
+priv fn prune(jobs: std.sync.Mutex<Vec<Tracked>>) needs { std.sys.Clock, std.sys.Process, pty.PtySys, std.os.Libc } {
+    let now = wall_ms()
+    let oldest = ""
+    let oldest_ms = now + 1
+    let count = 0u64
+    for id in job_ids(jobs) {
+        let (over, started) = with_job(jobs, id, { mut j => (j.exited, j.started_ms) }) ?? (false, now)
+        if over && now.saturating_sub(started) > FINISHED_MS {
+            forget_job(jobs, id)
+            continue
+        }
+        count = count + 1
+        if over && started < oldest_ms {
+            oldest = id.clone()
+            oldest_ms = started
+        }
+    }
+    if count >= MAX_JOBS && oldest.len() > 0 { forget_job(jobs, oldest) }
+}
+
+/// Starts the command and describes it. The command was allowed before.
+pub fn run_background(shells: std.sync.Mutex<Vec<Shell>>, jobs: std.sync.Mutex<Vec<Tracked>>, own: [EnvVar], ctx: hermes.core.ToolContext, call: Call, launch: Launch, note: Option<str>)
+    -> hermes.core.ToolOutput
+    needs {
+        http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, hermes.core.Front,
+        hermes.core.Settings, pty.PtySys, std.os.Libc
+    }
+{
+    let shell = match open_shell(shells, own, ctx) {
+        .Ok(s) => s.clone(),
+        .Err(t) => return unreachable(t),
+    }
+    let here = shell.place.is_local()
+    prune(jobs)
+    let wanted = if call.workdir.len() > 0 { if here { expand_home(call.workdir, own) } else { call.workdir.clone() } } else { shell.cwd.clone() }
+    let cwd = if here { nearest_folder(wanted) } else { wanted.clone() }
+    let tty = here && launch.tty && !wants_pipe(call.command)
+    let id = "proc_${token(6)}"
+    // An exit notice makes the matches redundant.
+    let watching = launch.patterns.len() > 0 && !launch.notify
+    let heard = can_notify(ctx)
+    let job = Job.new(id, call.command, cwd, ctx.task_id ?? ctx.session_id, ctx.session_id, tty, launch.persist)
+    job.notify = launch.notify && heard
+    if watching && heard { job.watch.patterns = launch.patterns.clone() }
+    if job.notify && launch.heartbeat > 0 { job.heartbeat = std.num.max(launch.heartbeat, 60) }
+    let beat = job.heartbeat
+    let snap: Option<str> = if shell.ready { .Some(std.path.join(shell.dir, "snapshot")) } else { .None }
+    let env: Vec<EnvVar> = if here { child_env(own, ctx) } else { [] }
+    let enter = if here { "" } else { "builtin cd -- ${quote_folder(cwd)} || exit 126\n" }
+    let script = "$enter${background_script(call.command, snap)}"
+    let started: Result<u64, str> = if shell.place.cloud is .Some(c) {
+        match (try start_far_job(jobs, move job, c, shell.dir, script, !shell.ready)) {
+            .Ok(p) => .Ok(p),
+            .Err(no) => .Err(no.why),
+        }
+    } else {
+        let sent = shell.place.send(script, !shell.ready, false, env)
+        if here { sent.cmd.cwd = cwd.clone() }
+        match (try start_job(jobs, move job, sent)) {
+            .Ok(p) => .Ok(p),
+            .Err(e) => .Err("$e"),
+        }
+    }
+    let pid = match started {
+        .Ok(p) => p,
+        .Err(why) => return failed(refused("Failed to start background process: $why", -1, "")),
+    }
+    let o = hermes.core.Obj.new()
+    o.text("output", "Background process started")
+    o.text("session_id", id)
+    o.uint("pid", pid)
+    o.int("exit_code", 0)
+    o.null("error")
+    if launch.persist { o.flag("persist_on_release", true) }
+    if shell.replaced { o.text("environment_recreated", RECREATED) }
+    if cwd != wanted { o.text("cwd_fallback", moved_note(wanted, cwd, "command")) }
+    o.text_opt("approval", note)
+    if launch.tty && wants_pipe(call.command) { o.text("pty_note", NO_TTY) }
+    let hint = ""
+    if launch.converted { o.text("auto_backgrounded", CONVERTED) }
+    else if !launch.notify && launch.patterns.len() == 0 { hint = SILENT.clone() }
+    if is_ci_poller(call.command) { hint = if hint.len() > 0 { "$hint\n\n$CI_POLLER" } else { CI_POLLER.clone() } }
+    if hint.len() > 0 { o.text("hint", hint) }
+    if launch.notify && launch.patterns.len() > 0 {
+        o.text("watch_patterns_ignored", "watch_patterns ignored because notify_on_complete=True; these two flags produce duplicate notifications when combined")
+    }
+    if launch.notify || watching {
+        if heard {
+            if launch.notify { o.flag("notify_on_complete", true) }
+            if beat > 0 { o.uint("heartbeat_seconds", beat) }
+            if watching { o.list("watch_patterns", texts(launch.patterns)) }
+        } else {
+            o.flag("notify_on_complete", false)
+            if ctx.depth > 0 { o.text("subagent_note", SUBAGENT) } else { o.text("notify_unsupported", NO_NOTICE) }
+            if launch.heartbeat > 0 { o.text("heartbeat_ignored", "heartbeat needs notify=true delivery, which this session cannot receive") }
+        }
+    }
+    if launch.promoted is .Some(asked) {
+        let start = "Requested foreground timeout ${asked}s exceeds the ${foreground_cap(own)}s cap, so this command was started as a tracked background process"
+        o.text("promoted_from_foreground", if heard {
+            "$start with notify_on_complete=true instead of being refused. Do NOT re-run it. Its completion (exit code + output tail) arrives as a notification; if you need it sooner, block on it with process_manage(action=\"wait\", session_id=..., timeout=120) instead of polling."
+        } else {
+            "$start instead of being refused. Do NOT re-run it. This session cannot receive completion notifications: block on it with process_manage(action=\"wait\", session_id=..., timeout=120), repeating the wait while it runs, and never spin on action=\"poll\"."
+        })
+    }
+    answer(move o)
+}

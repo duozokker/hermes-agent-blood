@@ -1,0 +1,301 @@
+/// Reads a chat-completions stream. Pure, so every provider quirk is a table test.
+namespace hermes.llm
+
+priv struct OpenCall {
+    index: u64
+    id: str
+    name: str = ""
+    arguments: str = ""
+    extra: Option<std.json.Value> = .None
+    is_announced: bool = false
+    blanks: wire.BlankWatch = wire.BlankWatch.new()
+}
+
+/// Collects stream chunks into one reply.
+pub struct ChatStream {
+    priv speech: wire.Speech = wire.Speech.new()
+    priv calls: Vec<OpenCall> = []
+    /// Reasoning in the provider's own records, replayed as they came.
+    priv details: Vec<std.json.Value> = []
+    priv last_detail: str = ""
+    /// The signature of a Gemini turn without calls.
+    priv signature: Option<std.json.Value> = .None
+    priv refusal: str = ""
+    priv finish: str = ""
+    priv usage: hermes.core.Usage = hermes.core.Usage {}
+    priv has_usage: bool = false
+    priv model: Option<str> = .None
+    /// The name `tool_search` was sent under.
+    priv alias: str = ""
+    /// A frame came without anything in it.
+    priv has_blank: bool = false
+}
+
+/// What a gateway in trouble sends to every streaming request.
+pub const EMPTY_FRAME: str = "Provider stream returned an empty SSE data frame (keepalive with no payload)."
+
+pub fn ChatStream.new(alias: str = "") -> ChatStream { ChatStream { alias: alias.clone() } }
+
+priv fn read_usage(v: std.json.Value) -> hermes.core.Usage {
+    let details = hermes.core.at(v, "prompt_tokens_details") ?? .Null
+    hermes.core.Usage {
+        input: hermes.core.uint_at(v, "prompt_tokens") ?? 0
+        output: hermes.core.uint_at(v, "completion_tokens") ?? 0
+        cache_read: hermes.core.uint_at(details, "cached_tokens") ?? hermes.core.uint_at(v, "prompt_cache_hit_tokens") ?? 0
+        cache_write: hermes.core.uint_at(details, "cache_write_tokens") ?? 0
+        reasoning: hermes.core.at(v, "completion_tokens_details").and_then({ move d => hermes.core.uint_at(d, "reasoning_tokens") }) ?? 0
+    }
+}
+
+/// The finish reason in OpenAI's words. Some servers send a number.
+priv fn finish_name(v: std.json.Value) -> str {
+    let raw = match v { .Str(s) => std.text.ascii_lower_str(s), .Null => "", _ => v.encode() }
+    match raw {
+        "max_tokens" | "model_context_window_exceeded" | "repetition" | "repeat" => "length",
+        "end" => "stop",
+        "function_call" => "tool_calls",
+        "sensitive" => "content_filter",
+        _ => raw,
+    }
+}
+
+priv const FAILED: [str; 6] = ["error", "error_finish", "network_error", "network-error", "insufficient_system_resource", "aborted"]
+
+/// The call a piece belongs to. Some servers reuse one index for several calls, others send a new
+/// id or the same name with every piece: only a named piece starts a call, and one with the same
+/// name only after the arguments so far are closed.
+priv fn ChatStream.call_at(mut s: ChatStream, index: u64, id: str, name: str) -> u64 {
+    loop (i: u64 = s.calls.len()) {
+        if i == 0 { break () }
+        let at = i - 1
+        if s.calls[at].index == index {
+            let c = s.calls[at]
+            let is_new = !id.is_empty() && !c.id.is_empty() && id != c.id && !name.is_empty()
+                && (name != c.name || wire.is_balanced(c.arguments))
+            if !is_new { return at }
+            break ()
+        }
+        continue(at)
+    }
+    s.calls.push(OpenCall { index, id: "" })
+    s.calls.len() - 1
+}
+
+/// Adds one `reasoning_details` record. Consecutive texts are pieces of one block; answers the
+/// readable part.
+priv fn ChatStream.detail(mut s: ChatStream, d: std.json.Value) -> str {
+    let kind = hermes.core.text_or(d, "type", "")
+    let key = match kind { "reasoning.text" => "text", "reasoning.summary" => "summary", _ => "" }
+    let text = if key.is_empty() { "" } else { hermes.core.text_or(d, key, "") }
+    if key.is_empty() || s.last_detail != kind {
+        s.details.push(d.clone())
+    } else {
+        let at = s.details.len() - 1
+        let last = s.details[at].clone()
+        let joined = wire.with(last, key, .Str("${hermes.core.text_or(last, key, "")}$text"))
+        for k in ["signature", "id", "format", "index"] {
+            let has = !hermes.core.text_or(last, k, "").is_empty() || hermes.core.uint_at(last, k) is .Some(_)
+            if !has && hermes.core.at(d, k) is .Some(x) && !x.is_null() { joined = wire.with(joined, k, x) }
+        }
+        s.details[at] = joined
+    }
+    s.last_detail = kind
+    text
+}
+
+/// Mistral puts thoughts into typed parts of the content. A signed one was written by another
+/// model and is not ours to show.
+priv fn typed_thoughts(content: std.json.Value) -> str {
+    let out = ""
+    if content is .List(items) {
+        for i in 0..items.len() {
+            let p = items.get(i)
+            if hermes.core.text_or(p, "type", "") == "thinking" && hermes.core.text_or(p, "signature", "").is_empty() {
+                out.push(wire.flat_text(hermes.core.at(p, "thinking") ?? .Null))
+            }
+        }
+    }
+    out
+}
+
+priv fn is_google_thought(delta: std.json.Value) -> bool {
+    let extra = hermes.core.at(delta, "extra_content") ?? .Null
+    let nested = hermes.core.flag_at(hermes.core.at(extra, "google") ?? .Null, "thought") ?? false
+    nested || (hermes.core.flag_at(extra, "thought") ?? false)
+}
+
+/// Takes one `data:` payload.
+pub fn ChatStream.feed(mut s: ChatStream, data: str, on: hermes.core.Delta -> bool) -> wire.Flow fails { hermes.core.ModelError } {
+    // A frame without a payload keeps the connection open.
+    if data.trim().is_empty() {
+        s.has_blank = true
+        return .Go
+    }
+    if data.trim() == "[DONE]" { return .Done }
+    let .Ok(v) = try std.json.Value.parse(data) else {
+        fail hermes.core.ModelError { kind: .Malformed, message: "The provider sent a stream chunk that is not JSON: ${hermes.core.clip(data, 200)}" }
+    }
+    if hermes.core.at(v, "error") is .Some(e) && !e.is_null() { fail stream_failure(v) }
+    let model = hermes.core.text_or(v, "model", "")
+    if !model.is_empty() { s.model = .Some(model) }
+    // An empty usage never replaces real counts.
+    if hermes.core.at(v, "usage") is .Some(u) && hermes.core.uint_at(u, "prompt_tokens") is .Some(_) {
+        s.usage = read_usage(u)
+        s.has_usage = true
+    }
+    let choices = hermes.core.items_at(v, "choices")
+    if choices.is_empty() {
+        // DeepInfra reports a bad request in a chunk without choices.
+        let kind = hermes.core.text_or(v, "error_type", "")
+        let why = hermes.core.text_or(v, "error_message", "")
+        if !kind.is_empty() || !why.is_empty() {
+            let o = hermes.core.Obj.new()
+            o.text("code", if kind.is_empty() { "provider_in_stream_error" } else { kind })
+            o.text("message", if why.is_empty() { data } else { why })
+            fail stream_failure(hermes.core.Obj.done(move o))
+        }
+        // Nous ends with a usage chunk that says so instead of a finish reason.
+        let last = hermes.core.at(v, "lastOne") ?? .Null
+        if s.finish.is_empty() && wire.one_of(last.encode(), ["true", "1", "\"true\""]) { s.finish = "stop" }
+        return .Go
+    }
+    let choice = choices[0]
+    let finish = finish_name(hermes.core.at(choice, "finish_reason") ?? .Null)
+    if !finish.is_empty() { s.finish = finish }
+    // A server that ignored `stream` sends one whole message in the same places.
+    let delta = hermes.core.at(choice, "delta") ?? hermes.core.at(choice, "message") ?? .Null
+    s.refusal.push(hermes.core.text_or(delta, "refusal", ""))
+
+    let content = hermes.core.at(delta, "content") ?? .Null
+    let said = wire.flat_text(content)
+    let thought = hermes.core.text_or(delta, "reasoning_content", "")
+    if thought.is_empty() { thought = hermes.core.text_or(delta, "reasoning", "") }
+    thought.push(typed_thoughts(content))
+    if is_google_thought(delta) {
+        thought.push(said)
+        said = ""
+    }
+    let readable = ""
+    for d in hermes.core.items_at(delta, "reasoning_details") { readable.push(s.detail(d)) }
+    let flow = s.speech.think(if thought.is_empty() { readable } else { thought }, on)
+    if flow == .Go { flow = s.speech.say(said, on) }
+    if flow != .Go { return flow }
+    if hermes.core.at(delta, "extra_content") is .Some(x) && wire.signature_in(x) is .Some(_) { s.signature = .Some(x) }
+
+    let items = hermes.core.items_at(delta, "tool_calls")
+    for i in 0..items.len() {
+        if s.speech.quiet(on) && s.call_piece(items[i], i, on)? { continue }
+        return .Stopped
+    }
+    .Go
+}
+
+priv fn ChatStream.call_piece(mut s: ChatStream, t: std.json.Value, position: u64, on: hermes.core.Delta -> bool) -> bool fails { hermes.core.ModelError } {
+    let id = match hermes.core.at(t, "id") { .Some(.Str(x)) => x.clone(), .Some(.Null) | .None => "", .Some(n) => n.encode() }
+    let f = hermes.core.at(t, "function") ?? .Null
+    let name = hermes.core.text_or(f, "name", "")
+    let args = match hermes.core.at(f, "arguments") {
+        .Some(.Str(a)) => a.clone(),
+        .Some(.Null) | .None => "",
+        .Some(other) => other.encode(),
+    }
+    let at = s.call_at(hermes.core.uint_at(t, "index") ?? position, id, name)
+    if !id.is_empty() { s.calls[at].id = id }
+    if !name.is_empty() { s.calls[at].name = name }
+    s.calls[at].arguments.push(args)
+    if s.calls[at].blanks.feed(args) {
+        fail hermes.core.ModelError { kind: .Malformed, message: "The arguments of a tool call turned into endless whitespace" }
+    }
+    if hermes.core.at(t, "extra_content") is .Some(x) && !x.is_null() { s.calls[at].extra = .Some(x) }
+    let signature = hermes.core.text_or(f, "thought_signature", "")
+    if !signature.is_empty() && s.calls[at].extra is .None {
+        let g = hermes.core.Obj.new()
+        g.text("thought_signature", signature)
+        let x = hermes.core.Obj.new()
+        x.put("google", hermes.core.Obj.done(move g))
+        s.calls[at].extra = .Some(hermes.core.Obj.done(move x))
+    }
+    let is_first = !s.calls[at].is_announced && !s.calls[at].name.is_empty()
+    if is_first { s.calls[at].is_announced = true }
+    on(.Tool { index: at, name: if is_first { .Some(s.calls[at].name.clone()) } else { .None }, arguments: args })
+}
+
+/// The error inside a text that a provider ended with a failure reason: event lines, JSON or prose.
+priv fn text_failure(text: str, reason: str) -> hermes.core.ModelError {
+    if text.trim().is_empty() {
+        return hermes.core.ModelError { kind: .ServerError, message: "stream ended with finish_reason=$reason" }
+    }
+    let payload = text.trim()
+    let status = ""
+    for line in text.split("\n") {
+        if line.starts_with("data:") { payload = line[5..].trim() }
+        if line.starts_with(":") { status = line[1..].trim() }
+    }
+    let v: std.json.Value = match (try std.json.Value.parse(payload)) {
+        .Ok(x) if x.is_object() => x.clone(),
+        _ => {
+            let o = hermes.core.Obj.new()
+            o.text("message", payload)
+            hermes.core.Obj.done(move o)
+        },
+    }
+    if !status.is_empty() { v = wire.with(v, "http_status", .Str(status)) }
+    stream_failure(v)
+}
+
+/// The finished reply. A stream that ended early becomes `Length`, so the loop continues instead
+/// of taking half an answer for a whole one.
+pub fn ChatStream.finish(move s: ChatStream, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+    s.speech.end()
+    let has_finish = !s.finish.is_empty()
+    if !has_finish && s.speech.text.is_empty() && s.speech.thoughts.is_empty() && s.refusal.is_empty() && s.calls.is_empty() {
+        fail hermes.core.ModelError {
+            kind: .Malformed
+            message: if s.has_blank { EMPTY_FRAME } else { "Provider returned an empty stream with no finish_reason (possible upstream error or malformed SSE response)." }
+        }
+    }
+    if wire.one_of(s.finish, FAILED) { fail text_failure(s.speech.text, s.finish) }
+    if s.speech.text.trim() == wire.TIMEOUT_SHIM && s.calls.is_empty() && s.usage.output == 0 {
+        fail hermes.core.ModelError { kind: .Timeout, message: wire.TIMEOUT_SHIM }
+    }
+    let _ = s.speech.release(on)
+
+    let calls: Vec<hermes.core.ToolCall> = []
+    let is_cut = s.speech.is_runaway || (!has_finish && s.calls.is_empty() && !s.has_usage)
+    for i in 0..s.calls.len() {
+        let c = s.calls[i]
+        if c.name.is_empty() { continue }
+        let done = wire.settle(c.arguments, c.name, has_finish)
+        if done.is_cut { is_cut = true }
+        let carry: Vec<(str, std.json.Value)> = []
+        if c.extra is .Some(x) { carry.push(("extra_content", x.clone())) }
+        calls.push(hermes.core.ToolCall {
+            id: if c.id.is_empty() { "call_$i" } else { c.id.clone() }
+            name: if !s.alias.is_empty() && c.name == s.alias { "tool_search" } else { c.name.clone() }
+            arguments: done.arguments.clone(), carry
+        })
+    }
+    let is_refusal = s.speech.text.is_empty() && calls.is_empty() && !s.refusal.trim().is_empty()
+    let finish: hermes.core.Finish = if s.finish == "content_filter" || (is_refusal && s.finish != "length") { .ContentFilter }
+        else if is_cut || s.finish == "length" { .Length }
+        else if calls.is_empty() { .Stop }
+        else { .ToolCalls }
+    let text = if is_refusal { s.refusal.clone() } else { s.speech.text.clone() }
+    let carry: Vec<(str, std.json.Value)> = []
+    if s.signature is .Some(x) {
+        let r = wire.typed(TURN_SIGNATURE)
+        r.put("extra_content", x.clone())
+        s.details.push(hermes.core.Obj.done(move r))
+    }
+    if !s.details.is_empty() { carry.push(("reasoning_details", hermes.core.list(s.details.clone()))) }
+    hermes.core.ModelReply {
+        message: hermes.core.Message {
+            role: .Assistant
+            content: .Text(text)
+            tool_calls: if is_cut || finish == .ContentFilter { [] } else { calls }
+            reasoning: if s.speech.thoughts.is_empty() { .None } else { .Some(s.speech.thoughts.clone()) }
+            carry
+        }
+        finish, usage: s.usage, served_model: s.model.clone()
+    }
+}
