@@ -1,0 +1,314 @@
+/// What works besides the conversation: background processes, subagents and the saved trees of finished subagents.
+namespace hermes.rpc
+
+/// The methods about one session, for a client that has it open.
+priv const SESSION_WORK: [str; 10] = [
+    "message.react", "process.kill", "process.list", "process.stop", "reload.env", "session.control.read", "subagent.interrupt", "subagent.list", "subagent.steer", "subagent.tail",
+]
+priv const TAIL_BYTES: u64 = 16_384
+priv const TREE_INDEX: str = "_index.jsonl"
+
+/// `home` is the folder of the profile.
+pub layer WorkMethods(h: Host, home: str): hermes.core.HostMethods
+    needs {
+        hermes.core.HostMethods, hermes.agent.Subagents, hermes.terminal.ChatJobs, hermes.core.Settings
+        std.sys.Fs, std.sys.Clock
+    }
+{
+    fn call(method: str, params: std.json.Value) -> hermes.core.MethodReply {
+        if !is_listed(WORK_METHODS, method) { return hermes.core.HostMethods.call(method, params) }
+        if method.starts_with("spawn_tree.") { return tree_method("$home/spawn-trees", method, params) }
+        match (try work_method(h, method, params)) { .Ok(result) => .Done { result }, .Err(why) => refusal(why) }
+    }
+}
+
+priv fn work_method(h: Host, method: str, params: std.json.Value) -> std.json.Value
+    needs { hermes.agent.Subagents, hermes.terminal.ChatJobs, hermes.core.Settings, std.sys.Fs, std.sys.Clock } fails { Refusal }
+{
+    match method {
+        "delegation.status" => delegation_status(),
+        "delegation.pause" => {
+            let given = hermes.core.at(params, "paused") ?? .Bool(true)
+            let .Bool(on) = given else { fail refused("invalid_params") }
+            hermes.agent.Subagents.pause(on)
+            one("paused", .Bool(hermes.agent.Subagents.paused()))
+        },
+        "subagent.roster" => subagent_roster(),
+        _ => {
+            for key in ["process_id", "subagent_id", "text"] {
+                let is_wanted = match key {
+                    "process_id" => method == "process.kill",
+                    "text" => method == "subagent.steer",
+                    _ => method.starts_with("subagent.") && method != "subagent.list",
+                }
+                if is_wanted && hermes.core.text_or(params, key, "").is_empty() { fail refused("invalid_params") }
+            }
+            let id = session_id_of(params)
+            if id.is_empty() { fail refused("invalid_params") }
+            if change(h, { mut s => s.session(id) is .None }) { fail refused("not_found") }
+            session_work(method, id, params)?
+        },
+    }
+}
+
+priv fn session_work(method: str, session: str, params: std.json.Value) -> std.json.Value
+    needs { hermes.agent.Subagents, hermes.terminal.ChatJobs, std.sys.Fs, std.sys.Clock } fails { Refusal }
+{
+    let child = hermes.core.text_or(params, "subagent_id", "")
+    // Another session's subagent is as unknown here as one that never was.
+    let found: Vec<hermes.agent.Member> = []
+    if !child.is_empty() {
+        for m in hermes.agent.Subagents.members(session) { if m.id == child { found.push(m.clone()) } }
+    }
+    let o = hermes.core.Obj.new()
+    match method {
+        "process.list" => return one("processes", running_jobs(session)),
+        "process.stop" => {
+            o.uint("killed", hermes.terminal.ChatJobs.end(hermes.terminal.ChatJobs.started_by([session.clone()])))
+            o.uint("delegations", hermes.agent.Subagents.stop_session(session))
+        },
+        "process.kill" => {
+            let id = hermes.core.text_or(params, "process_id", "")
+            // Never `not_found`: a client reads that as the end of the conversation.
+            if !hermes.terminal.ChatJobs.started_by([session.clone()]).contains(id) { fail refused("process_not_found") }
+            let over = hermes.terminal.ChatJobs.end([id.clone()])
+            o.text("status", if over > 0 { "killed" } else { "error" })
+            o.text("session_id", id)
+            if over == 0 { o.text("error", "The process did not end.") }
+        },
+        "subagent.list" => {
+            let rows: Vec<std.json.Value> = []
+            for m in hermes.agent.Subagents.members(session) { rows.push(subagent_row(m)) }
+            o.list("subagents", rows)
+            o.list("delegations", [])
+            o.list("outcomes", [])
+        },
+        "subagent.interrupt" => {
+            o.flag("found", !found.is_empty() && !(hermes.agent.Subagents.stop(child, "user") is .Unknown))
+            o.text("subagent_id", child)
+        },
+        "subagent.steer" => {
+            let text = hermes.core.text_or(params, "text", "")
+            let queued = !found.is_empty() && hermes.agent.Subagents.steer(child, text)
+            o.text("status", if queued { "queued" } else { "rejected" })
+            o.text("subagent_id", child)
+            o.text("text", text)
+        },
+        "subagent.tail" => {
+            o.text("subagent_id", child)
+            let log: Option<str> = if found.is_empty() { .None } else { found[0].log.clone() }
+            // The log may not be there yet, or be gone already.
+            let end: Option<(str, bool)> = match log { .Some(path) => (try file_tail(path, TAIL_BYTES)).ok(), .None => .None }
+            o.flag("available", end is .Some(_))
+            o.text("text", match end { .Some(e) => e.0.clone(), .None => "" })
+            o.flag("truncated", match end { .Some(e) => e.1, .None => false })
+        },
+        _ => fail unknown_method(method),
+    }
+    hermes.core.Obj.done(move o)
+}
+
+/// The last `limit` bytes of a file, and whether there was more.
+priv fn file_tail(path: str, limit: u64) -> (str, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.size(file)?
+    let out = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, size.saturating_sub(limit), limit, mut out)?
+    // The cut may fall into a character: what is left of it goes.
+    let bytes = out.view_of()
+    let from: u64 = 0
+    while size > limit && from < bytes.len() && bytes[from] & 0xC0 == 0x80 { from += 1 }
+    (std.text.from_utf8_lossy(bytes[from..bytes.len()]), size > limit)
+}
+
+priv fn running_jobs(session: str) -> std.json.Value needs { hermes.terminal.ChatJobs, std.sys.Clock } {
+    let rows: Vec<std.json.Value> = []
+    let now = unix_now()
+    for job in hermes.terminal.ChatJobs.listed([session.clone()], false) {
+        let o = hermes.core.Obj.new()
+        o.text("session_id", job.id)
+        o.text("command", hermes.agent.clip_chars(job.command, 200))
+        o.text("status", "running")
+        o.uint("uptime_seconds", job.seconds)
+        o.float("started_epoch", now - job.seconds.to_f64())
+        rows.push(hermes.core.Obj.done(move o))
+    }
+    hermes.core.list(rows)
+}
+
+priv fn subagent_row(m: hermes.agent.Member) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("subagent_id", m.id)
+    o.text_opt("parent_id", m.parent)
+    // The first level is 0 on a screen.
+    o.uint("depth", m.depth.saturating_sub(1))
+    o.text("goal", m.goal)
+    o.text("delegation_id", m.delegation_id)
+    o.text("model", m.model)
+    if m.started is .Some(at) { o.float("started_at", at) } else { o.null("started_at") }
+    o.text("status", if m.started is .None { "queued" } else { "running" })
+    o.flag("accepting_steer", m.steerable && m.started is .Some(_))
+    o.text("child_session_id", m.session_id)
+    hermes.core.Obj.done(move o)
+}
+
+priv fn delegation_status() -> std.json.Value needs { hermes.agent.Subagents, hermes.core.Settings } {
+    let active: Vec<std.json.Value> = []
+    for m in hermes.agent.Subagents.members("") { active.push(subagent_row(m)) }
+    let o = hermes.core.Obj.new()
+    o.list("active", active)
+    o.flag("paused", hermes.agent.Subagents.paused())
+    o.uint("max_spawn_depth", std.num.max(hermes.core.setting_uint("delegation.max_spawn_depth", 1), 1))
+    o.uint("max_concurrent_children", std.num.max(hermes.core.setting_uint("delegation.max_concurrent_children", 10), 1))
+    hermes.core.Obj.done(move o)
+}
+
+// ---- saved trees
+
+priv fn tree_method(root: str, method: str, params: std.json.Value) -> hermes.core.MethodReply needs { std.sys.Fs, std.sys.Clock } {
+    match method {
+        "spawn_tree.save" => save_tree(root, params),
+        "spawn_tree.list" => list_trees(root, params),
+        _ => load_tree(root, params),
+    }
+}
+
+/// The folder of a session's trees.
+priv fn tree_folder(root: str, session: str) -> str {
+    let name = ""
+    for c in (if session.is_empty() { "default" } else { session }).chars() {
+        if c == '-' || c == '_' || std.text.is_alphanumeric(c) { name.push_char(c) } else { name.push("_") }
+    }
+    "$root/$name"
+}
+
+priv fn save_tree(root: str, params: std.json.Value) -> hermes.core.MethodReply needs { std.sys.Fs, std.sys.Clock } {
+    let agents = hermes.core.items_at(params, "subagents")
+    if agents.is_empty() { return refuse(4000, "subagents list required") }
+    let session = text_param(params, "session_id")
+    let folder = tree_folder(root, session)
+    let ended = float_at(params, "finished_at")
+    if ended <= 0.0 { ended = unix_now() }
+    let began = float_at(params, "started_at")
+    let time = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: ended.to_i64() * 1_000_000_000 }), "%Y%m%dT%H%M%S")
+    let path = "$folder/$time.json"
+    let whole = hermes.core.Obj.new()
+    tree_facts(mut whole, session, began, ended, params)
+    whole.list("subagents", agents.clone())
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write(path, std.bytes.of_str(hermes.core.Obj.encode(move whole)))?
+    }
+    if written is .Err(e) { return refuse(5000, "spawn_tree.save failed: $e") }
+    let entry = hermes.core.Obj.new()
+    entry.text("path", path)
+    tree_facts(mut entry, session, began, ended, params)
+    entry.uint("count", agents.len())
+    let line = hermes.core.Obj.encode(move entry)
+    // Without its line the tree is still found by reading the folder.
+    if (try std.sys.Fs.open("$folder/$TREE_INDEX", .Append)) is .Ok(file) {
+        defer std.sys.Fs.close_quiet(move file)
+        let _ = try std.sys.Fs.write_all(file, "$line\n")
+    }
+    let o = hermes.core.Obj.new()
+    o.text("path", path)
+    o.text("session_id", session)
+    .Done { result: hermes.core.Obj.done(move o) }
+}
+
+priv fn tree_facts(mut o: hermes.core.Obj, session: str, began: f64, ended: f64, params: std.json.Value) {
+    o.text("session_id", session)
+    if began > 0.0 { o.float("started_at", began) } else { o.null("started_at") }
+    o.float("finished_at", ended)
+    o.text("label", hermes.core.text_or(params, "label", ""))
+}
+
+priv fn float_at(v: std.json.Value, key: str) -> f64 { (hermes.core.at(v, key) ?? .Null).as_f64() ?? 0.0 }
+
+priv fn list_trees(root: str, params: std.json.Value) -> hermes.core.MethodReply needs { std.sys.Fs } {
+    let folders: Vec<str> = []
+    if hermes.core.flag_at(params, "cross_session") ?? false {
+        for e in std.sys.Fs.list(root) ?? [] { if e.kind == .Dir { folders.push("$root/${e.name}") } }
+    } else { folders.push(tree_folder(root, text_param(params, "session_id"))) }
+    let entries: Vec<std.json.Value> = []
+    for folder in folders {
+        let known: Vec<std.json.Value> = []
+        for line in std.text.lines(std.sys.Fs.read_text("$folder/$TREE_INDEX") ?? "") {
+            if (try std.json.Value.parse(line.trim())) is .Ok(entry) { known.push(entry.clone()) }
+        }
+        for entry in known {
+            if std.sys.Fs.exists(hermes.core.text_or(entry, "path", "")) ?? false { entries.push(entry.clone()) }
+        }
+        if known.is_empty() { for entry in unlisted_trees(folder) { entries.push(entry.clone()) } }
+    }
+    entries.sort_by_key({ e => 0.0 - float_at(e, "finished_at") })
+    let limit = hermes.core.uint_at(params, "limit") ?? 0
+    while entries.len() > (if limit == 0 { 50 } else { limit }) { let _ = try entries.pop() }
+    .Done { result: one("entries", hermes.core.list(entries)) }
+}
+
+/// The trees of a folder that has no index.
+priv fn unlisted_trees(folder: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let path = "$folder/${e.name}"
+        let st = std.sys.Fs.stat(path) ?? continue
+        let raw = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? .Null
+        let o = hermes.core.Obj.new()
+        o.text("path", path)
+        let session = hermes.core.text_or(raw, "session_id", "")
+        o.text("session_id", if session.is_empty() { std.path.file_name(folder) ?? "" } else { session })
+        let ended = float_at(raw, "finished_at")
+        o.float("finished_at", if ended > 0.0 { ended } else { st.modified.ns.to_f64() / 1.0e9 })
+        o.put("started_at", hermes.core.at(raw, "started_at") ?? .Null)
+        o.text("label", hermes.core.text_or(raw, "label", ""))
+        o.uint("count", hermes.core.items_at(raw, "subagents").len())
+        out.push(hermes.core.Obj.done(move o))
+    }
+    out
+}
+
+priv fn load_tree(root: str, params: std.json.Value) -> hermes.core.MethodReply needs { std.sys.Fs } {
+    let given = text_param(params, "path")
+    if given.is_empty() { return refuse(4000, "path required") }
+    let top = std.sys.Fs.resolve(root) ?? root.clone()
+    // A file that is not there has no real path; its folder has one.
+    let real = std.sys.Fs.resolve(given) ?? "${std.sys.Fs.resolve(std.path.parent(given) ?? "/") ?? ""}/${std.path.file_name(given) ?? ""}"
+    if !real.starts_with("$top/") { return refuse(4030, "path outside spawn-trees root: '$given' is not in the subpath of '$top'") }
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(real) catch { e => return refuse(5000, "spawn_tree.load failed: $e") })
+    let tree = std.json.Value.parse(text) catch { e => return refuse(5000, "spawn_tree.load failed: $e") }
+    if !tree.is_object() { return refuse(5000, "spawn_tree.load failed: snapshot is not a JSON object") }
+    .Done { result: tree }
+}
+
+// ---- all sessions
+
+/// Which conversations still have subagents or processes at work.
+priv fn subagent_roster() -> std.json.Value needs { hermes.agent.Subagents } {
+    let rows: Vec<(str, Vec<std.json.Value>)> = []
+    for m in hermes.agent.Subagents.members("") {
+        if m.parent is .Some(_) { continue }
+        let o = hermes.core.Obj.new()
+        o.text("subagent_id", m.id)
+        o.text("goal", hermes.core.clip(m.goal, 120))
+        o.text("status", if m.started is .None { "queued" } else { "running" })
+        if m.started is .Some(at) { o.float("started_at", at) } else { o.null("started_at") }
+        // A subagent's conversation is named after the one it works for.
+        let owner = m.session_id.strip_suffix("-${m.id}") ?? m.session_id
+        let at: Option<u64> = .None
+        for i in 0..rows.len() { if rows[i].0 == owner { at = .Some(i) } }
+        if at is .Some(i) { rows[i].1.push(hermes.core.Obj.done(move o)) } else { rows.push((owner.clone(), [hermes.core.Obj.done(move o)])) }
+    }
+    let out: Vec<std.json.Value> = []
+    for (id, tasks) in rows {
+        let o = hermes.core.Obj.new()
+        o.text("session_id", id)
+        o.uint("subagents", tasks.len())
+        o.uint("background", 0)
+        o.list("tasks", tasks.clone())
+        out.push(hermes.core.Obj.done(move o))
+    }
+    one("sessions", hermes.core.list(out))
+}

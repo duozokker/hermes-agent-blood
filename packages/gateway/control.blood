@@ -1,0 +1,377 @@
+/// `<home>/gateway.sock`: other programs of the same user ask the running gateway here who it is and what it does, and
+/// tell it to drain or to make room for an update. One JSON line in, one out, then the connection ends. The rights of
+/// the file are the only lock, so it never listens on a port.
+namespace hermes.gateway
+
+priv const PROTOCOL: u64 = 1
+priv const MOST_ASKED: u64 = 65536
+priv const MOST_ANSWERED: u64 = 524288
+priv const LONGEST_PATH: u64 = 100
+priv const PATIENCE_NS: u64 = 2_000_000_000
+/// What anybody who can open the socket may ask, in the order an unknown verb is told.
+priv const VERBS: [str; 5] = ["active-work", "cancel-update-pause", "identify", "pause-for-update", "status"]
+
+/// Only programs of this user may drain the gateway, and only with a request that names nothing unknown.
+priv const PRIVATE_VERBS: [str; 2] = ["drain-request", "drain-cancel"]
+
+/// Where the gateway listens, and the pointer file that leads there when that is not `<home>/gateway.sock`.
+pub struct SocketPlace { pub path: str, pub pointer: Option<str> = .None }
+
+/// `XDG_RUNTIME_DIR` counts only as an absolute folder that is closed to everybody else.
+priv fn is_private_dir(path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") { return false }
+    let info = std.sys.Fs.stat(path) ?? return false
+    info.kind is .Dir && info.mode & 0o77 == 0
+}
+
+/// A home whose path is too long for a socket gets one in a private folder, named after the home.
+pub fn Profile.socket_place(p: Profile) -> SocketPlace needs { std.sys.Fs } {
+    let direct = std.path.join(p.home, "gateway.sock")
+    if direct.len() <= LONGEST_PATH { return SocketPlace { path: direct } }
+    let real = std.sys.Fs.resolve(p.home) ?? p.home.clone()
+    let name = "hermes-gw-${std.enc.hex_str(std.crypto.sha256(real))[0..16]}"
+    let roots: Vec<str> = []
+    let runtime = p.env.get("XDG_RUNTIME_DIR") ?? ""
+    if is_private_dir(runtime) { roots.push(runtime) }
+    let temp = p.env.get("TMPDIR") ?? ""
+    if temp.starts_with("/") { roots.push(temp) }
+    roots.push("/tmp")
+    let chosen = std.path.join(roots[0], "$name/control.sock")
+    for root in roots {
+        let path = std.path.join(root, "$name/control.sock")
+        if path.len() <= LONGEST_PATH { chosen = path; break }
+    }
+    SocketPlace { path: chosen, pointer: .Some(std.path.join(p.home, "gateway.sock.path")) }
+}
+
+/// Where a client finds the socket of a home; `.None` when there is none.
+pub fn control_socket(home: str) -> Option<str> needs { std.sys.Fs } {
+    let direct = std.path.join(home, "gateway.sock")
+    if std.sys.Fs.exists(direct) ?? false { return .Some(direct) }
+    let there = (std.sys.Fs.read_text(std.path.join(home, "gateway.sock.path")) ?? return .None).trim()
+    if !there.is_empty() && (std.sys.Fs.exists(there) ?? false) { .Some(there) } else { .None }
+}
+
+/// Who started this process: its service, the desktop app, another supervisor or a person.
+pub fn Gateway.supervisor(g: Gateway) -> str {
+    let env = g.profile.env
+    if !(env.get("INVOCATION_ID") ?? "").is_empty() { return "systemd" }
+    if !(env.get("HERMES_DESKTOP_MANAGED") ?? "").is_empty() { return "desktop" }
+    if g.argv.contains("--external-supervisor") { "external" } else { "manual" }
+}
+
+priv fn Gateway.identify(g: Gateway) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
+    let pid = std.sys.Process.pid().to_u64()
+    let out = hermes.core.Obj.new()
+    out.uint("protocol", PROTOCOL)
+    out.text("kind", "hermes-gateway")
+    out.uint("pid", pid)
+    if start_time(pid) is .Some(t) { out.uint("start_time", t) } else { out.null("start_time") }
+    out.text("hermes_home", g.profile.home)
+    out.text("profile", g.profile.name)
+    let launched = g.supervisor()
+    out.text("supervisor", if launched == "manual" || launched == "desktop" { "none" } else { launched.clone() })
+    out.text("launch_supervisor", launched)
+    out.null("code_sha")
+    out.text("code_version", hermes.cli.VERSION)
+    out.list("served_profiles", [.Str(g.profile.name.clone())])
+    if g.sessions_only { out.flag("sessions_only", true) }
+    // While a restart waits for its turns, a client may still come in to answer their questions.
+    let why = if g.drain_reason.is_empty() && g.restart && !g.closing { "restart_wait" } else { g.drain_reason.clone() }
+    out.text("state", if g.restart || g.closing || g.draining || !why.is_empty() { "draining" } else { "ready" })
+    if !why.is_empty() { out.text("drain_reason", why) }
+    hermes.core.Obj.done(move out)
+}
+
+/// One entry for every turn that a stop would interrupt.
+pub fn Gateway.work_units(g: Gateway, at: u64) -> Vec<std.json.Value> needs { std.sys.Process } {
+    let out: Vec<std.json.Value> = []
+    let pid = std.sys.Process.pid().to_u64()
+    for a in g.active {
+        if a.stopped { continue }
+        let unit = hermes.core.Obj.new()
+        unit.text("kind", "chat")
+        unit.text("session", a.key)
+        unit.uint("pid", pid)
+        if a.activity.started_ns is .Some(start) && at >= start { unit.float("elapsed_s", ((at - start) / 100_000_000).to_f64() / 10.0) }
+        if a.activity.tools.is_empty() { unit.null("current_tool") } else { unit.text("current_tool", a.activity.tools[a.activity.tools.len() - 1]) }
+        unit.float("idle_s", (a.idle_seconds(at) * 10.0).to_u64().to_f64() / 10.0)
+        out.push(hermes.core.Obj.done(move unit))
+    }
+    out
+}
+
+/// `hermes update` asks the gateway to end, so that the program can be replaced: it waits for the running turns like
+/// `/restart`, or with `force` interrupts them.
+priv fn Gateway.make_room(mut g: Gateway, params: std.json.Value) -> std.json.Value needs { std.sys.Process, std.sys.Clock } {
+    let is_forced = hermes.core.flag_at(params, "force") ?? false
+    let out = hermes.core.Obj.new()
+    let was_waiting = g.restart
+    let is_idle = (hermes.core.flag_at(params, "only_if_draining") ?? false) && !g.restart
+    let is_accepted = !is_idle && !g.closing
+    out.flag("pausing", is_accepted)
+    out.flag("already_stopping", !is_idle && !is_accepted)
+    if !is_idle { out.flag("adopted_existing", is_accepted && !is_forced && was_waiting) }
+    out.uint("pid", std.sys.Process.pid().to_u64())
+    out.float("drain_timeout", if is_forced { 0.0 } else { g.profile.agent_seconds("restart_drain_timeout", "HERMES_RESTART_DRAIN_TIMEOUT", 0.0) })
+    out.flag("force", is_forced && !is_idle)
+    if is_idle { out.flag("not_draining", true) }
+    if is_accepted {
+        if !was_waiting { g.pause = .Update }
+        g.restart = true
+        if is_forced { g.is_forced = true }
+    }
+    if is_idle { out.list("waiting_on", []) } else { out.list("waiting_on", g.work_units(std.sys.Clock.now())) }
+    hermes.core.Obj.done(move out)
+}
+
+/// Takes back what `pause-for-update` began. A restart that somebody else had asked for before goes on.
+priv fn Gateway.keep_room(mut g: Gateway) -> std.json.Value needs { std.sys.Process } {
+    let is_cancelled = g.restart && !g.closing && g.pause == .Update
+    let out = hermes.core.Obj.new()
+    out.flag("cancelled", is_cancelled)
+    out.flag("plan_restored", g.restart && !g.closing && !is_cancelled)
+    out.uint("pid", std.sys.Process.pid().to_u64())
+    if is_cancelled { g.restart = false; g.is_forced = false; g.pause = .None; g.restart_wait = RestartWait {} }
+    hermes.core.Obj.done(move out)
+}
+
+priv fn unexpected(params: std.json.Value, allowed: [str], verb: str) -> Option<str> {
+    let extra: Vec<str> = []
+    hermes.core.each_field(params) { k, _ => if !allowed.any({ a => a == k }) { extra.push(k.clone()) } }
+    extra.sort()
+    if extra.is_empty() { .None } else { .Some("ValueError: unexpected $verb parameter(s): ${std.text.join(extra, ", ")}") }
+}
+
+/// Who asks for the drain, as the request says it: 1 to 128 printable characters.
+priv fn principal(params: std.json.Value, fallback: str) -> Result<str, str> {
+    let raw = hermes.core.at(params, "principal") ?? return .Ok(fallback.clone())
+    let .Str(name) = raw else { return .Err("ValueError: principal must be a string") }
+    for i in 0..name.len() { if name.byte(i) < 32 || name.byte(i) == 127 { return .Err("ValueError: principal must be a printable string") } }
+    let value = name.trim()
+    if value.is_empty() || value.char_count() > 128 { .Err("ValueError: principal must be 1..128 characters") } else { .Ok(value) }
+}
+
+/// `drain-request` writes the marker that `hermes gateway` and a dashboard write; `drain-cancel` removes it.
+priv fn drain_verb(home: str, verb: str, params: std.json.Value, subject: str) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let path = std.path.join(home, ".drain_request.json")
+    let is_request = verb == "drain-request"
+    let bad = if is_request { unexpected(params, ["principal", "suppress_notification"], verb) } else { unexpected(params, ["principal"], verb) }
+    if bad is .Some(why) { return .Err(why) }
+    let who = match principal(params, if subject.is_empty() { "drain-control" } else { subject.clone() }) { .Ok(name) => name, .Err(why) => return .Err(why) }
+    let out = hermes.core.Obj.new()
+    out.flag("ok", true)
+    if !is_request {
+        out.text("action", "cancel")
+        out.flag("was_draining", (try std.sys.Fs.remove(path)).is_ok())
+        return .Ok(hermes.core.Obj.done(move out))
+    }
+    let quiet = hermes.core.at(params, "suppress_notification") ?? .Bool(false)
+    let .Bool(is_quiet) = quiet else { return .Err("ValueError: suppress_notification must be a boolean") }
+    let at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let marker = hermes.core.Obj.new()
+    for (key, value) in [("action", "drain"), ("requested_at", at.clone()), ("principal", who), ("epoch", epoch())] { marker.text(key, value) }
+    marker.flag("suppress_notification", is_quiet)
+    if (try write_atomic(path, hermes.core.Obj.encode(move marker))) is .Err(_) { return .Err("OSError: cannot write the drain request") }
+    out.text("action", "drain")
+    out.text("requested_at", at)
+    out.flag("draining", drain_requested(home, epoch()))
+    out.flag("suppress_notification", is_quiet)
+    .Ok(hermes.core.Obj.done(move out))
+}
+
+priv fn live_status(home: str, sessions_only: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let out = without(read_object(std.path.join(home, "gateway_state.json")) ?? .Null, "")
+    out.uint("protocol", PROTOCOL)
+    out.float("answered_at", now())
+    out.uint("answering_pid", std.sys.Process.pid().to_u64())
+    if sessions_only { out.flag("sessions_only", true) }
+    hermes.core.Obj.done(move out)
+}
+
+priv fn carry_out(state: std.sync.Shared<std.sync.Mutex<Gateway>>, request: std.json.Value, verb: str, subject: str) -> Result<std.json.Value, str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let given = hermes.core.at(request, "params") ?? std.json.Value.Null
+    let params = if given.is_object() { given.clone() } else { hermes.core.Obj.new().done() }
+    let (home, sessions_only) = std.sync.Shared.with_mutex(state) { mut g => (g.profile.home.clone(), g.sessions_only) }
+    if PRIVATE_VERBS.any({ v => v == verb }) {
+        let is_known = true
+        hermes.core.each_field(request) { k, _ => if !["protocol", "verb", "id", "params"].any({ a => a == k }) { is_known = false } }
+        if subject.is_empty() || !is_known || !given.is_object() || hermes.core.uint_at(request, "protocol") != .Some(PROTOCOL) {
+            return .Err("PermissionError: authenticated private request required")
+        }
+        return drain_verb(home, verb, params, subject)
+    }
+    match verb {
+        "identify" => .Ok(std.sync.Shared.with_mutex(state) { mut g => g.identify() }),
+        "status" => {
+            match hermes.core.at(params, "portal") ?? .Bool(false) {
+                .Bool(false) => .Ok(live_status(home, sessions_only)),
+                .Bool(true) => .Err("NotImplementedError: the portal fields of status are not ported yet"),
+                _ => .Err("ValueError: portal must be a boolean"),
+            }
+        },
+        "active-work" => .Ok(std.sync.Shared.with_mutex(state) { mut g =>
+            let units = g.work_units(std.sys.Clock.now())
+            let out = hermes.core.Obj.new()
+            out.uint("active_agents", units.len())
+            out.list("active_work", units)
+            out.uint("pid", std.sys.Process.pid().to_u64())
+            hermes.core.Obj.done(move out)
+        }),
+        "pause-for-update" => .Ok(std.sync.Shared.with_mutex(state) { mut g => g.make_room(params) }),
+        "cancel-update-pause" => .Ok(std.sync.Shared.with_mutex(state) { mut g => g.keep_room() }),
+        "session-ticket" => .Err("PermissionError: authenticated runtime bootstrap unavailable"),
+        _ => .Err(""),
+    }
+}
+
+/// The line that answers `raw`. `subject` names the asking user (`uid:1000`) when the kernel vouches for it.
+pub fn control_answer(state: std.sync.Shared<std.sync.Mutex<Gateway>>, raw: str, subject: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let request = std.json.Value.parse(raw) ?? std.json.Value.Null
+    let verb = hermes.core.at(request, "verb") ?? std.json.Value.Null
+    let id = hermes.core.at(request, "id") ?? std.json.Value.Null
+    let answer: Result<std.json.Value, str> = if request.is_object() { carry_out(state, request, verb.as_str() ?? "", subject) } else { .Err("ValueError: request must be a JSON object") }
+    let out = hermes.core.Obj.new()
+    match answer {
+        .Ok(result) => { out.flag("ok", true); out.uint("protocol", PROTOCOL); out.put("result", result) },
+        .Err(why) => {
+            out.flag("ok", false)
+            let shown = match verb { .Str(name) => "'$name'", .Null => "None", _ => verb.encode() }
+            out.text("error", if why.is_empty() { "unknown verb: $shown" } else { why.clone() })
+            out.uint("protocol", PROTOCOL)
+            if why.is_empty() {
+                let known: Vec<std.json.Value> = []
+                for name in VERBS { known.push(.Str(name.clone())) }
+                out.list("supported_verbs", known)
+            }
+        },
+    }
+    if !(id is .Null) { out.put("id", id.clone()) }
+    let line = hermes.core.Obj.encode(move out)
+    if line.len() <= MOST_ANSWERED { return "$line\n" }
+    let large = hermes.core.Obj.new()
+    large.flag("ok", false)
+    large.text("error", "response_too_large")
+    large.text("code", "response_too_large")
+    large.uint("limit", MOST_ANSWERED)
+    large.uint("protocol", PROTOCOL)
+    if !(id is .Null) && id.encode().len() <= 128 { large.put("id", id) }
+    "${large.encode()}\n"
+}
+
+/// The effective user of this process, from the kernel.
+priv fn own_user() -> Option<u32> needs { std.sys.Fs } {
+    for line in (std.sys.Fs.read_text("/proc/self/status") ?? return .None).split("\n") {
+        if !line.starts_with("Uid:") { continue }
+        let ids = std.text.split_whitespace(line[4..])
+        if ids.len() < 2 { return .None }
+        return .Some((std.num.parse_u64(ids[1]) ?? return .None).to_u32())
+    }
+    .None
+}
+
+/// The first line, or "" from somebody who says nothing for two seconds, says too much or hangs up.
+priv fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let raw = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < PATIENCE_NS {
+        match (try std.sys.Net.recv_upto(fd, mut raw, 16384)) {
+            .Ok(0) => return (raw.to_str() ?? "").trim(),
+            .Ok(_) => {
+                if raw.len() > MOST_ASKED { return "" }
+                let text = raw.to_str() ?? continue
+                if (try text.split_once("\n")) is .Ok(parts) { return parts.before.trim() }
+            },
+            .Err(e) => if e.kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(5)) } else { return "" },
+        }
+    }
+    ""
+}
+
+priv fn write_answer(fd: std.os.Fd, text: str) needs { std.sys.Net, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    let sent: u64 = 0
+    let start = std.sys.Clock.now()
+    while sent < bytes.len() && std.sys.Clock.now() - start < PATIENCE_NS {
+        match (try std.sys.Net.send_from(fd, bytes, sent)) {
+            .Ok(n) => { sent += n },
+            .Err(e) => if e.kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(5)) } else { return },
+        }
+    }
+}
+
+/// Binds the socket. The caller holds `gateway.lock`, so a file that is there is left from a gateway that is gone.
+priv fn open_socket(place: SocketPlace) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    if place.pointer.is_some() {
+        let dir = std.path.parent(place.path) ?? ""
+        let _ = try std.sys.Fs.create_dir_mode(dir, 0o700)
+        // Another user may have taken the name first; whoever listens there would read our requests.
+        if !is_private_dir(dir) { fail std.sys.io(.Denied, dir) }
+    }
+    if std.sys.Fs.exists(place.path)? { std.sys.Fs.remove(place.path)? }
+    let fd = std.sys.Unix.listen_with_mode(place.path, 16, 0o600)?
+    errdefer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    if place.pointer is .Some(file) { write_private(file, place.path)? }
+    fd
+}
+
+/// Answers on the socket until `is_over` says so. False when it could not listen; the gateway works on without it.
+pub fn serve_control(state: std.sync.Shared<std.sync.Mutex<Gateway>>, is_over: || -> bool) -> bool
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    provide { std.sys.Unix.Live } {
+        let p = std.sync.Shared.with_mutex(state) { mut g => g.profile.clone() }
+        let place = p.socket_place()
+        let pointer = place.pointer.clone() ?? ""
+        let listener = open_socket(place) ?? return false
+        defer {
+            std.sys.Net.close_quiet(move listener)
+            std.sys.Fs.remove(place.path) ?? ()
+            if !pointer.is_empty() { std.sys.Fs.remove(pointer) ?? () }
+        }
+        let me = own_user()
+        while !is_over() {
+            match move (try std.sys.Unix.accept(listener)) {
+                .Ok(fd) => {
+                    let _ = try std.sys.Net.set_nonblocking(fd, true)
+                    let asker = (try std.sys.Unix.peer(fd)).ok()
+                    let subject = match asker { .Some(peer) if me == .Some(peer.uid()) => "uid:${peer.uid()}", _ => "" }
+                    let raw = read_request(fd)
+                    if !raw.is_empty() { write_answer(fd, control_answer(state, raw, subject)) }
+                    std.sys.Net.close_quiet(move fd)
+                },
+                .Err(_) => std.sys.Clock.sleep(std.time.millis(50)),
+            }
+        }
+        true
+    }
+}
+
+/// Asks the gateway of `home`. `.None` when nobody answers.
+pub fn ask_gateway(home: str, verb: str, params: std.json.Value) -> Option<std.json.Value> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let path = control_socket(home)?
+    provide { std.sys.Unix.Live } {
+        let fd = std.sys.Unix.connect(path) ?? return .None
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true) ?? return .None
+        let ask = hermes.core.Obj.new()
+        ask.uint("protocol", PROTOCOL)
+        ask.text("verb", verb)
+        ask.put("params", params.clone())
+        write_answer(fd, "${ask.encode()}\n")
+        let reply = std.bytes.Bytes.new()
+        let start = std.sys.Clock.now()
+        while std.sys.Clock.now() - start < PATIENCE_NS {
+            match (try std.sys.Net.recv_upto(fd, mut reply, 65536)) {
+                .Ok(0) => break,
+                .Ok(_) => (),
+                .Err(e) => if e.kind is .WouldBlock { std.sys.Clock.sleep(std.time.millis(5)) } else { return .None },
+            }
+        }
+        let answer = std.json.Value.parse(reply.to_str() ?? "") ?? return .None
+        if answer.is_object() { .Some(answer) } else { .None }
+    }
+}

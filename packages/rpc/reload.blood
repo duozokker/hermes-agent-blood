@@ -1,0 +1,150 @@
+/// `reload.env` and `reload.mcp`: what the user changed in the files of the profile, taken over without a restart.
+namespace hermes.rpc
+
+priv const RELOAD_WARNING: str = "⚠️  /reload mcp invalidates the prompt cache (next message re-sends full input tokens). Reply `/reload mcp now` to proceed, or `/reload mcp always` to proceed and silence this prompt permanently."
+priv const RELOAD_CANCELLED: str = "🟡 /reload mcp cancelled. MCP tools unchanged."
+priv const OPT_OUT_LOST: str = "⚠️ Could not save that preference, so `/reload mcp` will ask again next time. To silence it permanently, set `approvals.mcp_reload_confirm: false` in config.yaml."
+/// How long a reload waits for the servers it added.
+priv const CONNECT_WAIT_MS: u64 = 15_000
+
+/// Variables Hermes reads from `.env` that setup does not ask for.
+priv const UNASKED_ENV: [str; 54] = [
+    "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "DISCORD_HOME_CHANNEL",
+    "DISCORD_HOME_CHANNEL_NAME", "TELEGRAM_HOME_CHANNEL", "TELEGRAM_HOME_CHANNEL_NAME", "SLACK_HOME_CHANNEL",
+    "SLACK_HOME_CHANNEL_NAME", "SIGNAL_ACCOUNT", "SIGNAL_HTTP_URL", "SIGNAL_ALLOWED_USERS",
+    "SIGNAL_GROUP_ALLOWED_USERS", "SIGNAL_HOME_CHANNEL", "SIGNAL_HOME_CHANNEL_NAME", "DINGTALK_CLIENT_ID",
+    "DINGTALK_CLIENT_SECRET", "BLUEBUBBLES_SERVER_URL", "BLUEBUBBLES_PASSWORD", "BLUEBUBBLES_HOME_CHANNEL",
+    "BLUEBUBBLES_HOME_CHANNEL_NAME", "IRC_SERVER", "IRC_PORT", "IRC_NICKNAME", "IRC_CHANNEL", "IRC_USE_TLS",
+    "IRC_SERVER_PASSWORD", "IRC_NICKSERV_PASSWORD", "TERMINAL_ENV", "TERMINAL_SSH_KEY", "TERMINAL_SSH_PORT",
+    "HERMES_TOOL_PROGRESS_MODE", "WHATSAPP_MODE", "WHATSAPP_ENABLED", "MATTERMOST_HOME_CHANNEL",
+    "MATTERMOST_HOME_CHANNEL_NAME", "MATTERMOST_REPLY_MODE", "MATRIX_PASSWORD", "MATRIX_ENCRYPTION",
+    "MATRIX_DEVICE_ID", "MATRIX_HOME_ROOM", "MATRIX_REQUIRE_MENTION", "MATRIX_FREE_RESPONSE_ROOMS",
+    "MATRIX_AUTO_THREAD", "MATRIX_DM_AUTO_THREAD", "MATRIX_RECOVERY_KEY", "BRV_API_KEY", "RETAINDB_API_KEY",
+    "RETAINDB_BASE_URL", "HERMES_ACP_AUTH_METHOD", "HERMES_ACP_AUTO_APPROVE", "QQ_HOME_CHANNEL",
+    "QQ_HOME_CHANNEL_NAME",
+]
+
+@derive(Copy, Eq)
+priv enum Consent { Unasked, Once, Always, Cancel }
+
+priv fn reload_method(h: Host, s: GroupSite, method: str, params: std.json.Value) -> hermes.core.MethodReply
+    needs { hermes.mcp.Servers, std.sys.Fs, std.sys.Env, std.sys.Clock }
+{
+    let done = if method == "reload.env" { try reload_env(h, s, params) } else { try reload_mcp(h, s, params) }
+    match done { .Ok(result) => .Done { result }, .Err(why) => refusal(why) }
+}
+
+/// Reads `.env` again. A running turn keeps the keys it started with.
+priv fn reload_env(h: Host, s: GroupSite, params: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { Refusal } {
+    let id = session_id_of(params)
+    if id.is_empty() { fail refused("invalid_params") }
+    if change(h, { mut st => st.session(id) is .None }) { fail refused("not_found") }
+    let file = hermes.config.load_env(s.home) catch { e => fail refused_field("storage_unavailable", ".env", e.message) }
+    // The last mention of a name counts.
+    let wanted: Map<str, str> = Map.new()
+    let names: Vec<str> = []
+    for (name, value) in file.vars {
+        if !names.contains(name) { names.push(name.clone()) }
+        wanted.insert(name.clone(), value.clone())
+    }
+    let updated: u64 = 0
+    for name in names {
+        let value = wanted.get(name) ?? continue
+        if std.sys.Env.var(name) == .Some(value.clone()) { continue }
+        h.set_environment(name, .Some(value))
+        updated += 1
+    }
+    // A key that left the file goes, unless the program was started with it.
+    let known = [v.name.clone() for v in hermes.config.known_env_vars()]
+    for name in UNASKED_ENV { if !known.contains(name) { known.push(name.clone()) } }
+    for name in known {
+        let now = std.sys.Env.var(name) ?? continue
+        if names.contains(name) || s.launch.get(name) == .Some(now) { continue }
+        h.set_environment(name, .None)
+        updated += 1
+    }
+    one("updated", std.json.Value.from_u64(updated))
+}
+
+priv fn consent_of(params: std.json.Value) -> Consent {
+    if flag_param(params, "always") { return .Always }
+    if flag_param(params, "confirm") { return .Once }
+    match std.text.lower(text_param(params, "answer")) {
+        "now" | "approve" | "approve once" | "once" | "yes" | "y" | "ok" | "confirm" => .Once,
+        "always" | "always approve" | "remember" => .Always,
+        "cancel" | "nevermind" | "no" | "n" | "deny" => .Cancel,
+        _ => .Unasked,
+    }
+}
+
+/// Changes only with the sections that make a client reload its MCP servers.
+priv fn mcp_revision(own: std.json.Value) -> str {
+    let text = ""
+    for k in ["mcp", "mcp_servers", "tools"] { text.push("$k ${setting_at(own, k).encode()}\n") }
+    hermes.core.clip(std.enc.hex_str(std.crypto.sha256(text)), 12)
+}
+
+/// Brings the running servers in step with the configuration; those that did not change stay connected. Every
+/// conversation has the new tools from its next message on.
+priv fn reload_mcp(h: Host, s: GroupSite, params: std.json.Value) -> std.json.Value
+    needs { hermes.mcp.Servers, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Refusal }
+{
+    let config = config_of(s.home)
+    let consent = consent_of(params)
+    let o = hermes.core.Obj.new()
+    if consent == .Cancel || (consent == .Unasked && hermes.config.value_at(config.values, "approvals.mcp_reload_confirm") != .Some(.Bool(false))) {
+        o.text("status", if consent == .Cancel { "cancelled" } else { "confirm_required" })
+        o.text("message", if consent == .Cancel { RELOAD_CANCELLED } else { RELOAD_WARNING })
+        return hermes.core.Obj.done(move o)
+    }
+    if config.broken is .Some(why) { fail refused_field("storage_unavailable", "config.yaml", "$why") }
+    let before = [l.name.clone() for l in hermes.mcp.Servers.status()]
+    let wanted = provide { hermes.config.LoadedSettings(config.values) } { hermes.mcp.PoolOptions.load(s.cwd, s.version).servers }
+    hermes.mcp.Servers.reload(wanted)
+    let live = hermes.mcp.Servers.status()
+    let until = unix_now() + CONNECT_WAIT_MS.to_f64() / 1000.0
+    while live.any({ l => l.state == .Waiting && !before.contains(l.name) }) && unix_now() < until {
+        std.sys.Clock.sleep(std.time.millis(100))
+        live = hermes.mcp.Servers.status()
+    }
+    let failed: Vec<str> = []
+    let ready: Vec<str> = []
+    for l in live {
+        match l.state {
+            .Down | .Parked | .Refused => failed.push(l.name.clone()),
+            .Ready | .Resting => ready.push(l.name.clone()),
+            .Waiting => (),
+        }
+    }
+    failed.sort()
+    ready.sort()
+    let added = [l.name.clone() for l in live if !before.contains(l.name) && !failed.contains(l.name)]
+    let removed = [name.clone() for name in before if !live.any({ l => l.name == name })]
+    let revision = mcp_revision(config.own)
+    let opted_out = consent == .Always && (try hermes.config.change_settings(s.home, [("approvals.mcp_reload_confirm", .Some(.Bool(false)))])).is_ok()
+    if !failed.is_empty() && added.is_empty() && removed.is_empty() && text_param(params, "rev") != revision {
+        let first = if consent != .Always { "" } else if opted_out { "confirm prompt now off; " } else { "confirm prompt still on (opt-out not saved); " }
+        fail refused_field("mcp_servers_unavailable", "mcp_servers", "${first}did not connect: ${std.text.join(failed, ", ")}")
+    }
+    let changes: Vec<str> = []
+    if !added.is_empty() { changes.push("added: ${std.text.join(added, ", ")}") }
+    if !removed.is_empty() { changes.push("removed: ${std.text.join(removed, ", ")}") }
+    let has_session = change(h) { mut st => st.session(session_id_of(params)) is .Some(_) }
+    let note = if has_session && !changes.is_empty() { "; this chat's tools changed for its next turn" } else { "" }
+    let lines = ["MCP servers reconciled (${if changes.is_empty() { "no server changes" } else { std.text.join(changes, ", ") }})$note"].to_vec()
+    if !failed.is_empty() {
+        if ready.is_empty() { lines.push("No MCP servers connected.") }
+        lines.push("⚠️ Did not connect: ${std.text.join(failed, ", ")}")
+    }
+    if consent == .Always && !opted_out { lines.push(OPT_OUT_LOST.clone()) }
+    o.text("status", "reloaded")
+    o.text("message", std.text.join(lines, "\n"))
+    if opted_out { o.flag("opted_out", true) }
+    if !text_param(params, "rev").is_empty() { o.text("loaded_rev", revision) }
+    if has_session {
+        o.text("session", if changes.is_empty() { "unchanged" } else { "applied" })
+        o.put("session_servers", words(ready))
+    }
+    if !failed.is_empty() { o.put("unavailable", words(failed)) }
+    hermes.core.Obj.done(move o)
+}

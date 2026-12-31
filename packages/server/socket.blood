@@ -9,6 +9,36 @@ priv const LOOK_MS: i64 = 1000
 /// How long a closing server lets its sockets say goodbye. A client that does not read cannot hold it longer.
 priv const GOODBYE_MS: i64 = 2000
 
+/// How a socket learns that its client is gone without a word, as one behind a proxy may be: a ping after
+/// `interval_ms`, its answer within `timeout_ms`, and how often in a row it may stay away. A laptop that sleeps
+/// misses one and answers the next. An interval of 0 never asks.
+pub struct Pulse {
+    pub interval_ms: u64 = 0
+    pub timeout_ms: u64 = 0
+    pub strikes: u64 = 1
+}
+
+/// Proxies drop a quiet connection after about this long. Two missed pings have to fit in.
+priv const DETECT_MS: u64 = 100_000
+
+/// Milliseconds of one ping setting: 20 seconds unless it says something else, 0 when it turns pings off.
+priv fn ping_setting(name: str) -> u64 needs { hermes.core.Settings } {
+    let v = hermes.core.Settings.value("dashboard.$name") ?? return 20_000
+    if v.is_null() { return 0 }
+    if v.as_bool() is .Some(b) { return if b { 20_000 } else { 0 } }
+    let n = match v.as_str() { .Some(s) => (try std.num.parse_f64(s.trim())).ok(), .None => v.as_f64() } ?? return 20_000
+    if n == 0.0 { return 0 }
+    if n > 0.0 && n < 1.0e9 { std.num.max((n * 1000.0).to_u64(), 1) } else { 20_000 }
+}
+
+/// The pings of a dashboard on `host`. A client on this machine tells of its end by itself.
+pub fn Pulse.read(host: str) -> Pulse needs { hermes.core.Settings } {
+    if is_loopback(host) { return Pulse {} }
+    let (interval, timeout) = (ping_setting("ws_ping_interval"), ping_setting("ws_ping_timeout"))
+    if interval == 0 || timeout == 0 { return Pulse {} }
+    Pulse { interval_ms: interval, timeout_ms: timeout, strikes: if interval + 2 * timeout <= DETECT_MS { 2 } else { 1 } }
+}
+
 pub struct Upgraded {
     pub fd: i32
     /// What came right behind the upgrade request.
@@ -24,7 +54,7 @@ priv struct Lobby {
 }
 
 /// Serves every socket that `Desk.admit` hands over until the desk closes.
-pub fn Desk.serve_sockets(d: Desk, h: hermes.rpc.Host, limits: hermes.rpc.Limits)
+pub fn Desk.serve_sockets(d: Desk, h: hermes.rpc.Host, limits: hermes.rpc.Limits, pulse: Pulse = Pulse {})
     needs {
         hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal
         std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks
@@ -33,7 +63,7 @@ pub fn Desk.serve_sockets(d: Desk, h: hermes.rpc.Host, limits: hermes.rpc.Limits
     scope {
         let open = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         while d.wait_socket() {
-            open.push_linear(fork { serve_client(d, h, limits.send_ms) })
+            open.push_linear(fork { serve_client(d, h, limits.send_ms, pulse) })
             open = still_running(move open)
         }
         let waited: i64 = 0
@@ -46,7 +76,7 @@ pub fn Desk.serve_sockets(d: Desk, h: hermes.rpc.Host, limits: hermes.rpc.Limits
     }
 }
 
-priv fn serve_client(d: Desk, h: hermes.rpc.Host, send_ms: u64)
+priv fn serve_client(d: Desk, h: hermes.rpc.Host, send_ms: u64, pulse: Pulse)
     needs {
         hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal
         std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks
@@ -60,14 +90,33 @@ priv fn serve_client(d: Desk, h: hermes.rpc.Host, send_ms: u64)
     h.greet(client)
     // Pongs come from the reader, everything else from the writer.
     let turn = std.sync.Semaphore.new(1)
+    // The number of the last ping the client answered.
+    let answered = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move answered)
+    // The last ping, whether its answer is still out, how many stayed away, and when the last thing happened.
+    let (number, is_out, missed, since) = (0u64, false, 0u64, std.sys.Clock.now() / 1_000_000)
+    let look = if pulse.interval_ms == 0 { LOOK_MS } else { std.num.min(LOOK_MS, std.num.min(pulse.interval_ms, pulse.timeout_ms).to_i64()) }
     scope {
         let reader = fork {
-            read_client(h, client, fd, turn, u.early, send_ms)
+            read_client(h, client, fd, turn, u.early, send_ms, answered)
             h.disconnect(client)
         }
         let sent = true
-        while h.next(client, .Some(std.time.millis(LOOK_MS))) is .Some(lines) {
+        while h.next(client, .Some(std.time.millis(look))) is .Some(lines) {
             for line in lines { sent = sent && send_frame(fd, turn, http.WS_OPCODE_TEXT, std.bytes.of_str(line), send_ms) }
+            if sent && pulse.interval_ms > 0 {
+                let time = std.sys.Clock.now() / 1_000_000
+                if is_out && std.sync.Shared.with_mutex(answered, { mut n => n }) == number { is_out = false; missed = 0; since = time }
+                let is_missed = is_out && time - since >= pulse.timeout_ms
+                if is_missed { missed += 1 }
+                if missed >= pulse.strikes { sent = false }
+                else if is_missed || (!is_out && time - since >= pulse.interval_ms) {
+                    number += 1
+                    is_out = true
+                    since = time
+                    sent = send_frame(fd, turn, http.WS_OPCODE_PING, std.bytes.of_str("$number"), send_ms)
+                }
+            }
             if !sent || d.is_closing() { h.disconnect(client) }
         }
         // 1001: the server goes away.
@@ -86,7 +135,7 @@ priv fn send_frame(fd: std.os.Fd, turn: std.sync.Semaphore, opcode: u8, payload:
 }
 
 /// Reads until the client is gone or breaks the protocol.
-priv fn read_client(h: hermes.rpc.Host, client: u64, fd: std.os.Fd, turn: std.sync.Semaphore, early: [u8], send_ms: u64)
+priv fn read_client(h: hermes.rpc.Host, client: u64, fd: std.os.Fd, turn: std.sync.Semaphore, early: [u8], send_ms: u64, answered: std.sync.Shared<std.sync.Mutex<u64>>)
     needs { hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let buf = std.bytes.Bytes.with_capacity(READ_BYTES)
@@ -105,7 +154,10 @@ priv fn read_client(h: hermes.rpc.Host, client: u64, fd: std.os.Fd, turn: std.sy
                 if !frame.masked { return }
                 match frame.opcode {
                     http.WS_OPCODE_PING => if !send_frame(fd, turn, http.WS_OPCODE_PONG, frame.payload, send_ms) { return },
-                    http.WS_OPCODE_PONG => {},
+                    http.WS_OPCODE_PONG => {
+                        let n = std.num.parse_u64(std.text.from_utf8_lossy(frame.payload)) ?? 0
+                        std.sync.Shared.with_mutex(answered) { mut last => last = n }
+                    },
                     http.WS_OPCODE_CLOSE => return,
                     _ => {
                         if message.len() + frame.payload.len() > MESSAGE_BYTES { return }

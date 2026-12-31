@@ -1,0 +1,132 @@
+/// Who ends or restarts the gateway, and what keeps it up otherwise.
+namespace hermes.gateway
+
+/// None leaves a live request for a different process intact. Some(true)
+/// identifies a planned restart, which also drains and exits successfully.
+pub fn planned_stop(home: str, pid: u64, started: Option<u64>, takeover: bool = false) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } {
+    let path = if takeover { "$home/.gateway-takeover.json" } else { "$home/.gateway-planned-stop.json" }
+    let raw = hermes.config.read_regular(path) ?? return .None
+    let record = std.json.Value.parse(raw) ?? std.json.Value.Null
+    let target = hermes.core.uint_at(record, "target_pid") ?? 0
+    let timestamp = hermes.core.text_or(record, "written_at", "")
+    let valid = match (try std.time.parse_rfc3339(timestamp)) {
+        .Ok(written) => written.ns >= std.sys.Clock.wall().ns - 60_000_000_000,
+        .Err(_) => false,
+    }
+    let previous = hermes.core.uint_at(record, "target_start_time")
+    let malformed = record.get_view("target_start_time").is_some() && previous.is_none()
+        && !((record.get("target_start_time") ?? std.json.Value.Null) is .Null)
+    if target == 0 || !valid || malformed {
+        std.sys.Fs.remove(path) ?? ()
+        return .None
+    }
+    let named = record.get("target_hermes_home") ?? (record.get("replacer_hermes_home") ?? .Null)
+    if !(named is .Null) {
+        let dir = std.sys.Fs.resolve(named.as_str() ?? return .None) ?? return .None
+        if dir != (std.sys.Fs.resolve(home) ?? return .None) { return .None }
+    }
+    if target != pid || (previous.is_some() && started.is_some() && previous != started) { return .None }
+    std.sys.Fs.remove(path) ?? return .None
+    .Some(hermes.core.flag_at(record, "restart") ?? false)
+}
+
+/// Asks the gateway `pid` of this home to make way for this process, which it takes for a planned end. Answers what the
+/// request says, or `.None` when another one is there already.
+pub fn order_takeover(home: str, pid: u64, started: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let record = hermes.core.Obj.new()
+    record.uint("target_pid", pid)
+    record.uint("target_start_time", started)
+    record.uint("replacer_pid", std.sys.Process.pid().to_u64())
+    record.text("target_hermes_home", home)
+    record.text("replacer_hermes_home", home)
+    record.text("written_at", std.time.format_rfc3339(std.sys.Clock.wall()))
+    let raw = hermes.core.Obj.encode(move record)
+    if hermes.config.create_file("$home/.gateway-takeover.json", raw) ?? false { .Some(raw) } else { .None }
+}
+
+/// Keeps the gateway up without any channel: its timed jobs, the board and the API go on. Only when another gateway owns
+/// the account of the last channel does it end, because two of them would answer the same people.
+pub layer StaysUp(serves: bool): Inbox needs { Inbox, std.tasks.Tasks } {
+    fn listen() -> bool {
+        if Inbox.listen() { return true }
+        if !serves && Inbox.failures().any({ f => f.is_conflict() }) { return false }
+        while !Inbox.is_ending() { std.tasks.sleep(std.time.millis(200)) ?? () }
+        true
+    }
+    ..
+}
+
+priv fn proc_line(path: str, name: str) -> str needs { std.sys.Fs } {
+    for line in (std.sys.Fs.read_text(path) ?? "").split("\n") {
+        if line.starts_with("$name:") { return line[name.len() + 1..].trim() }
+    }
+    ""
+}
+
+/// Who and what surrounded the process when it was told to end, on one line. Arguments may hold secrets and are left out.
+priv fn shutdown_context(signal: std.sys.Signal, home: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let name = if signal is .Int { "SIGINT" } else { "SIGTERM" }
+    let is_service = !(std.sys.Env.var("INVOCATION_ID") ?? "").is_empty()
+    let parent = proc_line("/proc/self/status", "PPid")
+    let parent_name = if parent.is_empty() { "" } else { proc_line("/proc/$parent/status", "Name") }
+    let load = std.text.split_whitespace(std.sys.Fs.read_text("/proc/loadavg") ?? "")
+    let extra = ""
+    // Markers for this process are gone by now. One that is left names another.
+    if std.sys.Fs.exists("$home/.gateway-takeover.json") ?? false { extra.push(" takeover_marker_present=other") }
+    if std.sys.Fs.exists("$home/.gateway-planned-stop.json") ?? false { extra.push(" planned_stop_marker_present=yes") }
+    let tracer = proc_line("/proc/self/status", "TracerPid")
+    if !tracer.is_empty() && tracer != "0" { extra.push(" tracer_pid=$tracer") }
+    let (who, manager) = (if is_service { "yes" } else { "no" }, if is_service { "systemd" } else { "none" })
+    "signal=$name under_systemd=$who supervisor=$manager parent_pid=${if parent.is_empty() { "?" } else { parent }} parent_name=${if parent_name.is_empty() { "?" } else { parent_name }} loadavg_1m=${if load.is_empty() { "?" } else { load[0].clone() }}$extra"
+}
+
+/// What a signal or a marker file asks of the run loop.
+pub enum Wish { Restart, End { returns: bool, unplanned: bool } }
+
+/// Hands every wish to `tell` until `is_over`. True when the first one to end was a signal nobody planned.
+pub fn watch_signals(watch: std.sys.SignalWatcher, home: str, tell: Wish -> (), is_over: || -> bool) -> bool
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Signals, std.Log } {
+    let pid = std.sys.Process.pid().to_u64()
+    let started = start_time(pid)
+    let first: Option<bool> = .None
+    while !is_over() {
+        let pause: u64 = if first.is_none() { 500_000_000 } else { 50_000_000 }
+        let received = std.sys.Signals.wait(watch, .Some(pause)) ?? .Some(std.sys.Signal.Term)
+        if received is .Some(.Usr1) {
+            std.Log.log(.Info, "gateway.run", "SIGUSR1 received (systemctl reload / hermes gateway restart): performing a graceful gateway restart — drain active turns, exit, supervisor relaunches. Not an in-process config reload.")
+            tell(.Restart)
+            continue
+        }
+        let planned = planned_stop(home, pid, started)
+        let takeover = planned_stop(home, pid, started, true)
+        if received.is_none() && planned.is_none() && takeover.is_none() { continue }
+        let unplanned = received is .Some(.Term) && planned.is_none() && takeover.is_none()
+        tell(.End { returns: planned == .Some(true), unplanned: first ?? unplanned })
+        if first.is_some() { continue }
+        first = .Some(unplanned)
+        let name = match received { .Some(.Int) => "SIGINT", .Some(_) => "SIGTERM", .None => "SIGTERM/SIGINT" }
+        let what = if takeover.is_some() { "as a planned --replace takeover — exiting cleanly" }
+            else if first == .Some(true) { "— initiating shutdown" } else { "as a planned gateway stop — exiting cleanly" }
+        std.Log.log(.Info, "gateway.run", "Received $name $what")
+        if received is .Some(signal) { std.Log.log(.Warn, "gateway.run", "Shutdown context: ${shutdown_context(signal, home)}") }
+    }
+    first ?? false
+}
+
+/// Bounds the way out. `ended` answers the exit code once the gateway itself is through; whatever still holds the process
+/// then has `grace_ms`, and no time at all when one more signal arrives. A process that lingers would keep the lock and
+/// refuse the next start. `leave` ends the process, and the task that runs this is cancelled when all went well.
+pub fn leave_in_time(grace_ms: u64, ended: || -> Option<u8>, leave: u8 -> ())
+    needs { std.sys.Signals, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    while ended().is_none() { std.tasks.sleep(std.time.millis(100)) ?? return }
+    let code = ended() ?? return
+    let watch = std.sys.Signals.open([.Int, .Term]) ?? return
+    defer { std.sys.Signals.close(move watch) ?? () }
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < grace_ms {
+        if (std.sys.Signals.try_recv(watch) ?? .None).is_some() { leave(code); return }
+        std.tasks.sleep(std.time.millis(50)) ?? return
+    }
+    std.Log.log(.Warn, "gateway.run", "Gateway teardown finished ${grace_ms / 1000}s ago but the process has not exited — forcing exit $code")
+    leave(code)
+}

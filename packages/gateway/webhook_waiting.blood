@@ -1,0 +1,223 @@
+/// GWY-452, GWY-453: events that wait a moment for others, so that a burst starts one run. On a route of the agent
+/// the newest event stands for the older ones about the same thing; a job gets every one of them.
+namespace hermes.gateway
+
+/// An event that waits.
+pub struct HeldEvent {
+    pub rule: std.json.Value
+    pub route: str
+    pub id: str
+    pub event: str
+    pub payload: std.json.Value
+    /// What a job is told of it. The agent's text is made when its run starts.
+    pub text: str = ""
+}
+
+/// Events that one run takes together.
+pub struct HeldGroup {
+    key: str
+    /// The job that takes all events. Without one the newest event wakes the agent.
+    job: str = ""
+    first_at: f64 = 0.0
+    due_at: f64 = 0.0
+    /// It takes no more events and starts as soon as the listener looks.
+    closed: bool = false
+    pub events: Vec<HeldEvent> = []
+}
+
+priv fn seconds_of(options: std.json.Value, name: str, otherwise: f64) -> f64 { (hermes.core.at(options, name) ?? .Null).as_f64() ?? otherwise }
+
+/// The settings of `coalesce` or `batch`. Only an object counts.
+fn block_of(rule: std.json.Value, name: str) -> Option<std.json.Value> {
+    match hermes.core.at(rule, name) { .Some(v) => if v.is_object() { .Some(v) } else { .None }, .None => .None }
+}
+
+priv fn python_text(v: std.json.Value) -> str { if v.as_str() is .Some(s) { "'$s'" } else { scalar(v) } }
+
+/// Why the route's `coalesce` or `batch` cannot be used, in upstream's words.
+fn wait_error(name: str, rule: std.json.Value) -> Option<str> {
+    let latest = hermes.core.at(rule, "coalesce") ?? .Null
+    if !latest.is_null() {
+        for other in ["deliver_only", "cron_job"] {
+            if is_set(rule, other) { return .Some("[webhook] Route '$name' combines $other with coalesce. Coalescing only applies to agent-mode routes.") }
+        }
+        if !latest.is_object() || hermes.core.text_or(latest, "key", "").trim().is_empty() {
+            return .Some("[webhook] Route '$name' has a coalesce block without a non-empty string 'key'. Set coalesce.key to a payload field (e.g. 'pull_request.number') or a template (e.g. '{repository.full_name}#{number}').")
+        }
+    }
+    let batch = hermes.core.at(rule, "batch") ?? .Null
+    if !batch.is_null() {
+        if !batch.is_object() { return .Some("[webhook] Route '$name' batch must be a mapping (window_seconds, max_wait_seconds, max_events).") }
+        if !is_set(rule, "cron_job") { return .Some("[webhook] Route '$name' sets batch without cron_job. Batching queues events for one cron job run; agent routes use coalesce instead.") }
+    }
+    for (block, options) in [("coalesce", latest.clone()), ("batch", batch.clone())] {
+        for field in ["window_seconds", "max_wait_seconds"] {
+            let v = hermes.core.at(options, field) ?? .Null
+            if v.is_null() || (v.as_str().is_none() && v.as_bool().is_none() && (v.as_f64() ?? 0.0) > 0.0) { continue }
+            return .Some("[webhook] Route '$name' $block.$field must be a positive number, got ${python_text(v)}.")
+        }
+    }
+    let most = hermes.core.at(batch, "max_events") ?? .Null
+    let n = std.num.parse_u64(most.encode()) ?? 0
+    if !most.is_null() && (n < 1 || n > 200) { return .Some("[webhook] Route '$name' batch.max_events must be an integer from 1 to 200, got ${python_text(most)}.") }
+    .None
+}
+
+/// What the events of a `coalesce` route have in common, or `.None` when this one lacks a field of the key:
+/// events of different things must not stand for one another.
+fn latest_key(rule: std.json.Value, route: str, event: str, payload: std.json.Value) -> Option<str> needs { std.sys.Fs } {
+    let key = hermes.core.text_or(block_of(rule, "coalesce") ?? return .None, "key", "").trim()
+    if key.is_empty() { return .None }
+    let text = hook_text(if key.contains("{") { key } else { "{$key}" }, payload, event, route, .Field)
+    if has_open_field(text) { .None } else { .Some("$route|$text") }
+}
+
+/// A group of one event, for [[Webhooks.hold]].
+fn HeldGroup.of(key: str, job: str, move event: HeldEvent) -> HeldGroup { HeldGroup { key: key.clone(), job: job.clone(), events: [event] } }
+
+/// Whether an earlier batch of this job is still on its way or running.
+priv fn Webhooks.is_busy(hooks: Webhooks, key: str, job: str) -> bool needs { HookActs } {
+    hooks.waiting.any({ g => g.key == key && g.closed }) || HookActs.is_busy(job)
+}
+
+/// Puts an event to the others of its group and says so to its sender.
+pub fn Webhooks.hold(mut hooks: Webhooks, one: HeldGroup) -> WebReply needs { HookActs, std.sys.Clock, std.sys.Fs } {
+    let time = now()
+    let is_batch = !one.job.is_empty()
+    let e = one.events[0].clone()
+    let options = block_of(e.rule, if is_batch { "batch" } else { "coalesce" }) ?? .Null
+    let place = hooks.waiting.len()
+    for i in 0..hooks.waiting.len() { if hooks.waiting[i].key == one.key && !hooks.waiting[i].closed { place = i } }
+    if place == hooks.waiting.len() { hooks.waiting.push(HeldGroup { key: one.key.clone(), job: one.job.clone(), first_at: time }) }
+    let most = if is_batch { hermes.core.uint_at(options, "max_events") ?? 20 } else { std.u64.MAX }
+    let is_full = hooks.waiting[place].events.len() >= most
+    if !is_full {
+        let due = hooks.waiting[place].due_at
+        // A batch that only waits for its job to end starts then, whoever joins it.
+        if due == 0.0 || due > time || !is_batch {
+            let last = hooks.waiting[place].first_at + seconds_of(options, "max_wait_seconds", 300.0)
+            let quiet = time + seconds_of(options, "window_seconds", 30.0)
+            hooks.waiting[place].due_at = if quiet < last { quiet } else if last > time { last } else { time }
+        }
+        if !is_batch {
+            // The older ones only count from here on.
+            for i in 0..hooks.waiting[place].events.len() { hooks.waiting[place].events[i].payload = .Null }
+        }
+        hooks.waiting[place].events.push(e.clone())
+        if hooks.waiting[place].events.len() >= most {
+            hooks.waiting[place].due_at = time
+            if !hooks.is_busy(one.key, one.job) { hooks.waiting[place].closed = true }
+        }
+    }
+    let o = hermes.core.Obj.new()
+    if !is_batch {
+        for (name, value) in [("status", "coalesced"), ("route", e.route.clone()), ("event", e.event.clone()), ("delivery_id", e.id.clone())] { o.text(name, value) }
+        return WebReply { status: 202, body: hermes.core.Obj.encode(move o) }
+    }
+    for (name, value) in [("route", e.route.clone()), ("cron_job", one.job.clone()), ("event", e.event.clone()), ("delivery_id", e.id.clone())] { o.text(name, value) }
+    o.uint("pending", if hooks.waiting[place].closed { 0 } else { hooks.waiting[place].events.len() })
+    o.flag("running", hooks.is_busy(one.key, one.job))
+    if is_full {
+        release_receipt(hooks.profile.home, e.route, e.id)
+        o.text("status", "error")
+        o.text("error", "Batch queue is full")
+        return WebReply { status: 429, body: hermes.core.Obj.encode(move o) }
+    }
+    o.text("status", "queued")
+    WebReply { status: 202, body: hermes.core.Obj.encode(move o) }
+}
+
+/// `POST /webhooks/<route>/batch`, signed like a delivery: what waits for the route's job, or its start right now.
+pub fn Webhooks.batch_control(mut hooks: Webhooks, route: str, r: WebRequest) -> WebReply needs { HookActs, std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log } {
+    let rule = match hooks.known(route, r) { .Reply(reply) => return reply, .Go(task) => task.rule.clone() }
+    if block_of(rule, "batch").is_none() { return problem(404, "Route $route has no batch queue") }
+    let data = if r.body.trim().is_empty() { hermes.core.Obj.new().done() } else { std.json.Value.parse(r.body) ?? form_fields(r.body) }
+    let action = if !data.is_object() { "" } else if hermes.core.at(data, "action") is .Some(v) { v.as_str() ?? "" } else { "status" }
+    if action != "status" && action != "flush" { return problem(400, "action must be 'status' or 'flush'") }
+    let job = scalar(hermes.core.at(rule, "cron_job") ?? .Null)
+    let key = batch_key(job)
+    let (count, is_started) = (0u64, false)
+    if action == "flush" {
+        for i in 0..hooks.waiting.len() {
+            if hooks.waiting[i].key != key || hooks.waiting[i].closed { continue }
+            count = hooks.waiting[i].events.len()
+            is_started = !hooks.is_busy(key, job)
+            hooks.waiting[i].due_at = now()
+            hooks.waiting[i].closed = is_started
+            break
+        }
+    }
+    let ids = hermes.core.Obj.new()
+    let pending: Vec<std.json.Value> = []
+    for g in hooks.waiting { if g.key == key && !g.closed { for e in g.events { pending.push(.Str(e.id.clone())) } } }
+    ids.text("route", route)
+    ids.text("cron_job", job)
+    ids.uint("pending", pending.len())
+    ids.list("delivery_ids", move pending)
+    ids.flag("running", hooks.is_busy(key, job))
+    if action == "flush" { ids.uint("flushed", count); ids.flag("started", is_started) }
+    WebReply { status: 200, body: hermes.core.Obj.encode(move ids) }
+}
+
+fn batch_key(job: str) -> str { "job|$job" }
+
+/// Takes out the groups whose time has come. One job runs one batch after the other. `everything`: the listener ends.
+pub fn Webhooks.take_due(mut hooks: Webhooks, everything: bool = false) -> Vec<HeldGroup> needs { HookActs, std.sys.Clock } {
+    let out: Vec<HeldGroup> = []
+    if hooks.waiting.is_empty() { return out }
+    let time = now()
+    let left: Vec<HeldGroup> = []
+    for g in hooks.waiting {
+        let is_due = everything || g.closed || g.due_at <= time
+        let must_wait = is_due && !everything && !g.job.is_empty() && (out.any({ o => o.key == g.key }) || HookActs.is_busy(g.job))
+        if is_due && !must_wait { out.push(g.clone()) } else { left.push(g.clone()) }
+    }
+    hooks.waiting = left
+    out
+}
+
+/// Starts the one run of a group. When nothing takes it, every event of it may be sent again.
+pub fn HeldGroup.start(g: HeldGroup, p: Profile) needs { Admission, HookActs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.Log } {
+    if g.events.is_empty() { return }
+    let e = g.events[g.events.len() - 1].clone()
+    let is_taken = if g.job.is_empty() {
+        hook_says(.Info, "coalesce settled group=${g.key} events=${g.events.len()} delivery=${e.id}")
+        Admission.accept_newest(p.name, e.route, e.id, e.event, e.payload, g.events.len())
+    } else {
+        hook_says(.Info, "batch start job=${g.job} profile=${p.name} events=${g.events.len()}")
+        HookActs.fire(g.job, p.batch_text(g.events))
+    }
+    if is_taken { return }
+    hook_says(.Error, "Waiting events of route ${e.route} were not taken and may be sent again")
+    for old in g.events { release_receipt(p.home, old.route, old.id) }
+}
+
+/// What the agent's prompt ends with when its event stands for older ones.
+pub fn merged_note(count: u64) -> str {
+    if count < 2 { return "" }
+    "\n\n(Note: $count webhook events for this item arrived in quick succession and were coalesced — this is the most recent one; earlier events are superseded.)"
+}
+
+/// Every event for the job, oldest first. Together they stay near the size one tool result may have: what small ones
+/// leave goes to the large ones.
+fn Profile.batch_text(p: Profile, events: [HeldEvent]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.Log } {
+    if events.len() == 1 {
+        let e = events[0]
+        return "This run was triggered by webhook event '${e.event}' on route '${e.route}' (not the schedule).\n\n${e.text}"
+    }
+    let sizes: Vec<u64> = []
+    for e in events { sizes.push(e.text.char_count()) }
+    sizes.sort_by({ a, b => a.cmp(b) })
+    let (left, share) = (MOST_CHARS, MOST_CHARS)
+    for i in 0..sizes.len() {
+        share = left / (sizes.len() - i)
+        left = left.saturating_sub(std.num.min(sizes[i], share))
+    }
+    let parts: Vec<str> = ["This run was triggered by ${events.len()} webhook events (not the schedule), queued together for one run. Handle every one of them."]
+    for i in 0..events.len() {
+        let e = events[i]
+        let text = if e.text.char_count() > share { p.hook_prompt(e.rule, e.route, e.event, e.payload, std.num.max(share, 1)) } else { e.text.clone() }
+        parts.push("### Event ${i + 1} of ${events.len()}: '${e.event}' on route '${e.route}' (delivery ${e.id})\n$text")
+    }
+    std.text.join(parts, "\n\n")
+}

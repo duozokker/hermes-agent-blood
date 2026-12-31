@@ -1,0 +1,112 @@
+/// GWY-445, GWY-454: the two programs a webhook route can start: its own script, and `gh`.
+namespace hermes.gateway
+
+priv const HOOK_LOG: str = "gateway.platforms.webhook"
+
+fn hook_says(level: std.log.Level, text: str) needs { std.Log } { std.Log.log(level, HOOK_LOG, "[webhook] $text") }
+
+/// A program on the profile's own search path. Without one the system would look along this process's.
+priv fn Profile.program(p: Profile, name: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in (p.env.get("PATH") ?? "/usr/local/bin:/usr/bin:/bin").split(":") {
+        let path = std.path.join(dir, name)
+        let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => continue }
+        if path.starts_with("/") && stat.kind is .File && stat.mode & 0o111 != 0 { return .Some(path) }
+    }
+    .None
+}
+
+/// The script as a real path inside the profile's `scripts` folder.
+priv fn hook_script_path(p: Profile, script: str) -> Result<str, str> needs { std.sys.Fs } {
+    let root = std.path.join(p.home, "scripts")
+    root = std.sys.Fs.resolve(root) ?? root
+    let path = script.trim()
+    let user = p.env.get("HOME") ?? ""
+    if path.starts_with("~/.hermes/") { path = std.path.join(p.home, path[10..].clone()) }
+    else if path.starts_with("~/") && !user.is_empty() { path = std.path.join(user, path[2..].clone()) }
+    if !path.starts_with("/") { path = std.path.join(root, path) }
+    path = std.path.normalize(path)
+    path = std.sys.Fs.resolve(path) ?? path
+    if !path.starts_with("$root/") { return .Err("script path resolves outside $root") }
+    let .Ok(stat) = try std.sys.Fs.stat(path) else { return .Err("script not found: $path") }
+    if stat.kind is .File { .Ok(path) } else { .Err("script path is not a file: $path") }
+}
+
+/// What the script made of the event, or `.None` when it drops it. It gets the event as JSON on its standard input.
+pub fn run_hook_script(p: Profile, script: str, payload: std.json.Value, seconds: u64) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Process, hermes.core.Settings, HookActs, std.Log }
+{
+    let path = match hook_script_path(p, script) { .Ok(at) => at, .Err(why) => { hook_says(.Warn, "script ignored webhook: $why"); return .None } }
+    let lower = std.text.ascii_lower_str(path)
+    let shell = if lower.ends_with(".sh") || lower.ends_with(".bash") { "bash" } else { "python3" }
+    let .Some(program) = p.program(shell) else { hook_says(.Warn, "script ignored webhook: $shell not found on PATH"); return .None }
+    let cmd = std.sys.command(program)
+    cmd.args = [path.clone()]
+    cmd.cwd = std.path.parent(path) ?? p.home.clone()
+    cmd.timeout_ns = seconds * 1_000_000_000
+    let own: Vec<hermes.terminal.EnvVar> = []
+    for name in p.env.keys_view() { own.push(hermes.terminal.EnvVar { name: name.clone(), value: p.env.get(name) ?? "" }) }
+    // What a command in the terminal starts with, so no credentials.
+    let ctx = hermes.core.ToolContext { session_id: "", call_id: "", platform: "webhook", workdir: cmd.cwd.clone() }
+    cmd.env = .Some(hermes.terminal.env_lines(hermes.terminal.child_env(own, ctx)))
+    let out = hermes.plugins.subprocess(cmd, payload.encode()) catch { e => {
+        hook_says(.Warn, if e.kind is .TimedOut { "script timed out: $path" } else { "script execution failed: ${e.kind.message()}" })
+        return .None
+    } }
+    let said = HookActs.clean(out.stdout.trim())
+    let code = match out.status { .Code(n) => n.to_i64(), .Signal(n) => -n.to_i64(), _ => -1 }
+    if code != 0 {
+        let why = HookActs.clean(out.stderr.trim())
+        let name = std.path.file_name(path) ?? path
+        // A veto says why. A script that says nothing at all probably never started.
+        hook_says(if said.is_empty() && why.is_empty() { .Warn } else { .Info }, "script ignored webhook path=$name code=$code stderr=${hermes.core.clip(why, 200)}")
+        return .None
+    }
+    if said.is_empty() || said == "[SILENT]" { return .None }
+    let made = std.json.Value.parse(said) ?? {
+        let o = hermes.core.Obj.new()
+        hermes.core.each_field(payload) { name, value => o.put(name, value.clone()) }
+        o.text("script_output", said)
+        o.done()
+    }
+    if !made.is_object() { hook_says(.Warn, "script stdout must be a JSON object or text"); return .None }
+    if hermes.core.flag_at(made, "[SILENT]") == .Some(true) || hermes.core.flag_at(made, "__hermes_ignore__") == .Some(true) { return .None }
+    .Some(made)
+}
+
+priv fn is_repo_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+/// Posts `text` under a pull request or an issue with the GitHub CLI and this profile's own login. `.Some`: why not.
+pub fn github_comment(p: Profile, repo: str, number: str, text: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.Log } {
+    let why = if repo.is_empty() || number.is_empty() { "Missing repo or pr_number" }
+        else if (std.num.parse_u64(number.trim()) ?? 0) == 0 { "Invalid pr_number" }
+        else if repo.split("/").len() != 2 || repo.split("/").any({ part => !is_repo_name(part) }) { "Invalid repo format" }
+        else { "" }
+    if !why.is_empty() { hook_says(.Error, "github_comment delivery: $why"); return .Some(why) }
+    let .Some(program) = p.program("gh") else {
+        hook_says(.Error, "'gh' CLI not found — install GitHub CLI for github_comment delivery")
+        return .Some("gh CLI not installed")
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = ["pr", "comment", number.trim(), "--repo", repo.clone(), "--body", text.clone()]
+    cmd.cwd = p.home.clone()
+    cmd.timeout_ns = 30_000_000_000
+    let env: Vec<str> = []
+    for name in p.env.keys_view() { env.push("$name=${p.env.get(name) ?? ""}") }
+    cmd.env = .Some(env)
+    let out = hermes.plugins.subprocess(cmd, "") catch { e => {
+        why = e.kind.message()
+        hook_says(.Error, "github_comment delivery error: $why")
+        return .Some(why)
+    } }
+    if out.status is .Code(0) { hook_says(.Info, "Posted comment on $repo#${number.trim()}"); return .None }
+    why = out.stderr.trim()
+    hook_says(.Error, "gh pr comment failed: $why")
+    .Some(if why.is_empty() { "gh pr comment failed" } else { why })
+}

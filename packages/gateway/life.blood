@@ -1,0 +1,175 @@
+/// What one life of the gateway leaves for the next: when it started, whether it ended by itself, and when it was last
+/// seen alive. None of it may stop a gateway, so a file that cannot be read or written counts as absent.
+namespace hermes.gateway
+
+/// Too many starts in a short time. The next one waits `backoff` seconds.
+pub struct Storm { pub starts: u64, pub window: f64, pub backoff: f64 }
+
+/// Notes this start in `gateway-starts.log`. `gateway.respawn_storm` or the environment sets the limits; 0 starts turns it off.
+pub fn Profile.count_start(p: Profile, at: f64) -> Option<Storm> needs { std.sys.Fs } {
+    let limits = p.setting("respawn_storm")
+    let most = (limits.get("max_starts") ?? std.json.Value.Null).as_i64() ?? 5
+    let window = (limits.get("window_seconds") ?? std.json.Value.Null).as_f64() ?? 120.0
+    most = (p.env.get("HERMES_GATEWAY_MAX_STARTS") ?? "").trim().parse_i64() ?? most
+    window = std.num.parse_f64((p.env.get("HERMES_GATEWAY_START_WINDOW_S") ?? "").trim()) ?? window
+    if most <= 0 { return .None }
+    let path = std.path.join(p.home, "gateway-starts.log")
+    let all: Vec<f64> = []
+    for line in (std.sys.Fs.read_text(path) ?? "").split("\n") {
+        if (try std.num.parse_f64(line.trim())) is .Ok(t) { if std.f64.is_finite(t) { all.push(t) } }
+    }
+    all.push(at)
+    let recent: u64 = 0
+    for t in all { if at - t <= window { recent += 1 } }
+    let kept = std.num.max(most.to_u64() * 4, 40)
+    let text = ""
+    for i in (if all.len() > kept { all.len() - kept } else { 0u64 })..all.len() { text.push("${std.json.Value.from_f64(all[i]).encode()}\n") }
+    write_private(path, text) ?? ()
+    if recent <= most.to_u64() { return .None }
+    let backoff: f64 = 5.0
+    for _ in 0..std.num.min(recent - most.to_u64(), 6) { backoff = backoff * 2.0 }
+    .Some(Storm { starts: recent, window, backoff: std.f64.min(300.0, backoff) })
+}
+
+pub fn Storm.text(s: Storm) -> str {
+    "Gateway (re)started ${s.starts} times in ${s.window.to_u64()}s — backing off ${s.backoff.to_u64()}s to break a respawn storm."
+}
+
+priv fn life_path(home: str) -> str { std.path.join(home, "state/gateway.lifecycle.json") }
+priv fn pulse_path(home: str) -> str { std.path.join(home, "state/gateway.heartbeat") }
+
+/// The kernel's name of this process's pid namespace, `4026531836`. A pid means nothing in another one.
+pub fn pid_namespace() -> Option<str> needs { std.sys.Fs } {
+    let link = std.sys.Fs.read_link("/proc/self/ns/pid") ?? return .None
+    let inner = link.split_once("[") ?? return .None
+    .Some(inner.after.replace("]", ""))
+}
+
+/// The start of a process in seconds since 1970, as the kernel counts it.
+priv fn born(pid: u64) -> Option<f64> needs { std.sys.Fs } {
+    let ticks = start_time(pid)?
+    for line in (std.sys.Fs.read_text("/proc/stat") ?? "").split("\n") {
+        if line.starts_with("btime ") { return .Some((std.num.parse_u64(line[6..].trim()) ?? return .None).to_f64() + ticks.to_f64() / 100.0) }
+    }
+    .None
+}
+
+/// Numbers in KiB from a file of `Name: 12 kB` lines, under the names they get in the record.
+priv fn sizes(path: str, wanted: [(str, str)]) -> Vec<(str, u64)> needs { std.sys.Fs } {
+    let found: Vec<(str, u64)> = []
+    for line in (std.sys.Fs.read_text(path) ?? "").split("\n") {
+        for (name, key) in wanted {
+            if !line.starts_with("$name:") { continue }
+            let words = std.text.split_whitespace(line[name.len() + 1..])
+            let size: Option<u64> = if words.is_empty() { .None } else { (try std.num.parse_u64(words[0])).ok() }
+            if size is .Some(n) { found.push((key.clone(), n)) }
+        }
+    }
+    found
+}
+
+priv fn memory() -> std.json.Value needs { std.sys.Fs } {
+    let out = hermes.core.Obj.new()
+    for (key, n) in sizes("/proc/self/status", [("VmRSS", "rss_kib")]) { out.uint(key, n) }
+    let swap: (u64, u64) = (0, 0)
+    for (key, n) in sizes("/proc/meminfo", [("MemTotal", "mem_total_kib"), ("MemAvailable", "mem_available_kib"), ("SwapTotal", "total"), ("SwapFree", "free")]) {
+        match key { "total" => { swap.0 = n }, "free" => { swap.1 = n }, _ => out.uint(key, n) }
+    }
+    if swap.0 >= swap.1 { out.uint("swap_used_kib", swap.0 - swap.1) }
+    hermes.core.Obj.done(move out)
+}
+
+/// Less than 64 MiB or 5 % left at the last sign of life: the kernel may have ended the process.
+priv fn was_short_of_memory(mem: std.json.Value) -> bool {
+    let .Some(left) = hermes.core.uint_at(mem, "mem_available_kib") else { return false }
+    let total = hermes.core.uint_at(mem, "mem_total_kib") ?? 0
+    left < 65536 || (total > 0 && left * 20 < total)
+}
+
+priv fn save_state(path: str, move record: hermes.core.Obj) needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? return) ?? ()
+    write_atomic(path, hermes.core.Obj.encode(move record)) ?? ()
+}
+
+/// One line in `logs/gateway-exit-diag.log`. `HERMES_GATEWAY_EXIT_DIAG=0` turns the notes of a normal run off.
+pub fn exit_note(home: str, tag: str, facts: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let line = hermes.core.Obj.new()
+    line.text("ts", std.time.format_rfc3339(std.sys.Clock.wall()))
+    line.text("tag", tag)
+    line.uint("pid", std.sys.Process.pid().to_u64())
+    hermes.core.each_field(facts) { k, v => line.put(k, v.clone()) }
+    std.sys.Fs.make_dir_all(std.path.join(home, "logs")) ?? ()
+    let file = std.path.OsPath.from_str(std.path.join(home, "logs/gateway-exit-diag.log"))
+    let fd = std.sys.Fs.open_mode_os(file, .Append, 0o600) ?? return
+    std.sys.Fs.write_all(fd, "${line.encode()}\n") ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Claims `state/gateway.lifecycle.json` for this process. The caller holds `gateway.lock`, so a claim that still says
+/// "running" belongs to a process that was killed: what is known of its end is noted and returned.
+pub fn begin_life(home: str) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let before = read_object(life_path(home)) ?? std.json.Value.Null
+    let phase = hermes.core.text_or(before, "phase", "")
+    let claim = hermes.core.Obj.new()
+    let pid = std.sys.Process.pid().to_u64()
+    claim.text("phase", "running")
+    claim.uint("pid", pid)
+    claim.text_opt("pidns", pid_namespace())
+    claim.float("start_time", now())
+    claim.text("started_at", std.time.format_rfc3339(std.sys.Clock.wall()))
+    if born(pid) is .Some(t) { claim.float("create_time", t) }
+    let found: Option<std.json.Value> = .None
+    let reason = hermes.core.text_or(before, "exit_reason", "")
+    if phase == "running" {
+        let facts = hermes.core.Obj.new()
+        for (from, to) in [("pid", "prior_pid"), ("started_at", "prior_started_at"), ("start_time", "prior_start_time")] {
+            facts.put(to, before.get(from) ?? std.json.Value.Null)
+        }
+        let pulse = read_object(pulse_path(home)) ?? std.json.Value.Null
+        if hermes.core.text_at(pulse, "updated_at") is .Some(t) { facts.text("last_heartbeat_at", t) }
+        if hermes.core.at(pulse, "mem") is .Some(mem) {
+            facts.put("last_heartbeat_mem", mem.clone())
+            if was_short_of_memory(mem) { facts.flag("suspected_oom", true); claim.flag("prior_suspected_oom", true) }
+        }
+        claim.flag("prior_unclean_exit", true)
+        let seen = hermes.core.Obj.done(move facts)
+        exit_note(home, "gateway.previous_unclean_exit", seen)
+        found = .Some(seen)
+    } else if phase == "exited" && (reason == "loop_liveness_watchdog" || reason == "shutdown_watchdog") {
+        claim.text("prior_exit_reason", reason)
+        let facts = hermes.core.Obj.new()
+        for (from, to) in [("pid", "prior_pid"), ("exit_code", "prior_exit_code"), ("exited_at", "prior_exited_at")] {
+            facts.put(to, before.get(from) ?? std.json.Value.Null)
+        }
+        facts.text("prior_exit_reason", reason)
+        exit_note(home, "gateway.previous_watchdog_exit", hermes.core.Obj.done(move facts))
+    }
+    save_state(life_path(home), move claim)
+    found
+}
+
+/// Says that this life ended by itself. A claim of another process stays as it is.
+pub fn end_life(home: str, code: u8, reason: str = "graceful_shutdown") needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let claim = read_object(life_path(home)) ?? return
+    let pid = std.sys.Process.pid().to_u64()
+    if hermes.core.uint_at(claim, "pid") is .Some(owner) && owner != pid { return }
+    let done = hermes.core.Obj.new()
+    done.text("phase", "exited")
+    done.uint("pid", pid)
+    done.uint("exit_code", code.to_u64())
+    done.text("exit_reason", reason)
+    done.text("exited_at", std.time.format_rfc3339(std.sys.Clock.wall()))
+    for key in ["start_time", "create_time"] { if hermes.core.at(claim, key) is .Some(v) { done.put(key, v.clone()) } }
+    save_state(life_path(home), move done)
+}
+
+/// Written every 30 seconds by the loop that answers messages, so that a file that ages shows a loop that hangs.
+pub fn heartbeat(home: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let pulse = hermes.core.Obj.new()
+    pulse.uint("pid", std.sys.Process.pid().to_u64())
+    pulse.text("updated_at", std.time.format_rfc3339(std.sys.Clock.wall()))
+    pulse.float("monotonic", std.sys.Clock.now().to_f64() / 1000000000.0)
+    if born(std.sys.Process.pid().to_u64()) is .Some(t) { pulse.float("start_time", t) }
+    pulse.put("mem", memory())
+    save_state(pulse_path(home), move pulse)
+}

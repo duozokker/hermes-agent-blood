@@ -5,6 +5,37 @@ pub struct SideRoutes {
     pub main: Vec<ResolvedRoute>
     pub tasks: Map<str,Vec<ResolvedRoute>>
     pub proxy_error: str = ""
+    /// Who may look at pictures for a main model that cannot.
+    pub helpers: Vec<ResolvedRoute> = []
+}
+
+priv const FREE_ROUTER_MODEL: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
+
+/// The model of OpenRouter where a side request has no other place to go. The default config has an empty one.
+priv fn router_model() -> str needs { hermes.core.Settings } {
+    let chosen = hermes.core.setting_text("auxiliary.openrouter_model","").trim()
+    if chosen == "" { FREE_ROUTER_MODEL.clone() } else { chosen }
+}
+
+/// Seconds in the config, as a number or as text; 0 for anything else.
+priv fn config_ms(cfg: std.json.Value, key: str) -> u64 {
+    seconds_ms(match hermes.core.at(cfg,key) { .Some(.Str(text)) => text.clone(), .Some(v) => v.encode(), .None => "" })
+}
+
+/// How long the server may stay silent, in milliseconds: `auxiliary.<task>.timeout`, else upstream's time for the task.
+/// 0 for a task upstream does not know, which keeps the limits of the wire.
+priv fn side_timeout(task: str, cfg: std.json.Value) -> u64 {
+    let ms = config_ms(cfg,"timeout")
+    if ms > 0 { return ms }
+    let seconds: u64 = match task {
+        "memory_query_rewrite" => 8, "group_router" => 20,
+        "approval" | "mcp" | "title_generation" | "tts_audio_tags" => 30,
+        "profile_describer" | "goal_judge" | "monitor" => 60,
+        "vision" | "voice_chat" | "triage_specifier" | "background_review" => 120,
+        "kanban_decomposer" => 180, "curator" => 600, "moa_reference" | "moa_aggregator" => 900,
+        _ => 0,
+    }
+    seconds * 1_000
 }
 
 priv fn same_origin(a: str, b: str) -> bool {
@@ -37,13 +68,13 @@ priv fn discover_side(mut routes: Vec<ResolvedRoute>, auth: std.json.Value)
     for id in ids {
         let .Some(p) = provider(id) else { continue }
         let model = match id {
-            "openrouter" => hermes.core.setting_text("auxiliary.openrouter_model","nvidia/nemotron-3-ultra-550b-a55b:free"),
+            "openrouter" => router_model(),
             "nous" => "google/gemini-3.6-flash",
             "custom" => if cfg.model == "" { "gpt-4o-mini" } else { cfg.model.clone() },
             _ => p.aux_model.clone(),
         }
         let opts = RouteOptions { provider:id.clone(),model }
-        if (try resolve_route(opts,auth)) is .Ok(r) && r.route.api_key != "no-key-required" {
+        if (try resolve_route(opts,auth)) is .Ok(r) && (id == "custom" && route_host(r.route.base_url) != "openrouter.ai" || r.route.api_key != "no-key-required") {
             add_side_fallback(mut routes,r)
             if !routes.is_empty() { return }
         }
@@ -139,40 +170,120 @@ pub fn side_routes(main: [ResolvedRoute], auth: std.json.Value) -> SideRoutes
             break
         }
     }
-    SideRoutes { main:side_task(main,.Null,auth), tasks, proxy_error }
+    let helpers: Vec<ResolvedRoute> = []
+    if !main.is_empty() {
+        helpers = picture_helpers(main[0].provider,auth)
+        for i in 0..helpers.len() {
+            helpers[i].home = main[0].home.clone()
+            helpers[i].route.session = main[0].route.session.clone()
+            helpers[i].route.cache_scope = main[0].route.cache_scope.clone()
+        }
+    }
+    SideRoutes { main:side_task(main,.Null,auth), tasks, proxy_error, helpers }
 }
 
 pub layer Auxiliary(plan: SideRoutes): hermes.core.SideModel
     needs { std.sys.Fs, std.sys.Process, Wire, hermes.core.Settings, std.sys.Clock, hermes.core.Front }
 {
     let cache: std.sync.Shared<std.sync.Mutex<RouteState>> = std.sync.Shared.new_mutex<RouteState>(RouteState.new())
-    fn ask(task: str, messages: Vec<hermes.core.Message>) -> str fails { hermes.core.ModelError } {
-        let req = hermes.core.ModelRequest { model:"",messages:messages.clone() }
-        let reply = ask_side(cache,plan,task,move req)?
-        let text = reply.message.plain()
-        if text.trim() == "" { return reply.message.reasoning ?? "" }
-        text
-    }
+    fn ask(task: str, messages: Vec<hermes.core.Message>) -> str fails { hermes.core.ModelError } { side_text(cache,plan,task,messages)? }
     fn complete(task: str, req: hermes.core.ModelRequest) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
         ask_side(cache,plan,task,req.clone())?
     }
+}
+
+/// What side requests found out that holds longer than a turn: accounts without money and warnings already given.
+pub struct SideMemory {
+    priv cooldowns: Map<str,(u64,u64)>
+    priv warnings: Vec<str>
+    /// Requests under way, by task.
+    priv running: Map<str,u64>
+}
+
+pub fn SideMemory.shared() -> std.sync.Shared<std.sync.Mutex<SideMemory>> {
+    std.sync.Shared.new_mutex<SideMemory>(SideMemory { cooldowns:Map.new(),warnings:[],running:Map.new() })
+}
+
+/// `Auxiliary` for a program that makes the layer anew for every turn.
+pub layer AuxiliaryKept(plan: SideRoutes, memory: std.sync.Shared<std.sync.Mutex<SideMemory>>): hermes.core.SideModel
+    needs { std.sys.Fs, std.sys.Process, Wire, hermes.core.Settings, std.sys.Clock, hermes.core.Front }
+{
+    let cache: std.sync.Shared<std.sync.Mutex<RouteState>> = recalled_side(memory)
+    fn ask(task: str, messages: Vec<hermes.core.Message>) -> str fails { hermes.core.ModelError } {
+        await_turn(memory,task)?
+        defer leave_turn(memory,task)
+        defer keep_side(cache,memory)
+        side_text(cache,plan,task,messages)?
+    }
+    fn complete(task: str, req: hermes.core.ModelRequest) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        await_turn(memory,task)?
+        defer leave_turn(memory,task)
+        defer keep_side(cache,memory)
+        ask_side(cache,plan,task,req.clone())?
+    }
+}
+
+/// Waits while `auxiliary.<task>.max_concurrency` requests of the task are under way. Vision has the key for its pictures.
+priv fn await_turn(memory: std.sync.Shared<std.sync.Mutex<SideMemory>>, task: str) needs { hermes.core.Settings, std.sys.Clock, hermes.core.Front } fails { hermes.core.ModelError } {
+    let limit = if task == "vision" { 0 } else { hermes.core.setting_uint("auxiliary.$task.max_concurrency",0) }
+    while !take_turn(memory,task,limit) { wait_ms(50)? }
+}
+
+priv fn take_turn(memory: std.sync.Shared<std.sync.Mutex<SideMemory>>, task: str, limit: u64) -> bool {
+    std.sync.Shared.with_mutex<SideMemory,bool>(memory,{ mut m =>
+        let count = m.running.lookup(task) ?? 0
+        if limit > 0 && count >= limit { false } else { let _ = m.running.insert(task.clone(),count+1); true }
+    })
+}
+
+priv fn leave_turn(memory: std.sync.Shared<std.sync.Mutex<SideMemory>>, task: str) {
+    std.sync.Shared.with_mutex<SideMemory,()>(memory,{ mut m =>
+        let _ = m.running.insert(task.clone(),(m.running.lookup(task) ?? 0).saturating_sub(1))
+    })
+}
+
+priv fn recalled_side(memory: std.sync.Shared<std.sync.Mutex<SideMemory>>) -> std.sync.Shared<std.sync.Mutex<RouteState>> {
+    let known = std.sync.Shared.with_mutex(memory) { mut m => m.clone() }
+    let state = RouteState.new()
+    state.cooldowns = known.cooldowns.clone()
+    state.warnings = known.warnings.clone()
+    std.sync.Shared.new_mutex<RouteState>(move state)
+}
+
+priv fn keep_side(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, memory: std.sync.Shared<std.sync.Mutex<SideMemory>>) {
+    let (cooldowns,warnings) = std.sync.Shared.with_mutex(cache) { mut state => (state.cooldowns.clone(),state.warnings.clone()) }
+    std.sync.Shared.with_mutex(memory) { mut m =>
+        m.cooldowns = cooldowns.clone()
+        m.warnings = warnings.clone()
+    }
+}
+
+priv fn side_text(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, plan: SideRoutes, task: str, messages: Vec<hermes.core.Message>) -> str
+    needs { std.sys.Fs, std.sys.Process, Wire, hermes.core.Settings, std.sys.Clock, hermes.core.Front } fails { hermes.core.ModelError }
+{
+    let reply = ask_side(cache,plan,task,hermes.core.ModelRequest { model:"",messages:messages.clone() })?
+    let text = reply.message.plain()
+    if text.trim() == "" { return reply.message.reasoning ?? "" }
+    text
 }
 
 priv fn ask_side(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, plan: SideRoutes, task: str, move req: hermes.core.ModelRequest) -> hermes.core.ModelReply
     needs { std.sys.Fs, std.sys.Process, Wire, hermes.core.Settings, std.sys.Clock, hermes.core.Front } fails { hermes.core.ModelError }
 {
     let routes = plan.tasks.get(task) ?? plan.main.clone()
+    let cfg = hermes.core.Settings.value("auxiliary.$task") ?? hermes.core.at(hermes.core.Settings.value("auxiliary") ?? .Null,task) ?? .Null
+    let own = route_options(cfg)
     // The second try of a summary is compaction too.
     let compaction = task == "compression" || task == hermes.compact.MAIN_TASK
     // A summary may stay silent as long as `compression.context_timeout_seconds` allows.
-    let silence: u64 = if compaction { hermes.compact.patience() * 1_000 } else { 0 }
+    let silence: u64 = if compaction { hermes.compact.patience() * 1_000 } else { side_timeout(task,cfg) }
     for i in 0..routes.len() {
         routes[i].route.is_side = true
         routes[i].route.idle_ms = silence
+        routes[i].route.progress_ms = config_ms(cfg,"no_progress_timeout")
     }
-    let cfg = hermes.core.Settings.value("auxiliary.$task") ?? hermes.core.at(hermes.core.Settings.value("auxiliary") ?? .Null,task) ?? .Null
     if plan.proxy_error != "" { fail hermes.core.ModelError { kind:.BadRequest,message:plan.proxy_error.clone() } }
-    let base = route_options(cfg).base_url
+    let base = own.base_url.clone()
     if (base.starts_with("https://") || base.starts_with("http://")) && (try std.url.parse(base)).is_err() {
         let display = if base.contains("@") { "***" } else { base.clone() }
         fail hermes.core.ModelError { kind:.BadRequest,message:"Malformed custom endpoint URL: '$display'. Run `hermes setup` or `hermes model` and enter a valid http(s) base URL." }
@@ -190,6 +301,20 @@ priv fn ask_side(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, plan: SideR
     // send_chain takes each model from its route. A sampling hint applies only to the first.
     if req.model != "" { routes[0].set_model(req.model) }
     else { req.model = routes[0].model.clone() }
+    let is_auto = !plan.main.is_empty() && base == "" && (own.provider == "" || own.provider.lower() == "auto")
+    let has_model = is_auto && (own.model != "" && own.model.lower() != "auto" || routes[0].model != plan.main[0].model)
+    if task == "title_generation" && is_auto && !has_model && hermes.core.flag_at(cfg,"prefer_fast_model") == .Some(true) {
+        let small = fast_route_model(routes[0])
+        if small != "" {
+            routes[0].set_model(small)
+            req.model = small
+        }
+    }
+    if task == "vision" && is_auto {
+        routes = picture_routes(routes,plan.helpers,plan.main[0].model,has_model)
+        for i in 0..routes.len() { routes[i].route.is_side = true }
+        req.model = routes[0].model.clone()
+    }
     if compaction {
         let eligible: Vec<ResolvedRoute> = [routes[0].clone()]
         for i in 1..routes.len() {

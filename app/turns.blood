@@ -29,6 +29,18 @@ priv fn inputs_for(turn: hermes.core.TurnRequest, profile: hermes.plugins.Profil
     i
 }
 
+/// How many rounds a turn may take: what the caller asked for, else `agent.max_turns`. 0 is no limit.
+priv fn turn_cap(asked: Option<u64>) -> Option<u64> needs { hermes.core.Settings } {
+    if asked is .Some(n) { return if n == 0 { .None } else { .Some(n) } }
+    hermes.config.turn_limit(hermes.core.Settings.value("agent.max_turns") ?? .Null)
+}
+
+test "a turn is limited by its caller, then by the settings, and 0 lifts the limit" {
+    let values = std.json.Value.parse(r#"{"agent":{"max_turns":5}}"#)?
+    provide { hermes.config.LoadedSettings(values) } { assert turn_cap(.None) == .Some(5) && turn_cap(.Some(3)) == .Some(3) && turn_cap(.Some(0)).is_none() }
+    provide { hermes.core.Settings.None } { assert turn_cap(.None).is_none() }
+}
+
 /// `<section>.write_approval` as it stands now: /memory and /skills switch it while the program runs. A config.yaml
 /// that cannot be read and names the switch holds the write back: that can still be approved, a saved one is saved.
 fn holds_writes(home: str, section: str, before: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -104,18 +116,27 @@ pub layer Agent(start: Startup, path: str, folding: std.sync.Shared<std.sync.Mut
     hermes.llm.Wire, http.Client, hermes.net.Targets, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio,
     std.tasks.Tasks, std.sys.Threads, std.os.Libc, pty.PtySys, hermes.plugins.Processes, hermes.socket.Sockets,
     std.sys.Net, http.HostLookup, Mcp, Background, hermes.connectors.Servers, hermes.safety.Approvals, Logins, std.Log, hermes.llm.WindowProbe, hermes.web.Relay, hermes.browser.Rooms, hermes.browser.LiveBrowser,
+    hermes.agent.Subagents, hermes.core.Courier, CronDesk,
 } {
 
     let terminal: hermes.terminal.State = hermes.terminal.State.new()
     defer hermes.terminal.State.close(move terminal)
     let seen: std.sync.Mutex<Map<str, hermes.skills.Views>> = std.sync.Mutex.new(Map.new<str, hermes.skills.Views>())
     let counts: std.sync.Mutex<Map<str, hermes.learn.Counters>> = std.sync.Mutex.new(Map.new<str, hermes.learn.Counters>())
+    let asides: std.sync.Shared<std.sync.Mutex<hermes.llm.SideMemory>> = hermes.llm.SideMemory.shared()
+    /// What the card for proposed jobs came to, told to the model with its next turn.
+    let job_notes: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new(Map.new<str, str>())
 
     fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
         let start = Logins.now(start)
-        provide { std.sys.Env.Fixed(start.env.clone()), hermes.core.Front.On(turn.turn_id), hermes.core.Front.Timed, FrontLog(turn.session_id) } {
+        let more = std.sync.Shared.new_mutex(false)
+        defer std.sync.Shared.release_mutex(move more)
+        let held = std.sync.Shared.new_mutex(Vec.new<hermes.cron.Record>())
+        defer std.sync.Shared.release_mutex(move held)
+        provide { std.sys.Env.Fixed(start.env.clone()), hermes.core.Front.On(turn.turn_id), hermes.core.Front.Timed, FrontLog(turn.session_id), Steers(more) } {
             Background.begin(turn.session_id)
             let options = hermes.llm.RouteOptions { model: turn.model.clone(), provider: turn.provider.clone() }
+            let start = Startup { auth: hermes.llm.renewed_logins(start.plugins.profile.home, options, start.auth), ..start.clone() }
             let routes = hermes.llm.session_chain(start.plugins.profile.home, turn.session_id, options, start.auth) catch { e => return failed(e.message) }
             if routes.is_empty() { return failed("No model configured") }
             let side = hermes.llm.side_routes(routes, start.auth)
@@ -158,6 +179,11 @@ pub layer Agent(start: Startup, path: str, folding: std.sync.Shared<std.sync.Mut
             for entry in servers { search.sources.insert(entry.1.name.clone(), "mcp-${entry.0}") }
             let selection = selection_for(start, turn, i, servers, window)
             offer_lent(mut selection, lent)
+            let job = job_turn(turn, start.launch, job_tool_enabled(selection), CronDesk.bot(turn.session_id))
+            let schedule = cron_place(start)
+            let origin = CronDesk.origin(turn.session_id)
+            i.cron_granted = hermes.safety.Approvals.grant_of(i.session_id, "cron_create").is_some()
+            i.proactive_cron = job.offered && !job.who.unwatched && !job.silent && hermes.rules.may_propose(hermes.core.Settings.value("cron"))
             let shell = hermes.terminal.read_env()
             let files = hermes.tools.file_options(start.settings, hermes.terminal.env_get(shell, "TERMINAL_ENV"))
             memory.backend = files.backend.clone()
@@ -177,7 +203,7 @@ pub layer Agent(start: Startup, path: str, folding: std.sync.Shared<std.sync.Mut
                 PrivateJournal(keys),
                 Guards(p, i.home, turn.platform, start.env), KanbanFront(kanban.clone(), kanban_nudge),
                 TurnCheckpoints(checkpoint_config(i.home, start.checkpoints), p),
-                Outages(path), hermes.llm.PersistentFallbackModel(routes), hermes.plugins.ApiHooks(i.session_id, turn.turn_id, turn.platform, routes[0].provider), hermes.llm.Auxiliary(side), hermes.compact.Patient,
+                Outages(path), hermes.llm.PersistentFallbackModel(routes), hermes.plugins.ApiHooks(i.session_id, turn.turn_id, turn.platform, routes[0].provider), hermes.llm.AuxiliaryKept(side, asides), hermes.compact.Patient,
                 hermes.plugins.Live(start.plugins),
             // One list hands every layer the fully wrapped service. The answers use the side model and the plugins'
             // hooks, which need a front, and the tool rules need the answers: three lists, or they form a circle.
@@ -192,7 +218,7 @@ pub layer Agent(start: Startup, path: str, folding: std.sync.Shared<std.sync.Mut
                 hermes.terminal.Sessions(terminal, shell), hermes.skills.LockedSkills(skills, i.environment.user_home, files.backend == "local", views),
                 RecordChecks(i.home, verify, start.env, keys), Verify(i.home, verify, start.env),
                 hermes.connectors.Hosted.None, hermes.connectors.Catalog.None, hermes.connectors.ConnectionTools(connection_profile(start, turn)),
-                KanbanTools(kanban), RsaVerifier, hermes.platforms.a2a.State.Local, hermes.platforms.a2a.ClientTools(a2a_turn_config(i.home, i.profile, start.settings)),
+                KanbanTools(kanban), hermes.cron.Proposals.Turn(held, more), hermes.cron.JobTool(schedule, origin, job.who, job.offered), RsaVerifier, hermes.platforms.a2a.State.Local, hermes.platforms.a2a.ClientTools(a2a_turn_config(i.home, i.profile, start.settings)),
                 // Below the registry, so that a script's own calls are guarded too and nothing is shortened into a
                 // file before its secrets are hidden.
                 hermes.plugins.ToolHooks, GuardedTools(p), hermes.tools.Registry(selection), Kin(i, skills, keys),
@@ -210,6 +236,7 @@ pub layer Agent(start: Startup, path: str, folding: std.sync.Shared<std.sync.Mut
                 let prompt = session_prompt(path, i, skills, keys, wanted) ?? return failed("Cannot load or save the session prompt")
                 if !turn.system.is_empty() { prompt = "$prompt\n\n${turn.system}".trim() }
                 for note in Background.reports(i.session_id) { prompt.push("\n\n$note") }
+                if job_notes.with({ mut all => all.remove(i.session_id) }) is .Some(note) { prompt.push("\n\n$note") }
                 let history = [hermes.core.Message.text(.System, prompt)].to_vec()
                 let rows = turn.history.clone() ?? (hermes.core.Journal.load(i.session_id) catch { e => return failed(hide_keys(e.message, keys)) })
                 for row in rows { history.push(row.clone()) }
@@ -226,7 +253,7 @@ pub layer Agent(start: Startup, path: str, folding: std.sync.Shared<std.sync.Mut
                     home_label: hermes.config.show_home(i.home)
                     content, note: turn.note.clone(), kind: hermes.agent.turn_kind(turn)
                     model: i.model.clone(), provider: i.provider.clone(), session_id: i.session_id.clone(), workdir: i.cwd.clone(), platform: i.platform.clone()
-                    max_iterations: turn.max_turns, context_window: window, spill_dir: .Some("${i.home}/cache/spillover"), delegates: may_delegate(selection)
+                    max_iterations: turn_cap(turn.max_turns), context_window: window, spill_dir: .Some("${i.home}/cache/spillover"), delegates: may_delegate(selection)
                     effort: .Some(turn.effort.clone() ?? hermes.llm.configured_effort(i.model))
                 }
                 let plan: Option<hermes.llm.MoaPlan> = .None
@@ -237,6 +264,9 @@ pub layer Agent(start: Startup, path: str, folding: std.sync.Shared<std.sync.Mut
                 let first = history.len()
                 log_turn_start(i, turn.text, first - 1)
                 let result = provide { Kept(turn.history.is_none()), hermes.plugins.VerifyHooks(start.plugins, i.clone()) } { respond(mut history, turn.text, opts.with_env(), plan) }
+                if propose_jobs(schedule, held, job, i.session_id, result.ending) is .Some(note) {
+                    job_notes.with { mut all => let _ = all.insert(i.session_id.clone(), note.clone()) }
+                }
                 if turn.history.is_some() { return result }
                 let cfg = hermes.learn.config()
                 if cfg.enabled && !i.oneshot && i.platform != "cron" && !i.safe_worker {
@@ -277,11 +307,11 @@ priv layer Kept(stored: bool): hermes.core.Journal needs { hermes.core.Journal }
 priv fn respond(mut history: Vec<hermes.core.Message>, text: str, opts: hermes.agent.TurnOptions,
     plan: Option<hermes.llm.MoaPlan>) -> hermes.core.TurnReport needs {
     hermes.core.Model, hermes.core.Tools, hermes.core.Front, hermes.core.Settings, hermes.core.Journal,
-    hermes.core.Compactor, hermes.core.Children, hermes.core.CommandGuard,
+    hermes.core.Compactor, hermes.core.Children, hermes.core.CommandGuard, hermes.agent.Subagents,
     hermes.llm.Wire, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.Log,
 } {
     // Delegated work ends inside the call until the program can bring its results back later.
-    provide { hermes.llm.MoaModel(plan), ModelLog(opts.session_id, opts.provider), hermes.agent.Subagents.None } {
+    provide { hermes.llm.MoaModel(plan), ModelLog(opts.session_id, opts.provider) } {
         let result = hermes.agent.take_turn(mut history, text, opts)
         log_turn_end(result, opts, history)
         hermes.agent.turn_report(result)

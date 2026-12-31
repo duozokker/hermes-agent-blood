@@ -1,7 +1,9 @@
 namespace hermes
 
 /// The messages the next start of the gateway gets from the deliveries on disk.
-priv fn replayed(p: hermes.gateway.Profile, dir: str) -> Vec<hermes.gateway.Inbound> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn replayed(p: hermes.gateway.Profile, dir: str) -> Vec<hermes.gateway.Inbound>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.Log }
+{
     let bus = std.sync.Shared.new_mutex(GatewayBus {})
     defer std.sync.Shared.release_mutex(move bus)
     replay_hooks(p, bus, dir)
@@ -12,7 +14,7 @@ priv fn replayed(p: hermes.gateway.Profile, dir: str) -> Vec<hermes.gateway.Inbo
 }
 
 test "a webhook delivery in the queue is never replayed, and one that missed it comes back once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.Log.Null } {
         let t = std.r#test.TempDir.new_in("/tmp", "hooks")?
         defer t.close_quiet()
         let dir = t.join("webhook-deliveries")?
@@ -60,4 +62,138 @@ test "a webhook run is not offered delegation, a chat is, and a user's toolsets 
     assert !may_delegate(hermes.tools.platform_selection(off, named("telegram")))
     let chosen = std.json.Value.parse(r#"{"platform_toolsets":{"webhook":["web","delegation"]}}"#)?
     assert may_delegate(hermes.tools.platform_selection(chosen, named("webhook")))
+}
+
+/// Stands in for every connected channel: takes what is sent until the gateway stops.
+priv fn take_posts(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>) -> Vec<str> needs { std.sys.Clock } {
+    let out: Vec<str> = []
+    loop {
+        if std.sync.Shared.with_mutex(bus, { mut b => b.stopped }) { return out }
+        let post = std.sync.Shared.with_mutex(bus) { mut b => (try b.outgoing.remove(0)).ok() }
+        let .Some(one) = post else { std.sys.Clock.sleep(std.time.millis(2)); continue }
+        if one.action is .Send(o) { out.push("${o.source.platform} ${o.source.chat_id} ${o.source.thread_id} ${o.text}") }
+        std.sync.Shared.with_mutex(bus) { mut b => { b.receipts.insert(one.serial, hermes.gateway.Receipt.Sent("1")) } }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// One request on its own connection, answered whole.
+priv fn hook_ask(port: u16, method: str, path: str, headers: str, body: [u8]) -> str needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, "$method $path HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n$headers\r\n")?
+        std.sys.Net.send(fd, body)?
+        let got = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(fd, mut got, 65_536)? > 0 {}
+        std.bytes.to_str(got.view_of())?
+    } catch { _ => "no reply" }
+}
+
+test "a webhook posts into its chat and that chat's memory, starts a job and wakes the agent" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, hermes.core.Settings.None, hermes.platforms.webhook.State.Local, hermes.platforms.kit.Inbox.Queue,
+    } {
+        let t = std.r#test.TempDir.new_in("/tmp", "hooks")?
+        defer t.close_quiet()
+        let dir = t.join("webhook-deliveries")?
+        std.sys.Fs.make_dir_all(dir)?
+        let p = hermes.gateway.Profile { home: t.path(), name: "work", database_path: t.join("state.db")? }
+        p.env.insert("HOME", t.path())
+        p.config = std.json.Value.parse(r#"{"platforms":{"telegram":{},"webhook":{"extra":{"routes":{
+            "ci":{"secret":"INSECURE_NO_AUTH","prompt":"Look at {n}","filters":[{"field":"headers.X-Team","equals":"a"}]},
+            "direct":{"secret":"INSECURE_NO_AUTH","deliver_only":true,"deliver":"telegram","prompt":"D {n}","mirror_to_session":true,"deliver_extra":{"chat_id":"{chat}","thread_id":""}},
+            "off":{"secret":"INSECURE_NO_AUTH","deliver_only":true,"deliver":"slack","prompt":"x","deliver_extra":{"chat_id":"C1"}},
+            "job":{"secret":"INSECURE_NO_AUTH","cron_job":"sweep","prompt":"J {n}"},
+            "burst":{"secret":"INSECURE_NO_AUTH","prompt":"B {n}","coalesce":{"key":"pr"}},
+            "many":{"secret":"INSECURE_NO_AUTH","cron_job":"later","prompt":"M {n}","batch":{}}
+        }}}}}"#)?
+        let session = p.route(hermes.gateway.Source { profile: "work", platform: "telegram", chat_id: "5", user_id: "7" }, false)?
+        let place = provide { std.sys.Env.Fixed(hermes.gateway.profile_env(p.env)?) } { hermes.cron.Place.here() }
+        place.home = p.home.clone()
+        for name in ["sweep", "later"] {
+            let ask = hermes.cron.Record.new()
+            for (key, value) in [("name", name.clone()), ("prompt", "look around"), ("schedule", "every 1h")] { ask.text(key, value) }
+            let _ = hermes.cron.create_job(place, ask)?
+        }
+        let bus = std.sync.Shared.new_mutex(GatewayBus { active: ["telegram"] })
+        defer std.sync.Shared.release_mutex(move bus)
+        let hooks = std.sync.Shared.new_mutex(hermes.gateway.Webhooks { profile: p.clone() })
+        defer std.sync.Shared.release_mutex(move hooks)
+        let (r, posts) = provide { HookAdmission(p, bus, dir), HookDeeds(p, bus, .None), HookRoutes(hooks, p) } {
+            scope {
+                let server = fork { try hermes.platforms.webhook.serve("webhook", 0) }
+                let chats = fork { take_posts(bus) }
+                let _ = hermes.platforms.kit.InboxReader.next(5000)
+                let port = hermes.platforms.webhook.State.port()
+                let out: Vec<str> = []
+                for (method, path, headers, body) in [
+                    ("GET", "/health", "", ""), ("GET", "/p/work/health", "", ""), ("GET", "/p/else/health", "", ""),
+                    ("POST", "/webhooks/ci", "X-Team: a\r\nX-Request-ID: 1\r\n", r#"{"n":1}"#), ("POST", "/p/work/webhooks/ci", "X-Team: a\r\nX-Request-ID: 1\r\n", r#"{"n":1}"#),
+                    ("POST", "/webhooks/ci", "X-Team: b\r\n", r#"{"n":2}"#), ("POST", "/p/else/webhooks/ci", "X-Team: a\r\n", "{}"),
+                    ("POST", "/webhooks/direct", "X-Request-ID: 1\r\n", r#"{"n":3,"chat":5}"#), ("POST", "/webhooks/off", "", "{}"),
+                    ("POST", "/webhooks/job", "", r#"{"n":4}"#), ("POST", "/webhooks/job", "", r#"{"n":5}"#),
+                ] { out.push(hook_ask(port, method, path, headers, std.bytes.of_str(body))) }
+                out.push(hook_ask(port, "POST", "/webhooks/ci", "X-Team: a\r\n", [123, 255, 125]))
+                for (path, body) in [("burst", r#"{"n":6,"pr":1}"#), ("burst", r#"{"n":7,"pr":1}"#), ("many", r#"{"n":8}"#), ("many", r#"{"n":9}"#), ("many/batch", r#"{"action":"flush"}"#), ("many/batch", "")] {
+                    out.push(hook_ask(port, "POST", "/webhooks/$path", "", std.bytes.of_str(body)))
+                }
+                start_due(p, hooks, true)
+                out.push(hook_ask(port, "POST", "/webhooks/many/batch", "", []))
+                hermes.platforms.webhook.State.stop()
+                let _ = server.join_ok()
+                std.sync.Shared.with_mutex(bus) { mut b => b.stopped = true }
+                (out, chats.join_ok())
+            }
+        }
+        for i in 0..2 { assert r[i].contains(" 200 ") && r[i].contains(r#"{"status":"ok","platform":"webhook"}"#) }
+        for i in [2u64, 6] { assert r[i].contains(" 404 ") && r[i].contains("Unknown or unconfigured profile") }
+        assert r[3].contains(" 202 ") && r[4].contains(" 200 ") && r[4].contains("duplicate") && r[5].contains(r#""reason":"filter""#)
+        assert r[7].contains(" 200 ") && r[7].contains(r#""status":"delivered","route":"direct","target":"telegram""#)
+        assert r[8].contains(" 502 ") && r[9].contains(" 202 ") && r[10].contains(" 202 ")
+        assert r[11].contains(" 400 ") && r[11].contains("Cannot parse body")
+        assert posts == ["telegram 5  D 3"].to_vec()
+        let queued = std.sync.Shared.with_mutex(bus) { mut b => b.incoming.clone() }
+        assert queued.len() == 2 && queued[0] is .Message(m) && m.text == "Look at 1" && m.source.user_id == "webhook:ci"
+        assert queued[1] is .Message(b) && b.text.starts_with("B 7\n\n(Note: 2 webhook events for this item")
+        assert r[12].contains(" 202 ") && r[13].contains(r#""status":"coalesced""#) && r[15].contains(r#""pending":2,"running":false,"status":"queued""#)
+        assert r[16].contains(r#""flushed":2,"started":true"#) && r[17].contains(r#""pending":0"#) && r[18].contains(r#""running":true"#)
+        let later = match hermes.cron.find_job(place, "later")? { .Some(j) => j.text_or("manual_run_prompt", ""), .None => "" }
+        assert later.contains("triggered by 2 webhook events") && later.contains("M 8") && later.ends_with("M 9")
+        let db = hermes.store.open(p.database())?
+        defer bsqlite.Database.close(move db)
+        let said = hermes.store.transcript(mut db, session, .Active, 0)?
+        assert said.len() == 1 && said[0].role is .User && said[0].content is .Text(text) && text == "[Webhook delivery: direct]\nD 3"
+        // Both events reach the job's next run.
+        let job = hermes.cron.find_job(place, "sweep")?
+        let extra = match job { .Some(j) => j.text_or("manual_run_prompt", ""), .None => "" }
+        assert extra.contains("on route 'job' (not the schedule).\n\nJ 4\n\nThis run was triggered") && extra.ends_with("J 5")
+        assert fire_hook_job(p, "nobody", "x") == .Some("Cron job 'nobody' not found.")
+    }
+}
+
+test "an answer that only says it has nothing to say is not posted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let t = std.r#test.TempDir.new_in("/tmp", "hooks")?
+        defer t.close_quiet()
+        std.sys.Fs.make_dir_all(t.join("webhook-deliveries")?)?
+        let p = hermes.gateway.Profile { home: t.path(), name: "work" }
+        p.config = std.json.Value.parse(r#"{"platforms":{"telegram":{"home_channel":{"chat_id":"9"}},"webhook":{"extra":{"routes":{"ci":{"secret":"s","deliver":"telegram"},"lost":{"secret":"s","deliver":"slack"}}}}}}"#)?
+        let bus = std.sync.Shared.new_mutex(GatewayBus { active: ["telegram"] })
+        defer std.sync.Shared.release_mutex(move bus)
+        let say: fn(str, str) -> hermes.gateway.Output = { route, text => hermes.gateway.Output {
+            source: hermes.gateway.Source { profile: "work", platform: "webhook", chat_id: hook_id("work", route, "1"), user_id: "webhook:$route", user_name: route.clone() }
+            reply_to: "", frame: .Final, text: text.clone()
+        } }
+        let (got, posts) = scope {
+            let chats = fork { take_posts(bus) }
+            let out: Vec<bool> = []
+            for text in ["[SILENT]", "Nothing new since the last event.\n[SILENT]", "The build is green."] { out.push(reply_hook(p, bus, say("ci", text)) is .Sent(_)) }
+            out.push(reply_hook(p, bus, say("lost", "hi")) is .Refused)
+            std.sync.Shared.with_mutex(bus) { mut b => b.stopped = true }
+            (out, chats.join_ok())
+        }
+        assert got == [true, true, true, true].to_vec()
+        assert posts == ["telegram 9  The build is green."].to_vec()
+    }
 }

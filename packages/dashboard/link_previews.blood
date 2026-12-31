@@ -1,0 +1,394 @@
+/// What a link to a pull request or a Linear issue in a chat is about: `/api/git/github-pr` and `/api/linear/issue`.
+/// Answers are remembered, and a small budget keeps the previews from using up the user's own rate limit.
+namespace hermes.dashboard
+
+/// The environment of `r.home`: its `.env` over the server's own, whose secrets only the profile it was started for sees.
+priv fn profile_env(r: Request) -> std.sys.EnvMap needs { std.sys.Fs, std.sys.Env } {
+    let env = std.sys.Env.snapshot()
+    let mine = if r.launch_home.is_empty() { hermes.config.home_dir() } else { r.launch_home.clone() }
+    if r.home != mine {
+        let patch = std.sys.EnvPatch.new()
+        for e in env.entries_bytes() { if (try e.key.to_str()) is .Ok(name) && is_secret_name(name) { patch = patch.unset(name) } }
+        env = env.apply(patch)
+    }
+    if (try hermes.config.load_env(r.home)) is .Ok(layer) { env = env.apply(layer.patch()) }
+    if (try std.sys.EnvPatch.new().set("HERMES_HOME", r.home)) is .Ok(own) { env = env.apply(own) }
+    env
+}
+
+/// A preview, or what the route answers instead. `cooldown` is set when the other side said to stay away.
+priv struct Looked { status: u16 = 200, body: std.json.Value = .Null, cooldown: i64 = 0, is_limit: bool = false }
+
+priv const ACTIVE_SECONDS: i64 = 300
+priv const SETTLED_SECONDS: i64 = 1800
+priv const ERROR_SECONDS: i64 = 60
+priv const MISSING_SECONDS: i64 = 600
+priv const SHORTEST_COOLDOWN: i64 = 60
+priv const LONGEST_COOLDOWN: i64 = 3600
+/// Previews stay for a day, to answer when nothing may be asked.
+priv const PREVIEW_SECONDS: i64 = 86_400
+
+priv fn seconds_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Takes one question out of the budget `key`: `burst` at once, then one more every `every` seconds.
+priv fn may_ask(key: str, burst: i64, every: i64) -> bool needs { Actions, std.sys.Clock } {
+    let now = seconds_now()
+    let old = Actions.kept("budget:$key") ?? .Null
+    if (hermes.core.uint_at(old, "closed_until") ?? 0).to_i64() > now { return false }
+    // What was used, counted in seconds it takes to come back.
+    let used = std.num.max((hermes.core.uint_at(old, "free_at") ?? 0).to_i64() - now, 0)
+    if used + every > burst * every { return false }
+    let o = hermes.core.Obj.new()
+    o.int("free_at", now + used + every)
+    Actions.keep("budget:$key", o.done(), PREVIEW_SECONDS)
+    true
+}
+
+priv fn is_closed(key: str) -> bool needs { Actions, std.sys.Clock } {
+    (hermes.core.uint_at(Actions.kept("budget:$key") ?? .Null, "closed_until") ?? 0).to_i64() > seconds_now()
+}
+
+priv fn stay_away(key: str, seconds: i64) needs { Actions, std.sys.Clock } {
+    if seconds <= 0 { return }
+    let old = Actions.kept("budget:$key") ?? .Null
+    let until = seconds_now() + seconds
+    if (hermes.core.uint_at(old, "closed_until") ?? 0).to_i64() >= until { return }
+    let o = hermes.core.Obj.new()
+    o.put("free_at", hermes.core.at(old, "free_at") ?? .Null)
+    o.int("closed_until", until)
+    Actions.keep("budget:$key", o.done(), PREVIEW_SECONDS)
+}
+
+/// How long an answer asks to be left alone: what it says itself, else until its limit starts anew.
+priv fn asked_pause(a: Answered, limits: str) -> i64 needs { std.sys.Clock } {
+    let now = seconds_now()
+    let said = a.header("retry-after")
+    if !said.is_empty() {
+        let count: Option<i64> = try std.num.parse_i64(said)
+        if count is .Some(n) { return std.num.clamp(n, SHORTEST_COOLDOWN, LONGEST_COOLDOWN) }
+        if http.parse_date_at(said, std.sys.Clock.wall()) is .Some(at) { return std.num.clamp(at.ns / 1_000_000_000 - now, SHORTEST_COOLDOWN, LONGEST_COOLDOWN) }
+    }
+    let reset = std.num.parse_i64(a.header("$limits-reset")) ?? return SHORTEST_COOLDOWN
+    if reset > 1_000_000_000_000 { reset = reset / 1000 }
+    std.num.clamp(reset - now, SHORTEST_COOLDOWN, LONGEST_COOLDOWN)
+}
+
+/// A pause once less than a tenth of the limit is left.
+priv fn reserve_pause(a: Answered, limits: str) -> i64 needs { std.sys.Clock } {
+    let left = std.num.parse_i64(a.header("$limits-remaining")) ?? return 0
+    let limit = std.num.parse_i64(a.header("$limits-limit")) ?? return 0
+    if limit > 0 && left * 10 < limit { asked_pause(Answered { status: a.status, headers: a.headers.clone() }, limits) } else { 0 }
+}
+
+/// The remembered answer while it is fresh.
+priv fn fresh_preview(key: str) -> Option<Reply> needs { Actions, std.sys.Clock } {
+    let old = Actions.kept(key) ?? return .None
+    if (hermes.core.uint_at(old, "until") ?? 0).to_i64() <= seconds_now() { return .None }
+    .Some(Reply { status: (hermes.core.uint_at(old, "status") ?? 200).to_u16(), body: hermes.core.at(old, "body") ?? .Null })
+}
+
+/// Remembers a look and answers with it. When nothing may be asked the last preview has to do, however old it is.
+priv fn told(key: str, got: Looked, refusal: str, seconds: i64) -> Reply needs { Actions, std.sys.Clock } {
+    if got.is_limit {
+        let old = Actions.kept(key) ?? .Null
+        if hermes.core.uint_at(old, "status") == .Some(200) { return Reply { body: hermes.core.at(old, "body") ?? .Null } }
+        return error(429, refusal)
+    }
+    let o = hermes.core.Obj.new()
+    o.int("until", seconds_now() + seconds)
+    o.uint("status", got.status.to_u64())
+    o.put("body", got.body.clone())
+    Actions.keep(key, o.done(), PREVIEW_SECONDS)
+    Reply { status: got.status, body: got.body.clone() }
+}
+
+priv fn refused_look(status: u16, detail: str) -> Looked { Looked { status, body: error(status, detail).body.clone() } }
+
+// ---- the text of a description
+
+priv const EXCERPT_CHARS: u64 = 280
+priv const EXCERPT_RAW_CHARS: u64 = 8192
+
+priv fn swapped(text: str, pattern: str, keep_group: bool, with: str) -> str {
+    let m = regex.compile_pcre(pattern) ?? return text.clone()
+    let bytes: [u8] = text
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let .Some(spans) = m.captures_at(bytes, at) else { break }
+        let .Some(whole) = spans[0] else { break }
+        if whole.hi <= whole.lo { break }
+        out.push(text[at..whole.lo])
+        if keep_group { if spans.len() > 1 && spans[1] is .Some(g) { out.push(text[g.lo..g.hi]) } } else { out.push(with) }
+        at = whole.hi
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// A description as one short line without its markup.
+priv fn body_excerpt(body: str, limit: u64 = EXCERPT_CHARS) -> str {
+    let text = body[0..hermes.web.offset(body, EXCERPT_RAW_CHARS)].clone()
+    let shown = ""
+    loop {
+        let .Ok(open) = (try text.split_once("<!--")) else { shown.push(text); break }
+        shown.push(open.before)
+        // Without an end the rest is hidden too.
+        let .Ok(close) = (try open.after.split_once("-->")) else { break }
+        shown.push(" ")
+        text = close.after.clone()
+    }
+    shown = swapped(shown, r"!\[[^\]\n]{0,256}\]\([^)\s]{0,512}\)", false, " ")
+    shown = swapped(shown, r"\[([^\]\n]{1,256})\]\([^)\s]{0,512}\)", true, "")
+    shown = swapped(shown, r"</?[A-Za-z][^>]{0,256}>", false, " ")
+    let lines: Vec<str> = []
+    for line in shown.split("\n") { if !is_heading(line) { lines.push(line.clone()) } }
+    let plain = std.text.join(lines, " ").replace("**", "").replace("__", "").replace("`", "")
+    plain = std.text.join(plain.split_whitespace(), " ")
+    if plain.char_count() <= limit { return plain }
+    let cut = plain[0..hermes.web.offset(plain, limit)].clone()
+    let whole = match (try cut.rsplit_once(" ")) { .Ok(p) => p.before.clone(), .Err(_) => cut.clone() }
+    while [" ", ",", ";", ":", ".", "-"].to_vec().any({ c => whole.ends_with(c) }) { whole = whole[0..whole.len() - 1].clone() }
+    "${if whole.is_empty() { cut } else { whole }}…"
+}
+
+priv fn is_heading(line: str) -> bool {
+    let rest = line.trim_start()
+    if line.len() - rest.len() > 3 || !rest.starts_with("#") { return false }
+    let n: u64 = 0
+    while n < rest.len() && rest[n..n + 1] == "#" { n += 1 }
+    n <= 6 && (n == rest.len() || rest[n..n + 1] == " " || rest[n..n + 1] == "\t" || rest[n..n + 1] == "\r")
+}
+
+// ---- GitHub
+
+priv const DIGITS: str = "0123456789"
+priv const LETTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+/// Whether every byte of `text` is one of `allowed`, and there are 1 to `max` of them.
+priv fn is_made_of(text: str, allowed: str, max: u64) -> bool {
+    if text.is_empty() || text.len() > max { return false }
+    let ok = std.bytes.of_str(allowed)
+    for b in std.bytes.of_str(text) { if !ok.contains(b) { return false } }
+    true
+}
+
+priv fn is_word(text: str, more: str, max: u64) -> bool { is_made_of(text, "$LETTERS$DIGITS$more", max) }
+
+priv fn github_pr(r: Request) -> Reply needs { Outside, Actions, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let (owner, repo, number) = (r.param("owner").trim(), r.param("repo").trim(), r.param("number").trim())
+    if !is_word(owner, "-", 39) || owner.starts_with("-") || owner.ends_with("-") || owner.contains("--") { return error(400, "invalid owner") }
+    if !is_word(repo, "._-", 100) || repo == "." || repo == ".." { return error(400, "invalid repo") }
+    let n = std.num.parse_u64(number) ?? 0
+    if n == 0 || n > 2_147_483_647 || "$n" != number { return error(400, "invalid pull request number") }
+    let key = "preview:${r.home}:github:${std.text.ascii_lower_str(owner)}/${std.text.ascii_lower_str(repo)}#$n"
+    if fresh_preview(key) is .Some(old) { return old }
+    let got = pull_request(r, owner, repo, n)
+    let settled = field(got.body, "state") == "merged" || field(got.body, "state") == "closed"
+    told(key, got, "GitHub rate limit reached", if got.status == 200 { if settled { SETTLED_SECONDS } else { ACTIVE_SECONDS } }
+        else if got.status == 404 { MISSING_SECONDS } else { ERROR_SECONDS })
+}
+
+/// With the profile's token first. Only an answer that blames the token leads to a second question without one, and
+/// only `gh` may know a repository that nobody else can see.
+priv fn pull_request(r: Request, owner: str, repo: str, n: u64) -> Looked needs { Outside, Actions, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let env = profile_env(r)
+    let token = env.get("GH_TOKEN") ?? env.get("GITHUB_TOKEN") ?? ""
+    let hub = provide { std.sys.Env.Fixed(env.apply(std.sys.EnvPatch.new().unset("GH_TOKEN").unset("GITHUB_TOKEN").unset("GH_HOST"))) } { Git.open(if hermes.ops.directory(r.home) { r.home } else { "/" }) }
+    let stored = "gh-token:${r.home}"
+    if token.trim().is_empty() {
+        token = match Actions.kept(stored) {
+            .Some(v) => v.as_str() ?? "",
+            .None => {
+                let ran = hub.hub(["auth", "token", "--hostname", "github.com"])
+                let found = if ran.code == 0 { (ran.out.trim().split("\n")[0]).trim() } else { "" }
+                Actions.keep(stored, .Str(found.clone()), ACTIVE_SECONDS)
+                found
+            },
+        }
+    }
+    let url = "https://api.github.com/repos/$owner/$repo/pulls/$n"
+    let (mine, all) = ("github:${r.home}", "github")
+    if !token.trim().is_empty() {
+        if !may_ask(mine, 30, 6) { return Looked { is_limit: true } }
+        let got = pull_answer(owner, repo, n, Outside.ask(github_question(url, token.trim())), mine)
+        if got.is_limit || (got.status != 401 && got.status != 403) { return shown_look(got) }
+        if got.status == 401 { Actions.forget(stored) }
+        if !may_ask(all, 10, 120) { return Looked { is_limit: true } }
+        return shown_look(pull_answer(owner, repo, n, Outside.ask(github_question(url, "")), all))
+    }
+    if !may_ask(all, 10, 120) { return Looked { is_limit: true } }
+    let got = pull_answer(owner, repo, n, Outside.ask(github_question(url, "")), all)
+    if got.is_limit || (got.status != 404 && got.status != 403) { return shown_look(got) }
+    let ran = hub.hub(["api", "--hostname", "github.com", "repos/$owner/$repo/pulls/$n"])
+    if ran.code < 0 { return shown_look(got) }
+    if ran.code == 0 { return shown_look(pull_answer(owner, repo, n, .Some(Answered { status: 200, text: ran.out }), all)) }
+    let said = std.text.ascii_lower_str("${ran.err}${ran.out}")
+    if said.contains("http 429") || said.contains("rate limit") { stay_away(all, SHORTEST_COOLDOWN); return Looked { is_limit: true } }
+    shown_look(refused_look(if said.contains("http 404") || said.contains("not found") { 404 } else { 502 }, ""))
+}
+
+priv fn github_question(url: str, token: str) -> Question {
+    let q = Question { url: url.clone(), headers: [("Accept", "application/vnd.github+json"), ("User-Agent", "hermes-agent-pr-preview"), ("X-GitHub-Api-Version", "2022-11-28")] }
+    if !token.is_empty() { q.headers.push(("Authorization", "Bearer $token")) }
+    q
+}
+
+/// The answer as the page gets it. An error keeps the status GitHub gave, for the next step to look at.
+priv fn pull_answer(owner: str, repo: str, n: u64, a: Option<Answered>, budget: str) -> Looked needs { Actions, std.sys.Clock } {
+    let .Some(got) = a else { return refused_look(502, "") }
+    if got.status == 429 || (got.status == 403 && (!got.header("retry-after").is_empty() || got.header("x-ratelimit-remaining") == "0")) {
+        stay_away(budget, asked_pause(got, "x-ratelimit"))
+        return Looked { is_limit: true }
+    }
+    if !got.is_ok() { return refused_look(if got.status == 401 || got.status == 403 || got.status == 404 { got.status } else { 502 }, "") }
+    stay_away(budget, reserve_pause(got, "x-ratelimit"))
+    let raw = std.json.Value.parse(got.text) ?? return refused_look(502, "")
+    if field(raw, "title").is_empty() { return refused_look(502, "") }
+    let base = hermes.core.at(raw, "base") ?? .Null
+    let home = hermes.core.at(base, "repo") ?? .Null
+    let is_draft = hermes.core.flag_at(raw, "draft") ?? false
+    let state = if (hermes.core.flag_at(raw, "merged") ?? false) || !field(raw, "merged_at").is_empty() { "merged" }
+        else if std.text.ascii_lower_str(field(raw, "state")) == "closed" { "closed" } else if is_draft { "draft" } else { "open" }
+    let (true_owner, true_repo) = match (try field(home, "full_name").split_once("/")) { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => (owner.clone(), repo.clone()) }
+    let o = hermes.core.Obj.new()
+    o.text("owner", true_owner)
+    o.text("repo", true_repo)
+    o.uint("number", n)
+    o.text("title", field(raw, "title").trim())
+    o.text("state", state)
+    o.flag("draft", is_draft)
+    o.flag("merged", state == "merged")
+    o.text("headRef", field(hermes.core.at(raw, "head") ?? .Null, "ref"))
+    o.text("baseRef", field(base, "ref"))
+    o.text("author", field(hermes.core.at(raw, "user") ?? .Null, "login"))
+    o.text("bodyExcerpt", body_excerpt(field(raw, "body")))
+    o.text("url", hermes.core.text_or(raw, "html_url", "https://github.com/$owner/$repo/pull/$n"))
+    o.flag("isPrivate", hermes.core.flag_at(home, "private") ?? false)
+    for (to, from) in [("additions", "additions"), ("deletions", "deletions"), ("changedFiles", "changed_files")] {
+        match hermes.core.uint_at(raw, from) { .Some(v) => o.uint(to, v), .None => o.null(to) }
+    }
+    o.text("updatedAt", field(raw, "updated_at"))
+    Looked { body: o.done() }
+}
+
+/// GitHub's own refusals in upstream's words.
+priv fn shown_look(got: Looked) -> Looked {
+    if got.is_limit || got.status == 200 { return got.clone() }
+    if got.status == 502 { refused_look(502, "GitHub is unavailable") } else { refused_look(404, "pull request not found or not accessible") }
+}
+
+// ---- Linear
+
+priv const LINEAR_QUERY: str = "query LinearIssuePreview($$id: String!) { organization { urlKey } issue(id: $$id) { identifier title description url priority priorityLabel updatedAt state { name type color } assignee { name displayName } team { key name } project { name } labels(first: 4) { nodes { name color } } } }"
+priv const LINEAR_LIMITS: str = "x-ratelimit-requests"
+
+/// An issue's identifier in capitals, or `.None` when it is none.
+priv fn issue_identifier(text: str) -> Option<str> {
+    let cut = (try text.trim().split_once("-")).ok() ?? return .None
+    let (team, number) = (cut.before.clone(), cut.after.clone())
+    if !is_word(team, "", 10) || !is_made_of(team[0..1].clone(), LETTERS, 1) { return .None }
+    if number.starts_with("0") || !is_made_of(number, DIGITS, 10) { return .None }
+    .Some("${std.text.ascii_upper_str(team)}-$number")
+}
+
+priv fn linear_issue(r: Request) -> Reply needs { Outside, Actions, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let workspace = r.param("workspace").trim()
+    if !is_word(workspace, "_-", 64) || workspace.starts_with("_") || workspace.starts_with("-") { return error(400, "invalid workspace") }
+    let .Some(issue) = issue_identifier(r.param("identifier")) else { return error(400, "invalid issue identifier") }
+    let key = "preview:${r.home}:linear:${std.text.ascii_lower_str(workspace)}:$issue"
+    if fresh_preview(key) is .Some(old) { return old }
+    let got = linear_look(r, workspace, issue)
+    let state = field(got.body, "stateType")
+    told(key, got, "Linear rate limit reached", if got.status == 200 { if state == "completed" || state == "canceled" { SETTLED_SECONDS } else { ACTIVE_SECONDS } }
+        else if field(got.body, "detail").starts_with("issue") { MISSING_SECONDS } else { ERROR_SECONDS })
+}
+
+priv fn linear_look(r: Request, workspace: str, issue: str) -> Looked needs { Outside, Actions, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let token = (profile_env(r).get("LINEAR_API_KEY") ?? "").trim()
+    let off = refused_look(404, "Linear is not connected")
+    let gone = refused_look(404, "issue not found or not accessible")
+    let down = refused_look(502, "Linear is unavailable")
+    if token.is_empty() { return off }
+    let budget = "linear:${r.home}"
+    if !may_ask(budget, 30, 6) { return Looked { is_limit: true } }
+    let vars = hermes.core.Obj.new()
+    vars.text("id", issue)
+    let ask = hermes.core.Obj.new()
+    ask.text("query", LINEAR_QUERY)
+    ask.put("variables", vars.done())
+    let .Some(a) = Outside.ask(Question {
+        method: "POST", url: "https://api.linear.app/graphql", body: ask.done().encode()
+        headers: [("Accept", "application/json"), ("User-Agent", "hermes-agent-linear-preview"), ("Authorization", token)]
+    }) else { return down }
+    let all = std.json.Value.parse(a.text) ?? .Null
+    let data = hermes.core.at(all, "data") ?? .Null
+    let found = hermes.core.at(data, "issue") ?? .Null
+    let place = field(hermes.core.at(data, "organization") ?? .Null, "urlKey").trim()
+    let errors = hermes.core.items_at(all, "errors")
+    if a.status == 429 { stay_away(budget, asked_pause(a, LINEAR_LIMITS)); return Looked { is_limit: true } }
+    if !errors.is_empty() && (!a.is_ok() || (found.is_null() && place.is_empty())) {
+        let (codes, said) = ("", "")
+        for e in errors {
+            let more = hermes.core.at(e, "extensions") ?? .Null
+            codes.push(" ${std.text.ascii_upper_str(field(more, "code"))} ")
+            said.push(std.text.ascii_lower_str("${field(e, "message")} ${field(more, "userPresentableMessage")} "))
+        }
+        if codes.contains(" RATELIMITED ") || said.contains("rate limit") { stay_away(budget, asked_pause(a, LINEAR_LIMITS)); return Looked { is_limit: true } }
+        if codes.contains(" AUTHENTICATION_ERROR ") || said.contains("authentication") || codes.contains(" FORBIDDEN ") { return off }
+        if said.contains("not found") || said.contains("could not find") { return gone }
+    }
+    if a.status == 401 || a.status == 403 { return off }
+    if !a.is_ok() || data.is_null() { return down }
+    stay_away(budget, reserve_pause(a, LINEAR_LIMITS))
+    // An issue of another workspace never decorates a link to this one.
+    if std.text.ascii_lower_str(place) != std.text.ascii_lower_str(workspace) || field(found, "identifier").is_empty() { return gone }
+    Looked { body: linear_card(found, place, issue) }
+}
+
+priv fn hex_color(text: str) -> str {
+    let c = text.trim()
+    if (c.len() == 4 || c.len() == 7) && c.starts_with("#") && is_made_of(c[1..c.len()].clone(), "${DIGITS}abcdefABCDEF", 6) { c } else { "" }
+}
+
+priv fn linear_card(found: std.json.Value, place: str, issue: str) -> std.json.Value {
+    let state = hermes.core.at(found, "state") ?? .Null
+    let kind = std.text.ascii_lower_str(field(state, "type").trim())
+    if !["triage", "backlog", "unstarted", "started", "completed", "canceled"].to_vec().contains(kind) { kind = "unstarted" }
+    let priority = std.num.min(hermes.core.uint_at(found, "priority") ?? 0, 4)
+    let named = field(found, "priorityLabel").trim()
+    if named.is_empty() { named = ["No priority", "Urgent", "High", "Medium", "Low"][priority].clone() }
+    let who = hermes.core.at(found, "assignee") ?? .Null
+    let person = field(who, "name").trim()
+    if person.is_empty() { person = field(who, "displayName").trim() }
+    let team = hermes.core.at(found, "team") ?? .Null
+    let own = issue_identifier(field(found, "identifier")) ?? issue.clone()
+    let url = field(found, "url").trim()
+    let labels: Vec<std.json.Value> = []
+    for node in hermes.core.items_at(hermes.core.at(found, "labels") ?? .Null, "nodes") {
+        let name = field(node, "name").trim()
+        if name.is_empty() || labels.len() == 3 { continue }
+        let row = hermes.core.Obj.new()
+        row.text("name", name)
+        row.text("color", hex_color(field(node, "color")))
+        labels.push(row.done())
+    }
+    let o = hermes.core.Obj.new()
+    o.text("workspace", place)
+    o.text("identifier", own)
+    o.text("title", field(found, "title").trim())
+    o.text("stateName", field(state, "name").trim())
+    o.text("stateType", kind)
+    o.text("stateColor", hex_color(field(state, "color")))
+    o.uint("priority", priority)
+    o.text("priorityLabel", named)
+    o.text("assignee", person)
+    o.text("teamKey", field(team, "key").trim())
+    o.text("teamName", field(team, "name").trim())
+    o.text("projectName", field(hermes.core.at(found, "project") ?? .Null, "name").trim())
+    o.list("labels", move labels)
+    o.text("bodyExcerpt", body_excerpt(field(found, "description")))
+    o.text("url", if url.starts_with("https://linear.app/") { url } else { "https://linear.app/$place/issue/$own" })
+    o.text("updatedAt", field(found, "updatedAt").trim())
+    o.done()
+}

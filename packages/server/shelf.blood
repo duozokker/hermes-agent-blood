@@ -1,5 +1,6 @@
-/// Finished responses kept for `previous_response_id`, `conversation` and `GET /v1/responses/{id}`.
-/// The file is upstream's `response_store.db`; other tables in it are left alone.
+/// Finished responses kept for `previous_response_id`, `conversation` and `GET /v1/responses/{id}`, and the runs that
+/// were started with an `Idempotency-Key`. The files are upstream's `response_store.db` and `runs_idempotency.db`;
+/// other tables in them are left alone.
 namespace hermes.server
 
 /// Older ones go, least recently used first.
@@ -19,6 +20,20 @@ pub struct Replay {
     pub is_spent: bool = false
 }
 
+/// What became of a request to start a run with a key.
+pub enum Booking {
+    /// Nobody used the key before: it is kept now.
+    Mine,
+    /// The run that has it, and what is said about it.
+    Known { id: str, state: std.json.Value },
+    OtherPayload,
+    /// Nothing can be kept, so nothing may be promised.
+    Broken,
+}
+
+/// Seconds a run that is over stays known.
+pub const BOOKED_SECONDS: u64 = 86_400
+
 /// `data` is `{response, conversation_history, instructions, session_id}`.
 pub shareable service Shelf default Shelf.None {
     fn get(id: str) -> Option<std.json.Value>;
@@ -33,6 +48,15 @@ pub shareable service Shelf default Shelf.None {
     /// Keeps its answer; `id` is the response it can be deleted by.
     fn settle(key: str, id: str, answer: str);
     fn forget(key: str);
+    /// Keeps a run under the key it was started with, before it starts.
+    fn book(scope: str, key: str, digest: str, id: str, state: std.json.Value) -> Booking;
+    /// What is known about a kept run. One whose gateway ended before it did was interrupted.
+    fn booked(scope: str, id: str) -> Option<std.json.Value>;
+    /// Notes how a kept run stands; nothing for any other.
+    fn record(id: str, state: std.json.Value);
+    fn unbook(id: str);
+    /// Whether kept runs outlive the process.
+    fn is_durable() -> bool;
 }
 
 pub layer Shelf.None: Shelf {
@@ -44,6 +68,11 @@ pub layer Shelf.None: Shelf {
     fn reserve(_key: str, _digest: str) -> bool { true }
     fn settle(_key: str, _id: str, _answer: str) {}
     fn forget(_key: str) {}
+    fn book(_scope: str, _key: str, _digest: str, _id: str, _state: std.json.Value) -> Booking { .Mine }
+    fn booked(_scope: str, _id: str) -> Option<std.json.Value> { .None }
+    fn record(_id: str, _state: std.json.Value) {}
+    fn unbook(_id: str) {}
+    fn is_durable() -> bool { false }
 }
 
 priv struct Reserved { key: str, id: str = "", replay: Replay }
@@ -54,7 +83,10 @@ priv struct Memory {
     /// Least recently used first.
     kept: Vec<(str, std.json.Value)> = []
     names: Vec<(str, str)> = []
+    runs: Vec<Booked> = []
 }
+
+priv struct Booked { scope: str, key: str, digest: str, id: str, state: std.json.Value }
 
 /// Until the process ends; used when the file cannot be opened.
 pub layer Shelf.Memory: Shelf {
@@ -126,6 +158,31 @@ pub layer Shelf.Memory: Shelf {
 
     fn forget(key: str) { memory.with { mut m => m.replays.retain({ r => r.key != key }) } }
 
+    fn book(scope: str, key: str, digest: str, id: str, state: std.json.Value) -> Booking {
+        memory.with { mut m =>
+            for r in m.runs {
+                if r.scope != scope || r.key != key { continue }
+                return if r.digest == digest { .Known { id: r.id.clone(), state: r.state.clone() } } else { .OtherPayload }
+            }
+            m.runs.push(Booked { scope: scope.clone(), key: key.clone(), digest: digest.clone(), id: id.clone(), state: state.clone() })
+            // The oldest that is over makes room.
+            if m.runs.len() > MAX_REPLAYS && m.runs.find_index({ r => is_settled(r.state) }) is .Some(i) { let _ = try m.runs.remove(i) }
+            .Mine
+        }
+    }
+
+    fn booked(scope: str, id: str) -> Option<std.json.Value> {
+        memory.with { mut m => for r in m.runs { if r.id == id && r.scope == scope { return .Some(r.state.clone()) } }; .None }
+    }
+
+    fn record(id: str, state: std.json.Value) {
+        memory.with { mut m => for i in 0..m.runs.len() { if m.runs[i].id == id { m.runs[i].state = state.clone() } } }
+    }
+
+    fn unbook(id: str) { memory.with { mut m => m.runs.retain({ r => r.id != id }) } }
+
+    fn is_durable() -> bool { false }
+
     fn latest(conversation: str) -> Option<str> {
         memory.with { mut m =>
             for n in m.names { if n.0 == conversation { return .Some(n.1.clone()) } }
@@ -141,7 +198,15 @@ priv const SHELF_SCHEMA: str = """
         answer TEXT NOT NULL DEFAULT '', spent INTEGER NOT NULL DEFAULT 0, settled_at REAL)
     """
 
-priv fn open_shelf(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+priv const BOOK_SCHEMA: str = """
+    CREATE TABLE IF NOT EXISTS run_idempotency (scope TEXT NOT NULL, idempotency_key TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        run_id TEXT NOT NULL, status_json TEXT NOT NULL, owner_pid INTEGER NOT NULL DEFAULT 0, owner_started INTEGER NOT NULL DEFAULT 0,
+        retention_until REAL NOT NULL DEFAULT 0, acknowledged_at REAL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+        PRIMARY KEY (scope, idempotency_key));
+    CREATE UNIQUE INDEX IF NOT EXISTS run_idempotency_run_id ON run_idempotency(run_id)
+    """
+
+priv fn open_shelf(path: str, schema: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
     // Whole conversations live here, so only the owner may read the file.
     match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)) {
         .Ok(fd) => std.sys.Fs.close(move fd) catch { _ => fail bsqlite.Error.Io },
@@ -150,24 +215,32 @@ priv fn open_shelf(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { b
     let db = bsqlite.Database.open_rw(path)?
     errdefer bsqlite.Database.close(move db)
     db.set_busy_timeout(std.time.seconds(5))
-    let _ = db.exec(SHELF_SCHEMA)?
+    let _ = db.exec(schema)?
     move db
 }
 
-priv fn shelf_mutex(path: str) -> std.sync.Mutex<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    std.sync.Mutex.new<bsqlite.Database>(open_shelf(path)?)
+priv struct ShelfFiles { store: std.sync.Mutex<bsqlite.Database>, runs: std.sync.Mutex<bsqlite.Database> }
+
+priv fn open_files(path: str) -> ShelfFiles needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let store = open_shelf(path, SHELF_SCHEMA)?
+    errdefer bsqlite.Database.close(move store)
+    let runs = open_shelf(std.path.join(std.path.parent(path) ?? "", "runs_idempotency.db"), BOOK_SCHEMA)?
+    ShelfFiles { store: std.sync.Mutex.new<bsqlite.Database>(move store), runs: std.sync.Mutex.new<bsqlite.Database>(move runs) }
 }
 
-priv fn close_shelf(move file: std.sync.Mutex<bsqlite.Database>) needs { std.sys.Fs } {
-    bsqlite.Database.close(std.sync.Mutex.into_inner(move file))
+priv fn close_files(move files: ShelfFiles) needs { std.sys.Fs } {
+    let ShelfFiles { store, runs } = move files
+    bsqlite.Database.close(std.sync.Mutex.into_inner(move store))
+    bsqlite.Database.close(std.sync.Mutex.into_inner(move runs))
 }
 
-pub layer Shelf.File(path: str): Shelf needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
-    let file: std.sync.Mutex<bsqlite.Database> = shelf_mutex(path)?
-    defer close_shelf(move file)
+/// `path` is `response_store.db`; the runs are kept beside it.
+pub layer Shelf.File(path: str): Shelf needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bsqlite.Error } {
+    let files: ShelfFiles = open_files(path)?
+    defer close_files(move files)
 
     fn get(id: str) -> Option<std.json.Value> {
-        file.with { mut db =>
+        files.store.with { mut db =>
             let rows = db.query_params("SELECT data FROM responses WHERE response_id=?", [bsqlite.OwnedVal.text(id)]) catch { _ => return .None }
             if rows.is_empty() { return .None }
             let _ = try db.exec_params("UPDATE responses SET accessed_at=? WHERE response_id=?", [.Real(wall_seconds()), bsqlite.OwnedVal.text(id)])
@@ -176,7 +249,7 @@ pub layer Shelf.File(path: str): Shelf needs { std.sys.Fs, std.sys.Clock, std.sy
     }
 
     fn put(id: str, data: std.json.Value, conversation: str) {
-        file.with { mut db =>
+        files.store.with { mut db =>
             if (try write_kept(mut db, id, data.encode(), conversation)) is .Err(e) {
                 std.sys.Stdio.eprintln("Could not store response $id: ${bsqlite.error_text(e)}")
             }
@@ -184,7 +257,7 @@ pub layer Shelf.File(path: str): Shelf needs { std.sys.Fs, std.sys.Clock, std.sy
     }
 
     fn delete(id: str) -> bool {
-        file.with { mut db =>
+        files.store.with { mut db =>
             let _ = try db.exec_params("DELETE FROM conversations WHERE response_id=?", [bsqlite.OwnedVal.text(id)])
             let _ = try db.exec_params("UPDATE replays SET answer='', spent=1 WHERE response_id=?", [bsqlite.OwnedVal.text(id)])
             (db.exec_params("DELETE FROM responses WHERE response_id=?", [bsqlite.OwnedVal.text(id)]) ?? 0) > 0
@@ -192,14 +265,14 @@ pub layer Shelf.File(path: str): Shelf needs { std.sys.Fs, std.sys.Clock, std.sy
     }
 
     fn latest(conversation: str) -> Option<str> {
-        file.with { mut db =>
+        files.store.with { mut db =>
             let rows = db.query_params("SELECT response_id FROM conversations WHERE name=?", [bsqlite.OwnedVal.text(conversation)]) catch { _ => return .None }
             if rows.is_empty() { .None } else { rows.rows[0].vals[0].as_str() }
         }
     }
 
     fn replay(key: str) -> Option<Replay> {
-        file.with { mut db =>
+        files.store.with { mut db =>
             let rows = db.query_params("SELECT digest,answer,spent FROM replays WHERE request_key=?", [bsqlite.OwnedVal.text(key)]) catch { _ => return .None }
             if rows.is_empty() { return .None }
             let v = rows.rows[0].vals.clone()
@@ -208,13 +281,13 @@ pub layer Shelf.File(path: str): Shelf needs { std.sys.Fs, std.sys.Clock, std.sy
     }
 
     fn reserve(key: str, digest: str) -> bool {
-        file.with { mut db =>
+        files.store.with { mut db =>
             (db.exec_params("INSERT OR IGNORE INTO replays(request_key,digest) VALUES(?,?)", [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(digest)]) ?? 0) == 1
         }
     }
 
     fn settle(key: str, id: str, answer: str) {
-        file.with { mut db =>
+        files.store.with { mut db =>
             if (try write_answer(mut db, key, id, answer)) is .Err(e) {
                 std.sys.Stdio.eprintln("Could not keep the answer of $id for a repeated request: ${bsqlite.error_text(e)}")
             }
@@ -222,10 +295,93 @@ pub layer Shelf.File(path: str): Shelf needs { std.sys.Fs, std.sys.Clock, std.sy
     }
 
     fn forget(key: str) {
-        file.with { mut db =>
+        files.store.with { mut db =>
             let _ = try db.exec_params("DELETE FROM replays WHERE request_key=?", [bsqlite.OwnedVal.text(key)])
         }
     }
+
+    fn book(scope: str, key: str, digest: str, id: str, state: std.json.Value) -> Booking {
+        let own = std.sys.Process.pid().to_u64()
+        let started = proc_start_ticks(own) ?? 0
+        let now = wall_seconds()
+        files.runs.with { mut db =>
+            write_booking(mut db, scope, key, digest, id, state.encode(), own.to_i64(), started.to_i64(), now) catch {
+                e => { std.sys.Stdio.eprintln("Could not keep run $id: ${bsqlite.error_text(e)}"); .Broken },
+            }
+        }
+    }
+
+    fn booked(scope: str, id: str) -> Option<std.json.Value> {
+        let now = wall_seconds()
+        files.runs.with { mut db =>
+            let rows = db.query_params("SELECT status_json,owner_pid,owner_started FROM run_idempotency WHERE scope=? AND run_id=?",
+                [bsqlite.OwnedVal.text(scope), bsqlite.OwnedVal.text(id)]) catch { _ => return .None }
+            if rows.is_empty() { return .None }
+            let v = rows.rows[0].vals.clone()
+            let state = std.json.Value.parse(v[0].as_str() ?? "") catch { _ => return .None }
+            if is_settled(state) || owner_lives(v[1].as_i64() ?? 0, v[2].as_i64() ?? 0) { return .Some(state) }
+            let o = hermes.core.Obj.new()
+            hermes.core.each_field(state) { name, x => o.put(name, x.clone()) }
+            o.text("status", "interrupted")
+            o.text("error", "The gateway restarted before this run settled.")
+            o.text("last_event", "run.interrupted")
+            o.float("updated_at", now)
+            let ended = o.done()
+            let _ = try db.exec_params("UPDATE run_idempotency SET status_json=?, updated_at=? WHERE run_id=?",
+                [bsqlite.OwnedVal.text(ended.encode()), .Real(now), bsqlite.OwnedVal.text(id)])
+            .Some(ended)
+        }
+    }
+
+    fn record(id: str, state: std.json.Value) {
+        let now = wall_seconds()
+        files.runs.with { mut db =>
+            if (try db.exec_params("UPDATE run_idempotency SET status_json=?, updated_at=? WHERE run_id=?",
+                [bsqlite.OwnedVal.text(state.encode()), .Real(now), bsqlite.OwnedVal.text(id)])) is .Err(e) {
+                std.sys.Stdio.eprintln("Could not keep how run $id stands: ${bsqlite.error_text(e)}")
+            }
+        }
+    }
+
+    fn unbook(id: str) {
+        files.runs.with { mut db => let _ = try db.exec_params("DELETE FROM run_idempotency WHERE run_id=?", [bsqlite.OwnedVal.text(id)]) }
+    }
+
+    fn is_durable() -> bool { true }
+}
+
+/// Whether a run said to be so will not change any more.
+priv fn is_settled(state: std.json.Value) -> bool { is_one_of(hermes.core.text_or(state, "status", ""), RUN_ENDS) }
+
+/// Whether the process that started a run is still there, and not another one with its number.
+priv fn owner_lives(pid: i64, started: i64) -> bool needs { std.sys.Fs } {
+    if pid <= 1 { return false }
+    let now = proc_start_ticks(pid.to_u64()) ?? return false
+    started == 0 || now == started.to_u64()
+}
+
+priv fn write_booking(mut db: bsqlite.Database, scope: str, key: str, digest: str, id: str, state: str, pid: i64, started: i64, now: f64) -> Booking
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
+{
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let _ = tx.exec_params("""
+            DELETE FROM run_idempotency WHERE (acknowledged_at<=?1 OR (retention_until>0 AND retention_until<=?2) OR (retention_until<=0 AND updated_at<?1))
+                AND json_valid(status_json) AND json_extract(status_json,'$$.status') IN ('completed','failed','cancelled','interrupted')
+            """, [.Real(now - BOOKED_SECONDS.to_f64()), .Real(now)])?
+        let rows = tx.query_params("SELECT fingerprint,run_id,status_json FROM run_idempotency WHERE scope=? AND idempotency_key=?",
+            [bsqlite.OwnedVal.text(scope), bsqlite.OwnedVal.text(key)])?
+        if !rows.is_empty() {
+            let v = rows.rows[0].vals.clone()
+            if (v[0].as_str() ?? "") != digest { return Booking.OtherPayload }
+            return Booking.Known { id: v[1].as_str() ?? "", state: std.json.Value.parse(v[2].as_str() ?? "") ?? .Null }
+        }
+        let _ = tx.exec_params("""
+            INSERT INTO run_idempotency(scope,idempotency_key,fingerprint,run_id,status_json,owner_pid,owner_started,retention_until,created_at,updated_at)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,0,?8,?8)
+            """, [bsqlite.OwnedVal.text(scope), bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(digest), bsqlite.OwnedVal.text(id),
+            bsqlite.OwnedVal.text(state), .Int(pid), .Int(started), .Real(now)])?
+        Booking.Mine
+    })?
 }
 
 priv fn write_answer(mut db: bsqlite.Database, key: str, id: str, answer: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {

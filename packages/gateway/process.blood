@@ -1,5 +1,10 @@
 namespace hermes.gateway
 
+/// Exit code of a gateway that wants its service to start it again.
+pub const RESTART_ME: u8 = 75
+/// Exit code of a gateway that would fail the same way again; a service must not start it again.
+pub const WRONG_CONFIG: u8 = 78
+
 pub fn Profile.restart_requested(p: Profile, m: Inbound) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let path = std.path.join(p.home, ".restart_last_processed.json")
     let previous = read_object(path) ?? std.json.Value.Null
@@ -36,11 +41,17 @@ priv fn write_atomic(path: str, content: str) needs { std.sys.Fs, std.sys.Proces
 /// Record who is connected and who gave up. Every change makes the next snapshot due.
 pub fn Gateway.sync_platforms(mut g: Gateway, channels: Vec<str>, failures: Vec<Failure>) needs { std.sys.Clock, hermes.core.CommandGuard } {
     let next: Vec<(str,PlatformStatus)> = []
-    for name in channels { next.push((name.clone(), PlatformStatus {})) }
+    // A channel that is being tried again has not connected yet.
+    for name in channels { if !failures.any({ f => f.retryable && f.platform == name }) { next.push((name.clone(), PlatformStatus {})) } }
+    let patience = g.profile.agent_seconds("reconnect_attention_after", "", 7200.0)
     for f in failures {
-        if channels.contains(f.platform) { continue }
+        if !f.retryable && channels.contains(f.platform) { continue }
+        // Trying goes on, but after hours it is hardly the network any more.
+        let is_late = f.retryable && patience > 0.0 && f.since > 0.0 && now() - f.since >= patience
         next.push((f.platform.clone(), PlatformStatus {
-            state: "fatal", error_code: .Some(f.code.clone()), error_message: .Some(g.profile.redact(f.message,false)), needs_attention: true
+            state: if f.retryable { "retrying" } else { "fatal" }, error_code: .Some(f.code.clone()),
+            error_message: .Some(g.profile.redact(f.message,false)), needs_attention: !f.retryable || is_late
+            retrying_since: if is_late { .Some(std.time.format_rfc3339(std.time.Timestamp { ns: (f.since * 1000000000.0).to_i64() })) } else { .None }
         }))
     }
     for name in g.platform_states.keys_view().to_vec() {
@@ -49,7 +60,7 @@ pub fn Gateway.sync_platforms(mut g: Gateway, channels: Vec<str>, failures: Vec<
         }
     }
     for (name, entry) in next {
-        if g.platform_states.lookup(name) is .Some(old) && old.state == entry.state && old.error_message == entry.error_message { continue }
+        if g.platform_states.lookup(name) is .Some(old) && old.state == entry.state && old.error_message == entry.error_message && old.needs_attention == entry.needs_attention { continue }
         let row = entry.clone()
         row.updated_at = std.time.format_rfc3339(std.sys.Clock.wall())
         g.platform_states.insert(name.clone(), row)
@@ -57,26 +68,34 @@ pub fn Gateway.sync_platforms(mut g: Gateway, channels: Vec<str>, failures: Vec<
     }
 }
 
+/// "degraded" while a channel that was set up stays off until somebody mends it: the rest of the gateway serves on.
+pub fn Gateway.serving_state(g: Gateway) -> str {
+    for name in g.platform_states.keys_view() { if g.platform_states.lookup(name) is .Some(s) && s.state == "fatal" { return "degraded" } }
+    "running"
+}
+
+/// Every channel is over. The gateway serves its timed jobs on, so this happens only when another gateway has the account.
+pub fn Gateway.ends_alone(mut g: Gateway, failures: Vec<Failure>) {
+    if g.closing { return }
+    g.closing = true
+    let reasons: Vec<str> = []
+    for f in failures { if f.is_conflict() { reasons.push("${f.platform}: ${f.message}") } }
+    if reasons.is_empty() { return }
+    g.exit_code = WRONG_CONFIG
+    g.exit_reason = std.text.join(reasons, "; ")
+}
+
 pub fn Gateway.status_snapshot(g: Gateway, record: std.json.Value, phase: str, active: u64, restart: bool) -> std.json.Value
-    needs { std.sys.Clock } {
+    needs { std.sys.Clock, std.sys.Process, hermes.core.CommandGuard } {
     let pid = hermes.core.uint_at(record, "pid") ?? 0
     let start = hermes.core.uint_at(record, "start_time")
     let status = without(record, "")
     status.text("updated_at", std.time.format_rfc3339(std.sys.Clock.wall()))
     status.text("gateway_state", phase)
-    status.null("exit_reason")
-    status.flag("restart_requested", restart)
+    if g.exit_reason.is_empty() { status.null("exit_reason") } else { status.text("exit_reason", g.profile.redact(g.exit_reason, false)) }
+    status.flag("restart_requested", restart || g.returns)
     status.uint("active_agents", active)
-    let work: Vec<std.json.Value> = []
-    for a in g.active {
-        if a.stopped { continue }
-        let item = hermes.core.Obj.new()
-        item.text("turn_id", a.id)
-        item.text("session_id", a.session_id)
-        item.text("platform", a.message.source.platform)
-        item.text("chat_id", a.message.source.chat_id)
-        work.push(hermes.core.Obj.done(move item))
-    }
+    let work = g.work_units(std.sys.Clock.now())
     if work.is_empty() { status.null("active_work") } else { status.list("active_work", move work) }
     // One process serves one profile here, so nothing is parked and no route leads to another one.
     status.list("served_profiles", [.Str(g.profile.name.clone())])
@@ -161,6 +180,7 @@ priv fn serve(state: std.sync.Shared<std.sync.Mutex<Gateway>>, p: Profile) -> u8
     identity.text("kind", "hermes-gateway")
     identity.uint("pid", std.sys.Process.pid().to_u64())
     identity.text("hermes_home", p.home)
+    identity.text_opt("pidns", pid_namespace())
     if start_time(std.sys.Process.pid().to_u64()) is .Some(t) { identity.uint("start_time",t) }
     else { identity.null("start_time") }
     let args: Vec<std.json.Value> = []
@@ -172,13 +192,16 @@ priv fn serve(state: std.sync.Shared<std.sync.Mutex<Gateway>>, p: Profile) -> u8
     let fd = write_pid_file(pid_path, record)?
     defer std.sys.Fs.remove(pid_path) ?? ()
     defer std.sys.Fs.close_quiet(move fd)
+    if begin_life(p.home) is .Some(end) {
+        std.sys.Stdio.eprintln("Previous gateway life (pid=${hermes.core.uint_at(end, "prior_pid") ?? 0}, started_at=${hermes.core.text_or(end, "prior_started_at", "unknown")}) exited UNCLEANLY (no exit path ran: it was killed, the memory ran out or the machine went down). last_heartbeat_at=${hermes.core.text_or(end, "last_heartbeat_at", "unknown")} suspected_oom=${hermes.core.flag_at(end, "suspected_oom") ?? false}")
+    }
     let store_ok = probe_store(p.database())
     let (channels, failures) = (Inbox.channels(), Inbox.failures())
     let initial = std.sync.Shared.with_mutex(state) { mut g =>
         g.session_store_status = if store_ok { "ok" } else { "unavailable" }
         g.sync_platforms(channels, failures)
         g.unfinished = p.unfinished(now())
-        g.status_snapshot(record, if drain_requested(p.home, epoch()) { "draining" } else { "running" }, 0, false)
+        g.status_snapshot(record, if drain_requested(p.home, epoch()) { "draining" } else { g.serving_state() }, 0, false)
     }
     publish_snapshot(p.home, initial)?
     if hermes.core.Hooks.has("gateway:startup") { let _ = hermes.core.Hooks.invoke("gateway:startup", record) }
@@ -186,8 +209,9 @@ priv fn serve(state: std.sync.Shared<std.sync.Mutex<Gateway>>, p: Profile) -> u8
     failures = Inbox.failures()
     let final_snap = std.sync.Shared.with_mutex(state) { mut g =>
         g.sync_platforms([], failures)
-        g.status_snapshot(record, "stopped", 0, code == 75)
+        g.status_snapshot(record, if code == WRONG_CONFIG { "startup_failed" } else { "stopped" }, 0, code == RESTART_ME)
     }
     publish_snapshot(p.home, final_snap)?
+    end_life(p.home, code)
     code
 }

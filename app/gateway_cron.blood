@@ -36,7 +36,7 @@ layer GatewayMail(p: hermes.gateway.Profile, names: Vec<str>): hermes.core.Couri
             profile: p.name.clone(), platform: to.platform.clone(), chat_id: to.chat_id.clone(), user_id: "", thread_id: to.thread_id.clone() ?? ""
         }
         if p.unreachable(source) { return .Refused { why: "${to.platform}: this chat was found unreachable before" } }
-        match p.send_final(hermes.gateway.Inbound { source: source.clone(), text: "", message_id: "" }, p.redact(parcel.text, false), "") {
+        match p.send_final(hermes.gateway.Inbound { source: source.clone(), text: "", message_id: "" }, p.redact(parcel.text, false), "", false) {
             .Sent(id) => {
                 // The message is out; a transcript that cannot be written does not undo that.
                 if !parcel.mirror.is_empty() { let _ = (try p.mirror_note(source, p.redact(parcel.mirror, false))).ok() }
@@ -62,19 +62,45 @@ fn cron_place(start: Startup) -> hermes.cron.Place needs { std.sys.Process } {
     place
 }
 
+/// Once an hour the curator looks after the skills that the agent wrote; `curator.interval_hours` says how often that is
+/// work. As upstream has it, the gateway counts as idle at any time. It runs apart from the other chores, since it may ask
+/// a model.
+priv fn gateway_curates(home: str, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, std.Log, hermes.core.Settings, hermes.core.SideModel,
+} {
+    let up = std.time.Timer.start()
+    let hour = 0u64
+    while !std.sync.Shared.with_mutex(bus, { mut b => b.shutdown || b.stopped }) {
+        std.tasks.sleep(std.time.millis(200)) ?? ()
+        if up.elapsed_ms() / 3_600_000 <= hour { continue }
+        hour += 1
+        let profile = hermes.skills.profile(hermes.core.ToolContext { session_id: "", call_id: "", workdir: "/", platform: "gateway" })
+        profile.home = home.clone()
+        let .Some(done) = hermes.learn.curator_tick(profile, 1_000_000.0) else { continue }
+        if done.is_error {
+            let why = std.json.Value.parse(done.text) ?? .Null
+            std.Log.log(.Warn, "gateway.run", "curator: ${hermes.core.text_or(why, "error", done.text.trim())}")
+        } else { std.Log.log(.Info, "gateway.run", done.text.trim()) }
+    }
+}
+
 /// Runs due jobs until the gateway shuts down. Jobs at work then have `agent.cron_drain_timeout` seconds.
+/// Without `ticks` it only keeps house.
 fn gateway_schedule(place: hermes.cron.Place, p: hermes.gateway.Profile, names: Vec<str>, secrets: hermes.prompt.Redaction,
-    bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, hermes.core.Settings, hermes.core.CommandGuard,
-    hermes.core.Turns, hermes.core.Hooks, http.Client, hermes.net.Targets, hermes.gateway.Adapter, hermes.gateway.Inbox, std.sys.Stdio,
+    bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, ticks: bool) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.tasks.Tasks, std.Log, hermes.core.Settings,
+    hermes.core.CommandGuard, hermes.core.SideModel, hermes.core.Turns, hermes.core.Hooks, http.Client, hermes.net.Targets,
+    hermes.gateway.Adapter, hermes.gateway.Inbox, std.sys.Stdio,
 } {
     let stop: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
     defer std.sync.Shared.release_mutex(move stop)
     let grace = hermes.core.setting_uint("agent.cron_drain_timeout", 30) * 1000
     provide { JobSecrets(secrets), GatewayMail(p, names) } {
         scope {
-            let ticker = fork { hermes.cron.keep_ticking(place, stop, 60_000, grace) }
+            let ticker = fork { if ticks { hermes.cron.keep_ticking(place, stop, 60_000, grace) } }
             let revoked = fork { hermes.skills.watch_revocations(place.home, || -> bool { std.sync.Shared.with_mutex(stop) { mut s => s } }) }
+            let curator = fork { gateway_curates(p.home, bus) }
+            defer std.tasks.Task.cancel(move curator)
             let up = std.time.Timer.start()
             let minute = 0u64
             while !std.sync.Shared.with_mutex(bus, { mut b => b.shutdown || b.stopped }) {
@@ -92,18 +118,29 @@ fn gateway_schedule(place: hermes.cron.Place, p: hermes.gateway.Profile, names: 
     }
 }
 
-/// Runs both background timers (cron scheduler and kanban host) side by side so `gateway_command` stays within its fork limit.
+/// Runs what works beside the channels: the cron scheduler, the kanban host, the control socket and, for a gateway that a
+/// program started for itself, the watch for its end. They are here so that `gateway_command` stays within its fork limit.
 fn gateway_watchers(place: hermes.cron.Place, p: hermes.gateway.Profile, names: Vec<str>, secrets: hermes.prompt.Redaction,
     env: std.sys.EnvMap, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, redactor: hermes.safety.Redactor,
-    media: hermes.platforms.kit.MediaPolicy) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
+    media: hermes.platforms.kit.MediaPolicy, state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, retires: bool) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Net, std.tasks.Tasks, std.Log,
     hermes.core.Settings, hermes.core.CommandGuard, hermes.core.SideModel, hermes.core.Turns, hermes.core.Hooks,
     http.Client, hermes.net.Targets, hermes.gateway.Adapter, hermes.gateway.Inbox,
 } {
-    scope {
-        let cron = fork { gateway_schedule(place, p, names, secrets, bus) }
-        defer cron.join_ok()
-        let board = fork { run_kanban_host(p.home, p.name, env, bus, redactor, media) }
-        board.join_ok()
+    let ticks = !std.sync.Shared.with_mutex(state) { mut g => g.sessions_only }
+    provide { std.sys.Env.Fixed(env.clone()) } {
+        let boards = board_root(p.home)
+        scope {
+            let cron = fork { gateway_schedule(place, p, names, secrets, bus, ticks) }
+            defer cron.join_ok()
+            let control = fork { hermes.gateway.serve_control(state, { => std.sync.Shared.with_mutex(bus) { mut b => b.stopped } }) }
+            defer {
+                if !control.join_ok() { gateway_says(.Warn, "The control socket could not be opened; `hermes update` and other programs cannot ask this gateway.") }
+            }
+            let idle = fork { if retires { hermes.gateway.leave_when_idle(state, place, boards, { => tell_bus(bus, .End { returns: false, unplanned: false }) }) } }
+            defer idle.join_ok()
+            let board = fork { run_kanban_host(p.home, p.name, env, bus, redactor, media) }
+            board.join_ok()
+        }
     }
 }

@@ -16,6 +16,33 @@ pub struct WebReply {
 /// admitted id is also a success. No durable host means no acknowledgement.
 pub shareable service Admission {
     fn accept(profile: str, route: str, id: str, event: str, payload: std.json.Value) -> bool;
+    /// Whether this delivery was admitted before.
+    fn seen(_profile: str, _route: str, _id: str) -> bool { false }
+    /// The same as `accept` for the newest of `_count` events, whose text says that it stands for the others.
+    fn accept_newest(_profile: str, _route: str, _id: str, _event: str, _payload: std.json.Value, _count: u64) -> bool { false }
+}
+
+/// What a delivery does besides waking the agent. The gateway's host does it.
+pub shareable service HookActs {
+    /// Sends `text` where the route says. `.false` when it did not arrive.
+    fn post(rule: std.json.Value, route: str, payload: std.json.Value, text: str) -> bool;
+    /// Starts the scheduled job with this id or name, with `text` beside its own prompt. `.false`: there is none.
+    fn fire(job: str, text: str) -> bool;
+    /// Whether the job runs, or will run with a text it already has.
+    fn is_busy(_job: str) -> bool { false }
+    /// Hides secrets in what a script printed.
+    fn clean(text: str) -> str { text.clone() }
+}
+
+/// The secret of a route that checks nobody. It is served only on an address no one else can reach.
+const NO_AUTH: str = "INSECURE_NO_AUTH"
+
+/// An empty host is this machine's own address.
+fn is_own_host(host: str) -> bool {
+    match std.text.ascii_lower_str(host.trim()) {
+        "" | "127.0.0.1" | "localhost" | "::1" | "ip6-localhost" | "ip6-loopback" => true,
+        _ => false,
+    }
 }
 
 priv fn WebRequest.header(r: WebRequest, key: str) -> str {
@@ -79,7 +106,7 @@ pub fn WebRequest.authenticate(r: WebRequest, pin: str, secret: str, time: f64) 
     .None
 }
 
-priv fn problem(status: u64, message: str) -> WebReply {
+fn problem(status: u64, message: str) -> WebReply {
     WebReply { status, body: hermes.core.ToolOutput.error(message).text }
 }
 
@@ -87,67 +114,233 @@ pub struct Webhooks {
     pub profile: Profile
     pub hits: Map<str, Vec<f64>> = Map.new()
     pub dynamic: Subscriptions = Subscriptions {}
+    /// Routes whose sender was told once that its kind of signature is not taken.
+    warned: Vec<str> = []
+    /// Events that wait for others of their kind.
+    waiting: Vec<HeldGroup> = []
 }
 
-pub fn Webhooks.post(mut hooks: Webhooks, route: str, r: WebRequest) -> WebReply needs { Admission, std.sys.Clock, std.sys.Fs, std.Log } {
+/// A delivery that passed every check, with what is left to do. It needs nothing of the listener any more.
+pub struct HookTask {
+    pub rule: std.json.Value
+    pub route: str
+    pub id: str
+    pub event: str
+    pub payload: std.json.Value
+}
+
+pub enum HookStep { Reply(WebReply), Go(HookTask) }
+
+/// What became of a delivery. `Hold`: it waits in the listener ([[Webhooks.hold]]).
+pub enum HookEnd { Done(WebReply), Hold(HeldGroup) }
+
+/// The values of a form, the last one of each name. Empty ones are left out.
+fn form_fields(body: str) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    for pair in body.split("&") {
+        let (name, value) = match (try pair.split_once("=")) { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => continue }
+        if value.is_empty() { continue }
+        let (key, text) = ("", "")
+        std.enc.push_percent_decode(mut key, name.replace("+", " ")) ?? continue
+        std.enc.push_percent_decode(mut text, value.replace("+", " ")) ?? continue
+        o.text(key, text)
+    }
+    o.done()
+}
+
+/// The id a sender gives its delivery. Only a route that checks nobody goes by it.
+priv fn WebRequest.named_id(r: WebRequest) -> str needs { std.sys.Random } {
+    for name in ["x-github-delivery", "svix-id", "webhook-id", "x-request-id"] {
+        let id = r.header(name)
+        if !id.is_empty() { return id }
+    }
+    hermes.cron.hex_id(32) ?? ""
+}
+
+/// Whether an option is there and says anything: not `false`, `null`, `0`, `""`, `[]` or `{}`.
+fn is_set(rule: std.json.Value, name: str) -> bool {
+    let v = hermes.core.at(rule, name) ?? .Null
+    match v.encode() { "null" | "false" | "0" | "\"\"" | "[]" | "{}" => false, _ => true }
+}
+
+/// Why the routes of the settings cannot be served on `host`, in upstream's words.
+pub fn Profile.hook_start_error(p: Profile, host: str) -> Option<str> {
+    let extra = p.extra("webhook")
+    let global = p.env.get("WEBHOOK_SECRET") ?? hermes.core.text_or(extra, "secret", "")
+    let why = ""
+    hermes.core.each_field(hermes.core.at(extra, "routes") ?? .Null) { name, rule =>
+        if !why.is_empty() || !rule.is_object() { return }
+        let secret = if rule.get_view("secret").is_some() { hermes.core.text_or(rule, "secret", "") } else { global }
+        let deliver = if hermes.core.at(rule, "deliver") is .Some(d) { scalar(d) } else { "log" }
+        why = if secret.trim().is_empty() {
+            "[webhook] Route '$name' HMAC secret is missing, blank, or not a string. Set 'secret' on the route or globally. For testing without auth, set secret to '$NO_AUTH'."
+        } else if secret == NO_AUTH && !is_own_host(host) {
+            "[webhook] Route '$name' uses INSECURE_NO_AUTH secret but is bound to non-loopback host '$host'. INSECURE_NO_AUTH is for local testing only. Refusing to start to prevent accidental exposure."
+        } else if pin_error(name, rule) is .Some(e) { e }
+        else if is_set(rule, "deliver_only") && (deliver.is_empty() || deliver == "log") {
+            "[webhook] Route '$name' has deliver_only=true but deliver is '$deliver'. Direct delivery requires a real target (telegram, discord, slack, github_comment, etc.)."
+        } else if is_set(rule, "deliver_only") && is_set(rule, "cron_job") {
+            "[webhook] Route '$name' sets both deliver_only and cron_job. They are mutually exclusive: deliver_only pushes the rendered template as a message, cron_job fires an existing cron job (which handles its own delivery)."
+        } else { wait_error(name, rule) ?? "" }
+    }
+    if why.is_empty() { .None } else { .Some(why) }
+}
+
+/// Answers a POST: the checks, then what is left to do.
+pub fn Webhooks.post(mut hooks: Webhooks, route: str, r: WebRequest) -> WebReply needs {
+    Admission, HookActs, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, hermes.core.Settings, std.Log,
+} {
+    match hooks.admit(route, r) {
+        .Reply(reply) => reply,
+        .Go(task) => match task.run(hooks.profile) { .Done(reply) => reply, .Hold(event) => hooks.hold(event) },
+    }
+}
+
+/// Whether there is such a route and the request comes from someone who knows its secret. `Go` has no payload yet.
+fn Webhooks.known(mut hooks: Webhooks, route: str, r: WebRequest) -> HookStep needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log } {
     let extra = hooks.profile.extra("webhook")
     hooks.dynamic.refresh(hooks.profile)
-    let .Some(rule) = hooks.dynamic.rule(hooks.profile, route) else { return problem(404, "Unknown route: $route") }
+    let .Some(rule) = hooks.dynamic.rule(hooks.profile, route) else { return .Reply(problem(404, "Unknown route: $route")) }
     // A route bound to another profile answers like an unknown one, so that nobody can list the bindings.
     let bound = hermes.core.text_or(rule, "profile", "").trim()
-    if !bound.is_empty() && bound != hooks.profile.name { return problem(404, "Unknown route: $route") }
-    if !(hermes.core.flag_at(rule, "enabled") ?? true) { return problem(403, "Route disabled: $route") }
+    if !bound.is_empty() && bound != hooks.profile.name { return .Reply(problem(404, "Unknown route: $route")) }
+    if !(hermes.core.flag_at(rule, "enabled") ?? true) { return .Reply(problem(403, "Route disabled: $route")) }
     let cap = hermes.core.uint_at(extra, "max_body_bytes") ?? 1048576
-    if r.content_length > cap || r.body.len() > cap { return problem(413, "Payload too large") }
+    if r.content_length > cap || r.body.len() > cap { return .Reply(problem(413, "Payload too large")) }
     let global = hooks.profile.env.get("WEBHOOK_SECRET") ?? hermes.core.text_or(extra, "secret", "")
     let secret = if rule.get_view("secret").is_some() { hermes.core.text_or(rule, "secret", "") } else { global }
-    if secret.trim().is_empty() { return problem(403, "Webhook route is missing an HMAC secret") }
-    let pin = if rule.get_view("signature").is_some() { hermes.core.text_or(rule, "signature", "?") } else { "" }
-    match pin {
-        "" | "generic" | "github" | "gitlab" | "linear" => (),
-        _ => return problem(403, "Webhook route has an invalid signature pin"),
-    }
+    let is_open = secret == NO_AUTH
+    if secret.trim().is_empty() || is_open && !is_own_host(hermes.core.text_or(extra, "host", "")) { return .Reply(problem(403, "Webhook route is missing an HMAC secret")) }
+    if pin_error(route, rule).is_some() { return .Reply(problem(403, "Webhook route has an invalid signature pin")) }
     let time = now()
-    let .Some(id) = r.authenticate(pin, secret, time) else { return problem(404, "Unknown route: $route") }
+    let known: Option<str> = if is_open { .Some(r.named_id()) } else { r.authenticate(hermes.core.text_or(rule, "signature", ""), secret, time) }
+    let .Some(id) = known else {
+        if r.has_old_signature() && !hooks.warned.contains(route) {
+            hooks.warned.push(route.clone())
+            hook_says(.Warn, "Route '$route' sent legacy body-only HMAC, which is rejected because it is replayable. Add an 'X-Webhook-Timestamp' header and switch to 'X-Webhook-Signature-V2' (HMAC-SHA256 of '<timestamp>.<body>').")
+        }
+        hook_says(.Warn, "Invalid signature for route $route")
+        return .Reply(problem(404, "Unknown route: $route"))
+    }
+    .Go(HookTask { rule, route: route.clone(), id, event: "", payload: .Null })
+}
+
+/// The checks of a POST, in upstream's order.
+pub fn Webhooks.admit(mut hooks: Webhooks, route: str, r: WebRequest) -> HookStep needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log } {
+    let (rule, id) = match hooks.known(route, r) { .Reply(reply) => return .Reply(reply), .Go(task) => (task.rule.clone(), task.id.clone()) }
+    let extra = hooks.profile.extra("webhook")
+    let time = now()
     let old = hooks.hits.get(route) ?? []
     let hits = old.filter { at => at > time - 60.0 }
-    if hits.len() >= (hermes.core.uint_at(extra, "rate_limit") ?? 30) { return problem(429, "Rate limit exceeded") }
+    if hits.len() >= (hermes.core.uint_at(extra, "rate_limit") ?? 30) { return .Reply(problem(429, "Rate limit exceeded")) }
     hits.push(time)
     hooks.hits.insert(route.clone(), move hits)
-    let .Ok(data) = try std.json.Value.parse(r.body) else { return problem(400, "Cannot parse body") }
-    let event = r.header("x-github-event")
-    if event.is_empty() { event = r.header("x-gitlab-event") }
-    if event.is_empty() { event = hermes.core.text_or(data, "event_type", hermes.core.text_or(data, "type", "unknown")) }
+    let data = std.json.Value.parse(r.body) ?? form_fields(r.body)
+    let event = ""
+    for said in [r.header("x-github-event"), r.header("x-gitlab-event"), hermes.core.text_or(data, "event_type", ""), hermes.core.text_or(data, "type", ""), "unknown"] {
+        if event.is_empty() { event = said.clone() }
+    }
     let allowed = hermes.core.items_at(rule, "events")
-    let reply = hermes.core.Obj.new()
-    reply.text("event", event)
     if !allowed.is_empty() && !allowed.any({ v => v.as_str() == .Some(event.clone()) }) {
-        reply.text("status", "ignored")
-        return WebReply { status: 200, body: hermes.core.Obj.encode(move reply) }
+        return .Reply(WebReply { status: 200, body: said_json([("status", "ignored"), ("event", event.clone())]) })
     }
     if (try rule.get("filters")) is .Ok(filters) && !filters.is_null() {
         let group = hermes.core.Obj.new()
         group.put("all",filters.clone())
         let spec = if filters is .List { hermes.core.Obj.done(move group) } else { filters.clone() }
-        if !r.matches(hooks.profile,spec,data,event) {
-            let ignore = hermes.core.Obj.new()
-            ignore.text("status","ignored")
-            ignore.text("reason","filter")
-            ignore.text("route",route)
-            return WebReply { status:200, body:hermes.core.Obj.encode(move ignore) }
-        }
+        if !r.matches(hooks.profile,spec,data,event) { return .Reply(ignored("filter", route)) }
     }
-    for option in ["script", "deliver_only", "cron_job", "coalesce", "batch"] {
-        if hermes.core.at(rule, option) is .Some(v) && !v.is_null() && v.encode() != "false" && v.encode() != "\"\"" { return problem(501, "Webhook $option is not ported yet") }
+    .Go(HookTask { rule, route: route.clone(), id, event, payload: data })
+}
+
+/// Whether the only signature is the one over the body alone, which anyone who saw it can send again.
+priv fn WebRequest.has_old_signature(r: WebRequest) -> bool {
+    for name in ["svix-signature", "webhook-signature", "linear-signature", "x-hub-signature-256", "x-gitlab-token", "x-webhook-signature-v2"] {
+        if !r.header(name).is_empty() { return false }
     }
-    if hermes.core.text_or(rule, "deliver", "") == "github_comment" { return problem(501, "Webhook delivery github_comment is not ported yet") }
-    if !Admission.accept(hooks.profile.name, route, id, event, data) {
-        return problem(503, "Admission unavailable; retry this delivery")
+    !r.header("x-webhook-signature").is_empty()
+}
+
+priv fn said_json(move rows: Vec<(str, str)>) -> str {
+    let o = hermes.core.Obj.new()
+    for (name, value) in rows { o.text(name, value) }
+    hermes.core.Obj.encode(move o)
+}
+
+priv fn ignored(reason: str, route: str) -> WebReply {
+    WebReply { status: 200, body: said_json([("status", "ignored"), ("reason", reason.clone()), ("route", route.clone())]) }
+}
+
+/// The script, then the one thing the route is for: a message, a scheduled job, or a turn of the agent.
+pub fn HookTask.run(t: HookTask, p: Profile) -> HookEnd needs {
+    Admission, HookActs, std.sys.Clock, std.sys.Fs, std.sys.Process, hermes.core.Settings, std.Log,
+} {
+    let payload = t.payload.clone()
+    if is_set(t.rule, "script") {
+        let seconds = std.num.max(hermes.core.uint_at(p.extra("webhook"), "script_timeout_seconds") ?? 30, 1)
+        payload = run_hook_script(p, hermes.core.text_or(t.rule, "script", ""), payload, seconds) ?? return .Done(ignored("script", t.route))
     }
-    reply.text("status", "accepted")
-    reply.text("route", route)
-    reply.text("delivery_id", id)
-    WebReply { status: 202, body: hermes.core.Obj.encode(move reply) }
+    let twice = WebReply { status: 200, body: said_json([("status", "duplicate"), ("delivery_id", t.id.clone())]) }
+    let only = is_set(t.rule, "deliver_only")
+    let job = if hermes.core.at(t.rule, "cron_job") is .Some(v) && is_set(t.rule, "cron_job") { scalar(v) } else { "" }
+    let to_agent = !only && job.is_empty()
+    let waits = block_of(t.rule, if to_agent { "coalesce" } else { "batch" }).is_some() && !only
+    if to_agent && !waits {
+        if Admission.seen(p.name, t.route, t.id) { return .Done(twice) }
+        return .Done(t.wake(p, payload))
+    }
+    let text = if to_agent { "" } else { p.hook_prompt(t.rule, t.route, t.event, payload) }
+    match claim_receipt(p.home, t.route, t.id, now()) {
+        .Fresh => {},
+        .Seen => { hook_says(.Info, "Skipping duplicate delivery ${t.id} on route ${t.route}"); return .Done(twice) },
+        .Broken => { hook_says(.Error, "Could not persist the replay receipt for route ${t.route}"); return .Done(problem(503, "Replay receipt unavailable; retry this delivery")) },
+    }
+    if to_agent {
+        if latest_key(t.rule, t.route, t.event, payload) is .Some(key) { return .Hold(HeldGroup.of(key, "", t.held(payload, ""))) }
+        hook_says(.Info, "coalesce key unresolved for delivery ${t.id} on route ${t.route} — dispatching immediately")
+        let reply = t.wake(p, payload)
+        if reply.status == 503 { release_receipt(p.home, t.route, t.id) }
+        return .Done(reply)
+    }
+    if !job.is_empty() {
+        if waits { return .Hold(HeldGroup.of(batch_key(job), job, t.held(payload, text))) }
+        hook_says(.Info, "cron-trigger event=${t.event} route=${t.route} job=$job delivery=${t.id}")
+        let _ = HookActs.fire(job, "This run was triggered by webhook event '${t.event}' on route '${t.route}' (not the schedule).\n\n$text")
+        return .Done(WebReply { status: 202, body: said_json([("status", "accepted"), ("route", t.route.clone()), ("cron_job", job.clone()), ("event", t.event.clone()), ("delivery_id", t.id.clone())]) })
+    }
+    let target = hermes.core.text_or(t.rule, "deliver", "log")
+    hook_says(.Info, "direct-deliver event=${t.event} route=${t.route} target=$target msg_len=${text.char_count()} delivery=${t.id}")
+    if HookActs.post(t.rule, t.route, payload, text) {
+        return .Done(WebReply { status: 200, body: said_json([("status", "delivered"), ("route", t.route.clone()), ("target", target.clone()), ("delivery_id", t.id.clone())]) })
+    }
+    release_receipt(p.home, t.route, t.id)
+    .Done(WebReply { status: 502, body: said_json([("status", "error"), ("error", "Delivery failed"), ("delivery_id", t.id.clone())]) })
+}
+
+/// Gives the event to the gateway's queue. The sender hears that it was taken only once it is on disk.
+priv fn HookTask.wake(t: HookTask, p: Profile, payload: std.json.Value) -> WebReply needs { Admission } {
+    if !Admission.accept(p.name, t.route, t.id, t.event, payload) { return problem(503, "Admission unavailable; retry this delivery") }
+    WebReply { status: 202, body: said_json([("status", "accepted"), ("route", t.route.clone()), ("event", t.event.clone()), ("delivery_id", t.id.clone())]) }
+}
+
+priv fn HookTask.held(t: HookTask, payload: std.json.Value, text: str) -> HeldEvent {
+    HeldEvent { rule: t.rule.clone(), route: t.route.clone(), id: t.id.clone(), event: t.event.clone(), payload: payload.clone(), text: text.clone() }
+}
+
+/// The text a delivery becomes, inside the first of the route's skills that there is.
+pub fn Profile.hook_prompt(p: Profile, rule: std.json.Value, route: str, event: str, payload: std.json.Value, limit: u64 = MOST_CHARS) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.Log }
+{
+    let reader = if is_set(rule, "deliver_only") { HookReader.Chat } else { HookReader.Agent { home: p.home.clone() } }
+    let text = hook_text(hermes.core.text_or(rule, "prompt", ""), payload, event, route, reader, limit)
+    // A job has skills of its own.
+    if is_set(rule, "cron_job") { return text }
+    for skill in hermes.core.items_at(rule, "skills") {
+        let name = skill.as_str() ?? continue
+        if p.skill_text("webhook", "/skill $name $text") is .Some(whole) { return whole }
+        hook_says(.Warn, "Skill '$name' not found")
+    }
+    text
 }
 
 priv fn accepted_resource(extra: std.json.Value, resource: str) -> bool {

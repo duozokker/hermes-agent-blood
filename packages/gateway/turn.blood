@@ -2,18 +2,34 @@ namespace hermes.gateway
 
 pub enum Input { Message { value: Inbound }, Tick, Restart, Shutdown }
 
+/// A channel that is not connected. A `retryable` one is tried again and again since `since` (seconds since 1970, 0: not
+/// known); any other stays off until the gateway starts again.
 pub struct Failure {
     pub platform: str
     pub code: str
     pub message: str
+    pub retryable: bool = false
+    pub since: f64 = 0.0
+}
+
+/// Another gateway holds this channel's account or this identity.
+pub fn Failure.is_conflict(f: Failure) -> bool {
+    let code = std.text.ascii_lower_str(f.code.trim())
+    code == "lock_conflict" || code.ends_with("_lock")
 }
 
 pub shareable service Inbox {
     fn listen() -> bool { true }
     fn live() -> bool { false }
     fn channels() -> Vec<str> { [] }
-    /// Channels that ended with an error and stay off until the gateway starts again.
+    /// Channels that are not connected: those that are tried again and those that stay off.
     fn failures() -> Vec<Failure> { [] }
+    /// Whoever asked for the end starts the gateway again right after it.
+    fn comes_back() -> bool { false }
+    /// A signal nobody planned asked for the end.
+    fn is_unplanned() -> bool { false }
+    /// The process was told to end, or has ended its loop.
+    fn is_ending() -> bool { false }
     fn stop() {}
     /// Return Tick on timeout so finished turns can be delivered.
     fn next(timeout_ms: u64) -> Input;
@@ -29,14 +45,22 @@ pub layer ChatStage(state: std.sync.Shared<std.sync.Mutex<Gateway>>): hermes.cor
                     g.active[i].stall_notified = false
                     if g.active[i].task { return }
                     let msg = g.active[i].message.clone()
+                    let is_open = msg.private_reply.is_none() && !hermes.core.Hooks.has("transform_llm_output")
+                    let streams = is_open && g.profile.streaming(msg.source.platform)
+                    let comments = streams || (is_open && g.profile.comments(msg))
                     if event is .ToolStarted { call_id: _, name, arguments } {
-                        if msg.private_reply.is_none() && g.profile.streaming(msg.source.platform) && !hermes.core.Hooks.has("transform_llm_output") {
+                        if comments {
+                            // Words that were never shown while they grew go out now: tool lines belong below them.
+                            let is_late = g.active[i].stream.preview.is_empty() && !g.active[i].stream.draft.trim().is_empty()
+                            if is_late && g.active[i].progress.owed { g.active[i].show_progress() }
                             g.active[i].stream.cut(g.profile, msg)
+                            if is_late { g.active[i].progress.close() }
                         }
                         g.active[i].hook("agent:step", "")
                         g.active[i].progress_call(g.profile,name,arguments)
                         return
                     }
+                    if event is .ToolFinished { name, output, .. } { g.active[i].made.hear(name, output); return }
                     if event is .Extra { kind, data } && kind == "session:compress" {
                         g.active[i].compressed(data)
                         return
@@ -47,7 +71,12 @@ pub layer ChatStage(state: std.sync.Shared<std.sync.Mutex<Gateway>>): hermes.cor
                         let _ = msg.output(.Notice, g.profile.redact(text, false), "")
                         return
                     }
-                    if msg.private_reply.is_none() && ((g.profile.streaming(msg.source.platform) && !hermes.core.Hooks.has("transform_llm_output")) || event is .Notice) {
+                    if event is .Text(piece) && !streams {
+                        // Not shown while it grows, but as a message of its own when a tool call follows.
+                        if comments { g.active[i].stream.draft.push(piece) }
+                        return
+                    }
+                    if streams || (msg.private_reply.is_none() && event is .Notice) {
                         let shown = g.active[i].stream.preview.clone()
                         g.active[i].stream.emit(g.profile, msg, event)
                         if g.active[i].stream.preview != shown {
@@ -94,11 +123,11 @@ pub layer ChatStage(state: std.sync.Shared<std.sync.Mutex<Gateway>>): hermes.cor
         }
         if bypass { return .Once }
         let bytes = std.sys.Random.bytes(16) ?? []
-        if bytes.len() != 16 { return .Deny }
         let prompt = std.enc.hex_str(bytes)
         let timeout = std.sync.Shared.with_mutex(state) { mut g =>
+            for i in 0..g.active.len() { if g.active[i].id == turn_id { g.active[i].denied = .Some((command.clone(), .NotSent)) } }
             let seconds = hermes.core.uint_at(g.profile.setting("approvals"), "timeout") ?? 300
-            if seconds == 0 { return 0u64 }
+            if seconds == 0 || prompt.len() != 32 { return 0u64 }
             for i in 0..g.active.len() {
                 if g.active[i].id != turn_id || g.active[i].stopped || !g.active[i].prompt.is_empty() { continue }
                 let m = g.active[i].message.clone()
@@ -133,6 +162,9 @@ pub layer ChatStage(state: std.sync.Shared<std.sync.Mutex<Gateway>>): hermes.cor
                     let decision = g.active[i].decision ?? hermes.core.Approval.Deny
                     g.active[i].prompt = ""
                     g.active[i].decision = .None
+                    let how: hermes.core.Denial = if expired { .TimedOut } else if g.active[i].stopped { .Withdrawn { why: "turn interrupted" } }
+                        else { .Said { reason: g.active[i].deny_reason.clone() } }
+                    g.active[i].denied = .Some((command.clone(), how))
                     if expired {
                         g.active[i].message.notice(hermes.platforms.kit.approval_expired(timeout, hermes.platforms.kit.CardKind.of(rule)))
                     }
@@ -146,9 +178,24 @@ pub layer ChatStage(state: std.sync.Shared<std.sync.Mutex<Gateway>>): hermes.cor
         }
     }
 
-    fn clarify(turn_id: str, question: str, choices: [str]) -> Option<str> {
-        ask_question(state,turn_id,question,choices)
+    fn denial(turn_id: str, command: str) -> Option<hermes.core.Denial> {
+        std.sync.Shared.with_mutex(state) { mut g =>
+            for i in 0..g.active.len() {
+                if g.active[i].id != turn_id { continue }
+                let .Some((asked, how)) = g.active[i].denied.clone() else { return Option.None }
+                if asked != command { return Option.None }
+                // The agent hears the reason with this answer, so not a second time between two calls.
+                g.active[i].deny_reason = ""
+                return Option.Some(how)
+            }
+            Option.None
+        }
     }
+
+    fn clarify(turn_id: str, question: str, choices: [str]) -> Option<str> {
+        match ask_question(state,turn_id,question,choices) { .Answered(text) => .Some(text), _ => .None }
+    }
+    fn ask_form(turn_id: str, questions: [hermes.core.Question]) -> Option<hermes.core.FormReply> { .Some(ask_questions(state,turn_id,questions)) }
     fn ask_secret(_turn_id: str, _prompt: str) -> Option<str> { .None }
 }
 
@@ -172,10 +219,14 @@ pub fn drive(state: std.sync.Shared<std.sync.Mutex<Gateway>>, record: std.json.V
         let last_rev: u64 = std.sync.Shared.with_mutex(state) { mut g => g.status_rev }
         let next_check = std.sys.Clock.now()
         let next_wake = next_check + 5_000_000_000
+        let next_prune = next_check + 60_000_000_000
         let published = next_check
+        let directory = Directory {}
+        let next_pulse = next_check
         let home = hermes.core.text_or(record,"hermes_home","")
         let current = epoch()
         let draining = drain_requested(home,current)
+        let abandoned = false
         let jobs: Vec<std.tasks.Task<(str, hermes.core.TurnReport), std.sync.ChannelClosed>> = []
         loop {
             let i: u64 = 0
@@ -199,13 +250,26 @@ pub fn drive(state: std.sync.Shared<std.sync.Mutex<Gateway>>, record: std.json.V
                     g.warn_restart(instant)
                 }
             }
+            if Inbox.live() && directory.is_due(channels, instant) {
+                let p = std.sync.Shared.with_mutex(state) { mut g => g.profile.clone() }
+                p.write_directory(channels) ?? ()
+            }
             if instant >= next_wake {
                 next_wake = instant + 5_000_000_000
                 std.sync.Shared.with_mutex(state) { mut g => g.wake() }
             }
+            if instant >= next_prune {
+                next_prune = instant + 3600_000_000_000
+                forget_old_chats(std.sync.Shared.with_mutex(state) { mut g => g.profile.clone() })
+            }
             if !concurrent { run_errand(state) }
+            if instant >= next_pulse && !home.is_empty() {
+                next_pulse = instant + 30_000_000_000
+                heartbeat(home)
+            }
             let next = std.sync.Shared.with_mutex(state) { mut g =>
                 for j in 0..g.active.len() { g.active[j].flush_progress(instant) }
+                if g.is_forced && !g.closing { g.shut_down(instant) }
                 g.cut_turns(instant)
                 g.sync_platforms(channels, failures)
                 g.sweep(channels)
@@ -214,7 +278,10 @@ pub fn drive(state: std.sync.Shared<std.sync.Mutex<Gateway>>, record: std.json.V
                 g.claim(Inbox.live())
             }
             if next is .Some(request) {
-                std.sync.Shared.with_mutex(state) { mut g => g.react(updates, request.turn_id, .None) }
+                std.sync.Shared.with_mutex(state) { mut g =>
+                    g.react(updates, request.turn_id, .None)
+                    g.welcome(request.turn_id)
+                }
                 let _ = requests.send(request.clone())
                 jobs.push(fork { execute(state, requests.recv()?) })
                 continue
@@ -228,7 +295,7 @@ pub fn drive(state: std.sync.Shared<std.sync.Mutex<Gateway>>, record: std.json.V
                 draining = restart || closing || external
                 last_rev = rev
                 let snap = std.sync.Shared.with_mutex(state) { mut g =>
-                    g.status_snapshot(record, if draining { "draining" } else { "running" }, previous, restart)
+                    g.status_snapshot(record, if draining { "draining" } else { g.serving_state() }, previous, restart)
                 }
                 publish_snapshot(home, snap) ?? ()
             }
@@ -236,10 +303,17 @@ pub fn drive(state: std.sync.Shared<std.sync.Mutex<Gateway>>, record: std.json.V
                 if !closing { std.sync.Shared.with_mutex(state) { mut g => g.goodbye() } }
                 break
             }
+            if std.sync.Shared.with_mutex(state, { mut g => g.is_late(instant) }) {
+                std.sync.Shared.with_mutex(state) { mut g => g.leave_turns() }
+                std.sys.Stdio.eprintln("${jobs.len()} interrupted turn(s) did not end in time. The gateway ends without them; the next start takes them up again.")
+                abandoned = true
+                break
+            }
             let input = Inbox.next(50)
             if input is .Tick && Inbox.live() && listener.is_finished() {
-                std.sync.Shared.with_mutex(state) { mut g => g.closing = true }
+                std.sync.Shared.with_mutex(state) { mut g => g.ends_alone(failures) }
             }
+            let (returns, unplanned) = (input is .Shutdown && Inbox.comes_back(), input is .Shutdown && Inbox.is_unplanned())
             std.sync.Shared.with_mutex(state) { mut g =>
                 let typed = g.typed.clone()
                 g.typed.clear()
@@ -252,13 +326,17 @@ pub fn drive(state: std.sync.Shared<std.sync.Mutex<Gateway>>, record: std.json.V
                     .Tick => (),
                     .Restart => { g.restart = true },
                     .Shutdown => {
+                        g.returns = g.returns || returns
+                        g.is_unplanned = g.is_unplanned || unplanned
                         g.shut_down(instant)
                         g.cut_turns(instant)
                     },
                 }
             }
         }
-        Vec.drain_with(move jobs) { move job => let _ = job.join() }
+        std.sync.Shared.with_mutex(state) { mut g => g.leaves = .Some(g.ends_with()) }
+        // Cancelling one of them wakes whatever waits in this scope.
+        Vec.drain_with(move jobs) { move job => if abandoned { std.tasks.Task.cancel(move job) } else { let _ = job.join() } }
         for _ in 0..2 { let _ = quiet.send(true) }
         typist.join_ok()
         runner.join_ok()
@@ -269,7 +347,18 @@ pub fn drive(state: std.sync.Shared<std.sync.Mutex<Gateway>>, record: std.json.V
         listener.join_ok()
     }
     if !healthy { return 1 }
-    std.sync.Shared.with_mutex(state) { mut g => if g.restart { 75u8 } else { 0u8 } }
+    std.sync.Shared.with_mutex(state) { mut g => g.ends_with() }
+}
+
+priv fn Gateway.ends_with(g: Gateway) -> u8 { if g.restart { RESTART_ME } else { g.exit_code } }
+
+/// Once an hour, for the profile and those it serves beside it.
+priv fn forget_old_chats(p: Profile) needs { hermes.terminal.ChatJobs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let served = [p.clone()].to_vec()
+    for peer in p.peers { served.push(peer.clone()) }
+    for one in served {
+        let _ = one.prune_routes({ id => !hermes.terminal.ChatJobs.started_by(one.segments([id.clone()])).is_empty() })
+    }
 }
 
 /// Shows "typing" where a turn runs, every two seconds, until `quiet` says stop. A task of its own, so a
@@ -314,6 +403,9 @@ priv fn execute(state: std.sync.Shared<std.sync.Mutex<Gateway>>, move turn: herm
     if report.ending == .Answered && !report.text.trim().is_empty() && !silent(report.text) && !m.source.is_bot
         && m.private_reply.is_none() && !report.text.contains("MEDIA:") && running(state,id) {
         let mode = p.voice_mode(m.source)
+        // The model spoke itself: one voice is enough.
+        let spoke = std.sync.Shared.with_mutex(state) { mut g => g.active.any({ a => a.id == id && a.made.has_sound() }) }
+        if spoke { mode = "off" }
         if mode == "all" || (m.voice && mode == "voice_only") {
             let ctx = hermes.core.ToolContext { session_id: turn.session_id.clone(), platform: turn.platform.clone(), call_id: id.clone(), workdir: turn.workdir.clone() }
             let audio = Speech.speak(p,ctx,p.redact(report.text,false))

@@ -32,10 +32,14 @@ pub struct Run {
     pub outcome: std.json.Value = .Null
     /// The model part of the outcome.
     pub runtime: std.json.Value = .Null
+    /// What the agent said since its last tool call.
+    pub said: str = ""
     /// Whether its events can be followed. A streamed chat sends its own.
     pub has_events: bool = false
     pub frames: Vec<(u64, str)> = []
     pub next_seq: u64 = 0
+    /// How it met a busy conversation: `started`, `queued`, `steered` or `interrupted`; empty when it did not ask.
+    pub delivery: str = ""
     /// `Idempotency-Key`, and a digest of what was sent with it.
     pub key: str = ""
     pub digest: str = ""
@@ -53,6 +57,7 @@ pub fn Run.body(r: Run) -> std.json.Value {
     o.text("session_id", r.session_id)
     o.text("model", r.model)
     if !r.last_event.is_empty() { o.text("last_event", r.last_event) }
+    if !r.delivery.is_empty() { o.text("delivery", r.delivery) }
     if r.approval is .Some(a) { o.put("approval", a.clone()) }
     if r.clarify is .Some(q) { o.put("clarify", q.clone()) }
     hermes.core.each_field(r.outcome) { key, v => o.put(key, v.clone()) }
@@ -80,16 +85,28 @@ pub fn Run.say(mut r: Run, name: str, fields: std.json.Value, now: f64) {
     if r.frames.len() > BACKLOG { let _ = try r.frames.remove(0) }
 }
 
+/// What was said beside a tool call, whole: it is not the answer. Starts over.
+priv fn aside(mut said: str) -> Option<std.json.Value> {
+    if said.trim().is_empty() { said = ""; return .None }
+    let o = hermes.core.Obj.new()
+    o.text("text", said)
+    o.flag("already_streamed", true)
+    said = ""
+    .Some(o.done())
+}
+
 /// `shown` is a tool's output without its secrets.
 pub fn Run.note(mut r: Run, event: hermes.core.Event, shown: str, now: f64) {
     let o = hermes.core.Obj.new()
     match event {
         .Text { value } => {
             if value.is_empty() { return }
+            r.said.push(value)
             o.text("delta", value)
             r.say("message.delta", hermes.core.Obj.done(move o), now)
         },
         .ToolStarted { call_id, name, arguments } => {
+            if aside(mut r.said) is .Some(fields) { r.say("message.interim", fields, now) }
             o.text("tool", name)
             o.text("preview", tool_label(name, arguments))
             if !call_id.is_empty() { o.text("tool_call_id", call_id) }
@@ -222,12 +239,33 @@ priv fn json_body(req: http.Request) -> std.json.Value fails { Refused } {
     body_object(req) catch { _ => fail refuse(400, "Invalid JSON") }
 }
 
+/// Whose runs a caller may see: the ones of its profile that were started with its API key.
+priv fn run_scope(site: ApiSite) -> str { std.enc.hex_str(std.crypto.sha256("${site.profile}\0${site.key}")) }
+
+/// A run this process does not know any more: its record, when it was started with a key.
+priv fn past_run(site: ApiSite, route: str, id: str) -> http.Response needs { Shelf } fails { Refused } {
+    if route == "GET /v1/runs/{run_id}/events" { fail run_missing(id) }
+    let .Some(state) = Shelf.booked(run_scope(site), id) else { fail run_missing(id) }
+    match route {
+        "GET /v1/runs/{run_id}" => json_reply(200, state),
+        "POST /v1/runs/{run_id}/stop" => {
+            if !is_settled(state) { fail refuse(409, "Run is not active in this gateway process: $id", "run_not_active") }
+            json_reply(200, state)
+        },
+        "POST /v1/runs/{run_id}/cancel" => fail refuse(409, "Run is not queued (${hermes.core.text_or(state, "status", "")}): $id", "run_not_cancellable"),
+        "POST /v1/runs/{run_id}/steer" => fail refuse(409, "Run is not currently accepting steer input: $id", "run_not_accepting_steer"),
+        "POST /v1/runs/{run_id}/approval" => fail refuse(409, "Run has no active approval session: $id", "approval_not_active"),
+        "POST /v1/runs/{run_id}/clarify" => fail refuse(409, "approval_not_pending", "approval_not_pending"),
+        other => not_ported(other),
+    }
+}
+
 pub fn run_answer(site: ApiSite, hub: Hub, route: str, meta: http.RequestMeta, req: http.Request) -> http.Outcome
     needs { Shelf, std.sys.Clock, std.sys.Random } fails { Refused }
 {
     if route == "POST /v1/runs" { return .Reply(start_run(site, hub, req)?) }
-    let id = req.param(0) ?? ""
-    let .Some(run) = hub.run_state(id) else { fail run_missing(id) }
+    let id = api_param(req, 0)
+    let .Some(run) = hub.run_state(id) else { return .Reply(past_run(site, route, id)?) }
     match route {
         "GET /v1/runs/{run_id}" => .Reply(json_reply(200, run.body())),
         "GET /v1/runs/{run_id}/events" => {
@@ -316,16 +354,47 @@ priv fn start_run(site: ApiSite, hub: Hub, req: http.Request) -> http.Response n
     let run = Run {
         id: id.clone(), session_id, model: first_text([clean_text(body, "model"), site.model.clone()]), created_at: now, updated_at: now
         runtime: runtime_body(pick.model, pick.provider, pick.source, pick.asked, pick.provider, ""), has_events: true, key: once.clone()
-        digest: if once.is_empty() { "" } else { std.enc.hex_str(std.crypto.sha256("$key\0${body.encode()}")) }
+        digest: if once.is_empty() { "" } else { std.enc.hex_str(std.crypto.sha256("$key\0${in_order(body).encode()}")) }
     }
-    match hub.submit(turn, run, site.max_runs) {
-        .Taken => {
-            let wish: IfBusy = match if_busy { "steer" => .Steer, "interrupt" => .Interrupt, _ => .Queue }
-            accepted(id, "started", key, false, if if_busy.is_empty() { "" } else { hub.press(id, wish, content_text(content)) })
+    if !once.is_empty() {
+        match Shelf.book(run_scope(site), once, run.digest, id, run.body()) {
+            .Mine => {},
+            .Known { id: first, state } => {
+                let now_is = match hub.run_state(first) { .Some(r) => r.body(), .None => Shelf.booked(run_scope(site), first) ?? state }
+                return accepted(first, hermes.core.text_or(now_is, "status", "queued"), key, true, hermes.core.text_or(now_is, "delivery", ""))
+            },
+            .OtherPayload => fail refuse(409, "Idempotency-Key was already used with a different request payload", "idempotency_key_conflict"),
+            .Broken => fail refuse(503, "Run admission did not complete; retry the request", "service_unavailable"),
+        }
+    }
+    let admission = hub.submit(turn, run, site.max_runs)
+    let .Admitted(_) = admission else {
+        if !once.is_empty() { Shelf.unbook(id) }
+        return not_admitted(admission, site.max_runs)
+    }
+    let wish: IfBusy = match if_busy { "steer" => .Steer, "interrupt" => .Interrupt, _ => .Queue }
+    let delivery = if if_busy.is_empty() { "" } else { hub.press(id, wish, content_text(content)) }
+    if !delivery.is_empty() { hub.deliver(id, delivery) }
+    accepted(id, "started", key, false, delivery)
+}
+
+/// The same value with the fields of every object in the order of their names.
+priv fn in_order(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for x in items.view_of() { out.push(in_order(x)) }
+            hermes.core.list(move out)
         },
-        .Known { id: first, status } => accepted(first, status, key, true, ""),
-        .OtherPayload => fail refuse(409, "Idempotency-Key was already used with a different request payload", "idempotency_key_conflict"),
-        .Refused(admission) => not_admitted(admission, site.max_runs),
+        .Object { .. } => {
+            let names: Vec<str> = []
+            hermes.core.each_field(v) { name, _x => names.push(name.clone()) }
+            names.sort()
+            let o = hermes.core.Obj.new()
+            for name in names { if hermes.core.at(v, name) is .Some(x) { o.put(name, in_order(x)) } }
+            o.done()
+        },
+        other => other.clone(),
     }
 }
 

@@ -1,0 +1,337 @@
+namespace hermes.ops
+
+/// Runs under `sh` on the machine. A look that is missing or fails prints nothing: a fact is left out, never guessed.
+priv const FACTS_SCRIPT: str = "\np() { printf \"HERMES_FACT %s=%s\\n\" \"$$1\" \"$$2\"; }\np username \"$$(id -un)\"; p home \"$$HOME\"\nif [ \"$$(uname -s)\" = Darwin ]; then\n  cpu=$$(sysctl -n machdep.cpu.brand_string); p cpu \"$$cpu\"\n  p cores \"$$(sysctl -n hw.logicalcpu)\"; p memory_kb \"$$(($$(sysctl -n hw.memsize) / 1024))\"\n  [ \"$$(uname -m)\" = arm64 ] && p gpu \"$$cpu GPU, shared\"\nelse\n  cpu=$$(sed -n \"s/^model name[^:]*: *//p\" /proc/cpuinfo | sed -n 1p)\n  [ -n \"$$cpu\" ] || cpu=$$(LC_ALL=C lscpu | sed -n \"s/^Model name: *//p\" | paste -sd / -)\n  p cpu \"$$cpu\"; p cores \"$$(nproc)\"; p memory_kb \"$$(sed -n \"s/^MemTotal: *\\([0-9]*\\).*/\\1/p\" /proc/meminfo)\"\n  limit=$$(command -v timeout >/dev/null && echo \"timeout 5\")\n  if gpus=$$($$limit nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits); then\n    echo \"$$gpus\" | while IFS= read -r gpu; do p gpu \"$$gpu\"; done\n  fi\n  for card in /sys/class/drm/card[0-9]*/device; do\n    [ \"$$(cat \"$$card/vendor\")\" = 0x1002 ] && p gpu \"AMD GPU, $$(($$(cat \"$$card/mem_info_vram_total\") / 1048576))\"\n  done\nfi\n"
+priv const PRESENCE_SCRIPT: str = "h=\"$${HERMES_HOME:-$$HOME/.hermes}\"; if bash -lc \"command -v hermes\" >/dev/null 2>&1 || [ -x \"$$HOME/.local/bin/hermes\" ] || [ -x /usr/local/bin/hermes ] || [ -d \"$$h/hermes-agent\" ] || [ -e \"$$h/config.yaml\" ]; then echo HERMES_PRESENT; else echo HERMES_ABSENT; fi"
+priv const MARK: str = "HERMES_FACT "
+priv const OUT_BEGIN: str = "__HERMES_SSH_OUT_BEGIN__"
+priv const OUT_END: str = "__HERMES_SSH_OUT_END__"
+
+/// An SSH address as the machine list keeps it.
+pub struct SshPlace { pub host: str, pub user: str = "", pub port: u64 = 22, pub key: str = "" }
+
+pub fn SshPlace.name(p: SshPlace) -> str { if p.user.is_empty() { p.host.clone() } else { "${p.user}@${p.host}" } }
+
+pub struct MachineError { pub message: str }
+
+/// What a look at a machine found. `kind` names the reason when it failed.
+pub struct Looked {
+    pub ok: bool = false
+    pub kind: str = ""
+    pub why: str = ""
+    pub os: str = ""
+    pub arch: str = ""
+    pub hostname: str = ""
+    pub hermes: str = ""
+    pub present: Option<bool> = .None
+    pub facts: std.json.Value = .Null
+}
+
+priv fn has_control(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { return true } }
+    false
+}
+
+priv fn all_of(text: str, extra: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && !extra.contains(text[i..i + 1].clone()) { return false }
+    }
+    !text.is_empty()
+}
+
+/// An IPv6 address, perhaps with the name of a network card.
+priv fn is_ipv6(host: str) -> bool {
+    let (address, zone): (str, str) = match (try host.split_once("%")) { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => (host.clone(), "x") }
+    for i in 0..address.len() {
+        let c = std.text.ascii_lower(address.byte(i))
+        if !(std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f') || c == ':' || c == '.') { return false }
+    }
+    !address.is_empty() && all_of(zone, "._-")
+}
+
+/// Refuses what ssh would read as an option, and what is no address. A password typed behind the host is not repeated.
+pub fn check_place(p: SshPlace) fails { MachineError } {
+    let host = p.host.clone()
+    if host.is_empty() { fail MachineError { message: "Unsafe SSH target: host is required." } }
+    if host.starts_with("-") { fail MachineError { message: "Unsafe SSH target: host must not start with a dash (\"$host\")." } }
+    if has_control(host) { fail MachineError { message: "Unsafe SSH target: host contains control characters." } }
+    if host.contains(" ") { fail MachineError { message: "Invalid SSH host: contains whitespace. Enter only the destination (user@host or host)." } }
+    if host.contains(",") { fail MachineError { message: "Invalid SSH host \"$host\": commas are not valid in a hostname or IP." } }
+    if host.contains(":") {
+        if host.split(":").len() < 3 || !is_ipv6(host) {
+            fail MachineError { message: "Invalid SSH host \"${host.split(":")[0]}:<hidden>\": unexpected \":\" segment." }
+        }
+    } else if !all_of(host, "._-") { fail MachineError { message: "Invalid SSH host \"$host\": not a valid hostname or IP address." } }
+    if has_control(p.user) { fail MachineError { message: "Unsafe SSH target: user contains control characters." } }
+    if p.user.starts_with("-") { fail MachineError { message: "Unsafe SSH target: user must not start with a dash (\"${p.user}\")." } }
+    if p.user.contains(" ") || p.user.contains("@") { fail MachineError { message: "Invalid SSH user \"${p.user}\": contains whitespace or \"@\"." } }
+    if p.port == 0 || p.port > 65535 { fail MachineError { message: "Unsafe SSH port: ${p.port} (must be 1-65535)." } }
+    if has_control(p.key) { fail MachineError { message: "Unsafe SSH key path: contains control characters." } }
+    if p.key.starts_with("-") { fail MachineError { message: "Unsafe SSH key path: must not start with a dash (\"${p.key}\")." } }
+}
+
+/// `user@host:port` in its parts. More than one colon without brackets is an IPv6 address without a port.
+priv fn split_host(text: str) -> SshPlace {
+    let place = SshPlace { host: text.clone(), port: 0 }
+    if (try text.find("@")) is .Ok(at) && at > 0 {
+        place.user = text[0..at].clone()
+        place.host = text[at + 1..text.len()].clone()
+    }
+    let host = place.host.clone()
+    let end: Option<u64> = try host.find("]")
+    if host.starts_with("[") && end is .Some(e) && e > 1 {
+        let rest = host[e + 1..host.len()].clone()
+        let port: Option<u64> = if rest.starts_with(":") { try std.text.parse_u64(rest[1..rest.len()]) } else { .None }
+        if rest.is_empty() || port is .Some(_) { place.host = host[1..e].clone()
+            place.port = port ?? 0 }
+    } else if host.split(":").len() == 2 {
+        let parts = host.split(":")
+        let port: Option<u64> = try std.text.parse_u64(parts[1])
+        if port is .Some(n) { place.host = parts[0].clone()
+            place.port = n }
+    }
+    place
+}
+
+/// Reads `ssh://[user@]host[:port]` or `[user@]host[:port]`. `port` is the one of `--port`.
+pub fn ssh_place(raw: str, port: Option<i64>) -> SshPlace fails { MachineError } {
+    let text = raw.trim().clone()
+    if text.is_empty() { fail MachineError { message: "SSH target is required (e.g. ssh://user@host or devbox)." } }
+    if port is .Some(n) && (n < 1 || n > 65535) { fail MachineError { message: "Unsafe SSH port: $n (must be 1-65535)." } }
+    let place = SshPlace { host: "" }
+    if (try text.find("://")) is .Ok(at) {
+        let scheme = std.text.ascii_lower_str(text[0..at].clone())
+        if scheme != "ssh" { fail MachineError { message: "Expected an ssh:// target, got $scheme://." } }
+        let rest = text[at + 3..text.len()].clone()
+        let cut = rest.len()
+        for mark in ["/", "?", "#"] { if (try rest.find(mark)) is .Ok(i) && i < cut { cut = i } }
+        let where = rest[0..cut].clone()
+        let tail = rest[cut..rest.len()].clone()
+        if where.contains("[") != where.contains("]") { fail MachineError { message: "Invalid SSH target: Invalid IPv6 URL" } }
+        if (try where.rfind("@")) is .Ok(i) && where[0..i].contains(":") {
+            fail MachineError { message: "Do not put a password in an ssh:// target; use SSH keys or ssh-agent." }
+        }
+        if tail != "" && tail != "/" { fail MachineError { message: "SSH target must not include a path, query, or fragment." } }
+        place = split_host(where)
+        let name = place.host.clone()
+        if !where.contains("]") && name.split(":").len() == 2 {
+            if name.ends_with(":") { place.host = name[0..name.len() - 1].clone() }
+            else { fail MachineError { message: "Invalid SSH port in target: Port could not be cast to integer value as '${name.split(":")[1]}'" } }
+        }
+        place.host = std.text.ascii_lower_str(place.host)
+    } else {
+        let bare = if std.text.ascii_lower_str(text).starts_with("ssh ") { text[4..text.len()].trim().clone() } else { text.clone() }
+        place = split_host(bare)
+        if place.host.is_empty() { fail MachineError { message: "SSH target needs a host." } }
+    }
+    if place.port > 65535 { fail MachineError { message: "Unsafe SSH port: ${place.port} (must be 1-65535)." } }
+    if port is .Some(n) { place.port = n.to_u64() } else if place.port == 0 { place.port = 22 }
+    check_place(place)?
+    place
+}
+
+/// Quotes for the shell sshd starts. fish reads `\` inside quotes, others do not, so it stands outside of them.
+priv fn login_quote(text: str) -> str {
+    let out = "'"
+    for c in text.chars() {
+        if c == '\'' { out = "$out'\\''" }
+        else if c == '\\' { out = "$out'\\\\'" }
+        else { std.text.push_char(mut out, c) }
+    }
+    "$out'"
+}
+
+/// One line that runs `script` under `sh` whatever the login shell is, its output between two marks.
+priv fn framed(script: str) -> str {
+    let body = "printf '\\n%s\\n' $OUT_BEGIN\n(\n$script\n)\n__hrc=$$?\nprintf '\\n%s\\n' $OUT_END\nexit $$__hrc"
+    let encoded = body.replace("\\", "\\\\").replace("\n", "\\n").replace("!", "\\0041")
+    "sh -c ${login_quote("eval \"$$(printf %b '${encoded.replace("'", "'\"'\"'")}')\"")}"
+}
+
+priv fn unframed(out: str) -> str {
+    for eol in ["\n", "\r\n"] {
+        let begin = "\n$OUT_BEGIN$eol"
+        if (try out.find(begin)) is .Ok(at) {
+            let from = at + begin.len()
+            if (try out.rfind("$eol$OUT_END$eol")) is .Ok(end) && end >= from { return out[from..end].clone() }
+        }
+    }
+    out.clone()
+}
+
+/// The text on one line and not too long: it stands in the system prompt, where a line break would start a new line.
+pub fn one_line(text: str, limit: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    let is_blank = false
+    for c in text.trim().chars() {
+        if c <= 32 || c == 127 { is_blank = true
+            continue }
+        if is_blank && !out.is_empty() { out = "$out "
+            n += 1 }
+        is_blank = false
+        if n >= limit { break }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    out.trim().clone()
+}
+
+priv const FACT_TEXTS: [str; 6] = ["os", "arch", "hostname", "username", "home", "cpu"]
+
+/// The facts this program knows, cleaned. What is unknown or of no use is left out.
+pub fn known_facts(raw: std.json.Value) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    for name in FACT_TEXTS {
+        let text = one_line(hermes.core.text_or(raw, name, ""), 128)
+        if !text.is_empty() { o.text(name, text) }
+    }
+    for name in ["cores", "memory_gb"] {
+        let n = hermes.core.uint_at(raw, name) ?? 0
+        if n > 0 && n < 2147483648 { o.uint(name, n) }
+    }
+    let cards: Vec<std.json.Value> = []
+    for card in hermes.core.items_at(raw, "gpus") {
+        let text = one_line(card.as_str() ?? "", 128)
+        if cards.len() < 16 && !text.is_empty() { cards.push(.Str(text)) }
+    }
+    if !cards.is_empty() { o.list("gpus", cards) }
+    hermes.core.Obj.done(move o)
+}
+
+/// `NVIDIA GeForce RTX 4090, 24564` (MiB) as `NVIDIA GeForce RTX 4090 (24 GB)`.
+priv fn card_text(raw: str) -> str {
+    let .Ok(at) = try raw.rfind(", ") else { return raw.clone() }
+    let name = raw[0..at].clone()
+    let mb: Option<u64> = try std.text.parse_u64(raw[at + 2..raw.len()])
+    if mb is .Some(n) { "$name (${(n + 512) / 1024} GB)" } else { "$name (shared memory)" }
+}
+
+pub fn read_facts(uname: str, machine: str, hostname: str, lines: Vec<str>) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    let system = std.text.ascii_lower_str(uname.trim())
+    o.text("os", match system {
+        "linux" => "Linux",
+        "darwin" | "macos" => "macOS",
+        "windows" | "win32" => "Windows",
+        _ => if system.starts_with("mingw") || system.starts_with("msys") || system.starts_with("cygwin") { "Windows" } else { uname.clone() },
+    })
+    o.text("arch", match machine { "aarch64" => "arm64", "x86_64" | "amd64" => "x64", _ => machine.clone() })
+    o.text("hostname", hostname)
+    let cards: Vec<std.json.Value> = []
+    for line in lines {
+        let .Ok(pair) = try line.split_once("=") else { continue }
+        let n: Option<u64> = try std.text.parse_u64(pair.after)
+        match pair.before {
+            "gpu" => cards.push(.Str(card_text(pair.after))),
+            "memory_kb" => o.uint("memory_gb", ((n ?? 0) + 524288) / 1048576),
+            "cores" => o.uint("cores", n ?? 0),
+            _ => o.text(pair.before, pair.after),
+        }
+    }
+    o.list("gpus", cards)
+    known_facts(hermes.core.Obj.done(move o))
+}
+
+/// `Linux arm64, Cortex-X925, 20 cores, 122 GB memory, GPU: NVIDIA GB10 (shared memory)`.
+pub fn hardware_line(facts: std.json.Value) -> str {
+    let known = known_facts(facts)
+    let parts: Vec<str> = []
+    let system = "${hermes.core.text_or(known, "os", "")} ${hermes.core.text_or(known, "arch", "")}".trim().clone()
+    if !system.is_empty() { parts.push(system) }
+    if hermes.core.text_at(known, "cpu") is .Some(cpu) { parts.push(cpu) }
+    if hermes.core.uint_at(known, "cores") is .Some(n) { parts.push("$n cores") }
+    if hermes.core.uint_at(known, "memory_gb") is .Some(n) { parts.push("$n GB memory") }
+    let names: Vec<str> = []
+    for card in hermes.core.items_at(known, "gpus") { names.push(card.as_str() ?? "") }
+    let cards: Vec<str> = []
+    let seen: Vec<str> = []
+    for i in 0..names.len() {
+        if seen.contains(names[i]) { continue }
+        seen.push(names[i].clone())
+        let n = names.filter({ x => x == names[i] }).len()
+        cards.push(if n > 1 { "${n}x ${names[i]}" } else { names[i].clone() })
+    }
+    if !cards.is_empty() { parts.push("GPU: ${std.text.join(cards, " + ")}") }
+    std.text.join(parts, ", ")
+}
+
+/// Why ssh failed. A changed host key also speaks of keys, so it is looked for first.
+priv fn ssh_kind(stderr: str) -> str {
+    let text = std.text.ascii_lower_str(stderr)
+    for (kind, marks) in [
+        ("host-key-changed", ["remote host identification has changed", "host key verification failed", "offending key", "offending ecdsa", "offending rsa", "offending ed25519"].to_vec()),
+        ("interactive-auth", ["tailscale ssh requires an additional check", "https://login.tailscale.com/"].to_vec()),
+        ("auth-failed", ["permission denied", "too many authentication failures", "no matching host key", "publickey", "password", "keyboard-interactive"].to_vec()),
+        ("unreachable", ["could not resolve hostname", "connection refused", "connection timed out", "no route to host", "network is unreachable", "operation timed out"].to_vec()),
+    ] {
+        for mark in marks { if text.contains(mark) { return kind.clone() } }
+    }
+    "unknown"
+}
+
+priv fn ssh_words(kind: str, p: SshPlace, stderr: str) -> str {
+    let target = p.name()
+    let detail = stderr.trim().clone()
+    let port = if p.port == 22 { "" } else { " -p ${p.port}" }
+    match kind {
+        "host-key-changed" => "The host key for $target has CHANGED since the last connection. This could be a man-in-the-middle attack, or the server was reinstalled. SSH refused to connect. Verify the change is expected, then remove the old key with `ssh-keygen -R ${p.host}` and reconnect.\n\n$detail",
+        "auth-failed" => "SSH authentication to $target failed. Hermes runs ssh non-interactively (BatchMode), so a key requiring a passphrase or 2FA must be loaded into ssh-agent first, or set an IdentityFile in ~/.ssh/config. Original error: $detail",
+        "interactive-auth" => "Tailscale SSH requires an interactive browser check for $target. In a terminal, run `ssh$port $target true`, complete the check, then retry.",
+        "unreachable" => "Could not reach $target over SSH. Check the host, port, and network. Original error: $detail",
+        "timeout" => "SSH operation to $target timed out. The connection may be half-open; it will be re-established on the next attempt.",
+        _ => "SSH error connecting to $target: ${if detail.is_empty() { "unknown failure" } else { detail }}",
+    }
+}
+
+/// Looks at a machine over ssh without ever asking for a password.
+pub fn look_at(p: SshPlace) -> Looked needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if (try check_place(p)) is .Err(e) { return Looked { kind: "unknown", why: e.message } }
+    let .Some(exe) = std.sys.which("ssh", .AllowScripts) else {
+        return Looked { kind: "unknown", why: "The OpenSSH client (`ssh`) is not installed on the gateway host." }
+    }
+    let cmd = std.sys.command(exe)
+    cmd.args = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=15",
+        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "TCPKeepAlive=yes"]
+    if p.port != 22 { cmd.args.push("-p")
+        cmd.args.push("${p.port}") }
+    if !p.key.is_empty() { for word in ["-o", "IdentitiesOnly=yes", "-i"] { cmd.args.push(word.clone()) }
+        cmd.args.push(p.key.clone()) }
+    cmd.args.push("--")
+    cmd.args.push(p.name())
+    let script = "uname -s; uname -m; hostname; command -v hermes 2>/dev/null || true; sh -c ${login_quote(FACTS_SCRIPT)} 2>/dev/null || true; sh -c ${login_quote(PRESENCE_SCRIPT)}"
+    cmd.args.push(framed(script))
+    cmd.timeout_ns = 20_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch { e => return Looked { kind: "unknown", why: ssh_words("unknown", p, "${e.kind}") } }
+    if out.timed_out {
+        // A browser check that waits is more than a slow network.
+        let kind = if ssh_kind(out.stderr) == "unknown" { "timeout" } else { ssh_kind(out.stderr) }
+        return Looked { kind, why: ssh_words(kind, p, "") }
+    }
+    if !(out.status is .Code { code: 0 }) {
+        let kind = ssh_kind(out.stderr)
+        return Looked { kind, why: ssh_words(kind, p, out.stderr) }
+    }
+    let words: Vec<str> = []
+    let facts: Vec<str> = []
+    for raw in unframed(out.stdout).lines() {
+        let line = raw.trim().clone()
+        if line.starts_with(MARK) { facts.push(line[MARK.len()..line.len()].clone()) } else { words.push(line) }
+    }
+    let found = Looked { ok: true }
+    if !words.is_empty() {
+        match words[words.len() - 1] {
+            "HERMES_PRESENT" => found.present = .Some(true),
+            "HERMES_ABSENT" => found.present = .Some(false),
+            _ => (),
+        }
+        if found.present is .Some(_) { let _ = try words.pop() }
+    }
+    found.os = (words.get(0) ?? "").clone()
+    found.arch = (words.get(1) ?? "").clone()
+    found.hostname = (words.get(2) ?? "").clone()
+    found.hermes = (words.get(3) ?? "").clone()
+    found.facts = read_facts(found.os, found.arch, found.hostname, facts)
+    found
+}

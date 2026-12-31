@@ -69,7 +69,7 @@ priv fn model_cache(url: str, model: str) -> Option<bool> needs { hermes.core.Se
 }
 
 // Resolve against the actual destination of each attempt, including fallback and MoA routes.
-priv fn cache_request(target: hermes.llm.ResolvedRoute, req: hermes.core.ModelRequest) -> hermes.core.ModelRequest
+priv fn cache_request(target: hermes.llm.ResolvedRoute, req: hermes.core.ModelRequest, expired: bool = false) -> hermes.core.ModelRequest
     needs { std.sys.Fs, std.sys.Stdio, hermes.core.Settings } {
     let mode = match target.mode {
         .ChatCompletions => "chat_completions",
@@ -81,7 +81,7 @@ priv fn cache_request(target: hermes.llm.ResolvedRoute, req: hermes.core.ModelRe
         model: target.model.clone(), declared: model_cache(hermes.llm.clean_url(target.route.base_url), target.model)
     }
     let layout = hermes.compact.cache_layout(route)
-    let ttl = hermes.compact.cache_ttl(route, "", false)
+    let ttl = hermes.compact.cache_ttl(route, if req.finite { "oneshot" } else { req.platform.clone() }, expired)
     let plan = hermes.compact.CachePlan { layout: .Off }
     if layout != .Off && ttl is .Some(duration) {
         plan = hermes.compact.CachePlan {
@@ -94,29 +94,42 @@ priv fn cache_request(target: hermes.llm.ResolvedRoute, req: hermes.core.ModelRe
     out
 }
 
+/// The conversation whose cache entry a request uses; empty for side requests, which nobody comes back to.
+priv fn cached_chat(target: hermes.llm.ResolvedRoute) -> str {
+    if target.route.is_side { "" } else if target.route.cache_scope.is_empty() { target.route.session.clone() } else { target.route.cache_scope.clone() }
+}
+
 /// A turn's request to the Responses API says from which size the server compacts the conversation.
-priv fn native_compaction(target: hermes.llm.ResolvedRoute) -> hermes.llm.ResolvedRoute needs { hermes.core.Settings } {
+priv fn native_compaction(target: hermes.llm.ResolvedRoute) -> hermes.llm.ResolvedRoute needs { hermes.core.Settings, std.sys.Fs } {
     let out = target.clone()
     if target.mode == .CodexResponses && !target.route.is_side {
-        out.route.compact_at = hermes.llm.native_compact_threshold(target.provider, target.route.base_url, target.model)
+        out.route.compact_at = hermes.llm.native_compact_threshold(target.provider, target.route.base_url, target.model,
+            if target.home.is_empty() { .Null } else { hermes.llm.load_context_cache(target.home) })
     }
     out
 }
 
 pub layer ModelWire: hermes.llm.Wire needs { http.Client, LocalModels, std.sys.Clock, std.sys.Fs, std.sys.Stdio, hermes.core.Settings } {
     let habits: std.sync.Mutex<hermes.llm.Habits> = std.sync.Mutex.new(hermes.llm.Habits.new())
+    let pauses: std.sync.Mutex<hermes.compact.ChatPauses> = std.sync.Mutex.new(hermes.compact.ChatPauses.new())
 
     fn send(target: hermes.llm.ResolvedRoute, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool)
         -> hermes.core.ModelReply fails { hermes.core.ModelError } {
         if (try hermes.net.parse(target.route.base_url)) is .Ok(u) && blocked_host(u.host) {
             fail hermes.core.ModelError { kind: .BadRequest, message: "Model server address is blocked" }
         }
-        let request = cache_request(target, req)
+        let chat = cached_chat(target)
+        let is_new = !req.messages.is_empty() && req.messages[req.messages.len() - 1].role == .User
+        let expired = pauses.with({ mut p => p.expired(chat, is_new, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()) })
+        let request = cache_request(target, req, expired)
         let asked = native_compaction(target)
         let reply = if local_endpoint(target.route.base_url) { try LocalModels.send(asked, request, on) }
             else { try send_model(asked, habits, request, on) }
         match reply {
-            .Ok(value) => value,
+            .Ok(value) => {
+                pauses.with({ mut p => p.touch(chat, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()) })
+                value
+            },
             .Err(e) => {
                 // Providers sometimes include the rejected credential in the error body.
                 let error = e.clone()
@@ -294,6 +307,7 @@ test "private MCP connections stay on configured origins" {
 /// Only discovered tools cross the boundary between the two HTTP clients.
 pub shareable service Mcp default Mcp.Empty {
     fn listed() -> Vec<(str, hermes.core.ToolSpec)> { [] }
+    fn states() -> Vec<hermes.mcp.ServerStatus> { [] }
     fn discover(turn_id: str) -> Vec<(str, hermes.core.ToolSpec)>;
     fn call(turn_id: str, name: str, args: std.json.Value) -> Option<hermes.core.ToolOutput>;
     fn run(local: bool);
@@ -345,8 +359,58 @@ pub layer McpPool(private_pool: bool): Mcp needs { Mcp, hermes.mcp.Servers, Orig
         for entry in hermes.mcp.Servers.listed() { out.push(entry.clone()) }
         out
     }
+    fn states() -> Vec<hermes.mcp.ServerStatus> {
+        let out = Mcp.states()
+        for s in hermes.mcp.Servers.status() { out.push(s.clone()) }
+        out
+    }
     fn call(turn_id: str, name: str, args: std.json.Value) -> Option<hermes.core.ToolOutput> {
         if hermes.mcp.Servers.call(turn_id, name, args) is .Some(out) { return .Some(out.clone()) }
         Mcp.call(turn_id, name, args)
     }
+}
+
+test "a person's chat keeps its cache for an hour once it paused, machines and one-shot runs never do" {
+    let target = hermes.llm.ResolvedRoute {
+        model: "claude-sonnet-4-5", provider: "anthropic", route: hermes.llm.Route { base_url: "https://api.anthropic.com" }, mode: .AnthropicMessages
+    }
+    provide { std.sys.Host, hermes.core.Settings.None } {
+        for (platform, finite, expired, want) in [("cli", false, false, false), ("cli", false, true, true), ("telegram", false, true, true),
+            ("cli", true, true, false), ("cron", false, true, false), ("subagent", false, true, false)] {
+            let req = hermes.core.ModelRequest { model: target.model.clone(), platform: platform.clone(), finite, messages: [hermes.core.Message.text(.User, "hi")] }
+            let sent = cache_request(target, req, expired).messages[0].to_json().encode()
+            assert sent.contains("cache_control") && sent.contains(r#""ttl":"1h""#) == want
+        }
+        target.route.session = "s"
+        assert cached_chat(target) == "s"
+        target.route.is_side = true
+        assert cached_chat(target) == ""
+    }
+}
+
+/// All pools as one, for the settings screens and `/reload mcp`.
+pub layer AllServers(safe: bool): hermes.mcp.Servers needs { Mcp } {
+    fn specs(turn_id: str) -> Vec<hermes.core.ToolSpec> { [entry.1.clone() for entry in Mcp.discover(turn_id)] }
+    fn listed() -> Vec<(str, hermes.core.ToolSpec)> { Mcp.listed() }
+    fn call(turn_id: str, name: str, args: std.json.Value) -> Option<hermes.core.ToolOutput> { Mcp.call(turn_id, name, args) }
+    fn status() -> Vec<hermes.mcp.ServerStatus> { Mcp.states() }
+    fn reload(servers: Vec<hermes.mcp.ServerConfig>) {
+        if safe { return }
+        let (local, remote) = split_servers(servers)
+        Mcp.reload(local, remote)
+    }
+    fn lend(session_id: str, servers: Vec<hermes.mcp.ServerConfig>) {
+        let (local, remote) = split_servers(servers)
+        Mcp.lend(session_id, local, remote)
+    }
+    fn borrowed(turn_id: str, session_id: str) -> Vec<(str, hermes.core.ToolSpec)> { Mcp.borrowed(turn_id, session_id) }
+    /// Each pool has its own runner.
+    fn run() {}
+}
+
+/// Servers on this machine have their own HTTP client.
+priv fn split_servers(servers: Vec<hermes.mcp.ServerConfig>) -> (Vec<hermes.mcp.ServerConfig>, Vec<hermes.mcp.ServerConfig>) {
+    let (local, remote): (Vec<hermes.mcp.ServerConfig>, Vec<hermes.mcp.ServerConfig>) = ([], [])
+    for s in servers { if s.url is .Some(url) && local_endpoint(url) { local.push(s.clone()) } else { remote.push(s.clone()) } }
+    (local, remote)
 }
