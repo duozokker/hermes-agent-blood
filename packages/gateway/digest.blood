@@ -1,0 +1,127 @@
+/// The summary of a conversation that grew too large between turns. The turn waits for it for
+/// `compression.hygiene_max_turn_hold_seconds` at most and then starts with the whole conversation; the summary is taken
+/// over once no turn works with the old rows. What was said meanwhile stays behind it.
+namespace hermes.gateway
+
+const HOLD_SECONDS: f64 = 10.0
+/// A finished summary only waits for the store.
+const ADOPT_MS: u64 = 5_000
+const DEFERRED: str = "ℹ️ Context compression deferred — summary still streaming. Continuing without compression this turn."
+
+/// A summary that is being written.
+pub struct Digest {
+    pub session: str
+    /// How long turns have waited for it, all together.
+    pub waited_ms: u64 = 0
+    pub is_written: bool = false
+    pub is_over: bool = false
+    /// A turn went on without it, so nobody waits for what it has to say.
+    pub is_late: bool = false
+    pub notes: Vec<str> = []
+}
+
+fn Profile.turn_hold_ms(p: Profile) -> u64 {
+    let set = (p.setting("compression").get("hygiene_max_turn_hold_seconds") ?? .Null).as_f64() ?? HOLD_SECONDS
+    ((if set > 0.0 { set } else { HOLD_SECONDS }) * 1_000.0).to_u64()
+}
+
+priv fn Gateway.digest_of(g: Gateway, session: str) -> Option<u64> {
+    for i in 0..g.digests.len() { if g.digests[i].session == session { return .Some(i) } }
+    .None
+}
+
+priv fn Gateway.forget_digest(mut g: Gateway, i: u64) { let _gone: Option<Digest> = try g.digests.remove(i) }
+
+/// From now on the turn works with the rows that are stored.
+priv fn Gateway.starts_reading(mut g: Gateway, id: str) {
+    for i in 0..g.active.len() { if g.active[i].id == id { g.active[i].is_reading = true } }
+}
+
+/// One look of a waiting turn, `spent` milliseconds after the last one: what to tell the chat once it may start.
+fn Gateway.look_at_digest(mut g: Gateway, id: str, session: str, hold: u64, spent: u64) -> Option<Vec<str>> {
+    let found = g.digest_of(session)
+    if !g.active.any({ a => a.id == id && !a.stopped }) {
+        // Nobody waits any more, unless an earlier turn left it to finish.
+        if found is .Some(i) && !g.digests[i].is_late { g.forget_digest(i) }
+        return .Some([])
+    }
+    let .Some(i) = found else { g.starts_reading(id); return .Some([]) }
+    g.digests[i].waited_ms += spent
+    if g.digests[i].is_over {
+        let notes = g.digests[i].notes.clone()
+        g.forget_digest(i)
+        g.starts_reading(id)
+        return .Some(notes)
+    }
+    let patience = if g.digests[i].is_written { hold + ADOPT_MS } else { hold }
+    if g.digests[i].waited_ms < patience { return .None }
+    let notes = if g.digests[i].is_late { [] } else { [DEFERRED.clone()].to_vec() }
+    g.digests[i].is_late = true
+    g.starts_reading(id)
+    .Some(notes)
+}
+
+/// Holds the turn `id` while its conversation is summarized, and answers what the chat should be told.
+fn hold_for_digest(state: std.sync.Shared<std.sync.Mutex<Gateway>>, id: str, p: Profile, m: Inbound, turn: hermes.core.TurnRequest) -> Vec<str>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let session = turn.session_id
+    let is_known = std.sync.Shared.with_mutex(state) { mut g => g.digest_of(session) is .Some(i) && !g.digests[i].is_over }
+    if !is_known {
+        let is_due = p.is_overgrown(m.source, turn) ?? false
+        std.sync.Shared.with_mutex(state) { mut g =>
+            g.digests.retain({ d => d.session != session })
+            if is_due {
+                g.digests.push(Digest { session: session.clone() })
+                g.errands.push(Errand { message: m.clone(), command: "", chore: .Shorten { turn: turn.clone() } })
+            }
+        }
+    }
+    let hold = p.turn_hold_ms()
+    let last = std.sys.Clock.now()
+    loop {
+        let instant = std.sys.Clock.now()
+        let spent = (instant - last) / 1_000_000
+        last = instant
+        if std.sync.Shared.with_mutex(state, { mut g => g.look_at_digest(id, session, hold, spent) }) is .Some(notes) { return notes.clone() }
+        std.tasks.sleep(std.time.millis(25)) ?? ()
+    }
+}
+
+/// Writes the summary. It ends early when the gateway closes or the turn that asked for it is stopped while it waits.
+fn write_digest(state: std.sync.Shared<std.sync.Mutex<Gateway>>, p: Profile, s: Source, turn: hermes.core.TurnRequest)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, hermes.core.CommandGuard, hermes.core.SideModel }
+{
+    let notes = provide { WhileWanted(state, turn.session_id.clone()) } { p.hygiene_beside(s, turn, state) ?? [] }
+    std.sync.Shared.with_mutex(state) { mut g =>
+        let .Some(i) = g.digest_of(turn.session_id) else { return }
+        if g.digests[i].is_late { g.forget_digest(i); return }
+        g.digests[i].is_over = true
+        g.digests[i].notes = notes.clone()
+    }
+}
+
+priv layer WhileWanted(state: std.sync.Shared<std.sync.Mutex<Gateway>>, session: str): hermes.core.Front {
+    fn emit(_event: hermes.core.Event) {}
+    fn approve(_command: str, _rule: str, _why: str) -> hermes.core.Approval { .Deny }
+    fn stopped() -> bool { std.sync.Shared.with_mutex(state) { mut g => g.closing || g.digest_of(session).is_none() } }
+}
+
+/// Takes the summary over between two turns. While it waits for one to end it gives the lock back, so that a turn that
+/// runs full can compact by itself; the store then refuses this summary.
+layer BetweenTurns(state: std.sync.Shared<std.sync.Mutex<Gateway>>): hermes.compact.History needs { hermes.compact.History, hermes.compact.Guards, std.tasks.Tasks } {
+    fn replace(session_id: str, messages: Vec<hermes.core.Message>) -> bool {
+        let is_free = false
+        loop {
+            let answer: Option<bool> = std.sync.Shared.with_mutex(state) { mut g =>
+                let .Some(i) = g.digest_of(session_id) else { return Option.Some(false) }
+                g.digests[i].is_written = true
+                if !g.active.any({ a => a.session_id == session_id && a.is_reading }) { return Option.Some(hermes.compact.History.replace(session_id, messages)) }
+                if g.closing { Option.Some(false) } else { Option.None }
+            }
+            if answer is .Some(taken) { return taken }
+            if !is_free { hermes.compact.Guards.unlock(session_id); is_free = true }
+            std.tasks.sleep(std.time.millis(50)) ?? ()
+        }
+    }
+}

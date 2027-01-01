@@ -1,0 +1,149 @@
+/// Messages of a conversation the database refused, kept beside it under `pending_messages/` until it takes them. One file
+/// per message, in upstream's format, for the owner alone.
+namespace hermes.gateway
+
+priv const REFUSED: str = "transcript_cap_drop"
+/// Marks a file whose message is in the database: a crash between writing the row and removing the file must not write it twice.
+priv const TAKEN: str = "gateway.spool.v1."
+
+priv fn spool_dir(home: str) -> str { std.path.join(home, "pending_messages") }
+
+/// One file that waits.
+priv struct Kept { path: str, name: str, at: i64, seq: i64, body: std.json.Value }
+
+/// A number of a file somebody may have damaged, as millionths.
+priv fn whole_part(body: std.json.Value, key: str, missing: i64) -> i64 {
+    let n = (body.get(key) ?? return missing).as_f64() ?? return missing
+    if n > -1000000000000.0 && n < 1000000000000.0 { (n * 1000000.0).to_i64() } else { missing }
+}
+
+/// What waits, oldest first. Files that cannot be read stay where they are.
+priv fn kept(home: str) -> Vec<Kept> needs { std.sys.Fs } {
+    let all: Vec<Kept> = []
+    let dir = spool_dir(home)
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !e.name.starts_with("pending-") || !e.name.ends_with(".json") { continue }
+        let path = std.path.join(dir, e.name)
+        let body = read_object(path) ?? continue
+        all.push(Kept { path, name: e.name.clone(), at: whole_part(body, "ts", 0), seq: whole_part(body, "seq", -1), body })
+    }
+    all.sort_by({ a, b => if a.at != b.at { a.at.cmp(b.at) } else if a.seq != b.seq { a.seq.cmp(b.seq) } else { a.name.cmp(b.name) } })
+    all
+}
+
+/// Writes the copy of one message. False: there is no copy either.
+priv fn keep_message(home: str, session: str, message: hermes.core.Message, seq: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let data = hermes.core.Obj.new()
+    data.text("session_id", session)
+    data.put("message", message.to_json())
+    let o = hermes.core.Obj.new()
+    o.text("session_key", session)
+    o.text("reason", REFUSED)
+    o.float("ts", now())
+    o.uint("seq", seq)
+    o.put("data", hermes.core.Obj.done(move data))
+    let _ = try std.sys.Fs.create_dir_mode(spool_dir(home), 0o700)
+    let id = (hermes.store.uuid() ?? return false).replace("-", "")
+    let is_kept = (try write_private(std.path.join(spool_dir(home), "pending-$id.json"), hermes.core.Obj.encode(move o))) is .Ok(_)
+    if !is_kept { std.sys.Stdio.eprintln("A message of session $session is neither in the database nor in ${spool_dir(home)}.") }
+    is_kept
+}
+
+/// The conversation a file belongs to and its message. Upstream's files of waiting input name the chat's route.
+priv fn Kept.read(k: Kept, mut db: bsqlite.Database, scope_dir: str) -> Option<(str, hermes.core.Message)> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, hermes.store.Error } {
+    let data = k.body.get("data") ?? return .None
+    if hermes.core.text_or(k.body, "reason", "") == REFUSED {
+        let id = hermes.core.text_or(data, "session_id", "")
+        let m = hermes.core.Message.from_json(data.get("message") ?? return .None) ?? return .None
+        return if id.is_empty() { .None } else { .Some((id, m)) }
+    }
+    let (key, text) = (hermes.core.text_or(k.body, "session_key", ""), hermes.core.text_or(data, "text", ""))
+    if key.is_empty() || text.is_empty() { return .None }
+    let entry = hermes.store.route(mut db, scope_dir, key)? ?? return .None
+    let id = hermes.core.text_or(entry, "session_id", "")
+    if id.is_empty() { .None } else { .Some((id, hermes.core.Message.text(.User, text))) }
+}
+
+/// The row and the mark of its file in one step. A file that has its mark is written already.
+priv fn put_back(mut db: bsqlite.Database, mark: str, session: hermes.store.NewSession, message: hermes.core.Message) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    hermes.store.write_tx(mut db, .Transcript, |mut tx: bsqlite.Database| {
+        if tx.exec_params("INSERT OR IGNORE INTO state_meta(key,value) VALUES(?,'1')", [bsqlite.OwnedVal.text(mark)])? == 1 {
+            hermes.store.ensure_session(mut tx, session)?
+            let _ = hermes.store.write_message(mut tx, session.id, message)?
+        }
+    })?
+}
+
+/// Puts what waits back into its conversations, each message once and in its order; `only` names one conversation. After a
+/// refusal the later messages of that conversation wait too. Answers the conversations that still have files, with the cause.
+pub fn Profile.refile(p: Profile, only: str = "") -> Map<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let behind = Map.new<str, str>()
+    let files = kept(p.home)
+    if files.is_empty() { return behind }
+    let scope_dir = std.path.resolve(std.path.join(p.home, "sessions")) ?? std.path.join(p.home, "sessions")
+    let db = hermes.store.open(p.database()) ?? {
+        for k in files { if hermes.core.text_or(k.body, "reason", "") == REFUSED { let _ = behind.insert(hermes.core.text_or(k.body, "session_key", ""), "unknown") } }
+        return behind
+    }
+    defer bsqlite.Database.close(move db)
+    let count: u64 = 0
+    for k in files {
+        let (id, message) = (k.read(mut db, scope_dir) ?? continue) ?? continue
+        if (!only.is_empty() && id != only) || behind.get_cloned(id).is_some() { continue }
+        let mark = "$TAKEN${k.name}"
+        let written = try put_back(mut db, mark, hermes.store.NewSession { id: id.clone(), source: "gateway", profile: p.name.clone() }, message)
+        if written is .Err(e) {
+            // A conversation that was deleted meanwhile takes nothing back.
+            if e is .NotFound { std.sys.Fs.rename(k.path, "${k.path}.bad") ?? (); continue }
+            let _ = behind.insert(id.clone(), hermes.store.save_cause(mut db, e, id, ""))
+            continue
+        }
+        count += 1
+        // The mark stays as long as the file does.
+        if (try std.sys.Fs.remove(k.path)) is .Ok(_) { let _ = db.exec_params("DELETE FROM state_meta WHERE key=?", [bsqlite.OwnedVal.text(mark)]) ?? 0 }
+    }
+    if count > 0 { std.sys.Stdio.eprintln("Took $count message(s) back into the session database that it had refused before.") }
+    behind
+}
+
+priv fn waiting_chats(p: Profile) -> std.sync.Mutex<Map<str, str>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } { std.sync.Mutex.new<Map<str, str>>(p.refile()) }
+priv fn no_copies() -> std.sync.Mutex<u64> { std.sync.Mutex.new<u64>(0) }
+
+/// The journal of the gateway's turns with a copy of what the database refuses. The turn still hears that it was not saved.
+pub layer Spooled(p: Profile): hermes.core.Journal needs { hermes.core.Journal, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let behind: std.sync.Mutex<Map<str, str>> = waiting_chats(p)
+    let count: std.sync.Mutex<u64> = no_copies()
+
+    fn append(id: str, message: hermes.core.Message, usage: Option<hermes.core.Usage>) {
+        let seq = count.with(|mut n: u64| -> u64 { n += 1; n })
+        let waits = behind.with(|mut all: Map<str, str>| -> bool { catch_up(p, mut all, id) })
+        if !waits {
+            hermes.core.Journal.append(id, message, usage)
+            let .Some(f) = hermes.core.Journal.unsaved(id) else { return }
+            // Of a file that was replaced the store keeps its own copy, and a conversation another process took over is its.
+            if f.cause == "replaced" || f.cause == "turn_lease" { return }
+            behind.with(|mut all: Map<str, str>| { let _ = all.insert(id.clone(), f.cause.clone()) })
+        }
+        let _ = keep_message(p.home, id, message, seq)
+    }
+    fn load(id: str) -> Vec<hermes.core.Message> fails { hermes.core.JournalError } {
+        let _ = behind.with(|mut all: Map<str, str>| -> bool { catch_up(p, mut all, id) })
+        hermes.core.Journal.load(id)?
+    }
+    fn unsaved(id: str) -> Option<hermes.core.SaveFailure> {
+        match behind.with(|mut all: Map<str, str>| -> Option<str> { all.get_cloned(id) }) {
+            .Some(cause) => .Some(hermes.core.SaveFailure { cause: cause.clone(), file: p.database() }),
+            .None => hermes.core.Journal.unsaved(id),
+        }
+    }
+    ..
+}
+
+/// Whether the conversation's earlier messages still wait, after another try to put them back.
+priv fn catch_up(p: Profile, mut behind: Map<str, str>, id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if behind.get_cloned(id).is_none() { return false }
+    match p.refile(id).get_cloned(id) {
+        .Some(cause) => { let _ = behind.insert(id.clone(), cause.clone()); true },
+        .None => { let _ = behind.remove(id); false },
+    }
+}
