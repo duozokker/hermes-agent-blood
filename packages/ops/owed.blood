@@ -1,0 +1,174 @@
+/// What an update leaves to do for a later start of Hermes. Before it stops a gateway it notes which ones it has to start
+/// again, and takes the note away when all of them run. An update that died in between leaves the note behind.
+namespace hermes.ops
+
+priv const OWED_TRIES: u64 = 3
+/// Somebody waits for a chat to end while this is settled.
+priv const SETTLE_NS: u64 = 15_000_000_000
+
+/// Names the folder this program is installed in. Two installs of one person never share a note.
+pub fn install_id(exe: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(std.sys.Fs.resolve(exe) ?? exe.clone()) ?? "/"
+    hermes.core.clip(std.enc.hex_str(std.crypto.sha256(dir)),16)
+}
+
+/// The one folder all profiles of a person share, where upstream keeps this note too.
+fn owed_file(exe: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = (std.sys.Env.var("HOME") ?? "").trim()
+    let given = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? ""
+    let state = if given.starts_with("/") { given } else { "$home/.local/state" }
+    "${std.sys.Env.var_non_empty("HERMES_GATEWAY_LOCK_DIR") ?? "$state/hermes/gateway-locks"}/host-update-restart-${install_id(exe)}.json"
+}
+
+fn owe_restart(exe: str, tag: str, units: Vec<Service>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { hermes.config.ConfigError } {
+    let rows: Vec<std.json.Value> = []
+    for s in units {
+        let o = hermes.core.Obj.new()
+        o.text("kind","gateway")
+        o.text("profile",if s.profile.is_empty() { "default" } else { s.profile.clone() })
+        o.text("supervisor",if s.mac { "launchd" } else { "systemd" })
+        rows.push(o.done())
+    }
+    let all = hermes.core.Obj.new()
+    all.uint("version",1)
+    all.list("runtimes",move rows)
+    save_owed(exe,tag,all.done(),0)?
+}
+
+priv fn save_owed(exe: str, tag: str, inventory: std.json.Value, tries: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { hermes.config.ConfigError } {
+    let o = hermes.core.Obj.new()
+    o.uint("version",1)
+    o.put("started",std.json.Value.from_i64(std.sys.Clock.wall().ns / 1_000_000_000))
+    o.uint("pid",std.sys.Process.pid().to_u64())
+    o.text("expected_version",tag)
+    o.uint("tries",tries)
+    o.put("inventory",inventory.clone())
+    let path = owed_file(exe)
+    hermes.config.make_dir(std.path.parent(path) ?? "/") catch { _ => fail hermes.config.ConfigError.of("Cannot note the gateways to start again in $path") }
+    hermes.config.write_file(path,o.encode(),.Some(0o600u32)) catch { _ => fail hermes.config.ConfigError.of("Cannot note the gateways to start again in $path") }
+}
+
+fn restart_settled(exe: str) needs { std.sys.Env, std.sys.Fs } { std.sys.Fs.remove(owed_file(exe)) ?? () }
+
+/// Starts what an update that died had stopped. Gives the lines to say, and none when there is nothing to settle.
+pub fn settle_restart(root: str, exe: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let path = owed_file(exe)
+    if !exists(path) || update_runs(root) { return [] }
+    let guard = std.sys.Fs.try_lock_path("$path.claim") catch { _ => return [] }
+    let .Some(mine) = move guard else { return [] }
+    defer mine.release()
+    let note = hermes.config.read_json(path)
+    let inventory = hermes.core.at(note,"inventory") ?? .Null
+    let rows = hermes.core.items_at(inventory,"runtimes")
+    if hermes.core.uint_at(note,"version") != .Some(1) || rows.is_empty() {
+        restart_settled(exe)
+        return ["⚠ An update did not finish and its note cannot be read. See whether your gateway runs: hermes gateway status"]
+    }
+    let known = names(root)
+    let started: Vec<str> = []
+    let left: Vec<str> = []
+    for row in rows {
+        let name = hermes.core.text_or(row,"profile","")
+        // Only the name counts. Where its home is, and what starts it, is looked up here.
+        if !known.contains(name) { continue }
+        let home = profile_dir(root,name)
+        if running(home) { continue }
+        let unit = try unit_of(home,exe)
+        if unit is .Ok(s) && lifecycle(s,"start") && comes_up(s,std.sys.Clock.now() + SETTLE_NS) { started.push(name.clone()) } else { left.push(name.clone()) }
+    }
+    let out: Vec<str> = []
+    if !started.is_empty() { out.push("✓ Started again after an update that did not finish: gateway of ${std.text.join(started,", ")}") }
+    if left.is_empty() { restart_settled(exe); return out }
+    for name in left { out.push("⚠ An update stopped the gateway of $name and did not start it again. Run: ${gateway_words(name)} restart") }
+    let tries = (hermes.core.uint_at(note,"tries") ?? 0) + 1
+    if tries >= OWED_TRIES { restart_settled(exe) } else { save_owed(exe,hermes.core.text_or(note,"expected_version",""),inventory,tries) ?? () }
+    out
+}
+
+fn gateway_words(profile: str) -> str { if profile == "default" { "hermes gateway" } else { "hermes -p $profile gateway" } }
+
+/// A backend that serves a page or a desktop from this very program. An update cannot start it again: whoever started it
+/// knows how.
+struct Backend { pid: u64, kind: str, profile: str, owner: str }
+
+/// The servers that run the program at `exe`, also when the file there is a newer one by now.
+fn backends(exe: str) -> Vec<Backend> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<Backend> = []
+    let here = std.sys.Fs.resolve(exe) ?? exe.clone()
+    for e in std.sys.Fs.list("/proc") ?? [] {
+        let pid = std.num.parse_u64(e.name) ?? continue
+        if pid == std.sys.Process.pid().to_u64() { continue }
+        let link = std.sys.Fs.read_link("/proc/$pid/exe") ?? continue
+        if (std.text.strip_suffix(link," (deleted)") ?? link) != here { continue }
+        let raw = std.sys.Fs.read_text("/proc/$pid/cmdline") ?? continue
+        let (kind, profile) = backend_of(raw.split("\0")) ?? continue
+        out.push(Backend { pid, kind, profile, owner: owner_of(pid,raw) })
+    }
+    out.sort_by({ a, b => a.pid.cmp(b.pid) })
+    out
+}
+
+/// `serve` or `dashboard` and its profile, for a command line that runs one.
+priv fn backend_of(argv: Vec<str>) -> Option<(str, str)> {
+    let profile = "default"
+    let kind = ""
+    let i: u64 = 1
+    while i < argv.len() {
+        let word = argv[i].clone()
+        i += 1
+        if word == "--status" || word == "--stop" || word == "--help" || word == "-h" { return .None }
+        if (word == "-p" || word == "--profile") && i < argv.len() { profile = argv[i].clone(); i += 1; continue }
+        if word.starts_with("--profile=") { profile = word[10..].clone(); continue }
+        if word.is_empty() || word.starts_with("-") { continue }
+        if kind.is_empty() { kind = word.clone(); continue }
+        // `dashboard password` and its like run no server.
+        if argv[i - 2] == kind { return .None }
+    }
+    if kind == "serve" || kind == "dashboard" { .Some((kind, profile)) } else { .None }
+}
+
+/// Who has to start it again.
+priv fn owner_of(pid: u64, raw: str) -> str needs { std.sys.Fs } {
+    if raw.contains("--ssh-session-token-file") { return "desktop-ssh" }
+    let env = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/$pid/environ") ?? [])
+    for pair in env.split("\0") { if pair.starts_with("HERMES_DESKTOP=") || pair.starts_with("HERMES_PARENT_PID=") { return "desktop" } }
+    for line in (std.sys.Fs.read_text("/proc/$pid/cgroup") ?? "").lines() {
+        let unit = std.path.file_name(line.trim()) ?? ""
+        if unit.starts_with("hermes-") && unit.ends_with(".service") { return "systemd" }
+    }
+    "manual-serve"
+}
+
+fn Backend.way(b: Backend) -> str {
+    match b.owner {
+        "desktop-ssh" => "the remote Desktop that spawned it over SSH respawns it when it reconnects",
+        "desktop" => "Desktop app respawns its serve backend",
+        "systemd" => "systemctl restart",
+        _ => "stop it and start it again with its own options",
+    }
+}
+
+/// What is said about the servers that still run the program from before the update.
+fn left_backends(rows: Vec<Backend>) -> Vec<str> {
+    let manual: Vec<str> = []
+    let theirs: Vec<str> = []
+    for b in rows {
+        let name = "    • ${b.kind} [${b.profile}] pid ${b.pid}"
+        match b.owner {
+            "desktop-ssh" => theirs.push("$name — owned by a Desktop connected over SSH; it picks up the update when that Desktop reconnects"),
+            "desktop" => theirs.push("$name — relaunch the Desktop app to pick up the update"),
+            "systemd" => manual.push("$name: restart its service"),
+            _ => manual.push("$name: relaunch `hermes ${b.kind}`"),
+        }
+    }
+    let out: Vec<str> = []
+    if !manual.is_empty() {
+        out.push("\n  ⚠ These servers still run the old program until they are started again:")
+        for line in manual { out.push(line.clone()) }
+    }
+    if !theirs.is_empty() {
+        out.push("\n  ℹ Left to the Desktop app (still on pre-update code until it is relaunched):")
+        for line in theirs { out.push(line.clone()) }
+    }
+    out
+}

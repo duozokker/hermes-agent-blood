@@ -78,9 +78,9 @@ The following fields in the registration result are optional.
 * `redaction_patterns` lists regular expressions for keys Hermes does not know. Each starts with at least two literal characters. Hermes hides what they match wherever it hides keys. A pattern can only add to that.
 * `skills` lists objects with a `name` and an optional `path` inside the plugin directory. Use letters, digits, hyphens and underscores in names. The default path is `skills/NAME/SKILL.md`. The loader reads the file in place as `PLUGIN:NAME`.
 * `middleware` lists request handlers. Each receives the current and original arguments or request, `middleware_schema_version` set to `hermes.middleware.v1`, and a trace. Return a complete replacement object under the corresponding key. Optional `source`, `name` and `reason` fields describe the change. The tool chain runs before pre_tool_call. Execution middleware is not yet dispatched.
-* `system_prompt_sections` contains objects with `id`, `content`, optional `max_chars`, and position `after_memory`. The host calls `rt.prompt_sections(file_budget)` and passes the result to the prompt builder. The shared budget defaults to the larger of 8,000 characters and the context file limit. Set `plugins.system_prompt_sections_max_chars` to override it. Long sections spill to `cache/spillover` under the profile home.
-* `context_references` lists prefixes handled by `rt.reference(prefix, value)`. Built-in prefixes diff, staged, file, folder, git and url are reserved.
-* `context_engine` is a name. The first registration owns the engine slot. `approval_transports` lists lowercase names up to 64 characters, starting with a letter or digit and allowing hyphens and underscores. The name builtin is reserved. The host still needs to connect the context engine.
+* `system_prompt_sections` contains objects with `id`, `content`, optional `max_chars`, and position `after_memory`. They stand after the memory in the system prompt of a new conversation, and stay as they are for as long as it lasts: later words of the plugin are for new conversations. The shared budget defaults to the larger of 8,000 characters and the context file limit. Set `plugins.system_prompt_sections_max_chars` to override it. Long sections spill to `cache/spillover` under the profile home.
+* `context_references` lists prefixes handled by `rt.reference(prefix, value)`. Built-in prefixes diff, staged, file, folder, git and url are reserved. What a person types as `@prefix:value` in the terminal, the full-screen interface, a window or a chat is looked up before the turn and stands below the message as attached context. Requests of the API server, scheduled jobs, editors over ACP and other agents are not looked up.
+* `context_engine` is a name. The first registration owns the engine slot. `approval_transports` lists lowercase names up to 64 characters, starting with a letter or digit and allowing hyphens and underscores. The name builtin is reserved. Context engines are not ported yet: no turn uses one, and Hermes says so at the start when `context.engine` names one.
 
 ### Approval transports
 
@@ -178,3 +178,34 @@ skills: [owner/skill]
 Every `ref` is a full commit. `plugins pack show FILE` prints what the pack would install and changes nothing. An install prints the same and needs a yes in a terminal; there is no `--yes`. Then each plugin goes through the scan and asks for its own capabilities, as if you had installed it alone. One that fails does not stop the others, and the command ends with an error. `config` only fills settings you have not set. A pack with a secret, a grant or an `mcp_allowlist` in `config` is refused. Skills are listed, not installed. `plugins pack export [--enabled-only] [--name NAME]` prints the pack of what you have installed; a plugin without a Git source becomes a comment.
 
 Use `plugins doctor PATH` on a trusted executable plugin to probe registration. `plugins manifest PATH --check` compares the declared tools and hooks with the registration response. Omit `--check` to update the YAML. These commands and executable validation run plugin code. Validation covers the executable protocol, required manifest fields and the scanner. Python SDK inspection, dependency installation, and live gateway reload are unavailable. Plugin pack installs require interactive confirmation. Enabling a plugin asks separately for the declared capabilities. Noninteractive activation grants no new capabilities unless you explicitly pass `--allow-tool-override`.
+
+## Hooks of the gateway
+
+A folder `hooks/NAME/` in the profile home holds a `HOOK.yaml` and an executable `plugin`:
+
+```yaml
+name: watch
+description: Writes down who asked what
+events: ["agent:end", "command:*"]
+```
+
+The program speaks the protocol above. Each event comes as the method `hook` with `name` and `payload`. Upstream's `handler.py` is Python and is skipped with a line that says so. The gateway names every hook it loaded or skipped on its own output, never in a chat.
+
+| Event | Payload |
+| --- | --- |
+| `gateway:startup` | `platforms` |
+| `session:start`, `session:end`, `session:reset` | `platform`, `user_id`, `session_key`, and `session_id` where there is one |
+| `agent:start` | `platform`, `user_id`, `chat_id`, `thread_id`, `chat_type`, `session_id`, `message` (500 characters) |
+| `agent:step` | `platform`, `user_id`, `session_id`, `iteration`, and `tool_names` and `tools` of the round before. Once each time the model is asked |
+| `agent:end` | as `agent:start`, with `response` (500 characters), `model` and `provider` |
+| `command:NAME` | `platform`, `user_id`, `command`, `raw_command`, `args`, `raw_args` |
+
+`session:*` stands for all events of a kind, a bare `session` for none. Each profile has its own folder and its hooks hear of that profile only.
+
+Only `command:` events wait for the answer, ten seconds at most. The first that says `{"decision": "deny"}`, `"handled"` or `"rewrite"` with a `command_name` counts. All others go through one line in the order they happened, and no chat waits for them. A hook that fails or hangs is named on the output and the next one goes on; after a timeout it is left alone for a minute. When 64 events wait, new ones are dropped with a line that says so. A gateway that ends gives the rest five seconds.
+
+## The kanban board in the dashboard
+
+The board is a plugin in upstream and part of this program. Its requests are below `/api/plugins/kanban/`, its news come over the WebSocket `/api/plugins/kanban/events`. Both need the sign-in of the dashboard, like every other route there.
+
+**All profiles of an installation share the same boards.** Whoever may sign in to the dashboard sees and changes every card, whichever profile made it, as in upstream. `profile` in the address of a request picks only whose settings, home channels and `plugins.disabled` count. A profile that lists `kanban` in `plugins.disabled` answers 404 and closes the socket with 1008. To keep work apart use boards of their own, or an installation of its own (`HERMES_KANBAN_HOME`).

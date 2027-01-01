@@ -1,0 +1,203 @@
+/// The end an app asks of a server it started. First no new work is let in, then the server looks whether any is left,
+/// and only when there is none the app gets a word with which it may stop it. Looking alone would not do: a turn could
+/// begin between the look and the end.
+namespace hermes.server
+
+/// How long the word is good while the app has not said that it will use it.
+priv const PERMIT_MS: u64 = 30_000
+priv const RETIRING: str = "backend is retiring; reconnect to continue"
+
+struct Fence {
+    /// Pieces of work on their way in, which no list shows yet.
+    active: u64 = 0
+    is_looking: bool = false
+    token: str = ""
+    /// The app said it will: nothing is let in any more.
+    is_final: bool = false
+    until: u64 = 0
+}
+
+fn Fence.age(mut f: Fence, now: u64) { if !f.is_final && now >= f.until { f.token = "" } }
+
+fn Fence.enter(mut f: Fence, now: u64) -> bool {
+    f.age(now)
+    if f.is_looking || !f.token.is_empty() { return false }
+    f.active += 1
+    true
+}
+
+/// What is known before anybody looks: the word of a server that already ends, or that it is busy.
+fn Fence.begin(mut f: Fence, now: u64) -> Option<Permit> {
+    f.age(now)
+    if f.is_final { return .Some(Permit { ok: true, idle: .Some(true), token: f.token.clone() }) }
+    if f.is_looking || !f.token.is_empty() || f.active > 0 { return .Some(Permit { ok: false, idle: .Some(false) }) }
+    f.is_looking = true
+    .None
+}
+
+fn Fence.grant(mut f: Fence, idle: Option<bool>, word: str, now: u64) -> Permit {
+    f.is_looking = false
+    if idle != .Some(true) || word.is_empty() { return Permit { ok: false, idle: if word.is_empty() { .None } else { idle.clone() } } }
+    f.token = word.clone()
+    f.until = now + PERMIT_MS
+    Permit { ok: true, idle: .Some(true), token: word.clone() }
+}
+
+/// `commit` and `cancel`: only the word this server gave, and a server that ends cannot be called back.
+fn Fence.settle(mut f: Fence, word: str, is_final: bool, now: u64) -> bool {
+    f.age(now)
+    if word.is_empty() || f.token.is_empty() || !is_same_secret(word, f.token) || (f.is_final && !is_final) { return false }
+    if is_final { f.is_final = true } else { f.token = "" }
+    true
+}
+
+@derive(std.Eq)
+struct Permit { ok: bool, idle: Option<bool>, token: str = "" }
+
+/// Whether anything runs or waits for somebody; no answer when that cannot be told, which counts as yes.
+@derive(std.Eq)
+struct Proof { idle: Option<bool>, reason: str = "", detail: str = "" }
+
+/// Lets one piece of work in. Whoever gets `true` says with `work_done` when it is over or a list shows it.
+fn Desk.enter_work(d: Desk) -> bool needs { std.sys.Clock } {
+    let now = now_ms()
+    d.state.with_mutex { mut s => s.fence.enter(now) }
+}
+
+fn Desk.work_done(d: Desk) { d.state.with_mutex { mut s => s.fence.active = std.num.max(s.fence.active, 1) - 1 } }
+
+/// `sessions` is the host's list and `delegated` its list of subagents, each `.None` when it could not be read.
+fn proof_of(active: u64, sessions: Option<Vec<std.json.Value>>, delegated: Option<Vec<std.json.Value>>) -> Proof {
+    if active > 0 { return Proof { idle: .Some(false), reason: "turn_in_flight", detail: "retirement_admission" } }
+    let .Some(rows) = sessions else { return Proof { idle: .None, reason: "turn_probe_unavailable" } }
+    let busy: Vec<str> = []
+    let waits = false
+    for row in rows {
+        match hermes.core.text_or(row, "status", "") {
+            "idle" => {},
+            "waiting" => { waits = true },
+            _ => busy.push(hermes.core.text_or(row, "id", "")),
+        }
+    }
+    if !busy.is_empty() { return Proof { idle: .Some(false), reason: "turn_in_flight", detail: "session:${std.text.join(busy, ",")}" } }
+    let .Some(children) = delegated else { return Proof { idle: .None, reason: "turn_probe_unavailable" } }
+    if !children.is_empty() { return Proof { idle: .Some(false), reason: "turn_in_flight", detail: "delegation" } }
+    if waits { return Proof { idle: .Some(false), reason: "awaiting_human_input" } }
+    Proof { idle: .Some(true) }
+}
+
+/// This server runs no scheduled jobs itself, so the sessions and their subagents are all there is.
+priv fn Desk.proof(d: Desk, h: hermes.rpc.Host) -> Proof
+    needs { hermes.core.HostMethods, hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal, std.sys.Clock, std.sys.Random }
+{
+    let active = d.state.with_mutex { mut s => s.fence.active }
+    let sessions: Option<Vec<std.json.Value>> = match (try h.call(0, "session.active_list", hermes.core.Obj.new().done())) {
+        .Ok(.Some(said)) => .Some(hermes.core.items_at(said, "sessions")),
+        _ => .None,
+    }
+    let delegated: Option<Vec<std.json.Value>> = match hermes.core.HostMethods.call("delegation.status", hermes.core.Obj.new().done()) {
+        .Done { result } => .Some(hermes.core.items_at(result, "active")),
+        // A host without subagents has none at work.
+        .NotMine => .Some([]),
+        .Refused { .. } => .None,
+    }
+    proof_of(active, sessions, delegated)
+}
+
+priv fn Desk.prepare(d: Desk, h: hermes.rpc.Host) -> Permit
+    needs { hermes.core.HostMethods, hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal, std.sys.Clock, std.sys.Random }
+{
+    let began = now_ms()
+    if d.state.with_mutex({ mut s => s.fence.begin(began) }) is .Some(known) { return known }
+    // Not under the lock: the lists have locks of their own.
+    let proof = d.proof(h)
+    let word = random_text(32) ?? ""
+    let now = now_ms()
+    d.state.with_mutex { mut s => s.fence.grant(proof.idle, word, now) }
+}
+
+/// For a server that ends by itself: closes the door for good when nothing runs.
+fn Desk.ends_idle(d: Desk, h: hermes.rpc.Host) -> bool
+    needs { hermes.core.HostMethods, hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal, std.sys.Clock, std.sys.Random }
+{
+    let permit = d.prepare(h)
+    let now = now_ms()
+    permit.ok && d.state.with_mutex({ mut s => s.fence.settle(permit.token, true, now) })
+}
+
+/// The routes an app that started this server asks; `.None` for every other.
+priv fn owner_answer(site: PanelSite, desk: Desk, h: hermes.rpc.Host, req: http.Request) -> Option<http.Response>
+    needs { hermes.core.HostMethods, hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused }
+{
+    let o = hermes.core.Obj.new()
+    match "${if req.method() == .Head { "GET" } else { req.method().name() }} ${path_of(req)}" {
+        "GET /api/ssh/ownership" => {
+            if site.nonce.is_empty() { fail refuse_with(404, "SSH ownership is not active") }
+            o.flag("ok", true)
+            o.text("sshOwnerNonce", site.nonce)
+            o.uint("protocolVersion", 1)
+            o.flag("runtimeIntact", is_same_program(site))
+        },
+        "GET /api/health/idle" => {
+            let p = desk.proof(h)
+            o.flag("ok", true)
+            if p.idle is .Some(idle) { o.flag("idle", idle) } else { o.null("idle") }
+            if p.reason.is_empty() { o.null("reason") } else { o.text("reason", p.reason) }
+            if p.reason == "turn_in_flight" { o.text("detail", p.detail) }
+        },
+        "POST /api/health/retirement" => {
+            let body = std.json.Value.parse(std.text.from_utf8_lossy(req.body_bytes())) catch { _ => fail refuse_with(400, "JSON body required") }
+            let action = hermes.core.text_or(body, "action", "")
+            if !is_one_of(action, ["prepare", "commit", "cancel"]) { fail refuse_with(400, "action must be prepare, commit, or cancel") }
+            if action == "prepare" {
+                let p = desk.prepare(h)
+                o.flag("ok", p.ok)
+                if p.idle is .Some(idle) { o.flag("idle", idle) } else { o.null("idle") }
+                if p.ok { o.text("token", p.token) }
+            } else {
+                let word = hermes.core.text_or(body, "token", "")
+                if word.is_empty() { fail refuse_with(400, "token required") }
+                let now = now_ms()
+                o.flag("ok", desk.state.with_mutex({ mut s => s.fence.settle(word, action == "commit", now) }))
+            }
+        },
+        _ => return .None,
+    }
+    .Some(json_reply(200, o.done()))
+}
+
+/// What tells one program file from another at the same place.
+fn program_mark(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return ""
+    match st.file_id() { .Some(id) => "${id.dev}:${id.low}:${st.len}", .None => "${st.len}" }
+}
+
+/// Whether the file this server was started from is still there and still the same. After an update it is not.
+priv fn is_same_program(site: PanelSite) -> bool needs { std.sys.Fs } { site.program_mark.is_empty() || program_mark(site.program) == site.program_mark }
+
+/// Strikes the call `line` answers from the open ones; `false` when it answers none.
+priv fn takes_answer(mut ids: Vec<str>, line: str) -> bool {
+    for i in 0..ids.len() {
+        if line.starts_with("{\"jsonrpc\":\"2.0\",\"id\":${ids[i]},") { return (try ids.remove(i)).is_ok() }
+    }
+    false
+}
+
+/// The number of a frame that wants an answer; empty for one that gets none.
+priv fn call_id(frame: std.json.Value) -> str {
+    if hermes.core.text_at(frame, "method") is .None { return "" }
+    let id = hermes.core.at(frame, "id") ?? return ""
+    if id.is_null() { "" } else { id.encode() }
+}
+
+/// The refusal of a call a server that ends gets.
+priv fn retiring_frame(frame: std.json.Value) -> str {
+    let e = hermes.core.Obj.new()
+    e.uint("code", 5035)
+    e.text("message", RETIRING)
+    let o = hermes.core.Obj.new()
+    o.text("jsonrpc", "2.0")
+    o.put("id", hermes.core.at(frame, "id") ?? .Null)
+    o.put("error", e.done())
+    o.done().encode()
+}
