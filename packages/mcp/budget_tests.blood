@@ -1,0 +1,211 @@
+/// Spend limits and lasting answers, on a real server over the loopback address.
+namespace hermes.mcp
+
+priv fn budget(json: str) -> Option<CostPolicy> fails { BadCosts } { cost_policy("m", std.json.Value.parse(json) ?? .Null)? }
+
+priv fn why(json: str) -> str { match (try budget(json)) { .Err(e) => e.message, .Ok(_) => "fine" } }
+
+test "a price is a number, a range or a number with a note, and anything else is an error" {
+    let .Some(p) = budget(r#"{"tool_costs":{"a":5,"b":[2,10],"c":{"credits":[1,1.5],"note":" per page "},"free":0},"spend_limit":1234.5,"cost_unit":"tokens"}"#)? else { assert false; return }
+    assert p.unit == "tokens" && p.limit == 1234.5
+    assert p.costs[1].1.low == 2.0 && p.costs[1].1.high == 10.0
+    assert p.costs[2].1.note == "per page"
+    assert why(r#"{"tool_costs":{"a":-1}}"#) == "MCP server 'm' cost of 'a' must be a non-negative number, not -1"
+    assert why(r#"{"tool_costs":{"a":true}}"#).contains("non-negative number")
+    assert why(r#"{"tool_costs":{"a":[3,1]}}"#).contains("min <= max")
+    assert why(r#"{"tool_costs":{"a":[3]}}"#).contains("range must be [min, max]")
+    assert why(r#"{"tool_costs":{"a":{"credits":1,"extra":2}}}"#).contains("must be a number, [min, max], or")
+    assert why(r#"{"tool_costs":{"a":{"credits":1,"note":2}}}"#).contains("note must be a string")
+    assert why(r#"{"tool_costs":[1]}"#).contains("must be an object")
+    assert why(r#"{"spend_limit":"5"}"#).contains("spend_limit must be a non-negative number")
+    assert why(r#"{"spend_limit":5,"cost_unit":""}"#).contains("cost_unit must be a short non-empty label")
+    assert why("{\"spend_limit\":5,\"cost_unit\":\"${"x".repeat(33)}\"}").contains("cost_unit")
+    // Without a limit and without a price above 0 there is nothing to count.
+    assert budget(r#"{"tool_costs":{"a":0},"spend_limit":0}"#)? is .None
+}
+
+test "a charge tells its price, and a chat under a new id keeps what it spent" {
+    let p = budget(r#"{"tool_costs":{"a":1,"b":[2,1200.25],"free":0},"spend_limit":1500}"#)?
+    let .Some(a) = charge_of(p, "m", "a", "c1") else { assert false; return }
+    let .Some(b) = charge_of(p, "m", "b", "c1") else { assert false; return }
+    assert a.lines(0.0) == "Costs about 1 credit. Spend limit for this chat on 'm': 1,500 credits."
+    assert b.lines(2.5) == "Costs 2-1,200.25 credits. This chat has used about 2.5 credits on 'm' (limit 1,500)."
+    assert charge_of(p, "m", "free", "c1") is .None
+    let .Some(odd) = charge_of(p, "m", "odd", "c1") else { assert false; return }
+    assert odd.is_unpriced && odd.is_over(0.0)
+    assert !a.is_over(1499.0) && a.is_over(1499.5)
+    let l = Ledger {}
+    l.add("m", "c1", 7.0)
+    l.add("other", "c1", 1.0)
+    l.add("m", "c2", 2.0)
+    l.rename("c1", "c2")
+    assert l.spent("m", "c1") == 0.0 && l.spent("m", "c2") == 9.0 && l.spent("other", "c2") == 1.0
+    l.add("m", "c2", -20.0)
+    assert l.spent("m", "c2") == 0.0
+    let offered: Vec<RemoteTool> = [RemoteTool { name: "a", spec: hermes.core.ToolSpec { name: "x", description: "", parameters: .Null } }]
+    assert (unknown_prices(p, "m", offered) ?? "").contains("tool_costs names ['b', 'free'], which the server does not offer")
+    assert unknown_prices(p, "m", []) is .None
+}
+
+/// Writes down every question and answers them in turn; after the last answer it says no.
+priv layer Judge(answers: std.sync.Shared<std.sync.Mutex<Vec<hermes.core.Approval>>>, asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>): hermes.core.Stage {
+    fn emit(_turn_id: str, event: hermes.core.Event) {
+        if event is .Notice { value } { std.sync.Shared.with_mutex(asked) { mut all => all.push("notice $value") } }
+    }
+    fn approve(_turn_id: str, command: str, rule: str, _why: str) -> hermes.core.Approval {
+        std.sync.Shared.with_mutex(asked) { mut all => all.push("$rule $command") }
+        std.sync.Shared.with_mutex(answers) { mut all => if all.is_empty() { hermes.core.Approval.Deny } else { let next = all[0]; let _ = try all.remove(0); next } }
+    }
+    fn stopped(_turn_id: str) -> bool { false }
+    fn take_steer(_turn_id: str) -> Option<str> { .None }
+    fn clarify(_turn_id: str, _question: str, _choices: [str]) -> Option<str> { .None }
+    fn ask_secret(_turn_id: str, _prompt: str) -> Option<str> { .None }
+}
+
+pub struct Trial { said: Vec<str>, asked: Vec<str>, heard: Vec<str> }
+
+/// Each step is a turn and a tool. A turn belongs to the chat its first letter names; `>` moves the first chat to the second.
+priv fn try_server(manner: Manner, change: (mut ServerConfig) -> (), answers: Vec<hermes.core.Approval>, steps: Vec<(str, str)>) -> Trial
+    needs {
+        std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env,
+        http.HostLookup, std.sys.TlsRoots, tls.Tls,
+    }
+    fails { std.sys.IoError }
+{
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let left = std.sync.Shared.new_mutex(answers.clone())
+    defer std.sync.Shared.release_mutex(move left)
+    let asked: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    let (said, heard) = std.test.with_temp_dir("mcp") { dir =>
+        let config = web_config("w", listener)
+        change(mut config)
+        let plan = options(dir, [config])
+        scope {
+            let server = fork { play_web(listener, manner) }
+            let out: Vec<str> = []
+            provide { http.Client.Reactor(local()), Judge(left, asked), Four, Pool(plan) } {
+                let _ = Servers.specs("t")
+                for s in steps {
+                    if s.1 == ">" { Servers.moved(s.0[0..1].clone(), s.0[1..2].clone()); continue }
+                    if !s.0.is_empty() { let _ = Servers.borrowed(s.0, s.0[0..1].clone()) }
+                    let answer = Servers.call(s.0, "mcp__w__${s.1}", args("{\"say\":\"${s.0}\"}"), "") ?? hermes.core.ToolOutput { text: "no such tool" }
+                    out.push(answer.text.clone())
+                }
+            }
+            stop_web(listener)
+            (out, std.tasks.Task.join_ok(move server))
+        }
+    }?
+    Trial { said, asked: std.sync.Shared.with_mutex(asked) { mut all => all.clone() }, heard }
+}
+
+priv fn calls_heard(t: Trial) -> Vec<str> { [h.clone() for h in t.heard if h.starts_with("tools/call")] }
+
+test "past its limit, or without a known price, a call runs only after a yes of its own" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let limited = budget(r#"{"tool_costs":{"echo":30,"ask":0},"spend_limit":50}"#)?
+        let r = try_server(.Modern, { mut c => c.budget = limited.clone() }, [.Deny, .Session, .Deny, .Deny], [
+            ("a1", "echo"), ("a2", "echo"), ("a3", "echo"), ("a4", "echo"), ("a5", "write"), ("b1", "echo"), ("ac", ">"), ("c1", "echo"),
+        ])?
+        assert r.said[0] == r#"{"result":"echo: a1"}"#
+        assert r.said[1].contains("was NOT run: this chat has used about 30 credits on 'w' and its spend limit is 50 credits. This call (about 30 credits) needed an explicit approval")
+        // A yes, however long it was meant, covers one call.
+        assert r.said[2] == r#"{"result":"echo: a3"}"#
+        assert r.said[3].contains("this chat has used about 60 credits")
+        assert r.said[4].contains("the price of this tool is not known")
+        // Another chat has a budget of its own; the same chat under a new id has not.
+        assert r.said[5] == r#"{"result":"echo: b1"}"#
+        assert r.said[6].contains("this chat has used about 60 credits")
+        assert r.asked.len() == 5 && r.asked.all({ q => q.starts_with("mcp-elicitation/w ") })
+        assert r.asked[0] == "mcp-elicitation/w MCP tool 'echo' on server 'w' would take this chat past its spend limit. Costs about 30 credits. This chat has used about 30 credits on 'w' (limit 50)."
+        assert calls_heard(r) == ["tools/call echo", "tools/call echo", "tools/call echo"].to_vec()
+    }
+}
+
+test "turns nobody can place share one budget, and a call that never left is not charged" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let limited = budget(r#"{"tool_costs":{"echo":30},"spend_limit":50}"#)?
+        let r = try_server(.Modern, { mut c => c.budget = limited.clone() }, [], [("", "echo"), ("", "echo")])?
+        assert r.said[0].contains("echo:") && r.said[1].contains("was NOT run")
+        // A 401 means that nothing ran.
+        let refused = try_server(.Unauthorized, { mut c => c.budget = limited.clone() }, [], [("a1", "echo"), ("a1", "echo")])?
+        assert refused.said[1].contains("needs_reauth") && refused.asked.is_empty()
+    }
+}
+
+test "a lasting yes to an untrusted tool counts for its own chat, and not for money" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        let limited = budget(r#"{"tool_costs":{"echo":[10,30]},"spend_limit":50}"#)?
+        let r = try_server(.Modern, { mut c => { c.is_trusted = false; c.budget = limited.clone() } }, [.Session, .Deny, .Deny], [
+            ("a1", "echo"), ("a2", "echo"), ("b1", "echo"),
+        ])?
+        assert r.said[0] == r#"{"result":"echo: a1"}"#
+        assert r.said[1].contains("its spend limit is 50 credits")
+        assert r.said[2].contains("The user did not approve running MCP tool 'echo'")
+        assert r.asked[0].starts_with("mcp:w/echo MCP tool 'echo' on UNTRUSTED server 'w' wants to run. Costs 10-30 credits. Spend limit for this chat on 'w': 50 credits. Server-declared")
+        assert r.asked[1].starts_with("mcp-elicitation/w MCP tool 'echo' on server 'w' would take this chat past its spend limit.")
+        assert r.asked[2].starts_with("mcp:w/echo ")
+        // The first question about a tool without a price is already the one about money.
+        let odd = try_server(.Modern, { mut c => { c.is_trusted = false; c.budget = limited.clone() } }, [], [("a1", "write")])?
+        assert odd.asked[0].starts_with("mcp-elicitation/w MCP tool 'write' on UNTRUSTED server 'w' wants to run. This call goes past the chat's spend limit. The price of this tool is not in `tool_costs`.")
+        assert calls_heard(odd).is_empty()
+    }
+}
+
+test "a server that refuses the newer transport gets the older one, and keeps it when it comes back" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        for status in [400u64, 405, 406, 411] {
+            let r = try_server(.Older { status }, { mut c => c.timeout_ms = 300 }, [], [("a1", "echo"), ("a1", "die"), ("a1", "echo")])?
+            assert r.said[0] == r#"{"result":"echo: a1"}"#
+            assert r.said[1].contains("error")
+            assert r.said[2] == r#"{"result":"echo: a1"}"#
+            assert [h.clone() for h in r.heard if h == "initialize"].len() == 2
+            assert [h.clone() for h in r.heard if h == "refused initialize"].len() == 1
+        }
+        // Any other refusal is the answer.
+        let r = try_server(.Older { status: 500 }, { mut _c => {} }, [], [("a1", "echo")])?
+        assert r.said == ["no such tool"].to_vec()
+    }
+}
+
+priv fn side_by_side(mut c: ServerConfig, is_beside: bool) {
+    if !is_beside { return }
+    c.parallel = true
+    c.sampling = args(r#"{"enabled":false}"#)
+    c.elicitation = args(r#"{"enabled":false}"#)
+}
+
+test "only a tool that changes nothing is sent again, on a call of its own and beside others" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs
+        std.sys.SystemProcess, std.sys.SystemEnv, http.LiteralLookup, std.sys.TlsRoots.Empty, tls.Unaudited,
+    } {
+        for is_beside in [false, true] {
+            let r = try_server(.Forgets, { mut c => side_by_side(mut c, is_beside) }, [], [("a1", "echo"), ("a2", "grow"), ("a3", "echo")])?
+            assert r.said[0] == r#"{"result":"echo: a1"}"#
+            assert r.said[1].contains("Hermes did NOT send it again") && r.said[1].contains("outcome_uncertain")
+            assert r.said[2] == r#"{"result":"echo: a3"}"#
+            let tries: Vec<str> = []
+            for h in r.heard { if h.starts_with("forgot") || h.starts_with("lost") || h.starts_with("tools/call") { tries.push(h.clone()) } }
+            assert tries == ["forgot echo", "tools/call echo", "lost grow", "tools/call echo"].to_vec()
+
+            let gone = try_server(.Modern, { mut c => side_by_side(mut c, is_beside) }, [], [("a1", "die"), ("a2", "echo")])?
+            assert gone.said[0].contains("It was NOT automatically retried") && gone.said[0].contains("The connection has been re-established.")
+            assert gone.said[1] == r#"{"result":"echo: a2"}"#
+        }
+    }
+}

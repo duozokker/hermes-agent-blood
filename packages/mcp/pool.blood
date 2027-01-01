@@ -33,22 +33,33 @@ pub struct PoolOptions {
     pub concurrency: u64 = 4
 }
 
-/// Reads the configuration and the environment. Call it before the layer is built.
-pub fn PoolOptions.load(workdir: str, version: str) -> PoolOptions needs { hermes.core.Settings, std.sys.Env } {
-    let wait = match hermes.core.Settings.value("mcp_discovery_timeout") { .Some(v) => ms_of(v) ?? 1_500, .None => 1_500 }
+/// Reads the configuration and the environment. Call it before the layer is built. `is_single` is a run that answers
+/// one question and ends: no later turn would see a server that came too late, so it waits longer.
+pub fn PoolOptions.load(workdir: str, version: str, portable: std.json.Value = .Null, is_single: bool = false) -> PoolOptions needs { hermes.core.Settings, std.sys.Env } {
+    let (key, usual): (str, u64) = if is_single { ("mcp_single_query_discovery_timeout", 15_000) } else { ("mcp_discovery_timeout", 1_500) }
+    let wait = match hermes.core.Settings.value(key) { .Some(v) => ms_of(v) ?? usual, .None => usual }
+    if wait == 0 { wait = usual }
     let at_once = hermes.core.setting_uint("mcp.discovery_concurrency", 4)
     PoolOptions {
-        servers: load_servers(workdir)
+        servers: load_servers(workdir, portable)
         around: Surroundings {
-            home: hermes.core.hermes_home(), workdir: workdir.clone(), version: version.clone()
+            home: hermes.core.hermes_home(), workdir: workdir.clone(), version: version.clone(), event_base: event_base()
             osv_endpoint: std.sys.Env.var("OSV_ENDPOINT") ?? OSV_ENDPOINT
             osv_keep: match std.sys.Env.var("OSV_CHECK_CACHE_TTL") { .Some(s) => (try std.num.parse_f64(s)).ok(), .None => .None }
         }
         discovery_ms: wait
-        concurrency: if at_once == 0 { 32 } else { at_once }
+        concurrency: if at_once == 0 { UNLIMITED } else { at_once }
     }
 }
 
+priv const UNLIMITED: u64 = 1_000_000
+/// One round of opening servers ends after this, whatever still waits for its turn.
+priv const PASS_MS: u64 = 300_000
+/// A server that never answered: how long it is left alone after its first tries, doubled each time.
+priv const COOLDOWN_MS: u64 = 30_000
+priv const COOLDOWN_MAX_MS: u64 = 600_000
+/// How long a call waits for a local server that was only closed because nobody used it.
+priv const WAKE_MS: u64 = 15_000
 priv const INITIAL_TRIES: u64 = 3
 priv const RECONNECT_TRIES: u64 = 5
 priv const BACKOFF_MAX_MS: u64 = 60_000
@@ -89,6 +100,12 @@ pub struct Slot {
     pub pid: u32 = 0
     pub breaker: Breaker = Breaker {}
     pub sampled: Sampled = Sampled {}
+    /// When the event subscriptions are looked at next, whether all are due, and those that failed.
+    pub events_at: u64 = 0
+    pub renews_all: bool = true
+    pub late_events: Vec<LateRoute> = []
+    /// The open session of a Streamable HTTP server, for calls that need not wait for each other.
+    pub link: Option<RemoteLink> = .None
     /// What the user has not been told yet about this server's tools.
     pub notes: Vec<str> = []
 }
@@ -101,10 +118,17 @@ pub linear struct PoolState {
     pub runners: u64
     pub is_closing: bool
     pub has_told: bool
-    /// Trust answers the user gave for the session.
-    pub granted: Vec<str>
+    /// Trust answers that hold for a whole chat: the chat and the rule.
+    pub granted: Vec<(str, str)>
+    pub ledger: Ledger
+    /// Chats with an open question about money: one at a time, so that a yes to one call is booked before the next is judged.
+    pub asking: Vec<str>
+    /// The chat of the latest turns, newest last.
+    pub chats: Vec<(str, str)>
     /// Packages the malware check got no answer for, and until when it is not repeated.
     pub unchecked: Vec<(str, u64)>
+    /// The first request number of the latest call beside others. Those on a server's own connection count from 1.
+    pub beside_id: u64
 }
 
 /// The pool behind its lock.
@@ -112,7 +136,7 @@ pub struct PoolRef { pub inner: std.sync.Shared<std.sync.Mutex<PoolState>> }
 
 /// What has to happen to a server now.
 @derive(Copy, Eq)
-priv enum Work { Nothing, Open, Look, Rest, Check, Relist }
+priv enum Work { Nothing, Open, Look, Rest, Check, Relist, Renew }
 
 priv fn Slot.work(s: Slot, now: u64) -> Work {
     if s.is_held { return .Nothing }
@@ -121,9 +145,10 @@ priv fn Slot.work(s: Slot, now: u64) -> Work {
         .Resting | .Refused => .Nothing,
         .Ready => {
             let is_child = !s.config.is_http()
-            if s.config.lifetime_ms is .Some(ms) && now - s.since >= ms { return .Rest }
-            if s.config.idle_ms is .Some(ms) && now - s.last_used >= ms { return .Rest }
+            if is_child && s.config.lifetime_ms is .Some(ms) && now - s.since >= ms { return .Rest }
+            if is_child && s.config.idle_ms is .Some(ms) && now - s.last_used >= ms { return .Rest }
             if s.is_stale { return .Relist }
+            if s.config.events && now >= s.events_at { return .Renew }
             let every = s.config.keepalive_ms ?? if is_child { 0 } else { KEEPALIVE_MS }
             if every > 0 && now - s.last_check >= std.num.max(every, KEEPALIVE_MIN_MS) { return .Check }
             if is_child { .Look } else { .Nothing }
@@ -152,6 +177,7 @@ priv fn Slot.specs(s: Slot) -> Vec<hermes.core.ToolSpec> {
 
 pub fn Slot.utilities(s: Slot) -> Vec<(str, hermes.core.ToolSpec)> {
     let all = utility_specs(s.config.name, s.has_resources && s.config.resources, s.has_prompts && s.config.prompts)
+    if s.config.events { for u in event_specs(s.config.name) { all.push(u.clone()) } }
     let out: Vec<(str, hermes.core.ToolSpec)> = []
     for u in all { if s.config.filter.allows(u.0) { out.push(u.clone()) } }
     out
@@ -165,7 +191,8 @@ priv fn Slot.failed(mut s: Slot, f: Fault, now: u64, jitter: u64) {
     let tries = if s.was_ready { RECONNECT_TRIES } else { INITIAL_TRIES }
     if f.is_final || f.status == 401 || f.status == 403 || s.failures > tries || s.state is .Parked {
         s.state = .Parked
-        s.next_try = now + std.num.min(PARKED_MS << std.num.min(s.parks, 4u64), PARKED_MAX_MS)
+        s.next_try = now + if s.was_ready { std.num.min(PARKED_MS << std.num.min(s.parks, 4u64), PARKED_MAX_MS) }
+            else { std.num.min(COOLDOWN_MS << std.num.min(s.parks, 5u64), COOLDOWN_MAX_MS) }
         s.parks += 1
     } else {
         s.state = .Down
@@ -184,6 +211,7 @@ pub fn Slot.leave_alone(mut s: Slot, until: u64) {
 /// Records a connection that ended by itself. It is opened again at once, unless it never worked.
 pub fn Slot.lost(mut s: Slot, why: str, now: u64) {
     s.state = .Down
+    s.link = .None
     s.error = why.clone()
     s.pid = 0
     let wait = if s.failures == 0 { 0 } else { std.num.min(1_000u64 << std.num.min(s.failures, 6u64), BACKOFF_MAX_MS) }
@@ -194,7 +222,7 @@ pub fn Slot.lost(mut s: Slot, why: str, now: u64) {
 pub fn PoolRef.share(p: PoolRef) -> PoolRef { PoolRef { inner: p.inner.share() } }
 
 pub fn PoolRef.of(o: PoolOptions) -> PoolRef {
-    let pool = PoolState { slots: [], conns: Vec.new_linear<Option<Conn>>(), next_key: 1, runners: 0, is_closing: false, has_told: false, granted: [], unchecked: [] }
+    let pool = PoolState { slots: [], conns: Vec.new_linear<Option<Conn>>(), next_key: 1, runners: 0, is_closing: false, has_told: false, granted: [], ledger: Ledger {}, asking: [], chats: [], unchecked: [], beside_id: 1_000_000_000 }
     for c in o.servers { PoolState.add(mut pool, c) }
     PoolRef { inner: std.sync.Shared.new_mutex(move pool) }
 }
@@ -275,7 +303,7 @@ priv fn jitter() -> u64 needs { std.sys.Random } {
 
 /// Opens a server unless its command would fetch known malware.
 priv fn PoolRef.open_checked(p: PoolRef, c: ServerConfig, use_sse: bool, around: Surroundings) -> Opened
-    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, http.Client, std.tasks.Tasks, hermes.core.Front }
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, hermes.core.Front }
     fails { Fault }
 {
     if !c.is_http() && c.refusal is .None {
@@ -305,6 +333,7 @@ pub fn PoolRef.open(p: PoolRef, move h: Held, around: Surroundings) -> (Held, Op
         .Ok(o) => {
             let Opened { conn: opened, tools, has_resources, has_prompts, uses_sse: sse, icon_url, icon_url_dark } = move o
             let pid = opened.pid()
+            let link: Option<RemoteLink> = match opened.link { .Remote { http } => .Some(http.clone()), _ => .None }
             let now = now_ms()
             // Servers open side by side, and each rewrites the whole file.
             if config.owner.is_empty() {
@@ -313,6 +342,7 @@ pub fn PoolRef.open(p: PoolRef, move h: Held, around: Surroundings) -> (Held, Op
             p.note(key, { mut s =>
                 s.state = .Ready
                 s.learn(tools)
+                if unknown_prices(config.budget, config.name, tools) is .Some(line) { s.notes.push(line) }
                 s.has_resources = has_resources
                 s.has_prompts = has_prompts
                 s.uses_sse = sse
@@ -323,10 +353,13 @@ pub fn PoolRef.open(p: PoolRef, move h: Held, around: Surroundings) -> (Held, Op
                 s.was_ready = true
                 s.parks = 0
                 s.pid = pid
+                s.link = link.clone()
                 s.since = now
                 s.last_used = now
                 s.last_check = now
                 s.is_stale = false
+                s.events_at = 0
+                s.renews_all = true
                 s.breaker.reset()
             })
             (Held { key, config, conn: .Some(move opened), uses_sse: sse }, Option.None)
@@ -358,7 +391,7 @@ priv fn PoolRef.serve(p: PoolRef, key: u64, work: Work, around: Surroundings)
     }
     if work is .Rest {
         Conn.close(move c, GRACE_NS)
-        p.give_back(Held { key, config, conn: .None, uses_sse }, { mut s => { s.state = .Resting; s.pid = 0 } })
+        p.give_back(Held { key, config, conn: .None, uses_sse }, { mut s => { s.state = .Resting; s.link = .None; s.pid = 0 } })
         return
     }
     let failure: Option<str> = .None
@@ -404,6 +437,13 @@ priv fn PoolRef.serve(p: PoolRef, key: u64, work: Work, around: Surroundings)
             .Err(f) => if !(f.kind is .Refused | .Interrupted) { failure = .Some(f.message) },
         }
     }
+    let renewed: Option<(u64, Vec<LateRoute>)> = .None
+    if work is .Renew && p.slot(key) is .Some(s) {
+        if config.oauth is .Some(_) && (try access_token(config, around.home, .None)) is .Ok(token) { c.set_bearer(token) }
+        let late = s.late_events.clone()
+        let wait = renew_events(mut c, config.name, EventPlace { home: around.home.clone(), base: around.event_base.clone() }, s.renews_all, mut late, Limits { timeout_ms: config.connect_timeout_ms })
+        renewed = .Some((now_ms() + wait, late))
+    }
     if failure is .Some(why) {
         Conn.close(move c, 0)
         p.give_back(Held { key, config, conn: .None, uses_sse }, { mut s => s.lost(why, now) })
@@ -416,6 +456,11 @@ priv fn PoolRef.serve(p: PoolRef, key: u64, work: Work, around: Surroundings)
         if latched_no_ping { s.ping_unsupported = true }
         s.is_stale = changed
         if fresh is .Some(tools) { s.learn(tools) }
+        if renewed is .Some((at, late)) {
+            s.events_at = at
+            s.late_events = late.clone()
+            s.renews_all = false
+        }
     })
 }
 
@@ -475,6 +520,8 @@ pub fn PoolRef.pass(p: PoolRef, o: PoolOptions)
     let workers = std.num.min(todo.len(), o.concurrency)
     for t in todo { let _ = queue.send((t.0, t.1)) }
     let around = o.around.clone()
+    let ends = now + PASS_MS
+    around.until_ms = .Some(ends)
     let inner = p.inner.share()
     defer PoolRef.release(PoolRef { inner: move inner })
     scope {
@@ -483,7 +530,7 @@ pub fn PoolRef.pass(p: PoolRef, o: PoolOptions)
             tasks.push_linear(fork {
                 let pool = PoolRef { inner: inner.share() }
                 defer PoolRef.release(move pool)
-                while queue.try_recv() is .Ok(t) { pool.serve(t.0, t.1, around) }
+                while now_ms() < ends && queue.try_recv() is .Ok(t) { pool.serve(t.0, t.1, around) }
             })
         }
         for t in move tasks { std.tasks.Task.join_ok(move t) }
@@ -679,9 +726,11 @@ test "slot lifecycle schedules backoff, parking, keepalive and idle recycle" {
     s.failed(Fault { kind: .Unsent, message: "e3" }, 13_000, 20)
     assert s.state is .Down && s.next_try == 17_000
     s.failed(Fault { kind: .Unsent, message: "e4" }, 17_000, 20)
-    assert s.state is .Parked && s.next_try == 317_000
-    s.failed(Fault { kind: .Unsent, message: "e5" }, 317_000, 20)
-    assert s.state is .Parked && s.next_try == 917_000
+    assert s.state is .Parked && s.next_try == 47_000
+    s.failed(Fault { kind: .Unsent, message: "e5" }, 47_000, 20)
+    assert s.state is .Parked && s.next_try == 107_000
+    for _i in 0..6 { s.failed(Fault { kind: .Unsent, message: "e6" }, 200_000, 20) }
+    assert s.next_try == 800_000
     s.failed(Fault { kind: .Http, status: 429, message: "slow", retry_after_ms: .Some(45_000) }, 1_000_000, 0)
     assert s.quiet_until == 1_045_000 && s.next_try == 1_045_000
 

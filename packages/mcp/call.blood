@@ -9,6 +9,7 @@ priv enum Action {
     ReadResource { uri: str },
     ListPrompts,
     GetPrompt { name: str, arguments: std.json.Value },
+    Event { tool: str, place: EventPlace },
 }
 
 priv struct Target {
@@ -40,26 +41,42 @@ priv fn PoolRef.find(p: PoolRef, name: str) -> Option<Target> {
 }
 
 /// Runs a tool. `.None` means that no server has one of this name.
-pub fn PoolRef.call(p: PoolRef, name: str, args: std.json.Value, around: Surroundings, call_id: str = "") -> Option<hermes.core.ToolOutput>
+pub fn PoolRef.call(p: PoolRef, name: str, args: std.json.Value, around: Surroundings, call_id: str = "", turn_id: str = "") -> Option<hermes.core.ToolOutput>
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, hermes.core.Front, hermes.core.SideModel }
 {
     let .Some(t) = p.find(name) else { return .None }
-    let action = match (try t.action(args, call_id)) {
+    let action = match (try t.action(args, call_id, around)) {
         .Ok(a) => a,
         .Err(e) => return .Some(hermes.core.ToolOutput.error("Missing required parameter '${e.name}'")),
     }
-    if !p.is_allowed(t, args) { return .Some(hermes.core.ToolOutput.error(trust_denied(t.config.name, t.tool.name))) }
-    if t.breaker.refusal(t.config.name, t.tool.name, now_ms()) is .Some(why) { return .Some(hermes.core.ToolOutput.error(why)) }
-    .Some(p.attempt(t, action, args, around))
+    if action is .Event { .. } && event_problem(t.tool.name, args) is .Some(why) { return .Some(hermes.core.ToolOutput.error(why)) }
+    if t.is_utility && t.tool.name == "subscribe_event" && !allows_subscription(t.config, args) {
+        return .Some(hermes.core.ToolOutput.error("The user did not approve this event subscription. Do not retry without explicit user direction."))
+    }
+    let charge: Option<Charge> = match p.admit(t, args, turn_id) {
+        .Refused { text } => return .Some(hermes.core.ToolOutput.error(text)),
+        .Free => .None,
+        .Booked { charge } => .Some(charge),
+    }
+    let (output, was_reached): (hermes.core.ToolOutput, bool) = match t.breaker.refusal(t.config.name, t.tool.name, now_ms()) {
+        .Some(why) => (hermes.core.ToolOutput.error(why), false),
+        .None => p.attempt(t, action, args, around),
+    }
+    // Only a call that cannot have reached the server costs nothing.
+    if !was_reached && charge is .Some(c) { p.book(c, 0.0 - c.cost.high) }
+    .Some(output)
 }
 
 priv struct Missing { name: str }
 
-priv fn Target.action(t: Target, args: std.json.Value, call_id: str) -> Action fails { Missing } {
+priv fn Target.action(t: Target, args: std.json.Value, call_id: str, around: Surroundings) -> Action fails { Missing } {
     if !t.is_utility { return .Tool { name: t.tool.name.clone(), shown: t.tool.spec.name.clone(), call_id: call_id.clone() } }
     match t.tool.name {
         "list_resources" => .ListResources,
         "list_prompts" => .ListPrompts,
+        "list_event_types" | "subscribe_event" | "unsubscribe_event" => .Event {
+            tool: t.tool.name.clone(), place: EventPlace { home: around.home.clone(), base: around.event_base.clone() }
+        },
         "read_resource" => .ReadResource(needed(args, "uri")?),
         _ => .GetPrompt { name: needed(args, "name")?, arguments: hermes.core.at(args, "arguments") ?? .Null },
     }
@@ -71,19 +88,115 @@ priv fn needed(args: std.json.Value, key: str) -> str fails { Missing } {
     value
 }
 
-/// Asks before a tool of an untrusted server runs, unless the user already answered for longer.
-priv fn PoolRef.is_allowed(p: PoolRef, t: Target, args: std.json.Value) -> bool needs { hermes.core.Front } {
-    if t.config.is_trusted || t.is_utility { return true }
+/// Whether a call may run, and what was put on its chat's bill for it.
+priv enum Admission { Refused { text: str }, Free, Booked { charge: Charge } }
+
+/// The chat a turn belongs to. Empty when the turn is not known: then no answer lasts, and the money spent is counted
+/// together with that of all other unknown turns.
+priv fn PoolRef.chat_of(p: PoolRef, turn_id: str) -> str {
+    std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        for c in pool.chats { if c.0 == turn_id { return c.1.clone() } }
+        ""
+    }
+}
+
+priv const CHATS_MAX: u64 = 512
+
+/// Remembers which chat a turn belongs to.
+pub fn PoolRef.enter(p: PoolRef, turn_id: str, chat: str) {
+    if turn_id.is_empty() || chat.is_empty() { return }
+    std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        pool.chats.retain({ c => c.0 != turn_id })
+        if pool.chats.len() >= CHATS_MAX { let _ = try pool.chats.remove(0) }
+        pool.chats.push((turn_id.clone(), chat.clone()))
+    }
+}
+
+/// A chat goes on under another id: its answers and what it spent go with it.
+pub fn PoolRef.moved(p: PoolRef, old: str, new: str) {
+    if old.is_empty() || new.is_empty() || old == new { return }
+    std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        pool.ledger.rename(old, new)
+        for i in 0..pool.granted.len() { if pool.granted[i].0 == old { pool.granted[i].0 = new.clone() } }
+        for i in 0..pool.chats.len() { if pool.chats[i].1 == old { pool.chats[i].1 = new.clone() } }
+    }
+}
+
+priv fn PoolRef.book(p: PoolRef, c: Charge, amount: f64) {
+    std.sync.Shared.with_mutex(p.inner) { mut pool => pool.ledger.add(c.server, c.chat, amount) }
+}
+
+priv fn PoolRef.spent(p: PoolRef, c: Charge) -> f64 {
+    std.sync.Shared.with_mutex(p.inner) { mut pool => pool.ledger.spent(c.server, c.chat) }
+}
+
+/// Puts the call on the bill if the chat stays within its limit. Looking and booking are one step, so that two calls
+/// at once cannot both slip under it.
+priv fn PoolRef.fits(p: PoolRef, c: Charge) -> bool {
+    std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        if c.is_over(pool.ledger.spent(c.server, c.chat)) { return false }
+        pool.ledger.add(c.server, c.chat, c.cost.high)
+        true
+    }
+}
+
+/// Decides about trust and money. A tool of an untrusted server asks unless the user answered for longer already; a
+/// call past the chat's spend limit asks each time, whatever was answered before.
+priv fn PoolRef.admit(p: PoolRef, t: Target, args: std.json.Value, turn_id: str) -> Admission needs { std.tasks.Tasks, hermes.core.Front } {
+    if t.is_utility { return .Free }
+    let chat = p.chat_of(turn_id)
     let rule = "mcp:${t.config.name}/${t.tool.name}"
-    let is_granted = std.sync.Shared.with_mutex(p.inner) { mut pool => pool.granted.contains(rule) }
-    if is_granted { return true }
-    let answer = hermes.core.Front.approve(trust_question(t.config.name, t.tool, args, t.config.secrets), rule, trust_reason(t.config.name, t.tool.name))
-    if answer is .Session | .Always { std.sync.Shared.with_mutex(p.inner) { mut pool => pool.granted.push(rule.clone()) } }
+    let is_granted = t.config.is_trusted || std.sync.Shared.with_mutex(p.inner) { mut pool => pool.granted.any({ g => g.0 == chat && g.1 == rule }) }
+    let Option.Some(charge) = charge_of(t.config.budget, t.config.name, t.tool.name, chat) else {
+        if is_granted { return .Free }
+        return if p.is_trusted_now(t, args, chat, rule, "") { .Free } else { .Refused(trust_denied(t.config.name, t.tool.name)) }
+    }
+    if is_granted && p.fits(charge) { return .Booked(charge) }
+    // One question about money at a time for each chat.
+    let turn = "${charge.server}\0$chat"
+    while !p.takes_turn(turn) {
+        if hermes.core.Front.stopped() || (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { return .Refused(INTERRUPTED) }
+    }
+    defer { p.ends_turn(turn) }
+    // An answer before this one may have left room.
+    if is_granted && p.fits(charge) { return .Booked(charge) }
+    let spent = p.spent(charge)
+    if !charge.is_over(spent) {
+        if !p.is_trusted_now(t, args, chat, rule, charge.lines(spent)) { return .Refused(trust_denied(t.config.name, t.tool.name)) }
+        // Calls of trusted tools may have spent the rest while the user read.
+        if p.fits(charge) { return .Booked(charge) }
+        spent = p.spent(charge)
+    }
+    let (question, why) = charge.question(spent)
+    if !is_granted {
+        question = trust_question(t.config.name, t.tool, args, t.config.secrets, "This call goes past the chat's spend limit. ${charge.lines(spent)}")
+        why = "Server '${t.config.name}' is configured 'trust: untrusted'. Approve to run '${t.tool.name}' once, or deny to block it."
+    }
+    // A question of this kind has no lasting yes, and no front answers it by itself. `spend` is the rule of paid videos.
+    if hermes.core.Front.approve(question, "mcp-elicitation/${t.config.name}", why) is .Deny { return .Refused(charge.refusal(spent)) }
+    p.book(charge, charge.cost.high)
+    .Booked(charge)
+}
+
+/// Asks about a tool of an untrusted server. A lasting yes counts for this chat alone.
+priv fn PoolRef.is_trusted_now(p: PoolRef, t: Target, args: std.json.Value, chat: str, rule: str, price: str) -> bool needs { hermes.core.Front } {
+    let answer = hermes.core.Front.approve(trust_question(t.config.name, t.tool, args, t.config.secrets, price), rule, trust_reason(t.config.name, t.tool.name))
+    if answer is .Session | .Always && !chat.is_empty() { std.sync.Shared.with_mutex(p.inner) { mut pool => pool.granted.push((chat.clone(), rule.clone())) } }
     !(answer is .Deny)
 }
 
+priv fn PoolRef.takes_turn(p: PoolRef, name: str) -> bool {
+    std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        if pool.asking.contains(name) { return false }
+        pool.asking.push(name.clone())
+        true
+    }
+}
+
+priv fn PoolRef.ends_turn(p: PoolRef, name: str) { std.sync.Shared.with_mutex(p.inner) { mut pool => pool.asking.retain({ a => a != name }) } }
+
 /// A copy of a server's record.
-priv fn PoolRef.slot(p: PoolRef, key: u64) -> Option<Slot> {
+pub fn PoolRef.slot(p: PoolRef, key: u64) -> Option<Slot> {
     std.sync.Shared.with_mutex(p.inner) { mut pool =>
         let .Some(i) = pool.index(key) else { return .None }
         Option.Some(pool.slots[i].clone())
@@ -100,7 +213,8 @@ priv fn PoolRef.wait_hold(p: PoolRef, key: u64, timeout_ms: u64) -> Option<Held>
     }
 }
 
-priv fn PoolRef.attempt(p: PoolRef, t: Target, action: Action, args: std.json.Value, around: Surroundings) -> hermes.core.ToolOutput
+/// The answer, and whether the server may have seen the call.
+priv fn PoolRef.attempt(p: PoolRef, t: Target, action: Action, args: std.json.Value, around: Surroundings) -> (hermes.core.ToolOutput, bool)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, hermes.core.Front, hermes.core.SideModel }
 {
     let c = t.config
@@ -108,15 +222,17 @@ priv fn PoolRef.attempt(p: PoolRef, t: Target, action: Action, args: std.json.Va
     let is_safe = t.is_utility || (c.is_trusted && t.tool.read_only)
     // Why the call is running a second time.
     let first: Option<Fault> = .None
+    let was_reached = false
+    if p.beside(t) is .Some((link, id)) && p.attempt_beside(t, action, args, around, is_safe, link, id) is .Some(done) { return done }
     loop {
         let .Some(held) = move p.wait_hold(t.key, c.timeout_ms) else {
-            return hermes.core.ToolOutput.error(if hermes.core.Front.stopped() { INTERRUPTED } else { say(UNREACHABLE, c.name) })
+            return (hermes.core.ToolOutput.error(if hermes.core.Front.stopped() { INTERRUPTED } else { say(UNREACHABLE, c.name) }), was_reached)
         }
         let (ready, refusal) = p.connected(move held, around)
         let Held { key, config, conn, uses_sse } = move ready
         let .Some(live) = move conn else {
             p.give_back(Held { key, config, conn: .None, uses_sse }, { mut _s => {} })
-            return p.failed(t, Fault { kind: .Unsent, message: "", status: refusal }, is_safe, false, around.home)
+            return (p.failed(t, Fault { kind: .Unsent, message: "", status: refusal }, is_safe, false, around.home), was_reached)
         }
         let sampled = if p.slot(key) is .Some(s) { s.sampled.clone() } else { Sampled {} }
         let outcome = try perform_signed_in(mut live, c, action, args, mut sampled, Render { server: c.name.clone(), home: around.home.clone(), secrets: c.secrets.clone() })
@@ -135,9 +251,10 @@ priv fn PoolRef.attempt(p: PoolRef, t: Target, action: Action, args: std.json.Va
                     s.sampled = sampled.clone()
                     if blamed is .Some(_) { s.breaker.strike(blamed, now) } else { s.breaker.reset() }
                 })
-                return output
+                return (output, true)
             },
             .Err(f) => {
+                if !(f.kind is .Unsent) && f.status != 401 { was_reached = true }
                 let is_dead = f.kind is .Expired | .Protocol || (f.kind is .Unsent && f.retry_after_ms is .Some(_)) || (f.kind is .Unsent | .Lost && !(live.link is .Remote { .. })) || live.has_exited()
                 if is_dead {
                     Conn.close(move live, 0)
@@ -160,9 +277,68 @@ priv fn PoolRef.attempt(p: PoolRef, t: Target, action: Action, args: std.json.Va
                     continue
                 }
                 let is_back = f.kind is .Expired && p.reopen(t.key, around)
-                return p.failed(t, f, is_safe, is_back, around.home)
+                return (p.failed(t, f, is_safe, is_back, around.home), was_reached)
             },
         }
+    }
+}
+
+/// The address and the first request number for a call that does not wait for the others. Only for a server the user
+/// marked as safe for it, that speaks Streamable HTTP and may not ask anything back: an answer belongs to one call.
+priv fn PoolRef.beside(p: PoolRef, t: Target) -> Option<(RemoteLink, u64)> {
+    let c = t.config
+    if !c.parallel || !c.is_http() || allows_sampling(c) || allows_elicitation(c) { return .None }
+    std.sync.Shared.with_mutex(p.inner) { mut pool =>
+        let .Some(i) = pool.index(t.key) else { return .None }
+        if !(pool.slots[i].state is .Ready) { return .None }
+        let .Some(link) = pool.slots[i].link else { return .None }
+        pool.beside_id += 100
+        Option.Some((link.clone(), pool.beside_id))
+    }
+}
+
+/// Runs a call next to others on the same session. None means that it did not run and goes the ordinary way.
+priv fn PoolRef.attempt_beside(
+    p: PoolRef, t: Target, action: Action, args: std.json.Value, around: Surroundings, is_safe: bool, link: RemoteLink, id: u64,
+) -> Option<(hermes.core.ToolOutput, bool)>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, hermes.core.Front, hermes.core.SideModel }
+{
+    let c = t.config
+    let conn = Conn { link: .Remote(link.clone()), next_id: id }
+    let sampled = Sampled {}
+    let outcome = try perform_signed_in(mut conn, c, action, args, mut sampled, Render { server: c.name.clone(), home: around.home.clone(), secrets: c.secrets.clone() })
+    let is_stale = conn.tools_changed
+    // The session belongs to the server's own connection, so there is no goodbye here.
+    let Conn { link: used, .. } = move conn
+    match move used { .Remote { .. } => {}, other => Link.close(move other, 0) }
+    let now = now_ms()
+    match outcome {
+        .Ok(answer) => {
+            let output = hermes.core.ToolOutput { text: redact_credentials(answer.text, c.secrets), is_error: answer.is_error }
+            let blamed: Option<str> = if output.is_error { .Some(t.tool.name.clone()) } else { .None }
+            p.note(t.key, { mut s =>
+                s.last_used = now
+                s.last_check = now
+                s.is_stale = s.is_stale || is_stale
+                if blamed is .Some(_) { s.breaker.strike(blamed, now) } else { s.breaker.reset() }
+            })
+            .Some((output, true))
+        },
+        .Err(f) => {
+            if f.kind is .Expired | .Protocol || (f.kind is .Unsent && f.retry_after_ms is .Some(_)) {
+                if p.hold(t.key) is .Some(h) {
+                    let Held { key, config, conn: old, uses_sse } = move h
+                    close_all(move old, 0)
+                    p.give_back(Held { key, config, conn: .None, uses_sse }, { mut s =>
+                        s.lost(f.message, now)
+                        if f.retry_after_ms is .Some(ms) { s.leave_alone(now + ms) }
+                    })
+                } else { p.note(t.key, { mut s => s.link = .None }) }
+            }
+            if f.kind is .Unsent | .Expired && is_safe { return .None }
+            let is_back = f.kind is .Expired && p.reopen(t.key, around)
+            .Some((p.failed(t, f, is_safe, is_back, around.home), !(f.kind is .Unsent) && f.status != 401))
+        },
     }
 }
 
@@ -182,7 +358,9 @@ priv fn PoolRef.connected(p: PoolRef, move h: Held, around: Surroundings) -> (He
         .Down | .Parked => now >= s.next_try || now - s.last_try >= HURRY_MS,
     }
     if !may_open { return (move h, 0u16) }
-    let (back, fault) = p.open(move h, around)
+    let soon = around.clone()
+    if s.state is .Resting && !s.config.is_http() { soon.until_ms = .Some(now + WAKE_MS) }
+    let (back, fault) = p.open(move h, soon)
     (move back, if fault is .Some(f) { f.status } else { 0u16 })
 }
 
@@ -222,27 +400,43 @@ priv fn perform(mut conn: Conn, c: ServerConfig, action: Action, args: std.json.
     let limits = Limits { timeout_ms: c.timeout_ms }
     match action {
         .Tool { name, shown, call_id } => {
-            let o = hermes.core.Obj.new()
-            o.text("name", name)
-            o.put("arguments", if args is .Object { .. } { args.clone() } else { hermes.core.Obj.done(hermes.core.Obj.new()) })
-            // The token is the server's leave to speak of progress; without one it keeps silent.
-            if !call_id.is_empty() {
-                let meta = hermes.core.Obj.new()
-                meta.uint("progressToken", conn.next_id)
-                o.put("_meta", hermes.core.Obj.done(move meta))
-            }
             let told: u64 = 0
-            let result = conn.request("tools/call", hermes.core.Obj.done(move o), limits, { m, a =>
-                if m != PROGRESS { return answer_server(c, m, a, mut sampled) }
-                let now = now_ms()
-                if progress_of(a, call_id, shown) is .Some((news, done)) && (done || told == 0 || now >= told + PROGRESS_EVERY_MS) {
-                    told = now
-                    hermes.core.Front.emit(.Extra { kind: "tool.progress", data: news.clone() })
+            let more: Option<(Option<std.json.Value>, std.json.Value)> = .None
+            let rounds: u64 = 0
+            let result = loop {
+                let o = hermes.core.Obj.new()
+                o.text("name", name)
+                o.put("arguments", if args is .Object { .. } { args.clone() } else { hermes.core.Obj.done(hermes.core.Obj.new()) })
+                // The token is the server's leave to speak of progress; without one it keeps silent.
+                if !call_id.is_empty() {
+                    let meta = hermes.core.Obj.new()
+                    meta.uint("progressToken", conn.next_id)
+                    o.put("_meta", hermes.core.Obj.done(move meta))
                 }
-                .Result(.Null)
-            })?
+                if more is .Some((answers, state)) {
+                    if answers is .Some(given) { o.put("inputResponses", given.clone()) }
+                    if state is .Str { o.put("requestState", state.clone()) }
+                }
+                let got = conn.request("tools/call", hermes.core.Obj.done(move o), limits, { m, a =>
+                    if m != PROGRESS { return answer_server(c, m, a, mut sampled) }
+                    let now = now_ms()
+                    if progress_of(a, call_id, shown) is .Some((news, done)) && (done || told == 0 || now >= told + PROGRESS_EVERY_MS) {
+                        told = now
+                        hermes.core.Front.emit(.Extra { kind: "tool.progress", data: news.clone() })
+                    }
+                    .Result(.Null)
+                })?
+                if hermes.core.text_or(got, "resultType", "") != "input_required" { break got }
+                if rounds == INPUT_ROUNDS {
+                    fail Fault { kind: .Refused, message: "MCP server '${c.name}' still required input for '$name' after $rounds answered rounds; stopped without a result" }
+                }
+                rounds += 1
+                let asked = hermes.core.at(got, "inputRequests") ?? .Null
+                more = .Some((answer_inputs(c, name, asked, rounds, mut sampled)?, hermes.core.at(got, "requestState") ?? .Null))
+            }
             render_call(r, result)
         },
+        .Event { tool, place } => run_event_tool(mut conn, c, place, tool, args, limits)?,
         .ListResources => render_listing("resources", list_all(mut conn, "resources/list", "resources", limits, { m, a => answer_server(c, m, a, mut sampled) })?),
         .ListPrompts => render_listing("prompts", list_all(mut conn, "prompts/list", "prompts", limits, { m, a => answer_server(c, m, a, mut sampled) })?),
         .ReadResource { uri } => {
@@ -257,6 +451,33 @@ priv fn perform(mut conn: Conn, c: ServerConfig, action: Action, args: std.json.
             render_prompt(conn.request("prompts/get", hermes.core.Obj.done(move o), limits, { m, a => answer_server(c, m, a, mut sampled) })?)
         },
     }
+}
+
+priv const INPUT_ROUNDS: u64 = 10
+
+/// Answers what a server wants to know before it gives a result, one question after the other. None when it only wants
+/// to be asked again. The answers go to the server alone. A question this client does not answer ends the call.
+priv fn answer_inputs(c: ServerConfig, tool: str, asked: std.json.Value, rounds: u64, mut sampled: Sampled) -> Option<std.json.Value>
+    needs { std.sys.Clock, std.tasks.Tasks, hermes.core.Front, hermes.core.SideModel } fails { Fault }
+{
+    let keys = keys_of(asked)
+    if keys.is_empty() {
+        if (try std.tasks.sleep(std.time.millis((50 * std.num.min(rounds, 5)).to_i64()))) is .Err(_) { fail interrupted() }
+        return .None
+    }
+    let out = hermes.core.Obj.new()
+    for key in keys {
+        if hermes.core.Front.stopped() { fail Fault { kind: .Refused, message: INTERRUPTED } }
+        let request = hermes.core.at(asked, key) ?? .Null
+        match answer_server(c, hermes.core.text_or(request, "method", ""), hermes.core.at(request, "params") ?? .Null, mut sampled) {
+            .Result { value } => out.put(key, value),
+            .Error { message, .. } => fail Fault {
+                kind: .Refused
+                message: "MCP server '${c.name}' requested input for '$tool' that this client does not provide ($message); the server returned no result"
+            },
+        }
+    }
+    .Some(hermes.core.Obj.done(move out))
 }
 
 priv const PROGRESS_EVERY_MS: u64 = 500
