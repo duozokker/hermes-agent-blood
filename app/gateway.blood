@@ -140,13 +140,13 @@ fn gateway_private_urls() -> bool needs { hermes.core.Settings, std.sys.Env, std
 }
 
 /// After `/restart` without a service this process starts the next one, as its last act.
-priv fn comes_back(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, args: Vec<str>, home: str, env: std.sys.EnvMap)
+priv fn comes_back(board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>, args: Vec<str>, home: str, env: std.sys.EnvMap)
     needs { std.sys.Fs, std.sys.Process, std.Log } {
-    if std.sync.Shared.with_mutex(state, { mut g => g.successor() }) is .Some(program) { let _ = hermes.gateway.relaunch(program, args, home, env) }
+    if hermes.gateway.next_program(board) is .Some(program) { let _ = hermes.gateway.relaunch(program, args, home, env) }
 }
 
 /// The exit code of a gateway whose loop is over, which its helpers may still outlast.
-priv fn left_with(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>) -> Option<u8> {
+fn left_with(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>) -> Option<u8> {
     let code = std.sync.Shared.with_mutex(state) { mut g => g.leaves }
     let unplanned = std.sync.Shared.with_mutex(bus) { mut b => b.unplanned }
     if code.is_some() && unplanned { .Some(1) } else { code }
@@ -181,12 +181,7 @@ priv fn gateway_runs(g: hermes.cli.Invocation, args: Vec<str>, exe: str, beats: 
     hermes.core.Front, hermes.cli.View, std.sys.Signals, hermes.plugins.Processes,
 } fails { bsqlite.Error, hermes.store.Error } {
     let outer = std.sys.Env.snapshot()
-    let start = startup(g) catch { e => { std.sys.Stdio.eprintln(e.message); return 1 } }
-    start.plugins.profile.interactive = false
-    start.env = after_predecessor(start.env, start.plugins.profile.home)
-    start.env = hermes.gateway.bridged_env(hermes.gateway.marked_env(start.env), start.own)
-    let pinned = provide { std.sys.Env.Fixed(start.env.clone()) } { hermes.config.pinned_keys() }
-    start.settings = hermes.gateway.with_layers(start.plugins.profile.home, start.settings, start.own, pinned)
+    let start = gateway_startup(g) catch { e => { std.sys.Stdio.eprintln(e.message); return 1 } }
     if g.path == "gateway setup" { return configure_gateway(start) }
     let profile = start.plugins.profile.clone()
     let replaces = gateway_may_start(g, profile.home, exe) ?? return 1
@@ -194,21 +189,10 @@ priv fn gateway_runs(g: hermes.cli.Invocation, args: Vec<str>, exe: str, beats: 
     start_notices(start, g, true)
     let watch = std.sys.Signals.open([.Int, .Term, .Usr1]) ?? return 1
     defer { std.sys.Signals.close(move watch) ?? () }
-    provide {
-        std.sys.Env.Fixed(start.env.clone()), std.tasks.PoolTasks,
-        LocalServer(hermes.local.Written { values: start.settings.clone(), root: hermes.config.layout_root(profile.home) }), http.DnsLookup, tls.awslc.Live,
-        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), LocalProvider, hermes.llm.LiveWindows,
-        hermes.socket.Sockets.Live, GatewayStreams,
-    } {
-        let env = Map.new<str, str>()
-        for (key, value) in std.sys.Env.vars() { env.insert(key.clone(), value.clone()) }
-        let p = hermes.gateway.load_profile(profile.name, profile.home, env) catch { e => { std.sys.Stdio.eprintln(e.message); return 1 } }
-        let is_alone = g.has("sessions_only")
-        let wanted: Vec<str> = if is_alone { [] } else { gateway_channels(mut p) }
-        let (names, warnings) = hermes.gateway.look_over(p, wanted)
-        let has_api = hermes.server.is_api_enabled()
-        let flags = g.values.keys_view().to_vec()
-        let verbosity = if g.has("quiet") { 0u64 } else { (g.values.get("verbose") ?? []).len() }
+    let hidden = provide { std.sys.Env.Fixed(start.env.clone()), hermes.config.LoadedSettings(start.settings) } { (try safety_redactor(start, [])).ok() }
+    let .Some(redactor) = hidden else { std.sys.Stdio.eprintln("Cannot load the redaction rules"); return 1 }
+    provide { std.sys.Env.Fixed(start.env.clone()), std.tasks.PoolTasks, std.Log.Null, HiddenKeys(redactor), hermes.config.LogFiles(log_files(start, .Gateway)) } {
+        let p = gateway_profile(start, g) catch { e => { std.sys.Stdio.eprintln(e.message); return 1 } }
         let facts = hermes.core.Obj.new()
         facts.flag("replace", replaces)
         facts.list("argv", args.map({ a => std.json.Value.Str(a.clone()) }))
@@ -219,6 +203,80 @@ priv fn gateway_runs(g: hermes.cli.Invocation, args: Vec<str>, exe: str, beats: 
             std.sys.Stdio.eprintln("Refusing --replace: could not confirm the existing gateway stopped for this profile.")
             return 1
         }
+        let comeback: hermes.gateway.Comeback = if hermes.gateway.is_supervised(p.env, args) || hermes.gateway.in_container() { .ByOthers } else { .Alone(exe.clone()) }
+        let crew = Crew { call: g.clone(), args: args.clone(), outer: outer.clone(), launch: profile.name.clone(), root: hermes.config.layout_root(profile.home), comeback }
+        let board = std.sync.Shared.new_mutex(hermes.gateway.Switchboard {})
+        defer std.sync.Shared.release_mutex(move board)
+        let others = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move others)
+        let starts = std.sync.Shared.new_mutex<Map<str, Startup>>(Map.new())
+        defer std.sync.Shared.release_mutex(move starts)
+        std.sync.Shared.with_mutex(starts) { mut all => all.insert(p.name.clone(), start.clone()) }
+        // Jobs at work have their own time to end, like the turns of the other profiles; ten seconds more are for all the rest.
+        let grace = provide { hermes.config.LoadedSettings(start.settings) } {
+            (hermes.core.setting_uint("agent.cron_drain_timeout", 30) + hermes.core.setting_uint("agent.restart_drain_timeout", 0)) * 1000 + 10_000
+        }
+        scope {
+            let fleet = fork { serve_profiles(crew, p, board, starts, beats, others, hold) }
+            let backstop = fork { hermes.gateway.leave_in_time(grace, { => hermes.gateway.left(board) }, { code => comes_back(board, args, profile.home, crew.outer); std.sys.Process.exit(code) }) }
+            defer std.tasks.Task.cancel(move backstop)
+            // Only this task can hear signals.
+            let _ = hermes.gateway.watch_signals(watch, profile.home, { wish => hermes.gateway.signalled(board, p.name, wish) }, || -> bool { fleet.is_finished() || hermes.gateway.left(board).is_some() })
+            let code = fleet.join_ok()
+            comes_back(board, args, profile.home, crew.outer)
+            code
+        }
+    }
+}
+
+/// Runs the gateways of all profiles until the launch profile's ends. `starts` has what was read of each.
+priv fn serve_profiles(crew: Crew, p: hermes.gateway.Profile, board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>, starts: std.sync.Shared<std.sync.Mutex<Map<str, Startup>>>,
+    beats: std.sync.Shared<std.sync.Atomic<u64>>, others: std.sync.Shared<std.sync.Atomic<u64>>, hold: std.sync.Shared<std.sync.Atomic<u64>>) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.os.Libc, pty.PtySys, std.sys.Threads, tls.awslc.Sys,
+    hermes.core.Front, hermes.plugins.Processes, std.tasks.Tasks, std.Log,
+} {
+    hermes.gateway.run_fleet(board, p, || -> Vec<(str, str)> { if crew.call.has("sessions_only") { [(p.name.clone(), p.home.clone())] } else { hermes.gateway.profiles_to_serve(board, p, crew.root) } },
+        { name, home => match (try guest_startup(crew, name, home)) {
+            .Ok((own, other)) => { std.sync.Shared.with_mutex(starts) { mut all => all.insert(name.clone(), own.clone()) }; .Ok(other.clone()) },
+            .Err(e) => .Err(e.message.clone()),
+        } },
+        { one =>
+            let found = std.sync.Shared.with_mutex(starts) { mut all =>
+                if all.lookup(one.name) is .Some(row) { return Option.Some(row.clone()) }
+                Option.None
+            }
+            let .Some(own) = found else { return hermes.gateway.Ending.Unserved { why: "its settings are gone" } }
+            // Only the launch profile's rounds keep the process from being thought dead.
+            let run: Option<hermes.gateway.Ending> = if one.name == crew.launch { try one_gateway(own, one, crew, board, beats, hold) } else { try one_gateway(own, one, crew, board, others, hold) }
+            run ?? hermes.gateway.Ending.Unserved { why: "session store unusable" }
+        })
+}
+
+/// Runs the gateway of one profile, with its own settings, secrets, sessions, bots and timed jobs. Nothing in here is shared
+/// with another profile but `board`. The launch profile's also answers the control socket and the API.
+priv fn one_gateway(start: Startup, served: hermes.gateway.Profile, crew: Crew, board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>,
+    beats: std.sync.Shared<std.sync.Atomic<u64>>, hold: std.sync.Shared<std.sync.Atomic<u64>>) -> hermes.gateway.Ending needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.os.Libc, pty.PtySys, std.sys.Threads, tls.awslc.Sys,
+    hermes.core.Front, hermes.plugins.Processes, std.tasks.Tasks,
+} fails { bsqlite.Error, hermes.store.Error } {
+    let profile = start.plugins.profile.clone()
+    let (g, args) = (crew.call.clone(), crew.args.clone())
+    let is_host = profile.name == crew.launch
+    provide {
+        std.sys.Env.Fixed(start.env.clone()),
+        LocalServer(hermes.local.Written { values: start.settings.clone(), root: hermes.config.layout_root(profile.home) }), http.DnsLookup, tls.awslc.Live,
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), LocalProvider, hermes.llm.LiveWindows,
+        hermes.socket.Sockets.Live, GatewayStreams,
+    } {
+        let p = served.clone()
+        let is_alone = g.has("sessions_only")
+        let wanted: Vec<str> = if is_alone { [] } else { gateway_channels(mut p) }
+        let (names, warnings) = hermes.gateway.look_over(p, wanted)
+        let has_api = is_host && hermes.server.is_api_enabled()
+        let flags = g.values.keys_view().to_vec()
+        let verbosity = if g.has("quiet") { 0u64 } else { (g.values.get("verbose") ?? []).len() }
         let account = hermes.platforms.kit.text_option("google_chat", "service_account_json", "GOOGLE_CHAT_SERVICE_ACCOUNT_JSON")
         if account.is_empty() { account = std.sys.Env.var("GOOGLE_APPLICATION_CREDENTIALS") ?? "" }
         let path = p.database_path.clone()
@@ -228,15 +286,14 @@ priv fn gateway_runs(g: hermes.cli.Invocation, args: Vec<str>, exe: str, beats: 
         defer std.sync.Shared.release_mutex(move folding)
         let terminal = hermes.terminal.State.new()
         defer hermes.terminal.State.close(move terminal)
-        let comeback: hermes.gateway.Comeback = if hermes.gateway.is_supervised(p.env, args) || hermes.gateway.in_container() { .ByOthers } else { .Alone(exe.clone()) }
         let overlays: std.sync.Shared<std.sync.Mutex<Map<str, str>>> = std.sync.Shared.new_mutex(Map.new<str, str>())
         defer std.sync.Shared.release_mutex(move overlays)
-        let state = std.sync.Shared.new_mutex(hermes.gateway.Gateway { profile: p.clone(), argv: args.clone(), comeback, plugin_commands: [c.name.clone() for c in start.plugins.commands], sessions_only: is_alone })
+        let state = std.sync.Shared.new_mutex(hermes.gateway.Gateway { profile: p.clone(), argv: args.clone(), comeback: crew.comeback.clone(), is_guest: !is_host, plugin_commands: [c.name.clone() for c in start.plugins.commands], sessions_only: is_alone })
         let retires = g.has("idle_exit") && names.is_empty() && !has_api && std.sync.Shared.with_mutex(state) { mut s => s.supervisor() == "manual" }
         defer std.sync.Shared.release_mutex(move state)
         let bus = std.sync.Shared.new_mutex(GatewayBus {})
         defer { std.sync.Shared.release_mutex(move bus) }
-        let api = hermes.server.GatewayApi.open(profile.name, hermes.cli.VERSION, profile.home, path)
+        let api = open_gateway_api(is_host, profile.name, hermes.cli.VERSION, profile.home, path)
         defer api.release()
         let routes = hermes.llm.resolve_chain(hermes.llm.RouteOptions {}, start.auth) ?? []
         let side = hermes.llm.side_routes(routes, start.auth)
@@ -244,12 +301,13 @@ priv fn gateway_runs(g: hermes.cli.Invocation, args: Vec<str>, exe: str, beats: 
         let (local, remote) = mcp_options(profile.cwd, profile.safe_worker)
         let allow = gateway_private_urls()
         let _ = sweep_archives(profile.home, path, hermes.tools.archive_days(hermes.core.Settings.value("sessions") ?? .Null))
-        let via = model_proxy() ?? { std.sys.Stdio.eprintln(BAD_PROXY); return 1 }
+        let via = model_proxy() ?? return .Unserved { why: BAD_PROXY }
         let (jobs, secrets) = (cron_place(start), turn_policy(start, model_keys(routes)))
         let media = hermes.platforms.kit.MediaPolicy.load()
         let ledger = ledger_place(path, model_keys(routes))
+        leave_earlier_units(ledger)
         ledger.limits = hermes.store.subagent_limits(hermes.core.Settings.value("delegation") ?? .Null)
-        let redactor = safety_redactor(start, model_keys(routes)) ?? { std.sys.Stdio.eprintln("Cannot load the redaction rules"); return 1 }
+        let redactor = safety_redactor(start, model_keys(routes)) ?? return .Unserved { why: "Cannot load the redaction rules" }
         provide {
             hermes.gateway.Whisper(flags), std.Log.Null, HiddenKeys(redactor.clone()), hermes.config.LogFiles(log_files(start, .Gateway)),
             hermes.gateway.Verbose(verbosity),
@@ -257,7 +315,7 @@ priv fn gateway_runs(g: hermes.cli.Invocation, args: Vec<str>, exe: str, beats: 
             hermes.net.GuardedLookup(false), hermes.net.PolicyFiles(profile.home),
             http.Client.Reactor(http.ClientReactorConfig {}),
             hermes.platforms.mattermost.Downloads.Public, GatewayCredentials(profile.home, account), SocketPeer,
-            PluginSlackActions(start.plugins), GatewayHub(p, names, bus, plugin_menu(start.plugins)), hermes.gateway.StaysUp(has_api), hermes.gateway.Pulse(beats), hermes.gateway.Sending(beats),
+            PluginSlackActions(start.plugins), GatewayHub(p, names, bus, plugin_menu(start.plugins), board), hermes.gateway.StaysUp(has_api), hermes.gateway.Pulse(beats), hermes.gateway.Sending(beats),
         } { provide {
             http.DnsLookup, hermes.net.GuardedLookup(allow), hermes.net.PolicyFiles(profile.home),
             hermes.net.Tunnel(via), hermes.net.ThroughLookup, hermes.net.ThroughNet,
@@ -292,14 +350,12 @@ priv fn gateway_runs(g: hermes.cli.Invocation, args: Vec<str>, exe: str, beats: 
                     defer std.Log.log(.Info, "gateway.run", "Gateway stopped")
                     log_ignored_settings(start.settings)
                     // A large store may take its time to move to a new version.
-                    hermes.gateway.hold_start(hold, 900.0)
+                    if is_host { hermes.gateway.hold_start(hold, 900.0) }
                     let ended = hermes.store.with_authority(profile.home, |mut _db: bsqlite.Database, epoch: i64| -> u8 {
                         scope {
-                            // Jobs at work have their own time to end; ten seconds more are for all the rest.
-                            let grace = hermes.core.setting_uint("agent.cron_drain_timeout", 30) * 1000 + 10_000
-                            let backstop = fork { hermes.gateway.leave_in_time(grace, { => left_with(state, bus) }, { code => comes_back(state, args, profile.home, outer); std.sys.Process.exit(code) }) }
-                            defer std.tasks.Task.cancel(move backstop)
-                            let watchdog = fork { if p.loop_watch() is .Some(rules) { hermes.gateway.watch_loop(profile.home, rules, { => hermes.gateway.beats_so_far(beats) }, { code => std.sys.Process.exit(code) }) } }
+                            let report = fork { if is_host { report_end(state, bus, board) } }
+                            defer std.tasks.Task.cancel(move report)
+                            let watchdog = fork { if is_host && p.loop_watch() is .Some(rules) { hermes.gateway.watch_loop(profile.home, rules, { => hermes.gateway.beats_so_far(beats) }, { code => std.sys.Process.exit(code) }) } }
                             defer std.tasks.Task.cancel(move watchdog)
                             // Runs when the tasks below are over: what the last turns told the hooks still goes out.
                             defer hermes.plugins.finish_hooks(5)
@@ -312,7 +368,7 @@ priv fn gateway_runs(g: hermes.cli.Invocation, args: Vec<str>, exe: str, beats: 
                                 let background = fork { Background.run() }
                                 defer background.join_ok()
                                 defer Background.stop()
-                                let schedule = fork { hermes.browser.tidied(|| { hermes.plugins.with_workers(|| { gateway_watchers(jobs, p, names, secrets, start.env.clone(), bus, redactor, media, state, retires) }) }) }
+                                let schedule = fork { hermes.browser.tidied(|| { hermes.plugins.with_workers(|| { gateway_watchers(jobs, p, names, secrets, start.env.clone(), bus, redactor, media, state, retires, board) }) }) }
                                 defer schedule.join_ok()
                                 let chores = fork { gateway_idle_tasks(start.plugins, start.env, bus) }
                                 defer std.tasks.Task.cancel(move chores)
@@ -322,25 +378,25 @@ priv fn gateway_runs(g: hermes.cli.Invocation, args: Vec<str>, exe: str, beats: 
                                 defer eyes.join_ok()
                                 let gateway = fork {
                                     let status = hermes.gateway.run_locked(state, p, epoch)
-                                    hermes.gateway.beat(beats, true)
+                                    if is_host { hermes.gateway.beat(beats, true) }
                                     std.sync.Shared.with_mutex(bus) { mut b => b.stopped = true }
                                     status
                                 }
-                                let unexpected = hermes.gateway.watch_signals(watch, profile.home, { wish => tell_bus(bus, wish) }, { => std.sync.Shared.with_mutex(bus) { mut b => b.stopped } })
+                                heed_wishes(crew, start, p, state, bus, board)
                                 let status = gateway.join_ok()
+                                let unexpected = is_host && std.sync.Shared.with_mutex(bus, { mut b => b.unplanned })
                                 let code = if unexpected { 1u8 } else { status }
                                 let end = hermes.core.Obj.new()
                                 end.uint("code", code.to_u64())
-                                run_note(profile.home, if code == 0 { "gateway.exit_clean" } else { "gateway.exit_nonzero" }, move end)
+                                if is_host { run_note(profile.home, if code == 0 { "gateway.exit_clean" } else { "gateway.exit_nonzero" }, move end) }
                                 code
                             }
                         }
                     }) ?? {
-                        std.sys.Stdio.eprintln("Cannot acquire gateway lock or open the session store.")
-                        1u8
+                        return .Unserved { why: if is_host { "Cannot acquire gateway lock or open the session store." } else { "home owned by another gateway, or its session store is unusable" } }
                     }
-                    comes_back(state, args, profile.home, outer)
-                    ended
+                    if is_host { hermes.gateway.has_left(board, ended, std.sync.Shared.with_mutex(state) { mut g => g.successor() }) }
+                    .Left { code: ended }
                 }
             } }
         } }

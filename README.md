@@ -7,7 +7,7 @@ A rewrite of [Hermes Agent](https://github.com/NousResearch/hermes-agent) in
 > affiliated with this project. For the real thing, with support, apps and docs, go to
 > [hermesagent.com](https://hermesagent.com/).
 
-**Status: work in progress.** 5,799 of 7,875 upstream behaviours are proven by a test or a recorded run
+**Status: work in progress.** 5,833 of 7,875 upstream behaviours are proven by a test or a recorded run
 against the original. What is missing says "not ported yet" instead of pretending. The lists are in
 [docs/port](docs/port).
 

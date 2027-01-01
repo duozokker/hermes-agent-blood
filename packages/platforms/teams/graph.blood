@@ -23,6 +23,17 @@ pub struct GraphConfig {
     pub client_state: str
     pub resources: Vec<str> = []
     pub cidrs: Vec<str> = []
+    pub health_path: str = "/health"
+    pub max_body: u64 = 1_048_576
+    /// How many notifications it remembers to take each only once.
+    pub max_seen: u64 = 5000
+    /// What the agent is told of a notification, with `{notification.…}`, `{resource}`, `{change_type}` and `{subscription_id}`.
+    pub prompt: str = ""
+}
+
+priv fn route_option(key: str, fallback: str) -> str needs { hermes.core.Settings, std.sys.Env } {
+    let set = hermes.platforms.kit.text_option("msgraph_webhook", key)
+    if set.is_empty() { fallback.clone() } else { hermes.platforms.webhook.path(set) }
 }
 
 pub fn load_graph() -> GraphConfig needs { hermes.core.Settings, std.sys.Env } {
@@ -34,17 +45,21 @@ pub fn load_graph() -> GraphConfig needs { hermes.core.Settings, std.sys.Env } {
         client_state: hermes.platforms.kit.text_option(name, "client_state", "MSGRAPH_WEBHOOK_CLIENT_STATE")
         resources: hermes.platforms.kit.list_option(name, "accepted_resources", "MSGRAPH_WEBHOOK_ACCEPTED_RESOURCES")
         cidrs: hermes.platforms.kit.list_option(name, "allowed_source_cidrs", "MSGRAPH_WEBHOOK_ALLOWED_SOURCE_CIDRS")
+        path: route_option("webhook_path", "/msgraph/webhook")
+        health_path: route_option("health_path", "/health")
+        max_body: std.num.max(hermes.platforms.kit.uint_option(name, "max_body_bytes", "", 1_048_576), 1)
+        max_seen: std.num.max(hermes.platforms.kit.uint_option(name, "max_seen_receipts", "", 5000), 1)
+        prompt: hermes.platforms.kit.text_option(name, "prompt")
     }
 }
 
 pub fn accepts(patterns: Vec<str>, resource: str) -> bool {
     if patterns.is_empty() { return true }
     if hermes.platforms.kit.climbs(resource) { return false }
-    let path = hermes.platforms.webhook.path(resource.trim())
+    let path = std.text.trim_matches(resource.trim(), "/")
     for pattern in patterns {
-        let p = hermes.platforms.webhook.path(pattern.trim())
-        if p.ends_with("*") { p = p[0..p.len()-1].clone() }
-        while p.ends_with("/") { p = p[0..p.len()-1].clone() }
+        let p = std.text.trim_matches(pattern.trim(), "/")
+        if p.ends_with("*") { p = std.text.trim_matches(p[0..p.len() - 1].clone(), "/") }
         if !p.is_empty() && (path == p || path.starts_with("$p/")) { return true }
     }
     false
@@ -52,53 +67,102 @@ pub fn accepts(patterns: Vec<str>, resource: str) -> bool {
 
 priv fn count(key: str) -> u64 needs { hermes.platforms.webhook.State } { (try (hermes.platforms.webhook.State.read(key) ?? "").parse_u64()).ok() ?? 0 }
 
-pub fn notify(c: GraphConfig, raw: [u8]) -> u16 needs { hermes.platforms.webhook.State, hermes.platforms.kit.Inbox, std.sys.Clock, GraphSink } {
-    // Graph carries the proof inside each envelope. Do not route or render
-    // any item before checking its own clientState.
-    if raw.len() > 1048576 { return 413 }
-    let .Some(v) = hermes.platforms.webhook.object(raw) else { return 400 }
-    let status: u16 = 400
-    for item in hermes.core.items_at(v, "value") {
-        if !hermes.platforms.webhook.matches(c.client_state, hermes.platforms.webhook.text(item, "clientState")) { if status != 202 { status = 403 }; continue }
-        if !accepts(c.resources, hermes.platforms.webhook.text(item, "resource")) { continue }
-        let .Ok(exp) = try std.time.parse_rfc3339(hermes.platforms.webhook.text(item, "subscriptionExpirationDateTime")) else { continue }
-        if exp.ns <= std.sys.Clock.wall().ns { status = 202; continue }
-        let clean = hermes.core.Obj.new()
-        hermes.core.each_field(item, { k, x => if k != "clientState" { clean.put(k, x.clone()) } })
-        let notification = hermes.core.Obj.done(move clean)
-        let json = notification.encode()
-        let id = hermes.core.text_or(item, "id", std.enc.hex_str(std.crypto.sha256(json)))
-        let key = "id:$id"
-        if hermes.platforms.webhook.State.known(key) {
-            hermes.platforms.webhook.State.put("duplicates", "${count("duplicates")+1}")
-            status = 202
-            continue
-        }
-        let source = hermes.platforms.kit.Source {
-            platform: "msgraph_webhook", chat_id: "msgraph:${hermes.core.text_or(item, "subscriptionId", "unknown")}"
-            chat_name: .Some("msgraph/webhook"), user_id: .Some("msgraph"), user_name: .Some("Microsoft Graph")
-        }
-        let text = "Microsoft Graph change notification:\n\n```json\n${std.json.format_pretty(json) ?? json.clone()}\n```"
-        let event = hermes.platforms.kit.Inbound { source, text, message_id: key.clone() }
-        match GraphSink.schedule(notification, event) {
-            .Inbox => hermes.platforms.kit.Inbox.receive(.Message(event)),
-            .Scheduled => {},
-            .Unbound => if hermes.platforms.webhook.State.read("warned") is .None {
-                hermes.platforms.webhook.State.put("warned", "1")
-                GraphSink.warn_unbound()
-            },
-            .Retry => return 503,
-        }
-        hermes.platforms.webhook.State.done(key)
-        hermes.platforms.webhook.State.put("accepted", "${count("accepted")+1}")
-        status = 202
+/// What the model reads of one notification, at most.
+priv const MOST_TEXT: u64 = 100_000
+
+priv fn is_name_byte(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '.' }
+
+/// `{dotted.key}` of the settings' `prompt`. A name that is not there stays as it is written.
+priv fn fill(template: str, data: std.json.Value) -> str {
+    let out = ""
+    let rest = template.clone()
+    loop {
+        let .Ok(cut) = try rest.split_once("{") else { out.push(rest); return out }
+        let (before, after) = (cut.before.clone(), cut.after.clone())
+        out.push(before)
+        let n: u64 = 0
+        while n < after.len() && is_name_byte(after.byte(n)) { n += 1 }
+        if n == 0 || n == after.len() || after.byte(n) != '}' { out.push("{"); rest = after; continue }
+        let key = after[0..n].clone()
+        let value: Option<std.json.Value> = .Some(data.clone())
+        for part in key.split(".") { value = match value { .Some(v) => if v.is_object() { hermes.core.at(v, part) } else { .None }, .None => .None } }
+        out.push(match value {
+            .None => "{$key}",
+            .Some(v) => if v.is_object() || v is .List { hermes.compact.elide(v.encode(), MOST_TEXT) } else if v.is_null() { "None" } else { v.as_str() ?? v.encode() },
+        })
+        rest = after[n + 1..].clone()
     }
-    status
 }
 
-pub layer GraphRoutes(c: GraphConfig): http.App needs { hermes.platforms.webhook.State, hermes.platforms.kit.Inbox, std.sys.Clock, GraphSink } {
+/// The text of a notification: the settings' `prompt` filled in, else the whole of it.
+priv fn words(c: GraphConfig, notification: std.json.Value) -> str {
+    if c.prompt.is_empty() {
+        let json = notification.encode()
+        return "Microsoft Graph change notification:\n\n```json\n${hermes.compact.elide(std.json.format_pretty(json) ?? json, MOST_TEXT)}\n```"
+    }
+    let data = hermes.core.Obj.new()
+    data.put("notification", notification.clone())
+    for (name, key) in [("resource", "resource"), ("change_type", "changeType"), ("subscription_id", "subscriptionId")] { data.text(name, hermes.core.text_or(notification, key, "")) }
+    fill(c.prompt, hermes.core.Obj.done(move data))
+}
+
+/// The notifications this listener took before, for as long as it lives.
+fn graph_receipts(c: GraphConfig) -> std.sync.Shared<std.sync.Mutex<hermes.platforms.kit.Seen>> {
+    std.sync.Shared.new_mutex(hermes.platforms.kit.Seen.new(std.num.max(c.max_seen, 1), 100 * 365 * 86_400_000))
+}
+
+priv fn forget_receipts(move receipts: std.sync.Shared<std.sync.Mutex<hermes.platforms.kit.Seen>>) { std.sync.Shared.release_mutex<hermes.platforms.kit.Seen>(move receipts) }
+
+priv enum Taken { Accepted, Duplicate, Forged, Other, Broken }
+
+/// One notification. Graph carries the proof inside each of them, so nothing of it is used before that is checked.
+priv fn ingest(c: GraphConfig, receipts: std.sync.Shared<std.sync.Mutex<hermes.platforms.kit.Seen>>, item: std.json.Value) -> Taken needs { hermes.platforms.webhook.State, hermes.platforms.kit.Inbox, GraphSink } {
+    if !item.is_object() || !accepts(c.resources, hermes.platforms.webhook.text(item, "resource")) { return .Other }
+    if !hermes.platforms.webhook.matches(c.client_state, hermes.platforms.webhook.text(item, "clientState")) { return .Forged }
+    let clean = hermes.core.Obj.new()
+    hermes.core.each_field(item, { k, x => if k != "clientState" { clean.put(k, x.clone()) } })
+    let notification = hermes.core.Obj.done(move clean)
+    let named = hermes.core.text_or(item, "id", "").trim()
+    let id = if named.is_empty() { "sha256:${std.enc.hex_str(std.crypto.sha256(notification.encode()))}" } else { "id:$named" }
+    if std.sync.Shared.with_mutex(receipts, { mut seen => seen.contains(id, 1) }) { return .Duplicate }
+    let source = hermes.platforms.kit.Source {
+        platform: "msgraph_webhook", chat_id: "msgraph:${hermes.core.text_or(item, "subscriptionId", "unknown")}"
+        chat_name: .Some("msgraph/webhook"), user_id: .Some("msgraph"), user_name: .Some("Microsoft Graph")
+    }
+    let event = hermes.platforms.kit.Inbound { source, text: words(c, notification), message_id: id.clone() }
+    match GraphSink.schedule(notification, event) {
+        .Inbox => hermes.platforms.kit.Inbox.receive(.Message(event)),
+        .Scheduled => {},
+        .Unbound => if hermes.platforms.webhook.State.read("warned") is .None {
+            hermes.platforms.webhook.State.put("warned", "1")
+            GraphSink.warn_unbound()
+        },
+        .Retry => return .Broken,
+    }
+    std.sync.Shared.with_mutex(receipts) { mut seen => seen.add(id, 1) }
+    .Accepted
+}
+
+/// Answers a batch. One that was taken, now or before, is enough for a 202; a batch of nothing but forgeries is refused.
+pub fn notify(c: GraphConfig, receipts: std.sync.Shared<std.sync.Mutex<hermes.platforms.kit.Seen>>, raw: [u8]) -> u16 needs { hermes.platforms.webhook.State, hermes.platforms.kit.Inbox, GraphSink } {
+    if raw.len() > c.max_body { return 413 }
+    let .Some(v) = hermes.platforms.webhook.object(raw) else { return 400 }
+    let (taken, forged, other) = (0u64, 0u64, 0u64)
+    for item in hermes.core.items_at(v, "value") {
+        match ingest(c, receipts, item) {
+            .Accepted => { taken += 1; hermes.platforms.webhook.State.put("accepted", "${count("accepted")+1}") },
+            .Duplicate => { taken += 1; hermes.platforms.webhook.State.put("duplicates", "${count("duplicates")+1}") },
+            .Forged => { forged += 1 },
+            .Other => { other += 1 },
+            .Broken => return 503,
+        }
+    }
+    if taken > 0 { 202 } else if forged > 0 && other == 0 { 403 } else { 400 }
+}
+
+layer GraphRoutes(c: GraphConfig, receipts: std.sync.Shared<std.sync.Mutex<hermes.platforms.kit.Seen>>): http.App needs { hermes.platforms.webhook.State, hermes.platforms.kit.Inbox, GraphSink } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/health", 1)?
+        b.add(.Get, c.health_path, 1)?
         b.add(.Get, c.path, 2)?
         b.add(.Post, c.path, 3)?
     }
@@ -116,7 +180,7 @@ pub layer GraphRoutes(c: GraphConfig): http.App needs { hermes.platforms.webhook
         let token = hermes.platforms.webhook.param(std.bytes.to_str(r.query()) ?? "", "validationToken")
         if !token.is_empty() { return http.Response.text(200, token) }
         if r.route_id() == 2 { return http.Response.status(400) }
-        hermes.platforms.webhook.response(notify(c, r.body_bytes()))
+        hermes.platforms.webhook.response(notify(c, receipts, r.body_bytes()))
     }
 }
 
@@ -148,6 +212,8 @@ priv fn networks(cidrs: Vec<str>) -> Vec<Network> fails { hermes.platforms.kit.F
     rules
 }
 
+priv const REFUSAL: str = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
 // The HTTP request has no peer field. Filter the accepted socket before
 // reading any bytes, including health checks and validation handshakes.
 priv layer Sources(rules: Vec<Network>): std.sys.Net needs { std.sys.Net, GraphPeer } {
@@ -156,6 +222,9 @@ priv layer Sources(rules: Vec<Network>): std.sys.Net needs { std.sys.Net, GraphP
     fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         let fd = std.sys.Net.accept_nonblocking(listener)?
         if GraphPeer.address(fd) is .Some(addr) && rules.any({ n => (addr & n.mask) == n.prefix }) { return move fd }
+        // The refusal is small enough for a new connection to take at once. Nothing the caller sent is read.
+        let _ = try std.sys.Net.send(fd, std.bytes.of_str(REFUSAL))
+        let _ = try std.sys.Net.shutdown_write(fd)
         std.sys.Net.close_quiet(move fd)
         fail std.sys.io_of(std.os.EAGAIN, "")
     }
@@ -173,17 +242,20 @@ priv fn loopback(host: str) -> bool {
 }
 
 pub layer Graph(c: GraphConfig): hermes.platforms.kit.Adapter needs { hermes.platforms.webhook.State, hermes.platforms.kit.Inbox, std.sys.Clock, std.sys.Net, std.sys.Poll, GraphPeer, GraphSink } {
+    let receipts: std.sync.Shared<std.sync.Mutex<hermes.platforms.kit.Seen>> = graph_receipts(c)
+    defer forget_receipts(move receipts)
+
     fn info() -> hermes.platforms.kit.Info { hermes.platforms.kit.Info { name: "msgraph_webhook" } }
     fn listen() fails { hermes.platforms.kit.Fatal } {
         if c.client_state.trim().is_empty() { fail hermes.platforms.webhook.fatal("MISSING_CREDENTIALS", "MSGRAPH_WEBHOOK_CLIENT_STATE is required") }
         if c.cidrs.is_empty() && !loopback(c.host) {
             fail hermes.platforms.webhook.fatal("CONNECT_FAILED", "[msgraph_webhook] Refusing to start: binding to ${c.host} requires extra.allowed_source_cidrs. Configure the Microsoft Graph source CIDRs or bind to loopback (127.0.0.1/::1) behind a tunnel or reverse proxy.")
         }
-        provide { GraphRoutes(c) } {
-            if c.cidrs.is_empty() { hermes.platforms.webhook.serve("msgraph_webhook", c.port, 1048576, 16, c.host, true)? }
+        provide { GraphRoutes(c, receipts) } {
+            if c.cidrs.is_empty() { hermes.platforms.webhook.serve("msgraph_webhook", c.port, c.max_body, 16, c.host, true)? }
             else {
                 let allowed = networks(c.cidrs)?
-                provide { Sources(allowed) } { hermes.platforms.webhook.serve("msgraph_webhook", c.port, 1048576, 16, c.host, true)? }
+                provide { Sources(allowed) } { hermes.platforms.webhook.serve("msgraph_webhook", c.port, c.max_body, 16, c.host, true)? }
             }
         }
     }

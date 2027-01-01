@@ -254,9 +254,9 @@ behaviour match; the description is a summary, the handler is the spec.
 
 #### handoff
 
-- [ ] TUI-091 `handoff.fail` `(session_id:str, profile?:str|null, error?:str|null) -> {failed:bool, state:str}` Fail a not-yet-claimed handoff (client poll timeout); CAS against the watcher. (tui_gateway/methods_session.py:1316; tui_gateway/contracts/billing_delegation_pets.py:478)
-- [ ] TUI-092 `handoff.request` `(session_id:str, profile?:str|null, platform:str) -> {queued:bool, session_key:str, platform:str, home_name:str}` Queue a handoff to a messaging platform's home channel; the gateway watcher claims it. (tui_gateway/methods_session.py:1268; tui_gateway/contracts/billing_delegation_pets.py:451)
-- [ ] TUI-093 `handoff.state` `(session_id:str, profile?:str|null) -> {state:str, platform:str, error:str}` Poll the handoff row for this session. (tui_gateway/methods_session.py:1307; tui_gateway/contracts/billing_delegation_pets.py:463)
+- [x] TUI-091 `handoff.fail` `(session_id:str, profile?:str|null, error?:str|null) -> {failed:bool, state:str}` Fail a not-yet-claimed handoff (client poll timeout); CAS against the watcher. (tui_gateway/methods_session.py:1316; tui_gateway/contracts/billing_delegation_pets.py:478) — test `a handoff is queued for a home channel the gateway serves, and everything else is refused in words` (packages/rpc)
+- [x] TUI-092 `handoff.request` `(session_id:str, profile?:str|null, platform:str) -> {queued:bool, session_key:str, platform:str, home_name:str}` Queue a handoff to a messaging platform's home channel; the gateway watcher claims it. (tui_gateway/methods_session.py:1268; tui_gateway/contracts/billing_delegation_pets.py:451) — test `a handoff is queued for a home channel the gateway serves, and everything else is refused in words` (packages/rpc)
+- [x] TUI-093 `handoff.state` `(session_id:str, profile?:str|null) -> {state:str, platform:str, error:str}` Poll the handoff row for this session. (tui_gateway/methods_session.py:1307; tui_gateway/contracts/billing_delegation_pets.py:463) — test `a handoff is queued for a home channel the gateway serves, and everything else is refused in words` (packages/rpc)
 
 #### i18n
 

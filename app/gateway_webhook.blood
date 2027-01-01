@@ -106,7 +106,30 @@ priv fn sent_headers(r: http.Request) -> Map<str, str> {
 
 priv fn hook_refusal(status: u16, message: str) -> http.Response { http.Response.json(status, std.json.Value.parse(hermes.core.ToolOutput.error(message).text) ?? .Null) }
 
-priv layer HookRoutes(hooks: std.sync.Shared<std.sync.Mutex<hermes.gateway.Webhooks>>, p: hermes.gateway.Profile): http.App needs {
+/// The answer to one delivery. A script or a delivery takes its time; the lock is not held meanwhile.
+priv fn hook_reply(hooks: std.sync.Shared<std.sync.Mutex<hermes.gateway.Webhooks>>, p: hermes.gateway.Profile, route: str, is_batch: bool, req: hermes.gateway.WebRequest) -> hermes.gateway.WebReply needs {
+    hermes.gateway.Admission, hermes.gateway.HookActs, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, hermes.core.Settings, std.Log,
+} {
+    if is_batch { return std.sync.Shared.with_mutex(hooks) { mut server => server.batch_control(route, req) } }
+    match std.sync.Shared.with_mutex(hooks, { mut server => server.admit(route, req) }) {
+        .Reply(done) => done,
+        .Go(task) => match task.run(p) { .Done(done) => done, .Hold(event) => std.sync.Shared.with_mutex(hooks) { mut server => server.hold(event) } },
+    }
+}
+
+/// Answers what comes in for this profile at the listener of another one.
+priv fn answer_handed(hooks: std.sync.Shared<std.sync.Mutex<hermes.gateway.Webhooks>>, p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>) needs {
+    hermes.gateway.Admission, hermes.gateway.HookActs, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, hermes.core.Settings, std.Log,
+} {
+    while !is_halted(bus, "webhook") {
+        let next = std.sync.Shared.with_mutex(board) { mut b => b.next_hook(p.name) }
+        let .Some(call) = next else { std.sys.Clock.sleep(std.time.millis(10)); continue }
+        let reply = hook_reply(hooks, p, call.route, call.is_batch, call.request)
+        std.sync.Shared.with_mutex(board) { mut b => b.answer_hook(call.id, reply) }
+    }
+}
+
+priv layer HookRoutes(hooks: std.sync.Shared<std.sync.Mutex<hermes.gateway.Webhooks>>, p: hermes.gateway.Profile, board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>): http.App needs {
     hermes.gateway.Admission, hermes.gateway.HookActs, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, hermes.core.Settings, std.Log,
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -121,8 +144,9 @@ priv layer HookRoutes(hooks: std.sync.Shared<std.sync.Mutex<hermes.gateway.Webho
         if http.unmatched_response(r) is .Some(refused) { return refused }
         let id = r.route_id()
         let is_named = id == 3 || id == 5 || id == 6
-        if is_named && (r.param(0) ?? "") != p.name { return hook_refusal(404, "Unknown or unconfigured profile") }
+        let name = if is_named { r.param(0) ?? "" } else { p.name.clone() }
         if id == 1 || id == 5 {
+            if name != p.name && !std.sync.Shared.with_mutex(board, { mut b => b.profiles().any({ one => one.name == name }) }) { return hook_refusal(404, "Unknown or unconfigured profile") }
             let o = hermes.core.Obj.new()
             o.text("status", "ok")
             o.text("platform", "webhook")
@@ -131,24 +155,20 @@ priv layer HookRoutes(hooks: std.sync.Shared<std.sync.Mutex<hermes.gateway.Webho
         let route = r.param(if is_named { 1 } else { 0 }) ?? ""
         let body = std.bytes.to_str(r.body_bytes()) ?? return hook_refusal(400, "Cannot parse body")
         let req = hermes.gateway.WebRequest { body: body.clone(), headers: sent_headers(r), content_length: body.len() }
-        // A script or a delivery takes its time. The lock is not held meanwhile.
-        let reply = if id == 4 || id == 6 { std.sync.Shared.with_mutex(hooks) { mut server => server.batch_control(route, req) } } else {
-            match std.sync.Shared.with_mutex(hooks, { mut server => server.admit(route, req) }) {
-                .Reply(done) => done,
-                .Go(task) => match task.run(p) { .Done(done) => done, .Hold(event) => std.sync.Shared.with_mutex(hooks) { mut server => server.hold(event) } },
-            }
-        }
+        let is_batch = id == 4 || id == 6
+        // Another profile checks the signature, the size and the rate by its own routes.
+        let reply = if name == p.name { hook_reply(hooks, p, route, is_batch, req) } else { hermes.gateway.pass_hook(board, name, route, is_batch, req) }
         http.Response.json(reply.status.to_u16(), std.json.Value.parse(reply.body) ?? std.json.Value.Null)
     }
 }
 
 /// What a route does besides waking the agent.
-priv layer HookDeeds(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, redactor: Option<hermes.safety.Redactor>): hermes.gateway.HookActs
+priv layer HookDeeds(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>, redactor: Option<hermes.safety.Redactor>): hermes.gateway.HookActs
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, hermes.core.Settings, std.Log }
 {
     fn post(rule: std.json.Value, route: str, payload: std.json.Value, text: str) -> bool {
         let message = hermes.gateway.Output { source: hermes.gateway.Source { profile: p.name.clone(), platform: "webhook", chat_id: "", user_id: "webhook:$route" }, reply_to: "", frame: .Final, text: text.clone() }
-        send_hook(p, bus, rule, route, payload, message) is .Sent(_)
+        send_hook(p, bus, board, rule, route, payload, message) is .Sent(_)
     }
     fn fire(job: str, text: str) -> bool {
         let .Some(why) = fire_hook_job(p, job, text) else { return true }
@@ -202,7 +222,8 @@ fn hook_port() -> u16 needs { hermes.core.Settings, std.sys.Env } {
     hermes.platforms.webhook.port((std.sys.Env.var("WEBHOOK_PORT") ?? "").trim().parse_u64() ?? set, 8644)
 }
 
-fn listen_hooks(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>) needs {
+/// One port serves all profiles: the launch profile listens, every other one answers what comes in under `/p/<its name>/`.
+fn listen_hooks(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>) needs {
     hermes.platforms.kit.Inbox, hermes.platforms.webhook.State, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll,
     std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Random, hermes.core.Settings, std.tasks.Tasks, std.Log,
 } {
@@ -216,11 +237,29 @@ fn listen_hooks(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<G
     let port = hook_port()
     let limit = hermes.platforms.kit.uint_option("webhook", "max_body_bytes", "", 1048576)
     let redactor = (try hermes.safety.Redactor.load([], [p.home.clone()])).ok()
-    provide { HookAdmission(p, bus, dir), HookDeeds(p, bus, redactor), HookRoutes(hooks, p) } {
+    provide { HookAdmission(p, bus, dir), HookDeeds(p, bus, board, redactor), HookRoutes(hooks, p, board) } {
+        if !hermes.gateway.is_launch(board, p.name) {
+            std.sync.Shared.with_mutex(board) { mut b => b.open_hooks(p.name, true) }
+            std.sync.Shared.with_mutex(bus) { mut b => b.active.push("webhook") }
+            scope {
+                // A slow script must not keep the next delivery waiting.
+                let first = fork { answer_handed(hooks, p, bus, board) }
+                defer first.join_ok()
+                let second = fork { answer_handed(hooks, p, bus, board) }
+                defer second.join_ok()
+                while !is_halted(bus, "webhook") {
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    start_due(p, hooks, false)
+                }
+                std.sync.Shared.with_mutex(board) { mut b => b.open_hooks(p.name, false) }
+            }
+            std.sync.Shared.with_mutex(bus) { mut b => b.active = b.active.filter({ n => n != "webhook" }) }
+            return start_due(p, hooks, true)
+        }
         scope {
             let server = fork { try hermes.platforms.webhook.serve("webhook", port, limit, 16, host, true) }
             let ticks: u64 = 0
-            while !server.is_finished() && !std.sync.Shared.with_mutex(bus, { mut b => b.stopped }) {
+            while !server.is_finished() && !is_halted(bus, "webhook") {
                 std.sys.Clock.sleep(std.time.millis(20))
                 ticks += 1
                 if ticks % 25 == 0 { start_due(p, hooks, false) }
@@ -233,24 +272,8 @@ fn listen_hooks(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<G
     }
 }
 
-/// One text of `deliver_extra`. It may use the fields of the event, as the prompt does.
-priv fn hook_extra(rule: std.json.Value, key: str, payload: std.json.Value) -> str needs { std.sys.Fs } {
-    let raw = hermes.core.at(hermes.core.at(rule, "deliver_extra") ?? return "", key) ?? return ""
-    let text = if raw.is_null() { "" } else { raw.as_str() ?? raw.encode() }
-    if text.is_empty() { "" } else { hermes.gateway.hook_text(text, payload, "", "", .Field) }
-}
-
-/// The chat (and thread) of a delivery: named by the route, else the platform's home channel.
-priv fn hook_target(rule: std.json.Value, target: str, payload: std.json.Value) -> str needs { std.sys.Fs } {
-    let chat = hook_extra(rule, "chat_id", payload)
-    if chat.is_empty() { return target.clone() }
-    let thread = hook_extra(rule, "message_thread_id", payload)
-    if thread.is_empty() { thread = hook_extra(rule, "thread_id", payload) }
-    if thread.is_empty() { "$target:$chat" } else { "$target:$chat:$thread" }
-}
-
 /// Sends a message where the route says.
-priv fn send_hook(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, rule: std.json.Value, route: str,
+priv fn send_hook(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>, rule: std.json.Value, route: str,
     payload: std.json.Value, output: hermes.gateway.Output) -> hermes.gateway.Receipt
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.Log }
 {
@@ -259,23 +282,26 @@ priv fn send_hook(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex
     if target == "log" { return .Sent("log") }
     if target == "github_comment" {
         if output.frame != .Final { return .Refused }
-        return match hermes.gateway.github_comment(p, hook_extra(rule, "repo", payload), hook_extra(rule, "pr_number", payload), output.text) {
+        return match hermes.gateway.github_comment(p, hermes.gateway.hook_extra(rule, "repo", payload), hermes.gateway.hook_extra(rule, "pr_number", payload), output.text) {
             .Some(why) => .Permanent(why),
             .None => .Sent("github"),
         }
     }
-    let to = p.target(hook_target(rule, target, payload), .None) ?? {
-        std.Log.log(.Warn, "gateway.platforms.webhook", "[webhook] No chat_id or home channel for $target")
-        return .Refused
-    }
-    if !std.sync.Shared.with_mutex(bus, { mut b => b.active.contains(to.platform) }) {
-        std.Log.log(.Warn, "gateway.platforms.webhook", "[webhook] Platform $target not connected")
-        return .Refused
+    let own = std.sync.Shared.with_mutex(bus) { mut b => b.active.clone() }
+    let to = match p.hook_target(rule, payload, hermes.gateway.board_channels(board, p, own)) {
+        .Ok(found) => found,
+        .Err(why) => { std.Log.log(.Warn, "gateway.platforms.webhook", "[webhook] $why"); return .Refused },
     }
     let post = output.clone()
     post.source = to.clone()
     post.reply_to = ""
-    let receipt = deliver(bus, to.platform, Dispatch.Send(move post))
+    let receipt: hermes.gateway.Receipt = if own.contains(to.platform) { deliver(bus, to.platform, Dispatch.Send(move post)) } else {
+        // Another profile's bot goes only to the chats that are routed to this one.
+        hermes.gateway.over_board(board, p, .Send(post), own) ?? {
+            std.Log.log(.Warn, "gateway.platforms.webhook", "[webhook] ${to.platform}:${to.chat_id} is not routed to profile ${p.name}")
+            hermes.gateway.Receipt.Refused
+        }
+    }
     if receipt is .Sent(_) && is_whole && hermes.core.flag_at(rule, "mirror_to_session") == .Some(true) {
         // The message is out. A transcript that cannot be written does not undo that.
         let _ = (try p.mirror_note(to, "[Webhook delivery: $route]\n${output.text}")).ok()
@@ -283,7 +309,7 @@ priv fn send_hook(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex
     receipt
 }
 
-fn reply_hook(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, output: hermes.gateway.Output) -> hermes.gateway.Receipt
+fn reply_hook(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>, output: hermes.gateway.Output) -> hermes.gateway.Receipt
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.Log }
 {
     if output.source.profile != p.name || !output.source.chat_id.starts_with("webhook:v2:") { return .Refused }
@@ -297,7 +323,7 @@ fn reply_hook(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<Gat
         std.Log.log(.Info, "gateway.platforms.webhook", "[webhook] Response for ${output.source.chat_id} is a silence marker — not delivering")
     } else {
         let payload = hermes.core.at(hermes.config.read_json(path), "payload") ?? std.json.Value.Null
-        receipt = send_hook(p, bus, rule, output.source.user_name, payload, output)
+        receipt = send_hook(p, bus, board, rule, output.source.user_name, payload, output)
     }
     if receipt is .Sent(_) && is_whole {
         let result = hermes.core.Obj.new()

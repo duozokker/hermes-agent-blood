@@ -1,0 +1,208 @@
+/// `/handoff`: a conversation from the terminal or the desktop goes on in the home channel of a platform. Whoever asks
+/// leaves the wish in the row of the session, and the gateway looks for one every two seconds.
+namespace hermes.gateway
+
+const RECLAIMED: str = "gateway stopped mid-handoff; state reclaimed at startup. Re-run /handoff to try again."
+/// How long after the start a platform may still be connecting before a handoff to it fails.
+const CONNECTING: u64 = 20_000_000_000
+
+pub struct Handoffs {
+    /// When this gateway looked for the first time.
+    pub since: Option<u64> = .None
+}
+
+/// Why a conversation cannot move now, in words for the person who asked.
+pub fn unsettled_words(reason: str) -> str {
+    if reason == "unknown_execution" {
+        "a turn of this session did not finish when Hermes restarted; send /discard in it (or resume it) first, then retry the handoff"
+    } else { "wait for the current turn to finish, then retry the handoff" }
+}
+
+/// The home channel a handoff to `platform` would reach and its name, else why there is none.
+pub fn Profile.handoff_home(p: Profile, platform: str) -> Result<(Source, str), str> {
+    if !PLATFORM_KEYS.to_vec().contains(platform) && hermes.core.at(p.setting("platforms"), platform).is_none() { return .Err("unknown platform '$platform'") }
+    let block = platform_block(p.config, .Null, platform)
+    let token = ["token", "api_key"].any({ key => !hermes.core.text_or(block, key, "").is_empty() })
+    if !(switched(hermes.core.at(block, "enabled") ?? .Null) ?? (token || p.in_environment(platform))) { return .Err("platform '$platform' is not configured/enabled in the gateway") }
+    let .Some(home) = p.target(platform, .None) else {
+        return .Err("no home channel configured for $platform; set one with /sethome on the destination chat first")
+    }
+    let named = p.env.get("${std.text.ascii_upper_str(platform)}_HOME_CHANNEL_NAME") ?? hermes.core.text_or(hermes.core.at(block, "home_channel") ?? .Null, "name", "")
+    .Ok((home, if named.is_empty() { "Home" } else { named }))
+}
+
+/// A platform is on when its key stands in the environment.
+priv fn Profile.in_environment(p: Profile, platform: str) -> bool {
+    let keys: Vec<str> = match platform {
+        "telegram" => ["TELEGRAM_BOT_TOKEN"], "discord" => ["DISCORD_BOT_TOKEN"], "slack" => ["SLACK_BOT_TOKEN"], "mattermost" => ["MATTERMOST_TOKEN"]
+        "matrix" => ["MATRIX_ACCESS_TOKEN", "MATRIX_PASSWORD"], "signal" => ["SIGNAL_HTTP_URL"], "email" => ["EMAIL_ADDRESS"], "irc" => ["IRC_SERVER"]
+        "ntfy" => ["NTFY_TOPIC"], "whatsapp_cloud" => ["WHATSAPP_CLOUD_ACCESS_TOKEN"], "line" => ["LINE_CHANNEL_ACCESS_TOKEN"]
+        "bluebubbles" => ["BLUEBUBBLES_SERVER_URL"], "photon" => ["PHOTON_PROJECT_ID"], "teams" => ["TEAMS_CLIENT_ID"]
+        "google_chat" => ["GOOGLE_CHAT_PROJECT_ID"], "buzz" => ["BUZZ_RELAY_URL"]
+        "whatsapp" => return truthy(p.env.get("WHATSAPP_ENABLED") ?? "")
+        _ => []
+    }
+    keys.any({ key => !(p.env.get(key) ?? "").trim().is_empty() })
+}
+
+/// The home channel as the platform itself would name it in a message, so that the next person who writes there is in the
+/// same conversation.
+fn Profile.handoff_source(p: Profile, home: Source) -> Source needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let s = home.clone()
+    s.user_id = "system:handoff"
+    s.user_name = "Handoff"
+    // The gateway speaks for itself here. This never reaches the store.
+    s.admitted = true
+    s.chat_type = match s.platform {
+        "telegram" => if s.chat_id.starts_with("-") || s.chat_id.starts_with("@") { "group" } else { "dm" },
+        "slack" => if s.chat_id.starts_with("D") { "dm" } else { "group" },
+        _ => {
+            let known = p.known_chat(s)
+            if s.platform == "matrix" || s.platform == "discord" { if known == "dm" { "dm" } else { "group" } }
+            else if known.is_empty() { "dm" } else { known }
+        },
+    }
+    if s.platform == "telegram" && s.chat_type == "dm" { s.user_id = s.chat_id.clone() }
+    s
+}
+
+/// What kind of chat it was when somebody last wrote there, or "".
+priv fn Profile.known_chat(p: Profile, s: Source) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let db = hermes.store.open(p.database(), .Reader) ?? return ""
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT chat_type FROM sessions WHERE source=? AND chat_id=? AND chat_type<>'' ORDER BY started_at DESC LIMIT 1",
+        [bsqlite.OwnedVal.text(s.platform), bsqlite.OwnedVal.text(s.chat_id)]) ?? return ""
+    if rows.is_empty() { "" } else { rows.rows[0].vals[0].as_str() ?? "" }
+}
+
+priv fn Profile.mark_handoff(p: Profile, id: str, state: hermes.store.Handoff) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let db = hermes.store.open(p.database()) ?? return false
+    defer bsqlite.Database.close(move db)
+    hermes.store.handoff(mut db, id, state) ?? false
+}
+
+/// The wish of a turn that came back from the store may be over by now.
+fn Profile.is_handing(p: Profile, id: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let db = hermes.store.open(p.database(), .Reader) ?? return false
+    defer bsqlite.Database.close(move db)
+    let (state, _, _) = hermes.store.handoff_state(mut db, id) ?? return false
+    state == "running"
+}
+
+/// One look at a time, like the one for loops.
+pub fn Gateway.seek_handoffs(mut g: Gateway) needs { std.sys.Fs, std.sys.Stdio } {
+    if g.sessions_only || g.errands.any({ e => e.chore is .HandOver }) || !(std.sys.Fs.exists(g.profile.database()) ?? false) { return }
+    let nobody = Source { profile: g.profile.name.clone(), platform: "", chat_id: "", user_id: "" }
+    g.errands.push(Errand { message: Inbound { source: nobody, message_id: "", text: "" }, command: "", chore: .HandOver })
+}
+
+priv fn hand_over(state: std.sync.Shared<std.sync.Mutex<Gateway>>, p: Profile) needs { Adapter, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let db = hermes.store.open(p.database()) ?? return
+    defer bsqlite.Database.close(move db)
+    let at = std.sys.Clock.now()
+    let since = std.sync.Shared.with_mutex(state) { mut g => g.handoffs.since }
+    if since.is_none() {
+        // Nobody works on what an earlier process left.
+        let _ = hermes.store.fail_stale_handoffs(mut db, RECLAIMED) ?? return
+        std.sync.Shared.with_mutex(state) { mut g => g.handoffs.since = .Some(at) }
+    }
+    let is_late = at >= (since ?? at) + CONNECTING
+    for row in hermes.store.pending_handoffs(mut db) ?? [] {
+        let .Some(home) = std.sync.Shared.with_mutex(state) { mut g => g.take_handoff(row, is_late) } else { continue }
+        // The platform is asked without holding up the other chats.
+        let place = p.handoff_place(home, Adapter.open_thread(home, "Hermes — ${handoff_name(row)}"), handoff_name(row))
+        std.sync.Shared.with_mutex(state) { mut g => g.settle_handoff(place, row) }
+    }
+}
+
+priv fn handoff_name(row: hermes.store.HandoffRow) -> str {
+    if row.title.is_empty() { hermes.platforms.kit.Unit.Chars.cut(row.id, 8) } else { row.title.clone() }
+}
+
+/// Where the handoff goes on: a thread of its own where one was opened, else the home channel itself.
+fn Profile.handoff_place(p: Profile, home: Source, thread: str, title: str) -> Source needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let s = p.handoff_source(home)
+    if thread.is_empty() { return s }
+    let to = s.in_thread(s.chat_id, thread, title)
+    if !["telegram", "slack", "matrix"].any({ name => name == s.platform }) { to.chat_type = "thread" }
+    to
+}
+
+/// Takes one wish up and answers its home channel, or leaves it for the next look while its platform connects or a turn
+/// runs there.
+pub fn Gateway.take_handoff(mut g: Gateway, row: hermes.store.HandoffRow, is_late: bool) -> Option<Source> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if g.closing || g.restart || g.draining { return .None }
+    let p = g.profile.clone()
+    let platform = std.text.ascii_lower_str(row.platform.trim())
+    if !g.ready.contains(platform) {
+        if is_late { let _ = p.mark_handoff(row.id, .Failed(if platform.is_empty() { "handoff_platform is empty" } else { "platform '$platform' is not active in this gateway" })) }
+        return .None
+    }
+    let .Some(home) = p.target(platform, .None) else {
+        let _ = p.mark_handoff(row.id, .Failed("no home channel configured for $platform; run /sethome on the desired chat first"))
+        return .None
+    }
+    if g.is_taken(p.session_key(p.handoff_source(home))) || !p.mark_handoff(row.id, .Running) { return .None }
+    // Before a thread opens: one without a conversation helps nobody.
+    if g.handoff_target(row) is .Err(why) { p.fail_handoff(row, why); return .None }
+    .Some(home)
+}
+
+priv fn Gateway.is_taken(g: Gateway, key: str) -> bool {
+    g.active.any({ a => a.key == key && !a.task }) || g.pending.any({ m => g.profile.session_key(m.source) == key })
+}
+
+priv fn Profile.fail_handoff(p: Profile, row: hermes.store.HandoffRow, why: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Handoff for session ${row.id} failed: $why")
+    let _ = p.mark_handoff(row.id, .Failed(why.clone()))
+}
+
+pub fn Gateway.settle_handoff(mut g: Gateway, place: Source, row: hermes.store.HandoffRow) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if g.move_here(place, row) is .Some(why) { g.profile.fail_handoff(row, why) }
+}
+
+/// The session that goes on for `row`, or why it cannot move now.
+priv fn Gateway.handoff_target(g: Gateway, row: hermes.store.HandoffRow) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let broken = Result<str, str>.Err("Session database not available.")
+    let (held, target) = {
+        let db = hermes.store.open(g.profile.database()) ?? return broken
+        defer bsqlite.Database.close(move db)
+        (hermes.store.unsettled(mut db, row.id) ?? return broken, hermes.store.resume_target(mut db, row.id) ?? return broken)
+    }
+    if held is .Some(reason) { return .Err(unsettled_words(reason)) }
+    if g.active.any({ a => a.session_id == target }) { return .Err(unsettled_words("session_busy")) }
+    .Ok(target)
+}
+
+/// Lets the chat of `s` go on with the conversation and starts a turn that says so. Returns why it cannot.
+priv fn Gateway.move_here(mut g: Gateway, s: Source, row: hermes.store.HandoffRow) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let p = g.profile.clone()
+    // Somebody wrote while the thread was asked for, and there was none.
+    if g.is_taken(p.session_key(s)) { return .Some(unsettled_words("session_busy")) }
+    let target = match g.handoff_target(row) { .Ok(id) => id, .Err(why) => return .Some(why) }
+    let current = p.route(s, false) ?? return .Some("Session database not available.")
+    if current != target {
+        if !p.follow_handoff(s, current, target) {
+            return .Some("could not switch session key ${p.session_key(s)} → $target")
+        }
+        let _ = g.once.remove(current)
+        let _ = g.once.remove(target)
+        g.clear_confirmation(p.session_key(s))
+    }
+    let m = own_message(s, "[Session was just handed off from CLI (\"${handoff_name(row)}\") to this channel. The full prior conversation history is loaded above. Briefly confirm you're working here and summarize what we were working on, so the user can continue from this device.]", "handoff:${row.id}")
+    if !(g.admit(mut m, "queue") ?? false) { return .Some("the gateway could not queue the handoff turn; retry the handoff") }
+    g.pending.push(move m)
+    .None
+}
+
+/// The turn that a handoff started is over, and with it the handoff. One that a restart cut off is for the next start to end.
+fn Profile.handed_over(p: Profile, a: Active, report: hermes.core.TurnReport) needs { hermes.core.CommandGuard, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if a.cut || !a.message.automation.starts_with("handoff:") { return }
+    let id = a.message.automation[8..].clone()
+    let state: hermes.store.Handoff = match report.ending {
+        .Answered => .Completed,
+        .Failed => .Failed(if report.error.is_empty() { "the handoff turn failed" } else { p.redact(report.error, false) }),
+        _ => .Failed("the handoff turn was interrupted"),
+    }
+    let _ = p.mark_handoff(id, state)
+}
