@@ -166,7 +166,7 @@ priv fn wants_developer(t: ResponsesTarget) -> bool {
     if t.is_xai { return false }
     let m = std.text.ascii_lower_str(t.model)
     let .Ok(p) = try m.rsplit_once("gpt-") else { return false }
-    if !p.before.is_empty() && !one_of(p.before[p.before.len() - 1..], ["/", ":", "."]) { return false }
+    if !p.before.is_empty() && !hermes.core.is_one_of(p.before.byte(p.before.len() - 1), "/:.") { return false }
     let words = p.after.replace("-", ".").split(".")
     let .Some(major) = (try words[0].parse_u64()).ok() else { return false }
     let minor = if words.len() > 1 { (try words[1].parse_u64()).ok() ?? 0 } else { 0 }
@@ -343,7 +343,7 @@ priv fn refuses_all_turns(e: hermes.core.ModelError) -> bool {
 priv fn known_to_mark_end(route: hermes.llm.Route) -> bool { host_is(route.base_url, "openai.com") || is_official_codex(route.base_url) }
 
 /// Sends requests to one Responses endpoint.
-pub layer ResponsesModel(route: hermes.llm.Route): hermes.core.Model needs { http.Client, std.sys.Clock } {
+pub layer ResponsesModel(route: hermes.llm.Route): hermes.core.Model needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
     let habits: std.sync.Mutex<hermes.llm.Habits> = std.sync.Mutex.new(hermes.llm.Habits.new())
 
     fn send(req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
@@ -353,10 +353,11 @@ pub layer ResponsesModel(route: hermes.llm.Route): hermes.core.Model needs { htt
 
 /// Remembers what the endpoint refused, and whether it marks the end of its answers.
 pub fn send_responses(route: hermes.llm.Route, habits: std.sync.Mutex<hermes.llm.Habits>, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply
-    needs { http.Client, std.sys.Clock }
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
     fails { hermes.core.ModelError }
 {
     let t = responses_target(route.provider, route.base_url, req.model)
+    let zips = route.zips && is_official_codex(route.base_url)
     loop {
         let replay: Replay = if hermes.llm.knows(habits, route, "", "replay") { .Nothing }
             else if hermes.llm.knows(habits, route, "", "foreign") { .OwnOnly } else { .All }
@@ -365,12 +366,19 @@ pub fn send_responses(route: hermes.llm.Route, habits: std.sync.Mutex<hermes.llm
         let request = responses_request(route, t, req, responses_body(route, req, replay, all_turns)?)?
         let stream = ResponsesStream.new(t, tool_aliases(route, req))
         stream.narrates = route.narrates
-        match (try read_responses(request, route, req, stream, marks_end, on)) {
+        let size = body_size(request)
+        if zips { request = zipped(request) }
+        match (try read_responses(request, size, route, req, stream, marks_end, on)) {
             .Ok(r) => {
                 if r.1 && !marks_end { hermes.llm.learn(habits, route, "", "end") }
                 return r.0
             },
             .Err(e) => {
+                // The backend refuses some compressed bodies that are in order, and says only this.
+                if zips && e.status == 400 && e.message == "Bad Request" {
+                    zips = false
+                    continue
+                }
                 let (has_sealed, has_foreign) = sealed_in(req.messages, t)
                 if refuses_sealed(e) && has_sealed && replay != .Nothing {
                     hermes.llm.learn(habits, route, "", if has_foreign && replay == .All { "foreign" } else { "replay" })
@@ -404,8 +412,122 @@ priv fn responses_request(route: hermes.llm.Route, t: ResponsesTarget, req: herm
     request
 }
 
-/// The reply, and whether the server marked its end.
-priv fn read_responses(request: http.ClientRequest, route: hermes.llm.Route, req: hermes.core.ModelRequest, move state: ResponsesStream, is_strict: bool, on: hermes.core.Delta -> bool) -> (hermes.core.ModelReply, bool)
+priv fn body_size(request: http.ClientRequest) -> u64 {
+    match request.body { .Empty => 0, .Bytes { data } => data.len(), .Text { data } => data.len(), .Json { data } => data.len() }
+}
+
+/// The request with its JSON as zstd.
+priv fn zipped(request: http.ClientRequest) -> http.ClientRequest {
+    let .Json { data } = request.body else { return request.clone() }
+    let packed = std.compress.zstd.compress(std.bytes.of_str(data).view_of())
+    let kind = request.headers.get("content-type") ?? "application/json"
+    let out = request.clone().with_bytes_body(move packed)
+    for (name, value) in [("Content-Type", kind), ("Content-Encoding", "zstd")] {
+        out = match (try out.clone().with_header(name, value)) { .Ok(r) => r, .Err(_) => return request.clone() }
+    }
+    out
+}
+
+/// Whether an event brings something of the answer. Others only show that the connection lives.
+priv fn is_progress(event: http.SseEvent) -> bool {
+    let v = std.json.Value.parse(event.data) ?? return false
+    let kind = hermes.core.text_or(v, "type", "")
+    if kind == "response.output_item.added" {
+        let item = hermes.core.at(v, "item") ?? .Null
+        return hermes.core.text_or(item, "type", "").contains("function_call")
+            && ["id", "call_id", "name", "arguments"].to_vec().any({ f => hermes.core.text_or(item, f, "") != "" })
+    }
+    one_of(kind, ["response.output_text.delta", "response.reasoning_summary_text.delta", "response.text.delta", "response.audio.delta"
+        "response.function_call_arguments.delta", "response.reasoning_text.delta", "response.refusal.delta"]) && hermes.core.text_or(v, "delta", "") != ""
+}
+
+/// What the reader of a stream hands on.
+priv enum Piece { Began(Vec<(str, str)>), Event(http.SseEvent), Ended, Failed(hermes.core.ModelError) }
+
+/// Where the answer of one request stands.
+priv struct Reading {
+    state: ResponsesStream
+    clock: hermes.llm.PhaseClock
+    limits: Vec<(str, str)> = []
+    is_done: bool = false
+    error: Option<hermes.core.ModelError> = .None
+}
+
+/// The reply, and whether the server marked its end. A task reads the socket; the caller takes its pieces and
+/// gives up when a phase takes too long.
+priv fn read_responses(request: http.ClientRequest, size: u64, route: hermes.llm.Route, req: hermes.core.ModelRequest, move state: ResponsesStream, is_strict: bool, on: hermes.core.Delta -> bool) -> (hermes.core.ModelReply, bool)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+    fails { hermes.core.ModelError }
+{
+    // A side request brings its own patience.
+    if route.idle_ms > 0 { return read_quietly(request, route, req, move state, is_strict, on)? }
+    let phases = hermes.llm.phases(route, req.model, size, req.effort ?? "", req.run_left_ms, is_official_codex(route.base_url))
+    let timed = phases.applied(request, route)
+    let pipe = std.sync.Channel.new<Piece>(64)
+    defer std.sync.Channel.release(move pipe)
+    let r = Reading { state: move state, clock: hermes.llm.PhaseClock.start() }
+    follow(timed, pipe, mut r, phases, on)
+    Reading.reply(move r, is_strict, on)?
+}
+
+priv fn follow(request: http.ClientRequest, pipe: std.sync.Channel<Piece>, mut r: Reading, phases: hermes.llm.Phases, on: hermes.core.Delta -> bool)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+{
+    hermes.core.beside({ => pump(request, pipe) }, { => take_piece(pipe, mut r, phases, on); if r.is_done { .Some(()) } else { .None } })
+    while !r.is_done { take_piece(pipe, mut r, phases, on) }
+}
+
+priv fn Reading.reply(move r: Reading, is_strict: bool, on: hermes.core.Delta -> bool) -> (hermes.core.ModelReply, bool) fails { hermes.core.ModelError } {
+    if r.error is .Some(e) { fail e.clone() }
+    let has_ended = r.state.has_ended()
+    let limits = r.limits.clone()
+    let Reading { state, .. } = move r
+    let reply = ResponsesStream.finish(move state, is_strict, on)?
+    reply.limits = move limits
+    (reply, has_ended)
+}
+
+/// Reads the answer into `pipe` until it ends or nobody wants the rest.
+priv fn pump(request: http.ClientRequest, pipe: std.sync.Channel<Piece>) needs { http.Client, std.sys.Clock } {
+    let stream = match (try hermes.llm.EventStream.open(request)) {
+        .Ok(s) => s,
+        .Err(e) => { let _ = pipe.send(.Failed(e)); return () },
+    }
+    defer hermes.llm.EventStream.close(move stream)
+    if pipe.send(.Began(stream.limits.clone())) is .Err(_) { return () }
+    loop {
+        let piece: Piece = match (try stream.next()) { .Ok(.Some(e)) => .Event(e), .Ok(.None) => .Ended, .Err(e) => .Failed(e) }
+        let is_last = !(piece is .Event(_))
+        if pipe.send(move piece) is .Err(_) || is_last { return () }
+    }
+}
+
+/// Waits a moment for the next piece and works on it.
+priv fn take_piece(pipe: std.sync.Channel<Piece>, mut r: Reading, phases: hermes.llm.Phases, on: hermes.core.Delta -> bool) needs { std.sys.Clock, std.tasks.Tasks } {
+    match pipe.recv_timeout(50_000_000) {
+        .Ok(.Began(limits)) => r.limits = limits,
+        .Ok(.Event(event)) => {
+            r.clock.heard_event(is_progress(event))
+            match (try r.state.feed(event.data, on)) {
+                // However busy the server is, the whole call has its limit.
+                .Ok(.Go) => if r.clock.late(phases) is .Some(e) { r.stop(e) },
+                .Ok(.Done) => r.is_done = true,
+                .Ok(.Stopped) => r.stop(hermes.llm.stopped()),
+                .Err(e) => r.stop(e),
+            }
+        },
+        .Ok(.Ended) => r.is_done = true,
+        .Ok(.Failed(e)) => r.stop(e),
+        .Err(_) => if std.tasks.scope_cancelled() { r.stop(hermes.llm.stopped()) } else if r.clock.late(phases) is .Some(e) { r.stop(e) },
+    }
+}
+
+priv fn Reading.stop(mut r: Reading, e: hermes.core.ModelError) {
+    r.error = .Some(e.clone())
+    r.is_done = true
+}
+
+priv fn read_quietly(request: http.ClientRequest, route: hermes.llm.Route, req: hermes.core.ModelRequest, move state: ResponsesStream, is_strict: bool, on: hermes.core.Delta -> bool) -> (hermes.core.ModelReply, bool)
     needs { http.Client, std.sys.Clock }
     fails { hermes.core.ModelError }
 {

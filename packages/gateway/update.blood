@@ -1,0 +1,176 @@
+/// `/update` in a chat. The program updates itself apart from the gateway, so that neither ends the other; the chat follows
+/// what it says. When there is a new version the gateway starts again as `/restart` has it: once the running turns are
+/// through, and under whoever looks after it. The updater asks nothing, since the command is the yes to its only question.
+namespace hermes.gateway
+
+/// Seconds after which nobody waits any more for an update that says nothing about its end.
+priv const UPDATE_SECONDS: f64 = 1800.0
+/// Seconds to wait for the channel of a chat that has to hear about its update.
+priv const UPDATE_CHAT_SECONDS: f64 = 3600.0
+priv const UPDATE_CHUNK: u64 = 3500
+priv const UPDATE_FAILED: str = "❌ Hermes update failed; the previous version is still running. Run `hermes update` on the host to see the full error, or try /update again later."
+/// Writes down how the update ended, also when the gateway is gone by then: first beside its place, so nobody reads half.
+priv const RUN_UPDATE: str = r#""$0" update --yes --no-gateway-restart > "$1" 2>&1; code=$?; printf '%s' "$code" > "$2.tmp" && mv -f "$2.tmp" "$2""#
+
+struct UpdateFiles { chat: str, output: str, end: str }
+
+fn Profile.update_files(p: Profile) -> UpdateFiles {
+    UpdateFiles { chat: std.path.join(p.home, ".update_pending.json"), output: std.path.join(p.home, ".update_output.txt"), end: std.path.join(p.home, ".update_exit_code") }
+}
+
+priv fn UpdateFiles.forget(f: UpdateFiles) needs { std.sys.Fs } { for path in [f.chat.clone(), f.output.clone(), f.end.clone()] { std.sys.Fs.remove(path) ?? () } }
+
+/// The exit code of an update that is over.
+priv fn UpdateFiles.code(f: UpdateFiles) -> Option<u64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(f.end) ?? return .None
+    .Some(std.num.parse_u64(text.trim()) ?? 1)
+}
+
+/// Seconds since the update began that this file is about.
+priv fn UpdateFiles.age(f: UpdateFiles) -> Option<f64> needs { std.sys.Fs, std.sys.Clock } {
+    let at = (read_object(f.chat) ?? return .None).get("requested_at") ?? return .None
+    .Some(now() - (at.as_f64() ?? return .None))
+}
+
+/// What the updater wrote. Its last line may still be in the making and then waits.
+priv fn UpdateFiles.said(f: UpdateFiles, is_over: bool) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(f.output) ?? return ""
+    let text = std.text.from_utf8_lossy(bytes)
+    if is_over { text } else { text[0..(text.rfind("\n") ?? return "") + 1].clone() }
+}
+
+/// Starts the updater for this chat and follows it, or goes on with one that the last process began.
+fn update_from_chat(state: std.sync.Shared<std.sync.Mutex<Gateway>>, p: Profile, m: Inbound, is_new: bool)
+    needs { Adapter, hermes.core.CommandGuard, hermes.core.Front, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    // Two that ask at the same time start one.
+    if !std.sync.Shared.with_mutex(state, { mut g => let is_first = !g.updating; g.updating = true; is_first }) {
+        m.notice("⏳ An update is already running. Wait for it to finish, then try /update again.")
+        return
+    }
+    defer std.sync.Shared.with_mutex(state) { mut g => g.updating = false }
+    let f = p.update_files()
+    if is_new {
+        let (program, in_image) = std.sync.Shared.with_mutex(state) { mut g => (g.program.clone(), g.in_image) }
+        if p.refuses_update(m, program, in_image, f) is .Some(why) { m.notice(why); return }
+        if p.start_update(m, program, f) is .Some(why) {
+            f.forget()
+            m.notice("✗ Failed to start update: $why")
+            return
+        }
+        m.notice("☤ Starting Hermes update… I'll stream progress here.")
+    }
+    if p.follow_update(m, f, is_new) { restart_updated(state, p, m) }
+}
+
+fn Profile.refuses_update(p: Profile, m: Inbound, program: str, in_image: bool, f: UpdateFiles) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if ["local", "api_server", "webhook", "msgraph_webhook"].any({ n => n == m.source.platform }) { return .Some("✗ /update is only available from messaging platforms. Run `hermes update` from the terminal.") }
+    let managed: Option<str> = provide { std.sys.Env.Fixed(p.variables()) } {
+        if hermes.config.managed_by(hermes.config.layout_root(p.home)) is .Some(_) { .Some(hermes.config.managed_text(hermes.config.layout_root(p.home), "update Hermes Agent")) } else { .None }
+    }
+    if managed is .Some(why) { return .Some("✗ $why") }
+    if in_image { return .Some("✗ `hermes update` does not apply to this install (docker).\nUpdate the image this container was started from, then start the container again.") }
+    if program.is_empty() || !(std.sys.Fs.exists(program) ?? false) { return .Some("✗ Could not locate the `hermes` command. Hermes is running, but the update command could not find its program any more. Try running `hermes update` manually in your terminal.") }
+    if f.code().is_none() && f.age() is .Some(age) && age < UPDATE_SECONDS { return .Some("⏳ An update is already running. Wait for it to finish, then try /update again.") }
+    .None
+}
+
+priv fn Profile.variables(p: Profile) -> std.sys.EnvMap {
+    let all = profile_env(p.env) ?? std.sys.EnvMap.empty()
+    all.clone().set("HERMES_HOME", p.home) ?? all
+}
+
+/// `.Some` is why it did not start.
+priv fn Profile.start_update(p: Profile, m: Inbound, program: str, f: UpdateFiles) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    f.forget()
+    let chat = hermes.core.Obj.new()
+    chat.put("source", m.source.stored())
+    chat.text("message_id", m.message_id)
+    chat.float("requested_at", now())
+    if (try write_atomic(f.chat, hermes.core.Obj.encode(move chat))) is .Err(e) { return .Some("${e.kind}") }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", RUN_UPDATE, program.clone(), f.output.clone(), f.end.clone()]
+    cmd.env = .Some(provide { std.sys.Env.Fixed(p.variables()) } { ["$key=$value" for (key, value) in std.sys.Env.vars()] })
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) catch { e => return .Some("${e.kind}") }
+    match child.detach() {
+        .Ok(_) => .None,
+        .Err(std.sys.IoDetachError { child: left, .. }) => { left.abort(); .Some("the updater could not be left on its own") },
+    }
+}
+
+/// Tells the chat what the updater says until it ends or this gateway does. Whether a new program is there now that this
+/// process does not run yet.
+priv fn Profile.follow_update(p: Profile, m: Inbound, f: UpdateFiles, is_new: bool) -> bool
+    needs { Adapter, hermes.core.CommandGuard, hermes.core.Front, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let show: u64 = 0
+    let last = now()
+    let was_over = f.code().is_some()
+    loop {
+        let code = f.code()
+        let said = f.said(code.is_some())
+        let fresh = hermes.config.strip_ansi(said[std.num.min(show, said.len())..said.len()].clone()).trim()
+        if code is .Some(n) {
+            if is_new {
+                p.tell_update(m, fresh)
+                m.notice(if n == 0 { "✅ Hermes update finished." } else { UPDATE_FAILED })
+            } else { m.notice(p.redact(update_report(n, hermes.config.strip_ansi(said).trim()), false)) }
+            f.forget()
+            return n == 0 && !was_over && said.contains("✓ Updated to ")
+        }
+        // The next process goes on from here.
+        if hermes.core.Front.stopped() { return false }
+        if (f.age() ?? UPDATE_SECONDS) >= UPDATE_SECONDS {
+            if is_new { p.tell_update(m, fresh) }
+            m.notice("❌ Hermes update timed out after 30 minutes.")
+            f.forget()
+            return false
+        }
+        // After a restart the chat hears the end and the last of the output, not all of it again.
+        if is_new && !fresh.is_empty() && now() - last >= 4.0 {
+            p.tell_update(m, fresh)
+            show = said.len()
+            last = now()
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+priv fn Profile.tell_update(p: Profile, m: Inbound, text: str) needs { Adapter, hermes.core.CommandGuard, std.sys.Fs, std.sys.Stdio } {
+    let rest = p.redact(text, false)
+    while !rest.trim().is_empty() {
+        let head = hermes.core.clip(rest, UPDATE_CHUNK).clone()
+        m.notice("```\n$head\n```")
+        rest = rest[head.len()..rest.len()].clone()
+    }
+}
+
+/// What a chat hears about an update that outlived the process it was asked of.
+priv fn update_report(code: u64, output: str) -> str {
+    let tail: fn(str, u64) -> str = { text, most => if text.char_count() <= most { text.clone() } else { "…${text[hermes.store.take_chars(text, text.char_count() - most).len()..text.len()]}" } }
+    if code == 0 { return if output.is_empty() { "✅ Hermes update finished successfully." } else { "✅ Hermes update finished successfully.\n\n```\n${tail(output, UPDATE_CHUNK)}\n```" } }
+    if output.is_empty() { UPDATE_FAILED } else { "$UPDATE_FAILED\n\nLast lines:\n```\n${tail(output, 800)}\n```" }
+}
+
+priv fn restart_updated(state: std.sync.Shared<std.sync.Mutex<Gateway>>, p: Profile, m: Inbound) needs { Adapter, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (is_busy, may) = std.sync.Shared.with_mutex(state) { mut g => (!g.active.is_empty(), !g.restart && !g.closing && g.may_restart(m)) }
+    if !may { return }
+    m.notice(if is_busy { "♻ The new version starts as soon as the running turns are through." } else { "♻ Restarting gateway with the new version. If you aren't notified within 60 seconds, restart from the console with `hermes gateway restart`." })
+    if !p.restart_requested(m) { return }
+    std.sync.Shared.with_mutex(state) { mut g => g.restart = true; g.restart_by_chat = true }
+}
+
+/// Once the chat's channel is connected: goes on with an update that the last process began. Looks until there is none.
+fn Gateway.look_for_update(mut g: Gateway) needs { std.sys.Fs, std.sys.Clock } {
+    if g.update_looked || g.updating || g.restart || g.closing || g.profile.home.is_empty() || g.ready.is_empty() { return }
+    let f = g.profile.update_files()
+    let kept = read_object(f.chat) ?? .Null
+    let .Some(source) = stored_source(hermes.core.at(kept, "source") ?? .Null) else { g.update_looked = true; f.forget(); return }
+    if g.ready.contains(source.platform) {
+        g.update_looked = true
+        g.errands.push(Errand { message: Inbound { source, message_id: hermes.core.text_or(kept, "message_id", ""), text: "" }, command: "", chore: .Update { is_new: false } })
+    } else if (f.age() ?? UPDATE_CHAT_SECONDS) >= UPDATE_CHAT_SECONDS {
+        g.update_looked = true
+        f.forget()
+    }
+}

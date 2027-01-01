@@ -1,0 +1,309 @@
+/// Hermes's own copy of the person's browser profile, in `browser-profile/` of its home. It holds cookies and saved
+/// logins, so its files are 0600 and its folders 0700, and it goes when `browser.use_real_profile` is turned off.
+namespace hermes.browser
+
+const COPY_DONE: str = ".hermes-snapshot-complete"
+
+/// What the browser keeps sign-ins in, inside a profile folder. Taken over again at every start.
+priv const SIGN_IN_FILES: [str; 6] = ["Cookies", "Network/Cookies", "Login Data", "Login Data For Account", "Web Data", "Preferences"]
+priv const SIGN_IN_DATABASES: [str; 4] = ["Cookies", "Login Data", "Login Data For Account", "Web Data"]
+
+priv const HELD: str = "SQLite backup made no progress within five seconds — a running browser holds a write lock on it"
+
+fn copies_dir(home: str) -> str { std.path.join(home, "browser-profile") }
+
+/// Named by the profile inside it, so one person's copy never becomes another's.
+fn copy_dir(home: str, browser: str, profile: str) -> str {
+    std.path.join(copies_dir(home), "$browser@${profile.replace("/", "_").replace("\\", "_")}")
+}
+
+/// The profile a finished copy holds.
+fn copied_profile(dir: str) -> str needs { std.sys.Fs } {
+    (std.sys.Fs.read_text(std.path.join(dir, COPY_DONE)) ?? "").trim()
+}
+
+fn private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 0o700)?; return }
+    if !(std.sys.Fs.lstat(path)?.kind is .Dir) { fail std.sys.io_of(std.os.ENOTDIR, path) }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+/// Writes a file only its owner can read.
+fn write_secret(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600u32)?
+    if (try file.write_all(bytes)) is .Err(e) { file.abort(); fail e }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+/// Copies one plain file to a new one only its owner can read.
+priv fn copy_private(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.open(from, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move source)
+    if !(std.sys.Fs.stat_fd(source)?.kind is .File) { fail std.sys.io_of(std.os.EINVAL, from) }
+    std.sys.Fs.remove_tree(to)?
+    let target = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, 0o600u32)?
+    defer std.sys.Fs.close_quiet(move target)
+    let part = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        part.clear()
+        let n = std.sys.Fs.read_at(source, at, 1048576, mut part)?
+        if n == 0 { return }
+        std.sys.Fs.write_all(target, part.view_of())?
+        at += n
+    }
+}
+
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = "$path.new"
+    std.sys.Fs.remove_tree(next)?
+    {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), .CreateNew, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    }
+    std.sys.Fs.rename(next, path)?
+}
+
+/// Caches, and what a fresh browser would start again and hang on: extensions, service workers, a running browser's locks.
+priv fn is_left_out(name: str) -> bool {
+    for part in ["Extension", "BrowserMetrics", "OptimizationGuide", "History", "Favicons", "Singleton"] { if name.starts_with(part) { return true } }
+    for part in [".tmp", "-journal", "-wal", "-shm"] { if name.ends_with(part) { return true } }
+    for one in ["Local Extension Settings", "Service Worker", "IndexedDB", "Crash Reports", "Crashpad", "Snapshots", "optimization_guide_model_store",
+        "Safe Browsing", "SafetyTips", "OnDeviceHeadSuggestModel", "segmentation_platform", "Sync Data", "Shared Dictionary", "RunningChromeVersion"] {
+        if name == one { return true }
+    }
+    name.contains("Cache") || SIGN_IN_DATABASES.any({ db => db == name })
+}
+
+/// A file the browser is just writing may be missing afterwards; the sign-ins are copied on their own.
+priv fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir(to)?
+    for entry in std.sys.Fs.list(from)? {
+        if is_left_out(entry.name) { continue }
+        let (here, there) = (std.path.join(from, entry.name), std.path.join(to, entry.name))
+        match entry.kind {
+            .Dir => { copy_tree(here, there) ?? () },
+            .File => { copy_private(here, there) ?? () },
+            _ => {},
+        }
+    }
+}
+
+/// The start of the write-ahead log, which changes when the log begins again.
+priv fn log_head(database: str) -> Vec<u8> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open("$database-wal", .Read) ?? return []
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 32, mut head) ?? return []
+    head.view_of().to_vec()
+}
+
+/// An open read transaction keeps the database file still while it is copied. Its log goes along, because the newest
+/// sign-ins may be nowhere else, and the browser that opens the copy reads both.
+priv fn copy_still(from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    let db = bsqlite.Database.open(from) catch { e => fail unreadable(e) }
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN") catch { e => fail unreadable(e) }
+    let _ = db.query("SELECT count(*) FROM sqlite_master") catch { e => fail unreadable(e) }
+    let before = log_head(from)
+    let parts: Vec<str> = []
+    for part in ["", "-wal", "-journal"] {
+        if !(std.sys.Fs.exists("$from$part") ?? false) { continue }
+        copy_private("$from$part", "$to$part.new") catch { e => fail Error { message: "$e" } }
+        parts.push(part.clone())
+    }
+    if log_head(from) != before { fail Error { message: HELD } }
+    try {
+        for part in ["-wal", "-shm", "-journal"] { std.sys.Fs.remove_tree("$to$part")? }
+        for part in parts { std.sys.Fs.rename("$to$part.new", "$to$part")? }
+    } catch { e => fail Error { message: "$e" } }
+}
+
+priv fn unreadable(e: bsqlite.Error) -> Error {
+    Error { message: if e is .Busy { HELD } else { "it is not a readable SQLite database" } }
+}
+
+/// `patience_ms` is for a lock that goes away by itself.
+priv fn copy_database(from: str, to: str, patience_ms: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let timer = std.time.Timer.start()
+    loop {
+        let done = try copy_still(from, to)
+        let .Err(e) = done else { return }
+        if e.message != HELD || timer.elapsed_ms() >= patience_ms { fail e.clone() }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn with(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    if v is .Object { keys, values } { for i in 0..keys.len() { o.put(keys.get(i), values.get(i).clone()) } }
+    o.put(key, value.clone())
+    hermes.core.Obj.done(move o)
+}
+
+/// `Local State` for a browser whose only profile is `Default`. Its entry must be the copied person's, or the browser
+/// asks at every start who this is.
+priv fn local_state(text: str, profile: str) -> str {
+    let state = std.json.Value.parse(text) ?? return text.clone()
+    let about = hermes.core.at(state, "profile") ?? return text.clone()
+    if !(about is .Object { .. }) { return text.clone() }
+    if hermes.core.at(about, "info_cache") is .Some(known) {
+        let mine = hermes.core.at(known, profile) ?? hermes.core.at(known, "Default") ?? .Null
+        if !(mine is .Null) { about = with(about, "info_cache", with(.Null, "Default", mine)) }
+    }
+    about = with(about, "last_used", .Str("Default"))
+    about = with(about, "last_active_profiles", hermes.core.list([.Str("Default")]))
+    with(state, "profile", about).encode()
+}
+
+/// Older copies may be open to others on this machine.
+priv fn tighten(dir: str) needs { std.sys.Fs } {
+    private_dir(dir) ?? ()
+    for entry in (std.sys.Fs.list(dir) ?? []) {
+        let path = std.path.join(dir, entry.name)
+        match entry.kind {
+            .Dir => tighten(path),
+            .File => {
+                let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? continue
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.set_file_mode(fd, 0o600) ?? ()
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Brings the copy in `dir` up to date with `profile` of the browser data in `data`. The whole profile is copied only when
+/// there is no finished copy of it yet; the mark that says so comes last.
+fn refresh_copy(browser: str, data: str, profile: str, dir: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let failed: Vec<(str, str)> = []
+    let done = try {
+        private_dir(std.path.parent(dir) ?? "")?
+        private_dir(dir)?
+        let whole = copied_profile(dir) == profile
+        if !whole { std.sys.Fs.remove_tree(std.path.join(dir, COPY_DONE))? }
+        let state = std.sys.Fs.read_text(std.path.join(data, "Local State")) ?? ""
+        if !state.is_empty() { write_private(std.path.join(dir, "Local State"), local_state(state, profile))? }
+        let (from, to) = (std.path.join(data, profile), std.path.join(dir, "Default"))
+        if !whole {
+            std.sys.Fs.remove_tree(to)?
+            copy_tree(from, to)?
+        }
+        for name in SIGN_IN_FILES {
+            let (here, there) = (std.path.join(from, name), std.path.join(to, name))
+            if !std.sys.Fs.exists(here)? { continue }
+            private_dir(std.path.parent(there) ?? "")?
+            if name == "Preferences" { copy_private(here, there) ?? (); continue }
+            // Saved passwords and forms are held by any running browser. The cookies are what signs in.
+            let needed = name.ends_with("Cookies")
+            let patience = if needed { 5000u64 } else { 500 }
+            if (try copy_database(here, there, patience)) is .Err(e) && needed { failed.push((name.clone(), e.message.clone())) }
+        }
+        for name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] { std.sys.Fs.remove_tree(std.path.join(dir, name))? }
+        if failed.is_empty() { write_private(std.path.join(dir, COPY_DONE), profile)? }
+        tighten(dir)
+    }
+    if done is .Err(e) { fail Error { message: "could not snapshot the '$browser' profile into $dir: $e" } }
+    if failed.is_empty() { return }
+    let names: Vec<str> = []
+    let details: Vec<str> = []
+    for (name, why) in failed { names.push(name.clone()); details.push("$name: $why") }
+    if failed.all({ f => f.1 == HELD }) {
+        fail Error { message: "$browser is running and holds the profile's ${std.text.join(names, ", ")} with a write lock, so their SQLite backup made no progress within five seconds. Hermes does not fall back to a raw file copy (it could lose committed logins). Fully quit $browser (including any background instance) and retry, or turn browser.use_real_profile off." }
+    }
+    fail Error { message: "could not read the '$browser' profile's login data (${std.text.join(details, "; ")}). Close $browser and retry, or turn browser.use_real_profile off." }
+}
+
+/// How many cookies of the copy should outlive a start. Those of a session are never loaded again.
+fn copied_cookies(dir: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    for name in ["Default/Network/Cookies", "Default/Cookies"] {
+        let path = std.path.join(dir, name)
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        let db = bsqlite.Database.open(path) ?? return 0
+        defer bsqlite.Database.close(move db)
+        // Microseconds since 1601.
+        let now = std.sys.Clock.wall().ns / 1000 + 11_644_473_600_000_000
+        let rows = db.query_params("SELECT count(*) FROM cookies WHERE expires_utc > ?", [bsqlite.OwnedVal.Int(now)]) ?? return 0
+        return (rows.cell(0, 0) ?? return 0).as_i64().unwrap_or(0).to_u64()
+    }
+    0
+}
+
+fn unmark_copy(dir: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(std.path.join(dir, COPY_DONE)) ?? () }
+
+/// Left by Lightpanda's launcher: its process id, when it started and its port.
+const SERVED: str = "lightpanda.served"
+
+priv fn served(dir: str) -> Option<(u64, str, u64)> needs { std.sys.Fs } {
+    let words = (std.sys.Fs.read_text(std.path.join(dir, SERVED)) ?? return .None).split(" ")
+    if words.len() != 3 || words[1].is_empty() { return .None }
+    .Some((std.num.parse_u64(words[0]) ?? return .None, words[1].clone(), std.num.parse_u64(words[2]) ?? return .None))
+}
+
+/// The browser still running on `dir`, of any Hermes on this machine.
+fn lives_on(dir: str) -> bool needs { std.sys.Fs } {
+    if served(dir) is .Some(s) { return started_at(s.0) == s.1 }
+    let link = std.sys.Fs.read_link(std.path.join(dir, "SingletonLock")) ?? return false
+    let words = link.split("-")
+    let pid = std.num.parse_u64(words[words.len() - 1]) ?? return false
+    if pid <= 1 { return false }
+    let line = std.sys.Fs.read("/proc/$pid/cmdline") ?? return false
+    std.text.from_utf8_lossy(line).contains("--user-data-dir=$dir")
+}
+
+/// Where the browser on `dir` listens.
+fn devtools_of(dir: str) -> Option<str> needs { std.sys.Fs } {
+    if served(dir) is .Some(s) { return .Some("ws://127.0.0.1:${s.2}/") }
+    let lines = (std.sys.Fs.read_text(std.path.join(dir, "DevToolsActivePort")) ?? "").lines()
+    if lines.len() < 2 || !lines[1].starts_with("/devtools/browser/") { return .None }
+    let port = std.num.parse_u64(lines[0]) ?? return .None
+    if port == 0 || port > 65535 { return .None }
+    .Some("ws://127.0.0.1:$port${lines[1]}")
+}
+
+/// Moved aside first, so that nobody finds half a copy. A link goes, never what it points to.
+priv fn delete_copy(path: str) needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("copy")
+    let aside = std.path.join(std.path.parent(path) ?? "", ".deleting-$pid-$nonce")
+    if (try std.sys.Fs.rename(path, aside)).is_ok() { std.sys.Fs.remove_tree(aside) ?? () }
+    else { std.sys.Fs.remove_tree(path) ?? () }
+}
+
+/// Asks the browser on a copy to end. It is another program's child, so it gets no signal.
+priv fn quit_browser(dir: str) needs { std.sys.Fs, hermes.socket.Sockets, std.sys.Clock, std.sys.Process } {
+    if !lives_on(dir) { return }
+    let url = devtools_of(dir) ?? return
+    let s = connect(url, true) ?? return
+    s.quit()
+    for _ in 0..30 {
+        if !lives_on(dir) { return }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Consent is gone: the browsers on the copies end and the copies go. A settings file that cannot be read says nothing about
+/// consent, so then they stay.
+fn forget_copies(home: str) needs { std.sys.Fs, std.sys.Env, hermes.socket.Sockets, std.sys.Clock, std.sys.Process } {
+    let root = copies_dir(home)
+    if !(std.sys.Fs.exists(root) ?? false) || hermes.config.is_config_ignored() { return }
+    let saved = hermes.config.load_config(home, .None, false)
+    if saved.broken.is_some() || (saved.value("browser.use_real_profile") ?? .Null).as_bool() == .Some(true) { return }
+    for entry in (std.sys.Fs.list(root) ?? return) {
+        let path = std.path.join(root, entry.name)
+        if entry.kind is .Dir { quit_browser(path) }
+        delete_copy(path)
+    }
+    std.sys.Fs.remove(root) ?? ()
+}
+
+/// Deletes the copies of browsers and profiles the person no longer chose, unless a browser still runs on one.
+fn drop_other_copies(home: str, kept: str) needs { std.sys.Fs } {
+    let root = copies_dir(home)
+    for entry in (std.sys.Fs.list(root) ?? return) {
+        let path = std.path.join(root, entry.name)
+        if path != kept && !lives_on(path) { delete_copy(path) }
+    }
+}

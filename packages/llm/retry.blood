@@ -1,20 +1,24 @@
 namespace hermes.llm
 
+/// The longest a request waits because a provider asks for it.
+priv const LONGEST_WAIT_MS: u64 = 600_000
+
 /// Milliseconds, capped before conversion to avoid overflow on untrusted headers.
-pub fn retry_after_ms(header: str, body: str, now: std.time.Timestamp) -> Option<u64> {
+pub fn retry_after_ms(header: str, body: str, now: std.time.Timestamp, most_ms: u64 = LONGEST_WAIT_MS) -> Option<u64> {
+    let most = most_ms.to_f64()
     if (try std.num.parse_f64(header.trim())) is .Ok(n) && n >= 0.0 {
-        return .Some((std.num.min(n,600.0)*1000.0).to_u64())
+        return .Some((std.num.min(n*1000.0,most)).to_u64())
     }
     if http.parse_date_at(header.trim(),now) is .Some(t) {
         if t.ns <= now.ns { return .Some(0) }
-        return .Some(std.num.min((t.ns / 1000000 - now.ns / 1000000).to_u64(),600000))
+        return .Some(std.num.min((t.ns / 1000000 - now.ns / 1000000).to_u64(),most_ms))
     }
     if (try std.json.Value.parse(body)) is .Ok(v) {
         for obj in [v.clone(),hermes.core.at(v,"error") ?? .Null] {
             for name in ["retry_after","resets_in_seconds"] {
                 if hermes.core.at(obj,name) is .Some(val) {
                     let s = val.as_str() ?? val.encode()
-                    if (try std.num.parse_f64(s)) is .Ok(n) && n >= 0.0 { return .Some((std.num.min(n,600.0)*1000.0).to_u64()) }
+                    if (try std.num.parse_f64(s)) is .Ok(n) && n >= 0.0 { return .Some((std.num.min(n*1000.0,most)).to_u64()) }
                 }
             }
         }
@@ -28,7 +32,7 @@ pub fn retry_after_ms(header: str, body: str, now: std.time.Timestamp) -> Option
             if (try std.num.parse_f64(tail[0..i])) is .Ok(n) && n >= 0.0 {
                 let unit = tail[i..tail.len()].trim()
                 let factor: f64 = if unit.starts_with("ms") { 1.0 } else if unit.starts_with("m") { 60000.0 } else if unit.starts_with("h") { 3600000.0 } else { 1000.0 }
-                return .Some(std.num.min(n*factor,600000.0).to_u64())
+                return .Some(std.num.min(n*factor,most).to_u64())
             }
         }
     }
@@ -51,11 +55,15 @@ pub shareable service Wire {
     fn send(target: ResolvedRoute, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError };
     /// Whether the route's server takes a connection right now. Nothing when the turn was stopped meanwhile.
     fn reachable(_target: ResolvedRoute) -> Option<bool> { .Some(true) }
+    /// The network is back: how long this turn lets others go first, so that a server is not asked by all at once.
+    fn return_delay_ms(_hop: str) -> u64 { 0 }
+    /// The provider refused the route's login: what takes its place, if it could be renewed.
+    fn renewed_key(_target: ResolvedRoute) -> Option<str> { .None }
 }
 
 /// One request in the format the target speaks.
 pub fn send_wire(target: ResolvedRoute, habits: std.sync.Mutex<Habits>, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply
-    needs { http.Client, std.sys.Clock } fails { hermes.core.ModelError }
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { hermes.core.ModelError }
 {
     let route = target.route.clone()
     match target.mode {
@@ -68,7 +76,7 @@ pub fn send_wire(target: ResolvedRoute, habits: std.sync.Mutex<Habits>, req: her
     }
 }
 
-pub layer ChatWire: Wire needs { http.Client, std.sys.Clock } {
+pub layer ChatWire: Wire needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
     let habits: std.sync.Mutex<Habits> = std.sync.Mutex.new(Habits.new())
 
     fn send(target: ResolvedRoute, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
@@ -118,7 +126,7 @@ pub fn resolve_chain(opts: RouteOptions, auth: std.json.Value) -> Vec<ResolvedRo
     match primary {
         .Ok(r) => routes.push(r.clone()),
         .Err(e) => {
-            if e.kind != .Auth { fail e.clone() }
+            if e.kind != .Auth && e.kind != .RateLimit { fail e.clone() }
             let why = if e.status == 429 { "rate-limited (429)" } else { "auth failed" }
             failure = "Primary provider $why (${e.message})"
         },
@@ -163,18 +171,24 @@ pub struct RouteState {
     priv slow: Vec<str> = []
     /// What a route refused once, as `route|reason`: later requests leave it out from the start.
     priv refused: Vec<str> = []
+    /// What each film went out as on a route, by `route|film`.
+    priv films: Map<str,Map<str,Option<FilmFile>>>
     /// Pictures a route refused for their size, with what it gets instead.
     priv smaller: Vec<Smaller> = []
+    /// How many seconds of recordings a request may carry; less after a refusal.
+    priv clips: f64 = CLIP_SECONDS
     /// Routes that refused `temperature`, so the next request leaves it out at once.
     priv cold: Vec<str> = []
     /// Attempts left unanswered in a row, per conversation and route.
     priv silent: Map<str,u64>
+    /// Logins that were renewed during the turn, by the token that was refused.
+    priv renewed: Map<str,str>
     /// When the first request of the turn went out, in nanoseconds of `Clock.now`.
     priv begun: Option<u64> = .None
 }
 
 pub fn RouteState.new() -> RouteState {
-    RouteState { commands:Map.new(), pools:Map.new(), cooldowns:Map.new(), silent:Map.new() }
+    RouteState { commands:Map.new(), pools:Map.new(), cooldowns:Map.new(), silent:Map.new(), renewed:Map.new(), films:Map.new() }
 }
 
 priv fn now_seconds() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64()/1000000000 }
@@ -210,19 +224,46 @@ priv fn lease(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, id: str, pool:
     })
 }
 
-priv fn release(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, id: str, chosen: Option<(u64,str)>, hint_ms: u64 = 0, code: u64 = 0, reason: str = "")
-    needs { std.sys.Clock }
-{
+priv fn release(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, id: str, chosen: Option<(u64,str)>) {
     if chosen is .Some(pair) {
         std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state =>
             if state.pools.remove(id) is .Some(p) {
                 let current = p.clone()
-                let until = if reason == "" { 0u64 } else { current.cool_until(pair.0,now_seconds(),hint_ms,code,reason) }
-                current.release(pair.0,until)
+                current.release(pair.0,0)
                 state.pools.insert(id.clone(),move current)
             }
         })
     }
+}
+
+/// Gives back a key the provider refused and lets it rest, here and for every other process.
+priv fn rest_key(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, id: str, target: ResolvedRoute, chosen: (u64,str), e: hermes.core.ModelError, reason: str, hint_ms: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, hermes.core.Settings }
+{
+    let now = now_seconds()
+    let left = (e.reset_at ?? 0).saturating_sub(now)
+    let r = Refusal { code:e.status.to_u64(), reason:reason.clone(), text:e.message.clone(), wait_ms:if left > 0 { left*1000 } else { hint_ms }
+        model:if spares_others(target.provider,e,reason) { target.model.clone() } else { "" } }
+    let found = std.sync.Shared.with_mutex<RouteState,Option<Rest>>(cache,{ mut state =>
+        let known = state.pools.remove(id)
+        if known is .Some(p) {
+            let current = p.clone()
+            let rest = current.rest(chosen.0,now,r)
+            current.release(chosen.0,rest.until)
+            state.pools.insert(id.clone(),move current)
+            .Some(rest)
+        } else { .None }
+    })
+    let .Some(rest) = found else { return }
+    let source = ""
+    for entry in target.credentials.entries { if entry.token == chosen.1 { source = entry.source.clone() } }
+    // A login renewed during the turn is saved under its new token.
+    save_rest(target.home,target.provider,target.route.api_key,source,rest,r)
+}
+
+/// The keys of a route as this turn knows them.
+priv fn known_pool(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, id: str, pool: CredentialPool) -> CredentialPool {
+    std.sync.Shared.with_mutex<RouteState,CredentialPool>(cache,{ mut state => state.pools.lookup(id) ?? pool.clone() })
 }
 
 priv fn bench(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, id: str, reset_ms: u64, auxiliary: bool) -> u64
@@ -244,10 +285,16 @@ pub fn send_chain(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: [R
     send_from(cache,routes,0,req,retries,task,mut progress,on)?
 }
 
+priv const RECONNECTING: str = "\n\n⚠ Connection dropped mid tool-call; reconnecting…\n\n"
+
 /// Count wire calls in one outage cycle. Keep diagnostics until the whole turn fails.
 pub struct SendProgress {
     /// How long the last call took, in milliseconds.
     priv took: u64 = 0
+    /// What the last call handed on before it ended: text to read, the beginning of a tool call, anything at all.
+    priv shown: bool = false
+    priv calling: bool = false
+    priv begun: bool = false
     pub last: u64 = 0
     pub tries: u64 = 0
     pub pending: Vec<hermes.core.Event> = []
@@ -312,7 +359,7 @@ pub fn send_from(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: [Re
 
 /// The request as this route gets it.
 priv fn prepared(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, mut target: ResolvedRoute, req: hermes.core.ModelRequest, auxiliary: bool) -> hermes.core.ModelRequest
-    needs { hermes.core.Settings, std.sys.Fs }
+    needs { hermes.core.Settings, std.sys.Fs, std.sys.Process }
 {
     let request = req.clone()
     if target.model == "" { target.set_model(request.model) }
@@ -323,14 +370,38 @@ priv fn prepared(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, mut target:
         request.temperature = side_temperature(request.model,request.temperature)
     } else if target.mode == .ChatCompletions || target.mode == .CodexResponses { add_body(mut request,target.route.extra_body) }
     if target.provider == "nous" { target.route.data_use_policy = nous_data_use(request.messages) }
+    if !auxiliary && has_films(request.messages) && target.home != "" && watches(target) {
+        let id = route_id(target)
+        let (refused,sent) = std.sync.Shared.with_mutex<RouteState,(bool,Map<str,Option<FilmFile>>)>(cache,{ mut state =>
+            (state.refused.contains("$id|films"),state.films.lookup(id) ?? Map.new())
+        })
+        if !refused {
+            let _ = with_films(mut request.messages,target,mut sent)
+            std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state => state.films.insert(id.clone(),sent.clone()) })
+        }
+    }
+    if !auxiliary && has_clips(request.messages) {
+        fit_clips(mut request.messages,hears_now(target),std.sync.Shared.with_mutex<RouteState,f64>(cache,{ mut state => state.clips }))
+    }
     request.model = wire_model(target.provider,request.model)
     let slow = std.sync.Shared.with_mutex<RouteState,bool>(cache,{ mut state => state.slow.contains(target.model) })
     if !slow { hurry(mut request,target) }
     let id = route_id(target)
     let lessons = std.sync.Shared.with_mutex<RouteState,Vec<str>>(cache,{ mut state => state.refused.clone() })
+    if lessons.contains("$id|response_format") { let _ = without_fields(mut request,["response_format"]) }
+    if lessons.contains("$id|earlier clips") { let _ = drop_earlier_clips(mut request.messages) }
     use_known(mut request,std.sync.Shared.with_mutex<RouteState,Vec<Smaller>>(cache,{ mut state => state.smaller.clone() }),id)
     for reason in LASTING { if lessons.contains("$id|$reason") { let _ = leave_out(mut request,reason) } }
     request
+}
+
+/// The route refused the file of a film. Too large in sum: the films sent so far go as pictures, a later one may go whole.
+/// Otherwise it takes no film at all.
+priv fn keep_pictures(mut state: RouteState, id: str, is_size: bool) {
+    if !is_size { state.refused.push("$id|films"); return }
+    let next: Map<str,Option<FilmFile>> = Map.new()
+    for (key,_) in (state.films.lookup(id) ?? Map.new()).entries() { next.insert(key.clone(),.None) }
+    state.films.insert(id.clone(),next)
 }
 
 priv fn route_id(target: ResolvedRoute) -> str { "${target.provider}|${target.route.base_url}|${target.model}" }
@@ -343,6 +414,21 @@ priv fn adjusted(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, id: str, ta
     if !done.contains("output_budget") && lower_output(mut request,target,e,auxiliary) {
         done.push("output_budget")
         return true
+    }
+    if !done.contains("clips") && refuses_clips(e) {
+        done.push("clips")
+        let most = std.sync.Shared.with_mutex<RouteState,f64>(cache,{ mut state => state.clips })
+        if fewer_clips(mut request.messages,most) is .Some(next) {
+            std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state => state.clips = next })
+            return true
+        }
+    }
+    if e.kind == .PayloadTooLarge && !done.contains("earlier clips") {
+        done.push("earlier clips")
+        if drop_earlier_clips(mut request.messages) {
+            std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state => state.refused.push("$id|earlier clips") })
+            return true
+        }
     }
     let made = lighter(mut request,e,reason,mut done)
     if !made.is_empty() {
@@ -360,10 +446,30 @@ priv fn adjusted(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, id: str, ta
         request.temperature = .None
         return true
     }
+    let gone = drop_refused(mut request,e,auxiliary)
+    if gone != "" {
+        if gone == "response_format" { std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state => state.refused.push("$id|$gone") }) }
+        return true
+    }
     if done.contains(reason) || !repair_request(mut request,e,reason) { return false }
     done.push(reason.clone())
     if LASTING.any({ r => r == reason }) { std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state => state.refused.push("$id|$reason") }) }
     true
+}
+
+/// An allowance that is used up does not come back with the next try, so another key takes over at once.
+priv fn is_spent(e: hermes.core.ModelError) -> bool {
+    let text = e.message.lower()
+    for words in ["usage_limit_reached", "gousagelimit", "usage limit reached", "usage limit has been reached"] { if text.contains(words) { return true } }
+    false
+}
+
+/// Thoughts and blank text are no answer the user has read, so losing them loses nothing.
+pub fn is_visible(d: hermes.core.Delta) -> bool { d is .Text { value } && !value.trim().is_empty() }
+
+/// A connection that was lost, and may hold the next time.
+priv fn is_drop(e: hermes.core.ModelError) -> bool {
+    !e.retry_forbidden && !e.unreached && (e.kind == .Network || e.kind == .Timeout || (e.kind == .Malformed && !is_hollow(e)))
 }
 
 /// One call, and whether any of its answer went out. Counts the calls this route left unanswered in a row.
@@ -375,20 +481,25 @@ priv fn call_once(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, id: str, q
         request.temperature = .None
     }
     progress.tries += 1
-    let emitted = false
+    let (shown, calling, begun) = (false, false, false)
     let asked_at = std.sys.Clock.now()
     let result = try Wire.send(target,request,{ d =>
-        emitted = true
+        begun = true
+        if is_visible(d) { shown = true }
+        if d is .Tool { .. } { calling = true }
         on(d)
     })
+    progress.shown = shown
+    progress.calling = calling
+    progress.begun = begun
     progress.took = (std.sys.Clock.now()-asked_at)/1_000_000
     // An answer clears the count. A wait the user gave up after half a minute counts like a stale one.
     let was_stale = match result {
         .Ok(_) => false,
-        .Err(e) => !emitted && (e.message.starts_with("No response from provider for ")
+        .Err(e) => !begun && (e.message.starts_with("No response from provider for ")
             || e.kind == .Cancelled && std.sys.Clock.now() - asked_at >= 30_000_000_000),
     }
-    let is_answered = emitted || result is .Ok(_)
+    let is_answered = begun || result is .Ok(_)
     std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state =>
         if is_answered { let _ = state.silent.remove(quiet) }
         else if was_stale {
@@ -397,8 +508,8 @@ priv fn call_once(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, id: str, q
         }
     })
     match result {
-        .Ok(reply) => { note_limits(target.home,target.provider,200,reply.limits); (emitted, .Ok(reply.clone())) },
-        .Err(e) => (emitted, .Err(noted(target,e))),
+        .Ok(reply) => { note_limits(target.home,target.provider,200,reply.limits); (shown || calling, .Ok(reply.clone())) },
+        .Err(e) => (shown || calling, .Err(noted(target,e))),
     }
 }
 
@@ -464,6 +575,7 @@ priv fn walk_routes(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
         let repaired: Vec<str> = []
         let attempt: u64 = 0
         let rotated: u64 = 0
+        let dropped: u64 = 0
         let chosen: Option<(u64,str)> = .None
         defer release(cache,id,chosen)
         loop {
@@ -481,8 +593,10 @@ priv fn walk_routes(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
                 chosen = lease(cache,id,target.credentials)
                 if chosen is .Some(pair) { target.route.api_key = pair.1.clone() }
                 else if next { break () }
-                else { fail hermes.core.ModelError { kind:.RateLimit, message:"No available credentials for provider '${target.provider}'." } }
+                else { fail all_rest(target.provider,known_pool(cache,id,target.credentials),now_seconds()) ??
+                    hermes.core.ModelError { kind:.RateLimit, message:"No available credentials for provider '${target.provider}'." } }
             }
+            if std.sync.Shared.with_mutex<RouteState,Option<str>>(cache,{ mut state => state.renewed.lookup(target.route.api_key) }) is .Some(key) { target.route.api_key = key }
             let (emitted,result) = call_once(cache,id,quiet,target,mut request,mut progress,on)
             match result {
                 .Ok(reply) => {
@@ -503,13 +617,34 @@ priv fn walk_routes(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
                     let e = raw.clone()
                     if !target.route.api_key.is_empty() { e.message = e.message.replace(target.route.api_key,"***") }
                     e.message = e.message.replace(PROVIDER_KEY,"providers.${target.provider}.")
+                    if !auxiliary && progress.begun && (progress.calling || !progress.shown) && is_drop(e) && dropped < target.route.stream_retries {
+                        check_cancelled()?
+                        dropped += 1
+                        // No tool ran yet: the whole answer comes again, and the line says why it repeats itself.
+                        if progress.calling && !on(.Text(RECONNECTING)) { fail hermes.core.ModelError { kind:.Cancelled, message:"Stopped by the user" } }
+                        continue
+                    }
                     if emitted || e.kind == .Cancelled { fail e.clone() }
                     // A cancelled request fails like a dropped connection: nothing is tried again.
                     check_cancelled()?
                     let v = verdict(e.status,e.message,e.retry_forbidden)
                     if e.reason != "" { v.reason = e.reason.clone() }
                     else if !auxiliary && is_hollow(e) { v.reason = "invalid_response"; v.should_fallback = true }
+                    if !repaired.contains("films") && carries_films(request.messages) && (e.status == 413 || refuses_films(e)) {
+                        repaired.push("films")
+                        std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state => keep_pictures(mut state,id,e.status == 413) })
+                        request = prepared(cache,mut target,req,auxiliary)
+                        continue
+                    }
                     if adjusted(cache,id,target,mut request,e,v.reason,auxiliary,mut repaired) { continue }
+                    // A login that ran out during the turn is renewed once, before another key or model takes over.
+                    if e.status == 401 && !repaired.contains("login") {
+                        repaired.push("login")
+                        if Wire.renewed_key(target) is .Some(key) {
+                            std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state => state.renewed.insert(target.route.api_key.clone(),key.clone()) })
+                            continue
+                        }
+                    }
                     if e.kind == .ContextOverflow { fail e.clone() }
                     if e.kind == .PayloadTooLarge { e.alone = alone_too_large(request.messages,e.message); fail e.clone() }
                     let refused = e.retry_forbidden && (v.reason == "server_error" || (target.provider == "nous" && e.kind == .RateLimit))
@@ -518,7 +653,7 @@ priv fn walk_routes(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
                     let hint = e.retry_after_ms ?? retry_after_ms("",e.message,std.sys.Clock.wall()) ?? 0
                     let rotate = v.should_rotate_credential && chosen.is_some()
                     let sibling = rotate && rotated+1 < target.credentials.entries.len()
-                    if sibling && e.kind == .RateLimit && attempt == 0 && hint < 60000 && retries > 0 {
+                    if sibling && e.kind == .RateLimit && attempt == 0 && hint < 60000 && retries > 0 && !is_spent(e) && plan_window(e) == "" {
                         attempt += 1
                         progress.wait(if hint > 0 { hint } else { backoff_ms(1,base_ms,std.sys.Clock.now()) })?
                         continue
@@ -555,7 +690,7 @@ priv fn walk_routes(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
                         continue
                     }
                     if rotate {
-                        release(cache,id,chosen,hint,e.status.to_u64(),v.reason)
+                        if chosen is .Some(pair) { rest_key(cache,id,target,pair,e,v.reason,hint) }
                         chosen = .None
                         if sibling { rotated += 1; continue }
                     }

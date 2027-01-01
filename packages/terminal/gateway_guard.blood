@@ -1,0 +1,148 @@
+/// What a gateway that a service looks after asks before it lets a command or a script of its agent run.
+namespace hermes.terminal
+
+/// The whole check has as long as the command, but never less than this.
+priv const CHECK_S: u64 = 30
+priv const READ_MS: u64 = 5000
+
+/// Whether this process is such a gateway. The names in the environment pass on to every child, so the file with the
+/// gateway's process id decides. A gateway serves several profiles and writes the file in the folder of one.
+fn guards_itself(own: [EnvVar]) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if env_get(own, "_HERMES_GATEWAY") != "1" { return false }
+    let job = env_get(own, "XPC_SERVICE_NAME")
+    let launched = (job.len() > 0 && job != "0") || env_get(own, "HERMES_LAUNCHD_LABEL").starts_with("ai.hermes")
+    for name in ["HERMES_SUPERVISED_CHILD", "INVOCATION_ID", "HERMES_S6_SUPERVISED_CHILD"] { if env_get(own, name).len() > 0 { launched = true } }
+    let by_hand = std.text.ascii_lower_str(env_get(own, "HERMES_GATEWAY_EXTERNAL_SUPERVISOR").trim())
+    if !launched && !(by_hand is "1" | "true" | "yes" | "on") { return false }
+    let home = home_of(own)
+    let root = if profile_of(home) == "default" { home.clone() } else { std.path.parent(std.path.parent(home) ?? "") ?? "" }
+    let homes: Vec<str> = [home, root.clone()]
+    for entry in std.sys.Fs.list("$root/profiles") ?? [] { homes.push("$root/profiles/${entry.name}") }
+    let me = std.sys.Process.pid().to_u64()
+    homes.any({ h => hermes.core.uint_at(std.json.Value.parse(std.sys.Fs.read_text("$h/gateway.pid") ?? "") ?? .Null, "pid") == .Some(me) })
+}
+
+/// Why `command` may not run, or nothing.
+priv fn gateway_refusal(shells: std.sync.Mutex<Vec<Shell>>, own: [EnvVar], ctx: hermes.core.ToolContext, call: Call) -> Option<hermes.core.Obj>
+    needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, hermes.core.Front, hermes.core.Settings }
+{
+    if !guards_itself(own) { return .None }
+    let backend = backend_of(own)
+    let here = backend == "local"
+    // A sandbox that does not run yet is not started before the user said yes. Then only what is written here is read.
+    let shell = find_shell(shells, (ctx.task_id ?? ctx.session_id).clone())
+    if shell is .Some(s) && s.place.backend != backend { shell = .None }
+    let cwd = if call.workdir.len() > 0 { expand_home(call.workdir, own) } else if shell is .Some(s) { s.cwd.clone() } else { ctx.workdir.clone() }
+    if !cwd.starts_with("/") { cwd = std.path.join(if shell is .Some(s) { s.cwd.clone() } else { ctx.workdir.clone() }, cwd) }
+    let watch = hermes.safety.GatewayWatch.load(profile_of(home_of(own)), env_get(own, "HOME"), if here { std.sys.Process.pid().to_u64() } else { 0 }) catch { _ => return .Some(refused("Blocked: the gateway's own guard could not be loaded, so nothing runs in this gateway.", 1, "error")) }
+    let limit = std.num.max(call.timeout ?? setting_or_env(own, "TERMINAL_TIMEOUT", "terminal.timeout", 180), CHECK_S)
+    let timer = std.time.Timer.start()
+    let late = false
+    let why = watch.refusal(call.command, cwd, !here && shell is .Some(_)) { path, most, far =>
+        let left = (limit * 1000).saturating_sub(timer.elapsed_ms())
+        if left == 0 {
+            late = true
+            return .Failed { why: "the time for the check was up" }
+        }
+        let script = reading_script(path, most)
+        let time = std.num.min(left, READ_MS)
+        if !far { return read_script(path, run_child(reading_here(script, own), .Some(""), time, 64) catch { _ => return unread(path, "the guard's reader process failed to start") }) }
+        let .Some(s) = shell else { return .Nothing }
+        match run_at(s, script, false, [], time, 64) { .Ok(ran) => read_script(path, ran), .Err(_) => .Nothing }
+    }
+    if late { return .Some(refused("Terminal pre-execution guard did not finish within ${limit}s (the scripts the command runs took too long to read); the command was not run. Retry the call.", -1, "error")) }
+    match why { .Some(text) => .Some(refused(text, 1, "error")), .None => .None }
+}
+
+/// Reads in a child: a folder on a dead server then holds up the child, and closing a database here would drop the locks
+/// this process has on it. The first letter says what it is.
+priv fn reading_script(path: str, most: u64) -> str {
+    let p = quote(path)
+    "if [ -d $p ] || [ ! -e $p ]; then printf S; elif [ $p -ef /dev/null ]; then printf S; elif [ ! -f $p ]; then printf U; elif [ ! -r $p ]; then printf S; else n=$$(wc -c < $p) || exit 1; if [ \"$$n\" -gt $most ]; then head -c 8 < $p | { printf L; cat; }; else printf T; cat < $p; fi; fi; printf '\\n.'"
+}
+
+priv fn reading_here(script: str, own: [EnvVar]) -> std.sys.Command {
+    let cmd = std.sys.command("bash")
+    cmd.args = ["-c", script.clone()]
+    cmd.cwd = "/"
+    cmd.env = .Some(["PATH=${full_path(env_get(own, "PATH"), [])}", "LC_ALL=C"])
+    cmd
+}
+
+priv fn unread(path: str, why: str) -> hermes.safety.ScriptRead { .Failed { why: "`$path` could not be checked: $why" } }
+
+/// What [[hermes.terminal.reading_script]] printed.
+priv fn read_script(path: str, ran: Ran) -> hermes.safety.ScriptRead {
+    if ran.ending is .TimedOut { return .Failed { why: "`$path` could not be read within the 5 s scan time limit" } }
+    let said = ran.capture.start()
+    if said.len() < 3 || said.byte(0) >= 128 || !said.ends_with("\n.") || ran.ending is .Interrupted { return unread(path, "the guard's reader process failed") }
+    let text = said[1..said.len() - 2].clone()
+    let program = is_binary(text)
+    match said[0..1] {
+        "T" => if program { .Nothing } else if text.starts_with("SQLite format 3\0") { .Unfit { why: "`$path` is a SQLite database" } } else { .Text { text: text.replace("\0", "") } },
+        "L" => if program { .Nothing } else { .Unfit { why: "`$path` is larger than the scan can read (1 MiB per script, less when the command's scan budget is nearly spent)" } },
+        "U" => .Unfit { why: "`$path` is not a regular file (a device, FIFO or socket)" },
+        _ => .Nothing,
+    }
+}
+
+/// A compiled program or an archive, which no shell runs. Marks that are not text arrive as U+FFFD.
+priv fn is_binary(text: str) -> bool {
+    if text.starts_with("#!") { return false }
+    for mark in ["\x7fELF", "MZ", "!<arch>", "PK\x03\x04", "\x1f\u{FFFD}", "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"] { if text.starts_with(mark) { return true } }
+    false
+}
+
+/// Says whether Python code can start or signal no process: straight code over harmless modules and names it set
+/// itself. Judged from its syntax tree, for which only Python itself will do.
+priv const IS_INERT: str = r#"
+import ast, sys
+MODULES = set("base64 collections csv dataclasses datetime decimal difflib enum fractions functools hashlib html itertools json math pathlib pprint random re statistics string textwrap time unicodedata".split())
+NAMES = set("abs all any ascii bin bool bytearray bytes chr dict divmod enumerate filter float format frozenset hash hex int isinstance issubclass iter len list map max min next oct open ord pow print range repr reversed round set slice sorted str sum tuple zip None True False Exception ValueError KeyError IndexError TypeError OSError StopIteration RuntimeError".split())
+WORDS = set("os sys subprocess system popen spawn exec eval kill killpg run call check_call check_output Popen import_module builtins get_type_hints".split())
+STARTS = ("_", "exec", "spawn", "posix_spawn", "popen", "kill", "fork", "startfile", "gi_", "f_", "tb_", "cr_", "ag_")
+PLAIN = (ast.Assign, ast.AnnAssign, ast.Expr, ast.Import, ast.ImportFrom, ast.Pass, ast.With)
+NESTED = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.NamedExpr, ast.Global, ast.Nonlocal, ast.Await, ast.Yield, ast.YieldFrom, ast.AsyncWith)
+
+def sets(s):
+    if isinstance(s, (ast.Import, ast.ImportFrom)):
+        return {(a.asname or a.name).split(".")[0] for a in s.names}
+    places = []
+    if isinstance(s, ast.Assign): places = s.targets
+    elif isinstance(s, ast.AnnAssign) and s.value is not None: places = [s.target]
+    elif isinstance(s, ast.With): places = [i.optional_vars for i in s.items if i.optional_vars is not None]
+    return {n.id for p in places for n in ast.walk(p) if isinstance(n, ast.Name)}
+
+def risky(n, known):
+    if isinstance(n, NESTED): return True
+    if isinstance(n, ast.Import): return any(a.name.split(".")[0] not in MODULES for a in n.names)
+    if isinstance(n, ast.ImportFrom): return bool(n.level) or (n.module or "").split(".")[0] not in MODULES
+    if isinstance(n, ast.Name): return isinstance(n.ctx, ast.Load) and n.id not in NAMES and n.id not in known
+    return isinstance(n, ast.Attribute) and (n.attr in WORDS or n.attr.startswith(STARTS))
+
+def harmless(body, known):
+    for s in body:
+        if not isinstance(s, PLAIN): return False
+        parts = s.items if isinstance(s, ast.With) else [s]
+        if any(risky(n, known) for p in parts for n in ast.walk(p)): return False
+        known |= sets(s)
+        if isinstance(s, ast.With) and not harmless(s.body, known): return False
+    return True
+
+print("inert" if harmless(ast.parse(sys.stdin.read()).body, set()) else "live")
+"#
+
+/// Why a script of `execute_code` may not run, or nothing.
+priv fn cell_refusal(own: [EnvVar], code: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, hermes.core.Front }
+{
+    if !guards_itself(own) { return .None }
+    let watch = hermes.safety.GatewayWatch.load(profile_of(home_of(own)), env_get(own, "HOME"), 0) catch { _ => return .Some("Blocked: the gateway's own guard could not be loaded, so nothing runs in this gateway.") }
+    watch.code_refusal(code, { =>
+        let cmd = std.sys.command("python3")
+        cmd.args = ["-I", "-c", IS_INERT.clone()]
+        cmd.cwd = "/"
+        cmd.env = .Some(["PATH=${full_path(env_get(own, "PATH"), [])}", "LC_ALL=C.UTF-8"])
+        match (try run_child(cmd, .Some(code.clone()), READ_MS, 64)) { .Ok(ran) => ran.ending is .Exited && ran.capture.start().trim() == "inert", .Err(_) => false }
+    })
+}

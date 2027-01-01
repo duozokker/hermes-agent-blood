@@ -7,7 +7,7 @@ A rewrite of [Hermes Agent](https://github.com/NousResearch/hermes-agent) in
 > affiliated with this project. For the real thing, with support, apps and docs, go to
 > [hermesagent.com](https://hermesagent.com/).
 
-**Status: work in progress.** 6,062 of 7,875 upstream behaviours are proven by a test or a recorded run
+**Status: work in progress.** 6,307 of 7,875 upstream behaviours are proven by a test or a recorded run
 against the original. What is missing says "not ported yet" instead of pretending. The lists are in
 [docs/port](docs/port).
 
@@ -24,9 +24,9 @@ Proven with the built program and fake servers on one machine. No channel or pro
 | **Chat** | Streaming answers, tools with approval, resume, `/rollback`, `/pause`, `/personality`, skills and plugin commands. One question with `-z`, full screen with `--tui` |
 | **Models** | OpenAI-compatible, Anthropic, Responses, Bedrock and Gemini formats, retries, fallbacks, several keys per provider |
 | **Tools** | Files, terminal, `execute_code`, web, MCP servers with optional spend limits, a browser if Chromium is installed, language server checks after edits (off by default, as in the original) |
-| **Gateway** | IRC, Slack, Discord, Matrix, Buzz, WhatsApp, Photon, webhooks and Microsoft Graph run end to end. Telegram, Signal, Teams, LINE, Mattermost, email, ntfy, BlueBubbles, Google Chat and WhatsApp Cloud are tested one by one |
+| **Gateway** | IRC, Telegram, Slack, Discord, Matrix, Buzz, WhatsApp, Photon, webhooks and Microsoft Graph run end to end. Signal, Teams, LINE, Mattermost, email, ntfy, BlueBubbles, Google Chat and WhatsApp Cloud are tested one by one |
 | **Dashboard** | `hermes dashboard` serves a small page with chat, conversations, settings and logs, and part of the original's dashboard API |
-| **Agents** | ACP server for editors with approval of each edit, A2A server, background review, cron, kanban board |
+| **Agents** | ACP server for editors with approval of each edit, A2A server, background review, cron, kanban board, memory plugins |
 | **Safety** | Keys in tool output are hidden before a model, a log or the database sees them. Risky commands ask first |
 
 ## Build

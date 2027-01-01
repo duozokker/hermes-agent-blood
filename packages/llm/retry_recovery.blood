@@ -26,15 +26,67 @@ priv const UNSUPPORTED: [str; 10] = [
 ]
 
 /// A 400 that names `temperature` as something this model or server does not take.
-pub fn refuses_temperature(e: hermes.core.ModelError) -> bool {
+pub fn refuses_temperature(e: hermes.core.ModelError) -> bool { refuses_field(e,"temperature") }
+
+priv fn refuses_field(e: hermes.core.ModelError, name: str) -> bool {
     let text = std.text.ascii_lower_str(e.message)
-    if (e.status != 400 && e.status != 422) || !text.contains("temperature") { return false }
+    if (e.status != 400 && e.status != 422) || !text.contains(name) { return false }
     for marker in UNSUPPORTED { if text.contains(marker) { return true } }
     false
 }
 
+/// The server cannot hold an answer to a shape, whichever name it has for that. The prompt asks for the shape as well.
+priv fn refuses_shape(e: hermes.core.ModelError) -> bool {
+    if e.status != 400 && e.status != 422 { return false }
+    let text = std.text.ascii_lower_str(e.message)
+    for words in ["guided_grammar","xgrammar","compile_grammar_error","output_config.format","response mime type","response_schema","response_json_schema"] {
+        if text.contains(words) { return true }
+    }
+    if text.contains("response_format") && (text.contains("unavailable") || text.contains("json_schema")) { return true }
+    refuses_field(e,"response_format") || refuses_field(e,"output_config") ||
+        (text.contains("extra inputs are not permitted") && (text.contains("response_format") || text.contains("output_config")))
+}
+
+/// Takes the named fields out of a request. Whether one of them was there.
+pub fn without_fields(mut req: hermes.core.ModelRequest, names: [str]) -> bool {
+    let before = req.extra.len()
+    req.extra = [x.clone() for x in req.extra if !names.any({ n => n == x.0 })]
+    req.extra.len() < before
+}
+
+/// Takes what the error names out of a request: the shape of the answer, and for a side request its length. The name of
+/// what is gone, or nothing when the request had no such field.
+pub fn drop_refused(mut req: hermes.core.ModelRequest, e: hermes.core.ModelError, aux: bool) -> str {
+    if refuses_shape(e) && without_fields(mut req,["response_format"]) { return "response_format" }
+    if !aux || !(refuses_field(e,"max_tokens") || refuses_field(e,"max_completion_tokens") || refuses_field(e,"max_output_tokens")) { return "" }
+    let had = without_fields(mut req,["max_tokens","max_completion_tokens","max_output_tokens"]) || req.max_tokens.is_some()
+    req.max_tokens = .None
+    if had { "max_tokens" } else { "" }
+}
+
 /// Refusals that say something about the server, not about one request.
-priv const LASTING: [str; 2] = ["multimodal_tool_content_unsupported", "llama_cpp_grammar_pattern"]
+priv const LASTING: [str; 3] = ["multimodal_tool_content_unsupported", "llama_cpp_grammar_pattern", "role_alternation"]
+
+/// What two messages of one person say, as one content.
+priv fn joined(a: hermes.core.Content, b: hermes.core.Content) -> hermes.core.Content {
+    if a is .Empty { return b.clone() }
+    if b is .Empty { return a.clone() }
+    if a is .Text(x) && b is .Text(y) { return .Text(if x.is_empty() { y.clone() } else if y.is_empty() { x.clone() } else { "$x\n\n$y" }) }
+    let parts: Vec<std.json.Value> = []
+    for side in [a.clone(),b.clone()] {
+        match side {
+            .Parts(items) => for p in items { parts.push(p.clone()) },
+            .Text(text) => {
+                let part = hermes.core.Obj.new()
+                part.text("type","text")
+                part.text("text",text)
+                if !text.is_empty() { parts.push(hermes.core.Obj.done(move part)) }
+            },
+            .Empty => {},
+        }
+    }
+    .Parts(parts)
+}
 
 /// Takes out what such a server refuses and says how much that was.
 priv fn leave_out(mut request: hermes.core.ModelRequest, reason: str) -> u64 {
@@ -45,6 +97,19 @@ priv fn leave_out(mut request: hermes.core.ModelRequest, reason: str) -> u64 {
             if n > 0 { request.tools[i].parameters = schema }
             gone += n
         }
+        return gone
+    }
+    // Neighbouring messages of the user become one; some chat templates take no other order.
+    if reason == "role_alternation" {
+        let rows: Vec<hermes.core.Message> = []
+        for m in request.messages {
+            if m.role == .User && !rows.is_empty() && rows[rows.len()-1].role == .User {
+                let last = rows.len()-1
+                rows[last].content = joined(rows[last].content,m.content)
+                gone += 1
+            } else { rows.push(m.clone()) }
+        }
+        if gone > 0 { request.messages = move rows }
         return gone
     }
     // Pictures in a tool's answer; its text stays.
@@ -82,6 +147,7 @@ pub fn repair_request(mut request: hermes.core.ModelRequest, e: hermes.core.Mode
         let gone = leave_out(mut request,reason)
         if gone == 0 { return false }
         hermes.core.Front.emit(.Printed(if reason == "llama_cpp_grammar_pattern" { "⚠️  llama.cpp rejected tool schema grammar — stripped $gone pattern/format keyword(s), retrying..." }
+            else if reason == "role_alternation" { "⚠️  This model wants user and assistant to take turns — joined $gone neighbouring message(s) and retrying..." }
             else { "📐 Provider rejected list-type tool content — downgraded screenshots to text and retrying..." }))
         return true
     }
@@ -163,6 +229,17 @@ priv fn move_on(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, start: u64) 
     std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state => state.first = start })
 }
 
+/// How many pictures of earlier turns go again.
+priv fn replayed_pictures(cache: std.sync.Shared<std.sync.Mutex<RouteState>>) -> u64 needs { hermes.core.Settings, hermes.core.Front } {
+    let said = hermes.core.Settings.value("vision.replay_recent_images") ?? .Null
+    if said is .Null { return 3 }
+    if said.as_u64() is .Some(n) { return n }
+    let line = "⚠️ vision.replay_recent_images=${said.encode()} is not a non-negative integer (0 = off, default 3); not replaying earlier images"
+    let is_new = std.sync.Shared.with_mutex<RouteState,bool>(cache,{ mut state => if state.warnings.contains(line) { false } else { state.warnings.push(line.clone()); true } })
+    if is_new { hermes.core.Front.emit(.Printed(line)) }
+    0
+}
+
 pub fn recover_turn(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: [ResolvedRoute], request: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply
     needs { OutageStore, std.sys.Fs, std.sys.Process, Wire, hermes.core.Settings, std.sys.Clock, hermes.core.Front } fails { hermes.core.ModelError }
 {
@@ -177,6 +254,7 @@ pub fn recover_turn(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
     let cycles = hermes.core.setting_uint("agent.auto_recovery_cycles",5)
     let guard = hermes.core.setting_flag("agent.empty_response_guard.enabled",true)
     let req = request.clone()
+    wire.retire_earlier_images(mut req.messages,replayed_pictures(cache))
     wire.retire_tool_images(mut req.messages)
     let cycle: u64 = 0
     let since = 0.0
@@ -201,7 +279,7 @@ pub fn recover_turn(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
     loop {
         progress.last = start
         let outcome = try send_from(cache,routes,start,req,retries,"",mut progress,{ d =>
-            delivered = true
+            if is_visible(d) || d is .Tool { .. } { delivered = true }
             on(d)
         })
         if progress.last >= routes.len() { fail progress.failure(hermes.core.ModelError { kind:.ModelNotFound, message:"No LLM provider configured" }) }

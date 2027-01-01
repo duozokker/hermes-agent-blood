@@ -19,6 +19,11 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
 
 - `str` appends with `.push(more)`. `std.bytes.Bytes` has `.push_str`.
 - Lower-case ASCII: `std.text.ascii_lower_str(s)`. Length is `.len()`. Cut with `hermes.core.clip(s, n)`.
+- Never cut a `str` inside a letter: `text[i..i + 1]`, `text[0..1]`, `text[n - 1..n]` or `text[i..]` at every byte stops the program
+  (`utf8_boundary`, exit 101) as soon as the byte lies inside ö, é, 你 or an emoji. `bl check` says nothing and English tests never find it.
+  Compare bytes: `text.byte(i) == b'['`, `hermes.core.is_one_of(byte, "[](){}")`, `text.matches_at(at, needle)`. A large first letter is
+  `hermes.core.capital(text)`. To cut at a length, go back until `text.is_char_boundary(n)`. A place that `find` or an ASCII sign gave is fine.
+  Whatever walks over text gets a test with an umlaut or an emoji at the first place, at the last one and at the cut.
 - JSON: build with `hermes.core.Obj`, read with `hermes.core.at`, `text_at`, `text_or`, `uint_at`, `flag_at`, `items_at`.
   `Value.Object` keeps key order.
 
@@ -41,7 +46,8 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
   Two `hermes.core.beside` in one function are refused the same way; give each a function of its own. `bl check` and the tests of the
   package do not show any of this, `bl test app/gateway_scenario_tests.blood` does.
   A `with_timeout` over a `Shared` and the `release_mutex_with(…) { move x => … }` of the same value in one function give it too:
-  make the timed part and the release two functions. The tests of `app/gateway_scenario_tests.blood` find such a place in about
+  make the timed part and the release two functions. So does a `with_timeout` whose block calls a service of the program and
+  returns anything on the heap: let the value leave through a `Shared` (`ask_model` in packages/mcp/ask.blood). The tests of `app/gateway_scenario_tests.blood` find such a place in about
   five minutes, long before a full build does.
 - Inside a turn never `fork` a block that calls a service. The compiler copies everything the block can reach into one packet,
   once per use: with the layers of a turn that was over 18,000 entries and more than 48 GB while building. Use

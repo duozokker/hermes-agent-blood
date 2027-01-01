@@ -85,7 +85,36 @@ priv fn temp_root(own: [EnvVar]) -> str needs { hermes.core.Settings, std.sys.Fs
         let dir = env_get(own, name)
         if dir.starts_with("/") { return dir }
     }
-    std.path.join(home_of(own), "cache/terminal")
+    own_temp(own)
+}
+
+priv fn own_temp(own: [EnvVar]) -> str { std.path.join(home_of(own), "cache/terminal") }
+
+/// How long a folder may rest before it goes.
+priv const TEMP_REST_MS: u64 = 86_400_000
+
+/// Removes what nothing wrote into for a day: shells of programs that were killed leave their folders.
+priv fn prune_temp(root: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = wall_ms()
+    for e in std.sys.Fs.list(root) ?? [] {
+        let path = std.path.join(root, e.name)
+        if written_since(path, now.saturating_sub(TEMP_REST_MS)) { continue }
+        if is_folder(path) && !is_link(path) { std.sys.Fs.remove_tree(path) ?? () } else { std.sys.Fs.remove(path) ?? () }
+    }
+}
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) { .Ok(s) => s.kind is .Symlink, .Err(_) => true }
+}
+
+/// Whether `path` or anything below it was written at `since` or later. What cannot be read counts as written.
+priv fn written_since(path: str, since: u64) -> bool needs { std.sys.Fs } {
+    let .Ok(s) = (try std.sys.Fs.lstat(path)) else { return true }
+    if s.modified.ns < 0 || (s.modified.ns / 1_000_000).to_u64() >= since { return true }
+    if !(s.kind is .Dir) { return false }
+    let .Ok(inside) = (try std.sys.Fs.list(path)) else { return true }
+    for e in inside { if written_since(std.path.join(path, e.name), since) { return true } }
+    false
 }
 
 /// The files a login shell of this user reads that `bash -l` alone would miss.
@@ -160,7 +189,7 @@ priv fn open_shell(shells: std.sync.Mutex<Vec<Shell>>, own: [EnvVar], ctx: herme
         }
     }
     let place = match backend {
-        "docker" => match docker_place(own, ctx) {
+        "docker" => match docker_place(own, ctx, !any_shell(shells, "docker")) {
             .Ok(p) => p.clone(),
             .Err(t) => return .Err(t.clone()),
         },
@@ -181,6 +210,8 @@ priv fn open_shell(shells: std.sync.Mutex<Vec<Shell>>, own: [EnvVar], ctx: herme
     let before = ""
     if here {
         if (try std.sys.Fs.make_dir_all(root)) is .Err(e) { return .Err(Trouble { reason: "$e" }) }
+        // Only Hermes's own folder; one the user named is theirs.
+        if root == own_temp(own) && !any_shell(shells, "local") { prune_temp(root) }
         if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) { return .Err(Trouble { reason: "$e" }) }
     } else if !far {
         before = "(umask 077; mkdir $dir) || exit 1\n"
@@ -200,6 +231,10 @@ priv fn open_shell(shells: std.sync.Mutex<Vec<Shell>>, own: [EnvVar], ctx: herme
     if run_at(shell, "$before$script", true, env, LOGIN_MS, 10_000) is .Ok(ran) {
         shell.ready = ran.code == 0
         if shell.ready && here { shell.cwd = read_markers(id, ran.capture.start()).cwd ?? shell.cwd }
+    }
+    if !shell.ready && !hermes.core.Front.stopped() {
+        let probe = if here || far { "true" } else { "(umask 077; mkdir -p $dir)" }
+        if run_at(shell, probe, false, env, 15_000, 1_000) is .Ok(ran) { shell.plain = ran.code == 0 }
     }
     // A parallel call may have been first; one session has one shell.
     if find_shell(shells, shell.key) is .Some(other) {
@@ -227,16 +262,40 @@ priv fn cloud_place(shells: std.sync.Mutex<Vec<Shell>>, backend: str, own: [EnvV
 priv fn run_at(shell: Shell, script: str, login: bool, env: Vec<EnvVar>, timeout_ms: u64, window: u64, typed: Option<str> = .None) -> Result<Ran, str>
     needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Front }
 {
+    match move wait_at(shell, script, login, env, timeout_ms, window, typed, false) {
+        .Ok(waited) => .Ok(Waited.over(move waited)),
+        .Err(why) => .Err(why),
+    }
+}
+
+/// The same, for a script that may be handed over; see [[hermes.terminal.wait_for]].
+priv fn wait_at(shell: Shell, script: str, login: bool, env: Vec<EnvVar>, timeout_ms: u64, window: u64, typed: Option<str>, may_hand: bool) -> Result<Waited, str>
+    needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Front }
+{
     if shell.place.cloud is .Some(c) {
         return match (try run_there(c, shell.dir, script, login, timeout_ms, window)) {
-            .Ok(ran) => .Ok(ran.clone()),
+            .Ok(ran) => .Ok(.Over { ran: ran.clone() }),
             .Err(no) => .Err(no.why),
         }
     }
-    match (try run_sent(shell.place.send(script, login, typed is .Some(_), env), typed, timeout_ms, window)) {
-        .Ok(ran) => .Ok(ran.clone()),
+    match move (try wait_for(shell.place.send(script, login, typed is .Some(_), env), typed, timeout_ms, window, may_hand)) {
+        .Ok(waited) => .Ok(move waited),
         .Err(e) => .Err("$e"),
     }
+}
+
+/// Puts the whole of a cut output where the command ran and answers its path there; this machine's file is out of reach
+/// for it. A rented sandbox takes no input, so it keeps none.
+priv fn copy_there(shell: Shell, text: str, name: str) -> Option<str>
+    needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, hermes.core.Front }
+{
+    if shell.place.cloud is .Some(_) { return .None }
+    let dir = std.path.join(std.path.parent(shell.dir) ?? "/tmp", "hermes-results")
+    let path = std.path.join(dir, name)
+    let (d, p) = (quote(dir), quote(path))
+    let script = "umask 077; mkdir -p $d && chmod 700 $d && cat > $p && [ \"$$(wc -c < $p | tr -d ' ')\" = ${text.len()} ] || { rm -f $p; exit 1; }"
+    let .Ok(ran) = run_at(shell, script, false, [], 30_000, 1000, .Some(text.clone())) else { return .None }
+    if ran.code == 0 && ran.ending == .Exited { .Some(path) } else { .None }
 }
 
 /// A command that did not run because its backend was not there.
@@ -278,7 +337,7 @@ priv const RECREATED: str = "The execution environment was recreated while runni
 /// The full result of a foreground command, keys in upstream's order.
 priv fn report(shells: std.sync.Mutex<Vec<Shell>>, call: Call, shell: Shell, from: str, ran: Ran, timeout: u64, note: Option<str>, own: [EnvVar], recreated: bool, tip: str)
     -> hermes.core.ToolOutput
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hermes.core.CommandGuard, hermes.core.Settings }
+    needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, hermes.core.Front, hermes.core.CommandGuard, hermes.core.Settings }
 {
     // Past the kept part the marker lines are at the end of the rolling rest.
     let said = read_markers(shell.id, ran.capture.start())
@@ -287,6 +346,7 @@ priv fn report(shells: std.sync.Mutex<Vec<Shell>>, call: Call, shell: Shell, fro
     let max = hermes.core.setting_uint("tool_output.max_bytes", 50_000)
     if max == 0 { max = 50_000 }
     let shown = show(without_passwords(said.output, shell.piped), without_passwords(last.output, shell.piped), ran.capture, max, std.path.join(home_of(own), "cache/terminal-output"))
+    if shown.saved is .Some(path) && !shell.place.is_local() { shown.saved = copy_there(shell, shown.whole, std.path.file_name(path) ?? "") }
     let text = shown.text.clone()
     text.push(ending_line(ran.ending, timeout))
     if !tip.is_empty() && (asked_for_password(said.output) || asked_for_password(last.output)) { text.push(tip) }
@@ -335,14 +395,71 @@ priv fn report(shells: std.sync.Mutex<Vec<Shell>>, call: Call, shell: Shell, fro
     answer(move o)
 }
 
-/// Runs a command to its end in the session's shell.
-priv fn run_foreground(shells: std.sync.Mutex<Vec<Shell>>, own: [EnvVar], ctx: hermes.core.ToolContext, call: Call, note: Option<str>)
+priv const YIELDED: str = "The user sent a message while this command was running, so it was moved to the background WITHOUT being killed and is still running. You will be notified when it exits (notify_on_complete). Read the user's message and respond to it now; use process_manage(action='poll'|'wait'|'log', session_id=...) to check on this command."
+
+/// Makes a background process of a command the user did not want to wait for.
+priv fn hand_over(jobs: std.sync.Mutex<Vec<Tracked>>, own: [EnvVar], ctx: hermes.core.ToolContext, call: Call, shell: Shell, from: str, move child: std.sys.IoChild, capture: Capture)
     -> hermes.core.ToolOutput
     needs {
-        http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, hermes.core.Front,
-        hermes.core.Settings, hermes.core.CommandGuard
+        std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, hermes.core.Settings, hermes.core.CommandGuard,
+        pty.PtySys, std.os.Libc
     }
 {
+    look_after(jobs)
+    prune(jobs)
+    let id = "proc_${token(6)}"
+    let job = Job.new(id, call.command, from, ctx.task_id ?? ctx.session_id, ctx.session_id, false, false)
+    job.notify = can_notify(ctx) || ctx.depth > 0
+    job.shell = shell.id.clone()
+    job.piped = shell.piped.clone()
+    job.belongs_to(own)
+    let now = wall_ms()
+    job.had_printed(capture.start(), now)
+    if capture.overflowed() { job.had_printed(capture.end(), now) }
+    let max = hermes.core.setting_uint("tool_output.max_bytes", 50_000)
+    if max == 0 { max = 50_000 }
+    let shown = show(without_passwords(read_markers(shell.id, capture.start()).output, shell.piped), without_passwords(capture.end(), shell.piped), capture, max, std.path.join(home_of(own), "cache/terminal-output"))
+    let pid = match (try attend_job(jobs, move job, .Piped { child: move child })) {
+        .Ok(p) => p,
+        .Err(e) => return failed(refused("Command execution failed: $e", -1, "")),
+    }
+    note_started(jobs, id, pid)
+    let o = hermes.core.Obj.new()
+    o.text("output", shown.text)
+    o.null("exit_code")
+    o.null("error")
+    o.text("status", "yielded_to_background")
+    o.text("session_id", id)
+    o.uint("pid", pid)
+    o.flag("notify_on_complete", true)
+    o.text("note", YIELDED)
+    answer(move o)
+}
+
+/// How often a command that could not even be started is tried again, after 2, 4 and 8 seconds.
+priv const MORE_STARTS: u64 = 3
+/// One argument of a program may not be longer on Linux, however often it is tried.
+priv const LONGEST_ARGUMENT: u64 = 130_000
+
+/// Waits before start number `n`; the user may end the wait.
+priv fn rest_before(n: u64) -> bool needs { std.sys.Clock, hermes.core.Front } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < 1000u64 << n {
+        if hermes.core.Front.stopped() { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    true
+}
+
+/// Runs a command to its end in the session's shell, or until the user corrects the turn.
+priv fn run_foreground(shells: std.sync.Mutex<Vec<Shell>>, jobs: std.sync.Mutex<Vec<Tracked>>, own: [EnvVar], ctx: hermes.core.ToolContext, call: Call, note: Option<str>)
+    -> hermes.core.ToolOutput
+    needs {
+        http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, hermes.core.Front,
+        hermes.core.Settings, hermes.core.CommandGuard, pty.PtySys, std.os.Libc
+    }
+{
+    let starts = 0u64
     let timeout = call.timeout ?? setting_or_env(own, "TERMINAL_TIMEOUT", "terminal.timeout", 180)
     let recreated = false
     let stood: Option<str> = .None
@@ -359,9 +476,17 @@ priv fn run_foreground(shells: std.sync.Mutex<Vec<Shell>>, own: [EnvVar], ctx: h
         let env: Vec<EnvVar> = if shell.place.is_local() { child_env(own, ctx) } else { [] }
         let ready = unlock_sudo(shells, mut shell, own, env, call.command)
         let script = command_script(ready.command, shell.id, snap, from, call.workdir.len() == 0)
-        match run_at(shell, script, !shell.ready, env, timeout.saturating_mul(1000), 50_000, ready.lines) {
-            .Err(e) => return failed(refused("Command execution failed: $e", -1, "")),
-            .Ok(ran) => {
+        match move wait_at(shell, script, needs_login(shell), env, timeout.saturating_mul(1000), 50_000, ready.lines, shell.place.is_local()) {
+            .Err(e) => {
+                // It never ran. A rented sandbox is another matter: there only the answer may be lost.
+                if starts < MORE_STARTS && shell.place.cloud is .None && script.len() < LONGEST_ARGUMENT {
+                    starts += 1
+                    if rest_before(starts) { continue }
+                }
+                return failed(refused("Command execution failed: $e", -1, ""))
+            },
+            .Ok(.Handed { child, capture }) => return hand_over(jobs, own, ctx, call, shell, from, move child, capture),
+            .Ok(.Over { ran }) => {
                 if shell.place.backend == "docker" && ran.code != 0 && !recreated && container_gone(ran.capture.start(), shell.place.container) {
                     recreated = true
                     stood = .Some(shell.cwd.clone())
@@ -487,6 +612,7 @@ pub fn terminal(shells: std.sync.Mutex<Vec<Shell>>, jobs: std.sync.Mutex<Vec<Tra
             background = true
         }
     }
+    if gateway_refusal(shells, own, ctx, call) is .Some(o) { return failed(o.clone()) }
     if bad_workdir(call.workdir) is .Some(why) { return failed(refused(why, -1, "blocked")) }
     if backend_of(own) == "local" && call.workdir.len() > 0 && !is_folder(expand_home(call.workdir, own)) {
         let o = refused("workdir ${call.workdir} does not exist or is not accessible; the command did not run. Create it first or pass an existing directory.", 126, "error")
@@ -514,7 +640,7 @@ pub fn terminal(shells: std.sync.Mutex<Vec<Shell>>, jobs: std.sync.Mutex<Vec<Tra
         return failed(move o)
     }
     if background { return run_background(shells, jobs, own, ctx, call, launch, note) }
-    run_foreground(shells, own, ctx, call, note)
+    run_foreground(shells, jobs, own, ctx, call, note)
 }
 
 priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.list(path)) is .Ok(_) }

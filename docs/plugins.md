@@ -10,7 +10,7 @@ One process per plugin and profile home runs in the plugin directory with PATH, 
 | --- | --- | --- |
 | `register` | `name` (registry key), `profile_name`, `data_dir`, `settings` (resolved snapshot or null), `env` (the set values of `requires_env` and `optional_env`) | Object with optional registrations described below |
 | `hook` | `name`, `payload` (upstream keyword arguments) | Directive, replacement string, or null |
-| `tool` | `tool_name`, `args`, `session_id`, `tool_call_id`, `task_id` | JSON value returned to the model |
+| `tool` | `tool_name`, `args`, `session_id`, `tool_call_id`, `task_id` | A text or an object for the model, or `{"_multimodal":true,"content":[…],"text_summary":…}` with pictures. A list, a number or null is told as a mistake of the plugin |
 | `middleware` | `name`, `payload` | Object replacing `args` for tool_request or `request` for llm_request, or null |
 | `context_reference` | `prefix`, `value` | JSON value for the reference |
 | `command` | `name`, `raw_args` | Reply string, null, a choice request or a settings change |
@@ -43,6 +43,10 @@ Every answer is about the plugin that asks and the conversation it works for.
 | `ctx.facts` | | `profile_name`, `process_role`, `session_id`, `session_cwd`, `session_surface`, `session_source`, `turn_origin`, `in_delegated_child`, `fork_origin` |
 | `ctx.inventory`, `ctx.has_capability` | `capability` | Installed plugins and tools; true or false |
 | `ctx.redact_text`, `ctx.tool_interrupted` | `text` | The text without secrets; whether the turn was stopped |
+| `ctx.current_cron_execution` | | In the run of a scheduled job `job_id`, `job_name`, `execution_id`, `source`, `scheduled_instant`, `started_at`, `profile`; else null |
+| `ctx.cron_delivery_platforms` | `job_id` (without it the job that runs) | The platforms a job's output goes to, or null. Never a chat |
+| `ctx.cron_agent_scheduling_allowed` | | True when `cron.allow_agent_scheduling` is on |
+| `ctx.cron_ensure_named_job` | `name`, `prompt`, `schedule`, `repeat`, `deliver`, `enabled_toolsets` | The job with this name, made when there is none |
 | `ctx.ask_choice` | `question`, `choices` | The value picked, or null. Only in a slash command |
 | `ctx.request_approval` | `action`, `reason`, `rule_key` | True for a yes to this one act. Only in a tool call |
 | `ctx.emit` | `event`, `payload` | How many plugins hear of it |
@@ -211,3 +215,28 @@ Only `command:` events wait for the answer, ten seconds at most. The first that 
 The board is a plugin in upstream and part of this program. Its requests are below `/api/plugins/kanban/`, its news come over the WebSocket `/api/plugins/kanban/events`. Both need the sign-in of the dashboard, like every other route there.
 
 **All profiles of an installation share the same boards.** Whoever may sign in to the dashboard sees and changes every card, whichever profile made it, as in upstream. `profile` in the address of a request picks only whose settings, home channels and `plugins.disabled` count. A profile that lists `kanban` in `plugins.disabled` answers 404 and closes the socket with 1008. To keep work apart use boards of their own, or an installation of its own (`HERMES_KANBAN_HOME`).
+
+## Memory providers
+
+A plugin with `kind: exclusive` in its `plugin.yaml` can be the external memory of a profile. It lies in `plugins/NAME/` and is chosen with `memory.provider: NAME` in config.yaml or `hermes memory setup NAME`. It gets the text of the conversation, so it is started only when it is chosen, and only one is. `plugins.disabled` turns it off.
+
+It starts with `register` like every plugin and may register commands, skills and hooks. Everything else is the method `provider` with `{kind: "memory", name, session_id, method, args}`. One process serves all conversations of the profile, told apart by `session_id`. It is an empty text for calls about no conversation.
+
+| `method` | `args` | result |
+| --- | --- | --- |
+| `is_available` | `{}` | `true` when it can work. Look at settings only, no network |
+| `unavailable_reason` | `{}` | A sentence for the user |
+| `system_prompt_block` | `{}` | Text that never changes, for the system prompt |
+| `get_tool_schemas` | `{}` | List of `{name, description, parameters}`. They belong to the toolset `memory` |
+| `initialize` | `session_id`, `hermes_home`, `platform`, `agent_context` (`primary` or `cron`), `resumed`, `message_count` | Ignored. Comes once for a conversation, and again after a failure |
+| `on_turn_start` | `turn_number`, `message`, `previous_message`, `model`, `author_id`, `author_name`, `author_is_bot` | Ignored |
+| `prefetch` | `query`, `session_id` | What it recalls, as text. Not asked for a greeting or a thank-you |
+| `sync_turn` | `user_content`, `assistant_content`, `session_id`, `messages` | Ignored. Not sent for a turn that was stopped or failed |
+| `queue_prefetch` | `query`, `session_id` | Ignored |
+| `handle_tool_call` | `tool_name`, `args`, `session_id`, `hermes_home`, `agent_identity` | JSON as text |
+| `on_memory_write` | `action` (`add`, `replace`, `remove`), `target`, `content`, `metadata` | Ignored. The built-in memory saved a note |
+| `on_delegation` | `task`, `result`, `child_session_id` | Ignored |
+| `on_session_end` | `messages` | Ignored. A chat of the gateway ended for good |
+| `shutdown` | `{}` | Ignored. Hermes ends |
+
+The user waits for `initialize`, `on_turn_start` and `prefetch`, eight seconds each at most. When one fails or takes longer, the turn goes on without the provider, the user is told once, and nobody asks it for a minute. The calls after a turn wait in a line behind the answer. Known secrets and the provider's own key are blanked in everything it is sent.

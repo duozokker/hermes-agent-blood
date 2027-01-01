@@ -1,0 +1,153 @@
+/// Keeps the recordings of a conversation inside what a request may carry. Every request sends the earlier ones again,
+/// and OpenAI takes 64 MiB of decoded audio at most; the numbers are those of upstream's `audio_eviction_policy.py`.
+namespace hermes.llm
+
+/// Twenty minutes, about 58 MB at 24 kHz.
+priv const CLIP_SECONDS: f64 = 1200.0
+priv const CLIP_GONE: str = "an earlier clip was removed to stay under the request's audio limit"
+priv const CLIP_UNHEARD: str = "this model does not take audio input"
+priv const CLIP_EARLIER: str = "sent earlier in this chat and not visible in this request; if asked about it, say you cannot see or hear it now, never guess"
+priv const CLIP_HINT: str = "[Audio attached at: "
+priv const FILM_HINT: str = "[Video attached at: "
+
+priv struct Clip {
+    row: u64
+    part: u64
+    seconds: f64
+    /// The length was measured when the file was attached, not guessed from its size.
+    is_known: bool = false
+    path: str = ""
+}
+
+/// `3.1s` or `8m00s`, as the note beside a recording has it.
+priv fn clip_length(label: str) -> Option<f64> {
+    let text = std.text.strip_suffix(label.trim(), "s") ?? return .None
+    let parts = text.split("m")
+    let minutes = if parts.len() == 2 { std.num.parse_u64(parts[0]) ?? return .None } else { 0 }
+    let seconds = std.num.parse_f64(parts[parts.len() - 1]) ?? return .None
+    .Some(minutes.to_f64() * 60.0 + seconds)
+}
+
+/// The files that the notes of a message name, with their lengths.
+priv fn clip_notes(text: str, hint: str = CLIP_HINT) -> Vec<(str, Option<f64>)> {
+    let out: Vec<(str, Option<f64>)> = []
+    for line in text.split("\n") {
+        let .Ok(rest) = try std.text.strip_prefix(line.trim(), hint) else { continue }
+        let inner = std.text.strip_suffix(rest, "]") ?? continue
+        let cut = inner.split(" | ")
+        if cut.len() < 2 { out.push((inner.clone(), .None)); continue }
+        let label = cut[cut.len() - 1].clone()
+        out.push((inner[0..inner.len() - label.len() - 3].clone(), clip_length(label)))
+    }
+    out
+}
+
+/// Every recording of a request, oldest first.
+priv fn clips_in(rows: Vec<hermes.core.Message>) -> Vec<Clip> {
+    let out: Vec<Clip> = []
+    for i in 0..rows.len() {
+        let .Parts(parts) = rows[i].content else { continue }
+        if !parts.any({ p => hermes.compact.is_audio(p) }) { continue }
+        let notes: Vec<(str, Option<f64>)> = []
+        let films: Vec<(str, Option<f64>)> = []
+        for p in parts {
+            notes.append_move(clip_notes(hermes.core.text_or(p, "text", "")))
+            films.append_move(clip_notes(hermes.core.text_or(p, "text", ""), FILM_HINT))
+        }
+        let at: u64 = 0
+        let (film, film_ends): (str, u64) = ("", 0)
+        for j in 0..parts.len() {
+            if hermes.core.film_named(parts[j]) is .Some(path) { film = path; film_ends = hermes.core.film_end(parts, j) }
+            if !hermes.compact.is_audio(parts[j]) { continue }
+            if j < film_ends {
+                let track = Clip { row: i, part: j, seconds: hermes.compact.audio_tokens(parts[j]).to_f64() / 10.0, path: film.clone() }
+                for (path, length) in films { if path == film && length is .Some(n) { track.seconds = n; track.is_known = true } }
+                out.push(track)
+                continue
+            }
+            let clip = Clip { row: i, part: j, seconds: hermes.compact.audio_tokens(parts[j]).to_f64() / 10.0 }
+            if at < notes.len() {
+                clip.path = notes[at].0.clone()
+                if notes[at].1 is .Some(n) { clip.seconds = n; clip.is_known = true }
+            }
+            at += 1
+            out.push(clip)
+        }
+    }
+    out
+}
+
+priv fn leave_out_clips(mut rows: Vec<hermes.core.Message>, gone: Vec<Clip>, why: str) {
+    for clip in gone {
+        let .Parts(parts) = rows[clip.row].content else { continue }
+        let kept = parts.clone()
+        let note = hermes.core.Obj.new()
+        note.text("type", "text")
+        note.text("text", "[audio omitted: $why${if clip.path == "" { "" } else { "; file at ${clip.path}" }}]")
+        kept[clip.part] = hermes.core.Obj.done(move note)
+        rows[clip.row].content = .Parts(kept)
+    }
+}
+
+/// How many of the oldest recordings go. Once the sum passes `most`, they go down to half of it in one step, so the
+/// request stays as it was for a while. Every earlier state of the conversation counts: what went never comes back.
+priv fn clips_to_retire(clips: Vec<Clip>, most: f64) -> u64 {
+    let gone: u64 = 0
+    for end in 1..clips.len() + 1 {
+        // The recordings of one message were sent together.
+        if end < clips.len() && clips[end].row == clips[end - 1].row { continue }
+        let sum = 0.0
+        for k in gone..end { sum += clips[k].seconds }
+        if sum <= most { continue }
+        let kept = 0.0
+        let first = end
+        while first > gone {
+            let c = clips[first - 1]
+            // The newest goes only when it is known to be too long by itself.
+            if kept + c.seconds > most * 0.5 && (first < end || (c.is_known && c.seconds > most)) { break }
+            kept += c.seconds
+            first -= 1
+        }
+        gone = first
+    }
+    gone
+}
+
+/// The recordings of a request as its route can take them: none where the model does not hear, else the newest.
+priv fn fit_clips(mut rows: Vec<hermes.core.Message>, hears: bool, most: f64) {
+    let clips = clips_in(rows)
+    if clips.is_empty() { return }
+    if !hears { leave_out_clips(mut rows, clips, CLIP_UNHEARD); return }
+    let gone = clips_to_retire(clips, most)
+    leave_out_clips(mut rows, clips[0..gone].to_vec(), CLIP_GONE)
+}
+
+priv fn has_clips(rows: Vec<hermes.core.Message>) -> bool {
+    rows.any({ m => m.content is .Parts(parts) && parts.any({ p => hermes.compact.is_audio(p) }) })
+}
+
+priv fn refuses_clips(e: hermes.core.ModelError) -> bool {
+    let text = e.message.lower()
+    text.contains("audio_too_large") || text.contains("audio input is too large")
+}
+
+/// After a refusal for the sum of the recordings: the smaller sum to hold from now on, when something went.
+priv fn fewer_clips(mut rows: Vec<hermes.core.Message>, most: f64) -> Option<f64> {
+    let clips = clips_in(rows)
+    let sum = 0.0
+    for c in clips { sum += c.seconds }
+    let next = std.num.max((if sum < most { sum } else { most }) * 0.5, 1.0)
+    let gone = clips_to_retire(clips, next)
+    if gone == 0 { return .None }
+    leave_out_clips(mut rows, clips[0..gone].to_vec(), CLIP_GONE)
+    .Some(next)
+}
+
+/// After a refusal for the size of the whole request: recordings of earlier messages become a note. `false`: there was none.
+priv fn drop_earlier_clips(mut rows: Vec<hermes.core.Message>) -> bool {
+    let newest = rows.len()
+    while newest > 0 && rows[newest - 1].role != .User { newest -= 1 }
+    let earlier = clips_in(rows).filter({ c => c.row + 1 < newest })
+    leave_out_clips(mut rows, earlier, CLIP_EARLIER)
+    !earlier.is_empty()
+}

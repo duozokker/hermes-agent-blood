@@ -4,8 +4,8 @@ fn date_label(stamp: std.time.Timestamp) -> str needs { std.sys.Clock } {
     std.time.format_civil(std.time.at_offset(stamp, std.sys.Clock.zone_offset(stamp) ?? 0), "%Y-%m-%d %H:%M")
 }
 
-/// Recheck eligibility inside the write transaction. Never widen a filter or
-/// delete part of a compression chain, an active session or a fork's parent.
+/// The sessions the filter selects. A part of a compressed conversation goes only when every later part goes with it: a
+/// chat in use must not lose its beginning. An archive finds a conversation by its newest part and takes all of it along.
 priv fn candidates(mut db: bsqlite.Database, profile: str, f: Retention, archive: bool) -> Vec<str>
     needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let where_clause = std.text.join(f.clauses," AND ")
@@ -15,20 +15,32 @@ priv fn candidates(mut db: bsqlite.Database, profile: str, f: Retention, archive
         SELECT s.id FROM sessions s
         WHERE (s.profile_name IS NULL OR s.profile_name=?1)
           AND s.turn_started_at IS NULL
-          AND s.parent_session_id IS NULL
-          AND NOT EXISTS (SELECT 1 FROM sessions c WHERE c.parent_session_id=s.id)
           AND s.id NOT IN (SELECT conversation_id FROM session_turn_leases WHERE expires_at>?2)
           AND s.id NOT IN (SELECT session_id FROM compression_locks WHERE expires_at>?2)
-          AND s.id NOT IN (SELECT target_session_id FROM session_admissions)
-          AND s.id NOT IN (SELECT session_id FROM worker_executions)
+          AND s.id NOT IN (SELECT target_session_id FROM session_admissions WHERE status<>'terminal')
+          AND s.id NOT IN (SELECT session_id FROM worker_executions WHERE status<>'terminal')
           AND $where_clause
         ORDER BY s.started_at,s.id
         """, params)?
+    let found: Set<str> = Set.new()
+    for row in rows.rows { if row.vals[0].as_str() is .Some(id) { found.insert(id.clone()) } }
+    let pinned: Set<str> = Set.new()
+    if f.clauses.contains("s.pinned=0") {
+        for row in db.query("SELECT id FROM sessions WHERE pinned=1")?.rows { if row.vals[0].as_str() is .Some(id) { pinned.insert(id.clone()) } }
+    }
     let ids: Vec<str> = []
     for row in rows.rows {
         let id = row.vals[0].as_str() ?? continue
-        if !archive && hermes.store.lineage(mut db, id)?.len() != 1 { continue }
-        ids.push(id)
+        let chain = hermes.store.lineage(mut db, id)?
+        if chain.any({ part => pinned.contains(part) }) { continue }
+        let later = false
+        let stays = false
+        for part in chain {
+            if later && !found.contains(part) { stays = true }
+            if part == id { later = true }
+        }
+        if !later || (archive && chain[chain.len() - 1] != id) || (!archive && stays) { continue }
+        ids.push(id.clone())
     }
     ids
 }
@@ -57,6 +69,7 @@ priv fn spared(mut db: bsqlite.Database, profile: str, f: Retention, archive: bo
 fn retention_command(mut db: bsqlite.Database, args: hermes.cli.Invocation, profile: str) -> hermes.cli.Outcome
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, hermes.core.Hooks } fails { bsqlite.Error } {
     let archive = args.path == "sessions archive"
+    if !archive && args.has("never_active") { return never_active_command(mut db, args, profile)? }
     for key in args.values.keys() {
         if !["yes","dry_run","source","older_than","newer_than","before","after","title","end_reason","cwd","min_messages","max_messages",
             "model","provider","user","chat_id","chat_type","branch","min_tokens","max_tokens","min_tool_calls","max_tool_calls",
@@ -85,26 +98,84 @@ fn retention_command(mut db: bsqlite.Database, args: hermes.cli.Invocation, prof
         }
         if !["y", "yes"].to_vec().contains((reply ?? "").lower()) { return hermes.cli.Outcome { text: "Cancelled." } }
     }
-    let done = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        if candidates(mut tx, profile, filters, archive)? != ids { return false }
-        for id in ids {
-            let key = bsqlite.OwnedVal.text(id)
-            if archive { let _ = tx.exec_params("UPDATE sessions SET archived=1 WHERE id=?", [key.clone()])? }
-            else {
-                hermes.store.retire_spillover(mut tx, id)?
-                let _ = tx.exec_params("DELETE FROM messages WHERE session_id=?", [key.clone()])?
-                let _ = tx.exec_params("DELETE FROM sessions WHERE id=?", [key.clone()])?
+    let taken: Vec<str> = []
+    let done = try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+            if candidates(mut tx, profile, filters, archive)? != ids { return false }
+            for id in ids {
+                if !archive {
+                    hermes.store.drop_session(mut tx, id)?
+                    continue
+                }
+                for part in hermes.store.lineage(mut tx, id)? {
+                    let _ = tx.exec_params("UPDATE sessions SET archived=1 WHERE id=?", [bsqlite.OwnedVal.text(part)])?
+                    taken.push(part.clone())
+                }
             }
-        }
-        true
-    })?
+            true
+        })?
+    } catch {
+        hermes.store.Error.Invalid(_) => return command_error("A session of this selection is still at work. Nothing was changed."),
+        hermes.store.Error.Conflict { .. } | hermes.store.Error.Version(_) | hermes.store.Error.TooLarge(_) => return command_error("The session store refused the change. Nothing was changed."),
+        _ => ?,
+    }
     if !done { return command_error("Session selection changed. Review the matching sessions again.") }
     // What a delete owes after its commit: the plugin hook, spilled results and transcript files.
     let home = hermes.store.store_home_of(mut db)?
     let files = std.path.join(home, "sessions")
-    hermes.store.emit_session_deleted(ids, if archive { "archive" } else { "prune" }, profile, .None, .Some(files.clone()))
+    hermes.store.emit_session_deleted(if archive { taken } else { ids }, if archive { "archive" } else { "prune" }, profile, .None, .Some(files.clone()))
     if archive { return hermes.cli.Outcome { text: "Archived ${ids.len()} session(s). They're hidden from listings but fully recoverable (nothing was deleted)." } }
     let _ = try hermes.store.collect_retired_spillover(mut db, home)
     hermes.store.remove_session_files(files, ids)
     hermes.cli.Outcome { text: "Pruned ${ids.len()} session(s)." }
+}
+
+/// `sessions prune --never-active`: chats that were opened in a messenger and never used.
+fn never_active_command(mut db: bsqlite.Database, args: hermes.cli.Invocation, profile: str) -> hermes.cli.Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, hermes.core.Hooks } fails { bsqlite.Error } {
+    let days = 30.0
+    if args.has("older_than") {
+        let given = args.value("older_than")
+        days = (duration_seconds(given) ?? return hermes.cli.Outcome { code: 1, text: "Error: --older-than '$given' is not a duration. Use a bare number of days or a form like '2d' / '1w'." }) / 86400.0
+    }
+    let ids = hermes.store.never_active(mut db, days)?
+    let age = if days == days.to_u64().to_f64() { "${days.to_u64()}" } else { "$days" }
+    if ids.is_empty() { return hermes.cli.Outcome { text: "No never-active keyed sessions older than $age day(s)." } }
+    let rows: Vec<(f64, str)> = []
+    for id in ids {
+        let row = db.query_params("SELECT started_at,source,session_key FROM sessions WHERE id=?", [bsqlite.OwnedVal.text(id)])?
+        if row.is_empty() { continue }
+        let v = row.rows[0].vals
+        let start = hermes.store.real(v[0])
+        let source = v[1].as_str() ?? "-"
+        rows.push((start, "  $id  ${hermes.ops.pad(date_label(std.time.Timestamp { ns: (start * 1000000000.0).to_i64() }), 17)} ${hermes.ops.pad(source, 10)} ${v[2].as_str() ?? "-"}"))
+    }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    hermes.ops.say("${ids.len()} never-active keyed session(s) older than $age day(s) — no messages, tokens, tool calls or title:")
+    let limit = if args.has("dry_run") { rows.len() } else { std.num.min(15u64, rows.len()) }
+    for i in 0..limit { hermes.ops.say(rows[i].1) }
+    if limit < rows.len() { hermes.ops.say("  … ${rows.len() - limit} more") }
+    if args.has("dry_run") { return hermes.cli.Outcome { text: "Dry run — nothing deleted." } }
+    if !args.has("yes") {
+        let reply = hermes.cli.console_line("Delete ${ids.len()} session(s)? [y/N] ")
+        if reply.is_none() && !std.sys.Stdio.is_tty(0) {
+            return hermes.cli.Outcome { code: 1, text: "No answer on a non-interactive stdin; nothing was changed. Pass --yes to run it unattended." }
+        }
+        if !["y", "yes"].to_vec().contains((reply ?? "").lower()) { return hermes.cli.Outcome { text: "Aborted." } }
+    }
+    let home = hermes.store.store_home_of(mut db)?
+    let _ = db.exec("INSERT OR IGNORE INTO runtime_epoch(singleton,epoch,instance_id) VALUES(1,1,'rpc-maintenance')")?
+    let epoch: i64 = db.query("SELECT epoch FROM runtime_epoch WHERE singleton=1")?.rows[0].vals[0].as_i64() ?? 1
+    let (gone, routes, kept): (Vec<str>, u64, u64) = ([], 0, 0)
+    for id in ids {
+        let to = hermes.store.routes_to(mut db, id)?
+        let list: Option<Vec<str>> = try hermes.store.delete_sessions(mut db, epoch, profile, [id.clone()], true, true, std.path.join(home, "sessions"))
+        let parts = list ?? []
+        if parts.is_empty() { kept += 1; continue }
+        for part in parts { gone.push(part.clone()) }
+        routes += to
+    }
+    hermes.store.emit_session_deleted(gone, "delete", profile, if gone.len() == 1 && kept == 0 { .Some(gone[0].clone()) } else { .None }, .Some(std.path.join(home, "sessions")))
+    let skipped = if kept > 0 { "\nSkipped $kept session(s) with a live turn or compression lock." } else { "" }
+    hermes.cli.Outcome { text: "Deleted ${gone.len()} never-active session(s) and $routes stale routing entr(ies).$skipped" }
 }

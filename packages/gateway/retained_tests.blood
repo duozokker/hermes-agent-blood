@@ -1,0 +1,213 @@
+namespace hermes.gateway
+
+/// A gateway that came after `name` stopped without a word.
+priv fn after(p: Profile, name: str) -> Gateway needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error, hermes.store.Error } {
+    let db = hermes.store.open(p.database())?
+    defer bsqlite.Database.close(move db)
+    let g = Gateway { profile: p.clone(), authority_epoch: hermes.store.begin_epoch(mut db, name)?, ready: ["telegram"] }
+    g.recover()?
+    g
+}
+
+priv fn with_file(text: str, path: str, name: str) -> Inbound {
+    let item = hermes.core.Obj.new()
+    item.text("path", path)
+    item.text("mime", "application/pdf")
+    item.text("name", name)
+    item.flag("inlined", false)
+    let m = question(text)
+    m.attachments = [hermes.core.Obj.done(move item)]
+    m
+}
+
+priv fn stands(p: Profile) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error, hermes.store.Error } {
+    let db = hermes.store.open(p.database(), .Reader)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT request_id || ' ' || status || ' ' || coalesce(outcome,'') FROM session_admissions ORDER BY seq")?
+    [row.vals[0].as_str() ?? "" for row in rows.rows]
+}
+
+priv fn written(path: str, days: i64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: std.sys.Clock.wall().ns - days * 86_400_000_000_000 } })?
+}
+
+test "a message on record when the process stops runs once in the next one, also when the channel brings it again" {
+    provide { Quiet, std.sys.Host } {
+        std.r#test.with_temp_dir("once", { home =>
+            let p = Profile { name: "default", home: home.clone() }
+            p.env.insert("TELEGRAM_ALLOWED_USERS", "7")
+            let wire = std.sync.Shared.new_mutex(Wire { answers: [] })
+            defer std.sync.Shared.release_mutex(move wire)
+            provide { Scripted(wire, p.database()) } {
+                // Stopped between the record of the message and the start of its turn: the channel never heard that it arrived.
+                let first = after(p, "first")?
+                first.receive(question("once"))
+                assert first.pending.len() == 1
+                let second = after(p, "second")?
+                second.receive(question("once"))
+                assert second.pending.len() == 1
+                let .Some(turn) = second.claim() else { fail std.sys.io(.Invalid, "claim") }
+                assert turn.text == "once" && second.claim().is_none()
+                // Stopped between the start of the turn and its end: nobody knows what it did, so it never runs again.
+                let third = after(p, "third")?
+                third.receive(question("once"))
+                assert third.pending.is_empty() && third.claim().is_none()
+                assert stands(p)? == ["m-once terminal interrupted"].to_vec()
+                third.receive(question("more"))
+                let .Some(more) = third.claim() else { fail std.sys.io(.Invalid, "more") }
+                assert more.text == "more" && more.session_id == turn.session_id
+                // And the one that stopped cannot end its turn afterwards.
+                second.finish(turn.turn_id, hermes.core.TurnReport { ending: .Answered, text: "stale" })
+                assert second.closing && std.sync.Shared.with_mutex(wire) { mut w => !w.sent.contains("stale") }
+            }
+        })?
+    }
+}
+
+test "words a turn hands back outlive a process that stops before or after the end of the turn is on record" {
+    provide { Quiet, std.sys.Host } {
+        for is_settled in [false, true] {
+            std.r#test.with_temp_dir("left", { home =>
+                let p = Profile { name: "default", home: home.clone() }
+                p.env.insert("TELEGRAM_ALLOWED_USERS", "7")
+                let wire = std.sync.Shared.new_mutex(Wire { answers: [] })
+                defer std.sync.Shared.release_mutex(move wire)
+                provide { Scripted(wire, p.database()) } {
+                    let first = after(p, "first")?
+                    first.receive(question("work"))
+                    let .Some(turn) = first.claim() else { fail std.sys.io(.Invalid, "claim") }
+                    first.receive(question("/steer the pears too"))
+                    let words = first.active[0].take_steer(p) ?? ""
+                    assert words.ends_with("the pears too")
+                    let end = hermes.core.TurnReport { ending: .Answered, text: "done", leftover_steer: .Some(words.clone()) }
+                    let db = hermes.store.open(p.database())?
+                    defer bsqlite.Database.close(move db)
+                    // The end of the turn cannot be written, so it stops between the two writes.
+                    if !is_settled { let _ = db.exec("CREATE TRIGGER full BEFORE UPDATE OF status ON session_admissions WHEN NEW.status='terminal' BEGIN SELECT RAISE(ABORT,'full'); END")? }
+                    first.finish(turn.turn_id, end)
+                    if !is_settled {
+                        assert first.active.len() == 1 && first.active[0].owed is .Some(_)
+                        // A second try does not say the words twice.
+                        first.active[0].owed = .Some(Owed { report: end, until: 0.0, seconds: 1.0 })
+                        first.settle_owed()
+                        assert stands(p)?.filter({ row => row.starts_with("left-") }).len() == 1
+                        let _ = db.exec("DROP TRIGGER full")?
+                    }
+                    let next = after(p, "next")?
+                    assert next.pending.len() == 1
+                    let .Some(again) = next.claim() else { fail std.sys.io(.Invalid, "again") }
+                    assert again.text == words && again.session_id == turn.session_id
+                    next.finish(again.turn_id, hermes.core.TurnReport { ending: .Answered, text: "and the pears" })
+                    assert after(p, "last")?.pending.is_empty()
+                }
+            })?
+        }
+    }
+}
+
+test "a file that came with a message stays as it was until the message is done, and a day longer" {
+    provide { Quiet, std.sys.Host } {
+        std.r#test.with_temp_dir("kept", { given =>
+            let home = std.path.resolve(given)?
+            let p = Profile { name: "default", home: home.clone() }
+            p.env.insert("TELEGRAM_ALLOWED_USERS", "7")
+            let docs = std.path.join(home, "cache/documents")
+            std.sys.Fs.make_dir_all(docs)?
+            std.sys.Fs.write("$docs/doc_0123456789ab_plan.pdf", b"as it was")?
+            std.sys.Fs.write("$docs/doc_ba9876543210_plan.pdf", b"as it was")?
+            let wire = std.sync.Shared.new_mutex(Wire { answers: [] })
+            defer std.sync.Shared.release_mutex(move wire)
+            provide { Scripted(wire, p.database()) } {
+                let first = after(p, "first")?
+                first.receive(with_file("read", "$docs/doc_0123456789ab_plan.pdf", "my plan.pdf"))
+                let copy = hermes.core.text_or(first.pending[0].attachments[0], "path", "")
+                assert copy == "$docs/native-inputs/${std.enc.hex_str(std.crypto.sha256(b"as it was"))}/my_plan.pdf"
+                assert hermes.core.text_or(first.pending[0].attachments[0], "name", "") == "my plan.pdf"
+                // The download changes and goes, the copy does not.
+                std.sys.Fs.write("$docs/doc_0123456789ab_plan.pdf", b"other")?
+                std.sys.Fs.remove("$docs/doc_0123456789ab_plan.pdf")?
+                // The same message, downloaded once more to another name, is not a new one.
+                first.receive(with_file("read", "$docs/doc_ba9876543210_plan.pdf", "my plan.pdf"))
+                assert first.pending.len() == 1 && std.sync.Shared.with_mutex(wire) { mut w => w.sent.is_empty() }
+
+                // Three days later the message still waits, in another process.
+                written(copy, 3)?
+                assert sweep_retained(home, p.database()) == 0 && sweep_retained(home, "$home/none/state.db") == 0
+                let _ = sweep_caches(home)
+                let second = after(p, "second")?
+                let .Some(turn) = second.claim() else { fail std.sys.io(.Invalid, "claim") }
+                assert turn.text.contains(copy) && std.sys.Fs.read(copy)? == b"as it was"
+                assert sweep_retained(home, p.database()) == 0
+                second.finish(turn.turn_id, hermes.core.TurnReport { ending: .Answered, text: "read it" })
+                written(copy, 0)?
+                assert sweep_retained(home, p.database()) == 0
+                written(copy, 3)?
+                assert sweep_retained(home, p.database()) == 1 && !std.sys.Fs.exists(copy)?
+
+                // Bytes that are not the ones the message came with never reach a turn.
+                std.sys.Fs.write("$docs/doc_0123456789ab_bill.pdf", b"ten")?
+                second.receive(with_file("pay", "$docs/doc_0123456789ab_bill.pdf", ""))
+                let bill = hermes.core.text_or(second.pending[0].attachments[0], "path", "")
+                assert bill.ends_with("/bill.pdf")
+                std.sys.Fs.write(bill, b"ten thousand")?
+                let third = after(p, "third")?
+                let .Some(pay) = third.claim() else { fail std.sys.io(.Invalid, "pay") }
+                assert !pay.text.contains(bill) && pay.text.contains("File unavailable in this sandbox")
+            }
+        })?
+    }
+}
+
+test "only a file of this profile's cache is copied" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("own", { given =>
+            let home = std.path.resolve(given)?
+            std.sys.Fs.write("$home/auth.json", b"secret")?
+            let m = with_file("read", "$home/auth.json", "auth.json")
+            m.retain(Profile { name: "default", home: home.clone() })?
+            assert hermes.core.text_or(m.attachments[0], "path", "") == "$home/auth.json" && !std.sys.Fs.exists("$home/cache")?
+        })?
+    }
+}
+
+test "an answer or a correction for the running turn never waits behind it, and brought twice it counts once" {
+    provide { Quiet, std.sys.Host } {
+        std.r#test.with_temp_dir("live", { home =>
+            let p = Profile { name: "default", home: home.clone() }
+            p.env.insert("TELEGRAM_ALLOWED_USERS", "7")
+            p.config = std.json.Value.parse(r#"{"display":{"busy_input_mode":"steer"}}"#)?
+            let wire = std.sync.Shared.new_mutex(Wire { answers: [] })
+            defer std.sync.Shared.release_mutex(move wire)
+            provide { Scripted(wire, p.database()) } {
+                let g = after(p, "gw")?
+                g.receive(question("work"))
+                assert g.claim() is .Some(_)
+                g.active[0].prompt = "q"
+                g.active[0].question = .Some(Question { choices: ["Staging", "Production"] })
+                for _ in 0..2 { g.receive(question("2")) }
+                assert g.active[0].question is .Some(q) && q.answer == .Some("Production")
+                // The turn goes on with the answer and asks for a command.
+                g.active[0].question = .None
+                g.receive(question("2"))
+                assert g.active[0].decision.is_none()
+                for _ in 0..2 { g.receive(question("yes")) }
+                assert g.active[0].decision is .Some(_)
+                g.active[0].prompt = ""
+                g.active[0].decision = .None
+                for typed in ["2", "yes"] { g.receive(question(typed)) }
+                assert g.pending.is_empty() && g.active[0].steer.is_empty() && g.active[0].queue.is_empty()
+                assert stands(p)? == ["m-work started "].to_vec()
+                // Other words reach the turn itself, once.
+                g.receive(question("the pears too"))
+                assert (g.active[0].take_steer(p) ?? "").ends_with("the pears too")
+                g.receive(question("the pears too"))
+                assert g.active[0].take_steer(p).is_none() && g.pending.is_empty()
+                // The same words in a message of their own are new ones.
+                let fresh = question("2")
+                fresh.message_id = "another"
+                g.receive(fresh)
+                assert g.active[0].steer.len() == 1
+            }
+        })?
+    }
+}

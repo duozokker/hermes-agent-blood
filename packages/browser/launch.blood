@@ -26,6 +26,8 @@ pub struct Launch {
     pub offline: bool = false
     /// `browser.chromium_args`, handed on as they are.
     pub args: Vec<str> = []
+    /// Set when this is the person's own browser on a copy of their profile.
+    pub own: Option<OwnProfile> = .None
 }
 
 /// Chromium takes one dash too and ignores a value: `--no-sandbox=0` still turns the sandbox off.
@@ -79,9 +81,18 @@ priv fn launch_command(config: Launch, dir: str, restricted: bool) -> std.sys.Co
     if restricted {
         for flag in ["--no-sandbox", "--disable-dev-shm-usage"] { if !config.args.contains(flag) { cmd.args.push(flag.clone()) } }
     }
+    if config.own.is_some() {
+        // A newer Chrome on a Mac would use another key for a folder that is not its own, and lose the cookies.
+        for flag in ["--disable-hang-monitor", "--disable-popup-blocking", "--disable-prompt-on-repost", "--disable-features=KeychainKeyProviderUserDataDirProtection"] { cmd.args.push(flag.clone()) }
+    }
     for arg in config.args { cmd.args.push(arg.clone()) }
     cmd.args = one_feature_list(cmd.args)
     cmd.args.push("about:blank")
+    if config.own.is_some() {
+        // It needs the person's keyring to read the cookies.
+        cmd.env = .Some(window_env())
+        return cmd
+    }
     let env = ["HOME=$dir", "PATH=/usr/bin:/bin"].to_vec()
     if headed {
         for name in ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"] {
@@ -99,11 +110,14 @@ priv fn start(config: Launch, dir: str) -> std.sys.IoChild
         || (std.sys.Fs.read_text("/proc/sys/kernel/unprivileged_userns_clone") ?? "").trim() == "0"
         || (std.sys.Fs.read_text("/proc/sys/user/max_user_namespaces") ?? "").trim() == "0"
         || (std.sys.Fs.exists("/.dockerenv") ?? false)
-    let cmd = launch_command(config, dir, restricted)?
+    // The person's own browser never runs without its sandbox, unless they said so themselves.
+    let cmd = launch_command(config, dir, restricted && config.own.is_none())?
     let opts = std.sys.SpawnOptions.piped()
     opts.stdin = .Null
     opts.stdout = .Null
-    opts.stderr = .File { path: std.path.join(dir, "hermes-chromium.log") }
+    let log = std.path.join(dir, "hermes-chromium.log")
+    write_secret(log, b"") ?? fail Error { message: "Cannot write to the browser profile in $dir." }
+    opts.stderr = .File { path: log }
     std.sys.spawn_io(cmd, opts) ?? fail Error { message: "Could not start Chromium. Check browser.executable_path." }
 }
 
@@ -147,10 +161,9 @@ priv fn wait_endpoint(mut child: std.sys.IoChild, dir: str, timeout: u64, sandbo
 
 pub fn launch(config: Launch) -> Session
     needs { hermes.socket.Sockets, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, hermes.core.Front } fails { Error } {
-    if config.engine == "lightpanda" { fail Error { message: "Lightpanda is not ported yet" } }
     if config.executable_path.is_empty() { fail Error { message: "No Chromium executable found. Set browser.executable_path." } }
     if !config.user_data_dir.is_empty() { return shared_launch(config)? }
-    let profile = std.r#test.TempDir.with_prefix("hermes-chromium") ?? fail Error { message: "Cannot create a private Chromium profile." }
+    let profile = throwaway_dir()?
     errdefer profile.close_quiet()
     let child = start(config, profile.path())?
     errdefer finish_child(move child)
@@ -244,35 +257,38 @@ test "browser required sandbox rejects configured bypass switches before launch"
 priv fn shared_launch(config: Launch) -> Session
     needs { hermes.socket.Sockets, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, hermes.core.Front } fails { Error } {
     let dir = config.user_data_dir
-    let invalid = Error { message: "browser.user_data_dir must be an empty directory or a Hermes-managed profile." }
-    std.sys.Fs.make_dir_all(dir) ?? fail invalid
+    let invalid = Error { message: if config.own.is_some() { "the copy in $dir is in use by another Hermes process. Retry." } else { "browser.user_data_dir must be an empty directory or a Hermes-managed profile." } }
+    if config.own.is_some() {
+        private_dir(std.path.parent(dir) ?? "") ?? fail invalid
+        private_dir(dir) ?? fail invalid
+    } else { std.sys.Fs.make_dir_all(dir) ?? fail invalid }
     let marker = "$dir/.hermes-managed"
     let gate = std.sys.Fs.lock_path("$dir/startup") ?? fail Error { message: "Could not lock Chromium profile" }
     defer gate.release()
-    if !(std.sys.Fs.exists(marker) ?? false) {
+    if config.own.is_none() && !(std.sys.Fs.exists(marker) ?? false) {
         for entry in (std.sys.Fs.list(dir) ?? fail invalid) {
             if entry.name != ".startup.lock" { fail invalid }
         }
         std.sys.Fs.write_atomic(marker, "hermes.browser") ?? fail invalid
     }
-    let file = std.sys.Fs.read_regular_bounded_nofollow(marker, 32) ?? fail invalid
-    if (file.to_str() ?? "") != "hermes.browser" { fail invalid }
+    if config.own.is_none() {
+        let file = std.sys.Fs.read_regular_bounded_nofollow(marker, 32) ?? fail invalid
+        if (file.to_str() ?? "") != "hermes.browser" { fail invalid }
+    }
     let lock = "$dir/holders"
     let first = std.sys.Fs.try_lock_path(lock) ?? fail invalid
     let alone = first.is_some()
     if move first is .Some(exclusive) { exclusive.release() }
     let lease = std.sys.Fs.lock_path(lock, .Shared) ?? fail invalid
     errdefer lease.release()
-    if !alone {
-        let lines = (std.sys.Fs.read_text("$dir/DevToolsActivePort") ?? "").lines()
-        if lines.len() < 2 || !lines[1].starts_with("/devtools/browser/") { fail invalid }
-        let port = std.num.parse_u64(lines[0]) ?? fail invalid
-        if port == 0 || port > 65535 { fail invalid }
-        let s = connect("ws://127.0.0.1:$port${lines[1]}", true)?
+    // Without a holder it is the browser of a Hermes that ended badly; the last one to leave ends it.
+    if !alone || lives_on(dir) {
+        let s = connect(devtools_of(dir) ?? fail invalid, true)?
         s.hold(dir, move lease, .None)
         return move s
     }
     if std.sys.Fs.exists("$dir/DevToolsActivePort") ?? false { std.sys.Fs.remove("$dir/DevToolsActivePort") ?? fail invalid }
+    if config.own is .Some(own) { refresh_copy(own.browser, own.data, own.profile, dir)? }
     let child = start(config, dir)?
     errdefer finish_child(move child)
     let url = wait_endpoint(mut child, dir, config.command_timeout, config.chromium_sandbox != "auto")?
