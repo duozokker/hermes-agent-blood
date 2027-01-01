@@ -1,0 +1,685 @@
+/// `hermes sessions recover`: the conversations of a damaged `state.db`, read out of a throwaway copy of it and written
+/// into a new database. The damaged file is never opened by SQLite, and the new one is never put in its place.
+namespace hermes.ops
+
+priv const CANONICAL: str = "system_prompts sessions messages session_model_usage compression_locks gateway_routing async_delegations state_meta"
+/// Tables a gateway makes when it first needs them: they are made here before their rows are copied.
+priv const LAZY: str = "telegram_dm_topic_mode telegram_dm_topic_bindings delivery_obligations"
+/// The ledger of running work. A part of it could start work again that was already done, so it is counted and left out.
+priv const RUNTIME: str = "runtime_epoch session_admissions worker_executions worker_receipts"
+/// What a new database writes about itself and its search index.
+priv const GENERATED: str = "fts_storage_version fts_optimize_available fts_rebuild_high_water fts_rebuild_progress fts_stale fts_cjk_stale fts_cjk_rebuild_high_water fts_cjk_rebuild_progress telegram_dm_topic_schema_version fts_tool_full_content_high_water fts_self_repair"
+priv const SIDECARS: str = "|-wal|-shm|-journal"
+priv const HEADROOM: u64 = 268_435_456
+priv const MOST_QUERIES: u64 = 10_000
+priv const LOWEST: i64 = i64.MIN
+priv const HIGHEST: i64 = i64.MAX
+
+priv struct Skipped { low: i64, high: i64, error: str }
+
+/// One table of the damaged file, and how far its rows came.
+priv struct Salvage {
+    name: str
+    available: bool = false
+    /// `.None`: the rows cannot even be counted.
+    rows: Option<u64> = .None
+    columns: Vec<str>
+    status: str = "missing"
+    error: str = ""
+    copied: u64 = 0
+    excluded: u64 = 0
+    queries: u64 = 0
+    exact: u64 = 0
+    rejected: u64 = 0
+    limited: bool = false
+    bounds: Option<(i64, i64)> = .None
+    skipped: Vec<Skipped>
+}
+
+priv fn why(e: bsqlite.Error) -> hermes.config.ConfigError { hermes.config.ConfigError.of(bsqlite.error_text(e)) }
+priv fn column_list(columns: [str]) -> str {
+    let out: Vec<str> = []
+    for c in columns { out.push("\"$c\"") }
+    std.text.join(out, ", ")
+}
+
+/// Size and time of every file of a database, to see that nobody wrote to it meanwhile.
+priv fn fingerprint(source: str) -> Vec<(str, u64, i64)> needs { std.sys.Fs } {
+    let out: Vec<(str, u64, i64)> = []
+    for suffix in SIDECARS.split("|") {
+        if (try std.sys.Fs.stat("$source$suffix")) is .Ok(st) { out.push((if suffix.is_empty() { "main" } else { suffix.clone() }, st.len, st.modified.ns)) }
+    }
+    out
+}
+
+/// The source, the output and the folder to work in, each as a whole path; refused when anything would be overwritten.
+priv fn recovery_paths(source: str, output: str, work: str) -> (str, str, str) needs { std.sys.Fs } fails { hermes.config.ConfigError } {
+    let from = std.sys.Fs.resolve(source) catch { _ => fail hermes.config.ConfigError.of("No such file: $source") }
+    if (std.sys.Fs.stat(from) ?? fail hermes.config.ConfigError.of("No such file: $source")).kind != .File { fail hermes.config.ConfigError.of("Source is not a file: $from") }
+    let to = ""
+    if !output.is_empty() {
+        let parent = std.path.parent(output) ?? "."
+        let dir = std.sys.Fs.resolve(if parent.is_empty() { "." } else { parent }) catch { _ => fail hermes.config.ConfigError.of("No such directory: $parent") }
+        to = std.path.join(dir, std.path.file_name(output) ?? fail hermes.config.ConfigError.of("Not a file name: $output"))
+        for suffix in SIDECARS.split("|") {
+            if to == "$from$suffix" { fail hermes.config.ConfigError.of("The recovery output must not be the source database or one of its journal sidecars.") }
+        }
+        for suffix in SIDECARS.split("|") {
+            if (try std.sys.Fs.lstat("$to$suffix")) is .Ok(_) { fail hermes.config.ConfigError.of("Refusing to overwrite existing recovery output: $to$suffix") }
+        }
+    }
+    let root = if !work.is_empty() { std.sys.Fs.resolve(work) catch { _ => fail hermes.config.ConfigError.of("No such directory: $work") } }
+        else { std.path.parent(if to.is_empty() { from } else { to }) ?? "/" }
+    if (std.sys.Fs.stat(root) ?? fail hermes.config.ConfigError.of("No such directory: $root")).kind != .Dir { fail hermes.config.ConfigError.of("Recovery work directory is not a directory: $root") }
+    (from, to, root)
+}
+
+/// Room for the throwaway copy, a new database of the same size and 256 MiB (or a twentieth) more.
+priv fn room_for(source: str, root: str, output: str) -> hermes.core.Obj needs { std.sys.Fs, std.sys.Process } fails { hermes.config.ConfigError } {
+    let bundle = 0u64
+    for (_, size, _) in fingerprint(source) { bundle += size }
+    let fresh = if output.is_empty() { 0u64 } else { bundle }
+    let headroom = std.num.max(HEADROOM, (bundle + fresh) / 20)
+    let o = hermes.core.Obj.new()
+    o.uint("source_bundle_bytes", bundle)
+    o.uint("estimated_output_bytes", fresh)
+    o.uint("headroom_bytes", headroom)
+    o.text("work_dir", root)
+    let out_dir = if output.is_empty() { root.clone() } else { std.path.parent(output) ?? "/" }
+    let is_shared = match ((try std.sys.Fs.stat(root)), (try std.sys.Fs.stat(out_dir))) { (.Ok(a), .Ok(b)) => a.dev == b.dev, _ => false }
+    o.flag("shared_filesystem", is_shared)
+    let short: Vec<str> = []
+    let places: Vec<(str, str, u64)> = [("work_dir", root.clone(), if is_shared { bundle + fresh + headroom } else { bundle + headroom })]
+    if !is_shared { places.push(("output_dir", out_dir, fresh + headroom)) }
+    for (key, dir, needed) in places {
+        o.text(key, dir)
+        o.uint("${key}_required_bytes", needed)
+        let free = hermes.config.free_bytes(dir) ?? continue
+        o.uint("${key}_free_bytes", free)
+        if free < needed { short.push("$dir: ${size_text(free)} available, ${size_text(needed)} required") }
+    }
+    if !short.is_empty() {
+        fail hermes.config.ConfigError.of("Not enough free disk space for safe recovery: ${std.text.join(short, "; ")}. Use --work-dir or --output on a filesystem with more free space.")
+    }
+    o
+}
+
+priv fn table_columns(mut db: bsqlite.Database, table: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<str> = []
+    for row in db.query("PRAGMA table_info(\"$table\")")?.rows { out.push(row.vals[1].as_str() ?? "") }
+    out
+}
+
+priv fn single(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(sql)?
+    if rows.is_empty() { 0 } else { rows.rows[0].vals[0].as_i64() ?? 0 }
+}
+
+priv fn inspected(mut db: bsqlite.Database, table: str) -> Salvage needs { std.sys.Fs } {
+    let t = Salvage { name: table.clone(), columns: [], skipped: [] }
+    t.columns = table_columns(mut db, table) catch { e => { t.error = bsqlite.error_text(e); return t } }
+    t.available = !t.columns.is_empty()
+    if !t.available { return t }
+    // Not by an index: that one can be whole while the rows are not.
+    match (try single(mut db, "SELECT COUNT(*) FROM \"$table\" NOT INDEXED")) {
+        .Ok(n) => t.rows = .Some(n.to_u64()),
+        .Err(e) => t.error = bsqlite.error_text(e),
+    }
+    t
+}
+
+priv fn rowid_at(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(sql, params)?
+    if rows.is_empty() { .None } else { rows.rows[0].vals[0].as_i64() }
+}
+
+/// The lowest and the highest row number. Where damage hides one, an index of the table can know it, or the note of the
+/// last number given out. Halving the whole range of numbers instead would use up every query before the first row.
+priv fn edges(mut db: bsqlite.Database, table: str) -> Option<(i64, i64)> needs { std.sys.Fs } fails { hermes.config.ConfigError } {
+    let (low, high, errors) = (Option<i64>.None, Option<i64>.None, 0u64)
+    match (try rowid_at(mut db, "SELECT rowid FROM \"$table\" ORDER BY rowid ASC LIMIT 1", [])) { .Ok(n) => low = n, .Err(_) => errors += 1 }
+    match (try rowid_at(mut db, "SELECT rowid FROM \"$table\" ORDER BY rowid DESC LIMIT 1", [])) { .Ok(n) => high = n, .Err(_) => errors += 1 }
+    if errors == 0 && (low.is_none() || high.is_none()) { return .None }
+    if errors > 0 && (try number_span(mut db, table)) is .Ok(.Some((a, b))) {
+        if low.is_none() { low = .Some(a) }
+        if high.is_none() { high = .Some(b) }
+    }
+    if high.is_none() {
+        if (try rowid_at(mut db, "SELECT seq FROM sqlite_sequence WHERE name=?", [bsqlite.OwnedVal.text(table)])) is .Ok(seq) { high = seq }
+    }
+    if low.is_none() && high.is_none() { fail hermes.config.ConfigError.of("could not determine a rowid range for salvage") }
+    if high.is_none() { high = .Some(far_edge(mut db, table, low ?? 0)) }
+    // No row gets a number below 1 unless somebody asks for it.
+    if low.is_none() { low = .Some(if (high ?? 0) >= 1 { 1 } else { LOWEST }) }
+    .Some((low ?? LOWEST, high ?? HIGHEST))
+}
+
+priv fn number_span(mut db: bsqlite.Database, table: str) -> Option<(i64, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT min(rowid),max(rowid) FROM \"$table\"")?
+    if rows.is_empty() { return .None }
+    .Some((rows.rows[0].vals[0].as_i64()?, rows.rows[0].vals[1].as_i64()?))
+}
+
+/// Goes up from a known row in growing steps until nothing lies beyond.
+priv fn far_edge(mut db: bsqlite.Database, table: str, anchor: i64) -> i64 needs { std.sys.Fs } {
+    let (at, span) = (anchor, 1i64)
+    while at < HIGHEST - span {
+        match (try rowid_at(mut db, "SELECT rowid FROM \"$table\" WHERE rowid > ? ORDER BY rowid ASC LIMIT 1", [.Int(at + span)])) {
+            .Ok(.None) => return at + span,
+            .Ok(.Some(n)) => at = n,
+            .Err(_) => {},
+        }
+        if span > HIGHEST / 2 { break }
+        span *= 2
+    }
+    HIGHEST
+}
+
+/// The middle of two numbers, rounded down; the whole range of numbers is no overflow.
+fn middle(low: i64, high: i64) -> i64 { if low < 0 && high >= 0 { (low + high) >> 1 } else { low + (high - low) / 2 } }
+
+priv fn is_own_note(t: Salvage, vals: [bsqlite.OwnedVal]) -> bool {
+    if t.name != "state_meta" { return false }
+    for i in 0..t.columns.len() { if t.columns[i] == "key" { return GENERATED.split(" ").contains(vals[i].as_str() ?? "") } }
+    false
+}
+
+/// The rows of `found` from their second column on, in one step: all of them or none.
+priv fn keep_rows(mut to: bsqlite.Database, mut t: Salvage, found: bsqlite.RowSet, skip: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let marks: Vec<str> = []
+    for _ in t.columns { marks.push("?") }
+    let verb = if t.name == "state_meta" { "INSERT OR REPLACE" } else { "INSERT" }
+    let sql = "$verb INTO \"${t.name}\" (${column_list(t.columns)}) VALUES (${std.text.join(marks, ", ")})"
+    let _ = to.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try to.exec("ROLLBACK") }
+    let (kept, left) = (0u64, 0u64)
+    for row in found.rows {
+        if is_own_note(t, row.vals[skip..]) { left += 1; continue }
+        let _ = to.exec_params(sql, row.vals[skip..])?
+        kept += 1
+    }
+    let _ = to.exec("COMMIT")?
+    t.copied += kept
+    t.excluded += left
+}
+
+/// Copies up to `chunk` rows from `low` on and tells the number of the last one.
+priv fn copy_chunk(mut from: bsqlite.Database, mut to: bsqlite.Database, mut t: Salvage, low: i64, high: i64, chunk: u64) -> Option<i64>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = from.query_params("SELECT rowid, ${column_list(t.columns)} FROM \"${t.name}\" WHERE rowid >= ? AND rowid <= ? ORDER BY rowid LIMIT ?",
+        [.Int(low), .Int(high), .Int(chunk.to_i64())])?
+    if found.is_empty() { return .None }
+    let last = found.rows[found.len() - 1].vals[0].as_i64()
+    keep_rows(mut to, mut t, found, 1)?
+    last
+}
+
+priv fn skip_range(mut t: Salvage, low: i64, high: i64, error: str) {
+    if !t.skipped.is_empty() {
+        let last = t.skipped.len() - 1
+        if t.skipped[last].high < HIGHEST && t.skipped[last].high + 1 == low && t.skipped[last].error == error { t.skipped[last].high = high; return }
+    }
+    t.skipped.push(Skipped { low, high, error: error.clone() })
+}
+
+/// One row looked up by its number. A range has to read past its last row to know that it ended, and would lose a good
+/// row that stands in front of a damaged one.
+priv fn copy_one(mut from: bsqlite.Database, mut to: bsqlite.Database, mut t: Salvage, id: i64, error: str) needs { std.sys.Fs } {
+    t.queries += 1
+    let found = from.query_params("SELECT ${column_list(t.columns)} FROM \"${t.name}\" WHERE rowid = ?", [.Int(id)]) catch {
+        _ => { skip_range(mut t, id, id, error); return },
+    }
+    if found.is_empty() { return }
+    let before = t.copied
+    keep_rows(mut to, mut t, found, 0) catch {
+        // A damaged page can hold a row that no database takes: an empty cell where none may be.
+        e => { t.rejected += 1; skip_range(mut t, id, id, "destination constraint rejected row: ${bsqlite.error_text(e)}"); return },
+    }
+    t.exact += t.copied - before
+}
+
+/// Copies every row between two numbers. Where reading fails, the rest is halved until the damage stands alone.
+priv fn copy_range(mut from: bsqlite.Database, mut to: bsqlite.Database, mut t: Salvage, low: i64, high: i64, chunk: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    if low > high { return }
+    if t.queries >= MOST_QUERIES {
+        t.limited = true
+        skip_range(mut t, low, high, "salvage range query limit reached")
+        return
+    }
+    t.queries += 1
+    let at = low
+    loop {
+        match (try copy_chunk(mut from, mut to, mut t, at, high, chunk)) {
+            .Ok(.None) => return,
+            .Ok(.Some(last)) => {
+                say_progress(t)
+                if last >= high { return }
+                at = last + 1
+            },
+            .Err(e) => {
+                if at == high { copy_one(mut from, mut to, mut t, at, bsqlite.error_text(e)); return }
+                let half = middle(at, high)
+                copy_range(mut from, mut to, mut t, at, half, chunk)
+                copy_range(mut from, mut to, mut t, half + 1, high, chunk)
+                return
+            },
+        }
+    }
+}
+
+priv fn say_progress(t: Salvage) needs { std.sys.Stdio } {
+    let total = if t.rows is .Some(n) { "/${hermes.terminal.thousands(n)}" } else { "" }
+    let _ = try std.sys.Stdio.write_out("\r  ${t.name}: ${hermes.terminal.thousands(t.copied)}$total")
+}
+
+priv fn copy_table(mut from: bsqlite.Database, mut to: bsqlite.Database, mut t: Salvage, is_partial: bool, chunk: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    if !t.available { return }
+    let theirs = move t.columns
+    t.columns = []
+    for name in table_columns(mut to, t.name)? { if theirs.contains(name) { t.columns.push(name.clone()) } }
+    if t.columns.is_empty() || (t.name == "state_meta" && t.columns.len() != 2) {
+        t.status = "failed"
+        t.error = "source and destination have no compatible columns"
+        return
+    }
+    t.error = ""
+    if is_partial {
+        match (try edges(mut from, t.name)) {
+            .Ok(.None) => {},
+            .Ok(.Some((low, high))) => { t.bounds = .Some((low, high)); copy_range(mut from, mut to, mut t, low, high, chunk) },
+            .Err(e) => { t.status = "failed"; t.error = e.message.clone(); return },
+        }
+    } else {
+        let at = LOWEST
+        loop {
+            match (try copy_chunk(mut from, mut to, mut t, at, HIGHEST, chunk)) {
+                .Ok(.None) => break,
+                .Ok(.Some(last)) => { say_progress(t); if last == HIGHEST { break }; at = last + 1 },
+                .Err(e) => { t.status = if t.copied > 0 { "partial" } else { "failed" }; t.error = bsqlite.error_text(e); break },
+            }
+        }
+    }
+    if t.copied > 0 { let _ = try std.sys.Stdio.write_out("\n") }
+    if !t.error.is_empty() { return }
+    t.status = "complete"
+    if !t.skipped.is_empty() {
+        t.status = if t.copied > 0 { "partial" } else { "failed" }
+        t.error = "${t.skipped.len()} rowid range(s) skipped"
+    } else if t.rows is .Some(n) && t.copied + t.excluded != n {
+        t.status = "partial"
+        t.error = "copied ${t.copied} and excluded ${t.excluded} of $n source rows"
+    }
+}
+
+/// Runs `change` on the rows of `table` that `where` names, when there are any.
+priv fn put_right(mut db: bsqlite.Database, table: str, where: str, change: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = single(mut db, "SELECT COUNT(*) FROM \"$table\" WHERE $where")?
+    if n > 0 { let _ = db.exec("$change WHERE $where")? }
+    n.to_u64()
+}
+
+/// Messages whose conversation could not be read get a stand-in for it: their text is the only copy there is.
+priv fn stand_ins(mut db: bsqlite.Database) -> (u64, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (sessions, messages, n) = (0u64, 0u64, 0u64)
+    let lost = db.query("""
+        SELECT m.session_id,MIN(m.timestamp),COUNT(*) FROM messages m WHERE m.session_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.id=m.session_id) GROUP BY m.session_id
+        """)?
+    for row in lost.rows {
+        let title = ""
+        loop {
+            n += 1
+            title = "[recovered $n] session metadata was unreadable"
+            if db.query_params("SELECT 1 FROM sessions WHERE title=? LIMIT 1", [bsqlite.OwnedVal.text(title)])?.is_empty() { break }
+        }
+        let count = row.vals[2].as_i64() ?? 0
+        let _ = db.exec_params("INSERT INTO sessions(id,source,started_at,title,message_count) VALUES(?,'recovered',coalesce(?,0.0),?,?)",
+            [row.vals[0].clone(), row.vals[1].clone(), bsqlite.OwnedVal.text(title), .Int(count)])?
+        sessions += 1
+        messages += count.to_u64()
+    }
+    (sessions, messages)
+}
+
+/// References to what could not be saved are cut, and rows that belong to nothing any more go.
+priv fn without_orphans(mut db: bsqlite.Database) -> hermes.core.Obj needs { std.sys.Fs } fails { bsqlite.Error } {
+    let o = hermes.core.Obj.new()
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    let (sessions, messages) = stand_ins(mut db)?
+    o.uint("sessions_reconstructed", sessions)
+    o.uint("messages_retained", messages)
+    let cut = put_right(mut db, "sessions",
+        "parent_session_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sessions AS parent WHERE parent.id=sessions.parent_session_id)",
+        "UPDATE sessions SET parent_session_id=NULL")?
+    o.uint("sessions_parent_cleared", cut)
+    let prompts = put_right(mut db, "sessions",
+        "system_prompt_hash IS NOT NULL AND NOT EXISTS (SELECT 1 FROM system_prompts WHERE system_prompts.hash=sessions.system_prompt_hash)",
+        "UPDATE sessions SET system_prompt_hash=NULL")?
+    prompts += put_right(mut db, "sessions",
+        "length(tool_names)=64 AND NOT EXISTS (SELECT 1 FROM system_prompts WHERE system_prompts.hash=sessions.tool_names)",
+        "UPDATE sessions SET tool_names=NULL")?
+    o.uint("session_prompt_refs_cleared", prompts)
+    o.uint("system_prompts_removed", put_right(mut db, "system_prompts",
+        "NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.system_prompt_hash=system_prompts.hash) AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.tool_names=system_prompts.hash)",
+        "DELETE FROM system_prompts")?)
+    let total = cut + prompts
+    for table in ["messages", "session_model_usage", "compression_locks", "telegram_dm_topic_bindings"] {
+        let n = if table_columns(mut db, table)?.is_empty() { 0 } else {
+            put_right(mut db, table, "NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.id=\"$table\".session_id)", "DELETE FROM \"$table\"")?
+        }
+        o.uint("${table}_removed", n)
+        total += n
+    }
+    o.uint("total_removed_or_relinked", total)
+    let _ = db.exec("COMMIT")?
+    o
+}
+
+/// Damage can leave a cell that reads well and means nothing: half a JSON text, or a time 200 digits long that would
+/// keep its conversation on top of every list.
+priv fn mend_cells(mut db: bsqlite.Database) -> hermes.core.Obj needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ok = "BETWEEN 0.0 AND 4200000000.0"
+    let now = "CAST(strftime('%s','now') AS REAL)"
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    let o = hermes.core.Obj.new()
+    o.uint("model_config_reset", put_right(mut db, "sessions", "model_config IS NOT NULL AND json_valid(model_config)=0", "UPDATE sessions SET model_config='{}'")?)
+    let n = put_right(mut db, "messages", "NOT (timestamp $ok)", """
+        UPDATE messages SET timestamp=COALESCE(
+        (SELECT p.timestamp FROM messages p WHERE p.session_id=messages.session_id AND p.id<messages.id AND p.timestamp $ok ORDER BY p.id DESC LIMIT 1),
+        (SELECT n.timestamp FROM messages n WHERE n.session_id=messages.session_id AND n.id>messages.id AND n.timestamp $ok ORDER BY n.id LIMIT 1),
+        (SELECT s.started_at FROM sessions s WHERE s.id=messages.session_id AND s.started_at $ok),$now)
+        """)?
+    n += put_right(mut db, "sessions", "NOT (started_at $ok)",
+        "UPDATE sessions SET started_at=COALESCE((SELECT MIN(m.timestamp) FROM messages m WHERE m.session_id=sessions.id AND m.timestamp $ok),$now)")?
+    for column in ["ended_at", "last_activity_at", "turn_started_at"] {
+        n += put_right(mut db, "sessions", "NOT ($column $ok)", "UPDATE sessions SET $column=NULL")?
+    }
+    o.uint("timestamps_repaired", n)
+    let _ = db.exec("COMMIT")?
+    o
+}
+
+priv struct Verdict {
+    errors: Vec<str>
+    warnings: Vec<str>
+    is_lossy: bool = false
+    counts: hermes.core.Obj
+    sessions: u64 = 0
+    messages: u64 = 0
+}
+
+priv fn note_loss(mut v: Verdict, text: str, is_soft: bool) {
+    if is_soft { v.warnings.push(text.clone()); v.is_lossy = true } else { v.errors.push(text.clone()) }
+}
+
+priv fn verify_output(output: str, tables: [Salvage], is_partial: bool, orphans: std.json.Value, mut v: Verdict)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, hermes.store.Error } {
+    let db = hermes.store.open(output, .Reader)?
+    defer bsqlite.Database.close(move db)
+    let sound = db.query("PRAGMA integrity_check")?
+    if sound.len() != 1 || sound.rows[0].vals[0].as_str() != .Some("ok") { v.errors.push("PRAGMA integrity_check did not return exactly 'ok'") }
+    if !db.query("PRAGMA foreign_key_check")?.is_empty() { v.errors.push("foreign key violations remain") }
+    if (try db.query("SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'hermes' LIMIT 1")).is_err() { v.errors.push("the search index cannot be read") }
+    let (rebuilt, retained) = (hermes.core.uint_at(orphans, "sessions_reconstructed") ?? 0, hermes.core.uint_at(orphans, "messages_retained") ?? 0)
+    for t in tables {
+        if table_columns(mut db, t.name)?.is_empty() { continue }
+        let n = single(mut db, "SELECT COUNT(*) FROM \"${t.name}\"")?.to_u64()
+        v.counts.uint(t.name, n)
+        if t.name == "sessions" { v.sessions = n }
+        if t.name == "messages" { v.messages = n }
+        if ["sessions", "messages", "delivery_obligations"].to_vec().contains(t.name) && t.rows is .Some(expected) && expected != n {
+            note_loss(mut v, "${t.name} count is $n, expected $expected", is_partial)
+        }
+    }
+    // No conversation could be read, but every message found a stand-in: a loss, and still a sound result.
+    let all_stand_in = rebuilt > 0 && v.sessions == rebuilt && v.messages == retained && (hermes.core.uint_at(orphans, "messages_removed") ?? 0) == 0
+    for t in tables {
+        if t.status != "failed" && t.status != "partial" { continue }
+        let is_bearable = t.status == "partial" || (t.name != "sessions" && t.name != "messages") || (t.name == "sessions" && all_stand_in)
+        note_loss(mut v, "${t.name} copy status is ${t.status}", is_partial && is_bearable)
+    }
+    let gone = hermes.core.uint_at(orphans, "total_removed_or_relinked") ?? 0
+    if gone > 0 { note_loss(mut v, "$gone orphaned reference(s) were removed or relinked", true) }
+    if rebuilt > 0 {
+        note_loss(mut v, "$rebuilt session(s) could not be salvaged and were reconstructed as placeholders to retain $retained message(s); their metadata (title, model, timestamps, cost) is lost", true)
+    }
+}
+
+priv fn texts(items: [str]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for x in items { out.push(.Str(x.clone())) }
+    hermes.core.list(move out)
+}
+
+priv fn inventory(tables: [Salvage]) -> std.json.Value {
+    let all = hermes.core.Obj.new()
+    for t in tables {
+        let o = hermes.core.Obj.new()
+        o.flag("available", t.available)
+        o.put("columns", texts(t.columns))
+        if t.rows is .Some(n) { o.uint("rows", n) } else { o.null("rows") }
+        if !t.error.is_empty() { o.text("error", t.error) }
+        all.put(t.name, o.done())
+    }
+    all.done()
+}
+
+priv fn copied(tables: [Salvage], is_partial: bool) -> std.json.Value {
+    let all = hermes.core.Obj.new()
+    for t in tables {
+        let o = hermes.core.Obj.new()
+        o.text("status", t.status)
+        if is_partial { o.text("mode", "rowid_range_salvage") }
+        o.uint("copied_rows", t.copied)
+        o.uint("excluded_rows", t.excluded)
+        if t.rows is .Some(n) { o.uint("source_rows", n) } else { o.null("source_rows") }
+        o.put("columns", texts(t.columns))
+        if is_partial {
+            o.uint("range_queries", t.queries)
+            o.uint("exact_lookup_recovered", t.exact)
+            o.uint("destination_rejected_rows", t.rejected)
+            o.flag("query_limit_reached", t.limited)
+            if t.bounds is .Some((low, high)) { o.list("rowid_bounds", [std.json.Value.from_i64(low), std.json.Value.from_i64(high)]) }
+            let ranges: Vec<std.json.Value> = []
+            for s in t.skipped {
+                let r = hermes.core.Obj.new()
+                r.int("low", s.low)
+                r.int("high", s.high)
+                r.text("error", s.error)
+                ranges.push(r.done())
+            }
+            o.list("skipped_rowid_ranges", move ranges)
+        }
+        if !t.error.is_empty() { o.text("error", t.error) }
+        all.put(t.name, o.done())
+    }
+    all.done()
+}
+
+pub struct Recovery {
+    /// The whole report, for the file beside the new database.
+    pub report: std.json.Value
+    /// Every table that matters can be read from end to end.
+    pub is_readable: bool = false
+    /// Nothing is missing and the result passed every check.
+    pub is_complete: bool = false
+    /// The result passed every check; what it lacks is in the report.
+    pub is_sound: bool = false
+    pub sessions: u64 = 0
+    pub messages: u64 = 0
+}
+
+/// Reads the damaged `source` from a throwaway copy. With an `output` every row that can be read goes into a new database
+/// there; with `is_partial` also when whole stretches cannot be read.
+pub fn recover_store(source: str, output: str, work: str = "", chunk: u64 = 1000, is_partial: bool = false) -> Recovery
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } fails { hermes.config.ConfigError } {
+    if chunk == 0 { fail hermes.config.ConfigError.of("chunk_size must be greater than zero") }
+    let (from, to, root) = recovery_paths(source, output, work)?
+    if (std.path.file_name(to) ?? "") == "state.db" { require_stopped(std.path.parent(to) ?? "/")? }
+    let disk = room_for(from, root, to)?
+    let before = fingerprint(from)
+    let dir = std.path.join(root, "hermes-session-recovery-${(hermes.store.uuid() ?? fail hermes.config.ConfigError.of("no random numbers"))[0..8]}")
+    std.sys.Fs.create_dir_mode(dir, 0o700u32) catch { e => fail hermes.config.ConfigError.of("$dir: ${e.kind}") }
+    defer std.sys.Fs.remove_tree(dir) ?? ()
+    let copy = std.path.join(dir, std.path.file_name(from) ?? "state.db")
+    let bundle: Vec<str> = []
+    for suffix in SIDECARS.split("|") {
+        if !exists("$from$suffix") { continue }
+        std.sys.Fs.copy_file("$from$suffix", "$copy$suffix") catch { e => fail hermes.config.ConfigError.of("${e.path}: ${e.kind}") }
+        bundle.push("${std.path.file_name(from) ?? ""}$suffix")
+    }
+    let moved = "Stop every Hermes process using this profile and retry, also the `hermes` chat this command may have been started from, or point --source at a copy nobody writes to."
+    if fingerprint(from) != before { fail hermes.config.ConfigError.of("The source database bundle changed while it was being copied. $moved") }
+
+    let report = hermes.core.Obj.new()
+    report.text("operation", if to.is_empty() { "inspect" } else { "recover" })
+    report.text("source", from)
+    if !to.is_empty() { report.text("output", to) }
+    report.put("source_bundle", texts(bundle))
+    report.put("disk_space", disk.done())
+    let prints = hermes.core.Obj.new()
+    for (name, size, time) in before {
+        let one = hermes.core.Obj.new()
+        one.uint("size", size)
+        one.int("mtime_ns", time)
+        prints.put(name, one.done())
+    }
+    report.put("source_fingerprint", prints.done())
+
+    let (tables, ledger, errors) = (Vec<Salvage>.new(), Vec<Salvage>.new(), Vec<str>.new())
+    let db = match (try bsqlite.Database.open_rw_trusted(copy)) {
+        .Ok(db) => move db,
+        .Err(e) => {
+            // Not even the list of tables can be read.
+            let text = "required table sessions is not completely readable: ${bsqlite.error_text(e)}"
+            if !to.is_empty() { fail hermes.config.ConfigError.of("Required canonical tables are not readable: $text. Rebuilding rows from single pages, as the `sqlite3` program's .recover does, is not ported yet.") }
+            report.put("errors", texts([text]))
+            report.flag("recoverable", false)
+            return Recovery { report: report.done() }
+        },
+    }
+    defer bsqlite.Database.close(move db)
+    for name in CANONICAL.split(" ") { tables.push(inspected(mut db, name)) }
+    for name in LAZY.split(" ") { tables.push(inspected(mut db, name)) }
+    for name in RUNTIME.split(" ") { ledger.push(inspected(mut db, name)) }
+    let lost: Vec<str> = []
+    for t in tables {
+        if t.name != "sessions" && t.name != "messages" { continue }
+        if !t.available { lost.push(t.name.clone()) }
+        if t.rows.is_none() { errors.push("required table ${t.name} is not completely readable") }
+    }
+    let inspection = hermes.core.Obj.new()
+    inspection.put("tables", inventory(tables))
+    inspection.put("errors", texts(errors))
+    inspection.flag("recoverable", errors.is_empty())
+    if to.is_empty() {
+        report.put("tables", inventory(tables))
+        report.put("errors", texts(errors))
+        report.flag("recoverable", errors.is_empty())
+        report.flag("source_unchanged", fingerprint(from) == before)
+        return Recovery { report: report.done(), is_readable: errors.is_empty() }
+    }
+    if !errors.is_empty() && !is_partial {
+        fail hermes.config.ConfigError.of("Required canonical tables are not readable: ${std.text.join(errors, "; ")}. Re-run with --allow-partial to salvage every readable row into a new database (the source is never modified).")
+    }
+    if !lost.is_empty() {
+        fail hermes.config.ConfigError.of("Partial recovery still requires readable table schemas for: ${std.text.join(lost, ", ")}. Rebuilding rows from single pages, as the `sqlite3` program's .recover does, is not ported yet.")
+    }
+    report.put("inspection", inspection.done())
+
+    let (orphans, mended) = {
+        let fresh = hermes.store.open(to) catch {
+            hermes.store.Error.Invalid(text) => fail hermes.config.ConfigError.of(text),
+            hermes.store.Error.Version(n) => fail hermes.config.ConfigError.of(hermes.store.Error.Version(n).message()),
+            hermes.store.Error.Conflict { .. } | hermes.store.Error.TooLarge(_) => fail hermes.config.ConfigError.of("The new database could not be made."),
+            e => fail why(e),
+        }
+        defer bsqlite.Database.close(move fresh)
+        fill(mut db, mut fresh, mut tables, is_partial, chunk) catch { e => fail why(e) }
+    }
+    // The lock file of making it; nobody else knows this database yet.
+    std.sys.Fs.remove("$to.quarantine.lock") ?? ()
+
+    let v = Verdict { errors: [], warnings: [], counts: hermes.core.Obj.new() }
+    verify_output(to, tables, is_partial, orphans, mut v) catch { _ => v.errors.push("verification query failed") }
+    let is_same = fingerprint(from) == before
+    if !is_same { v.errors.push("the source database bundle changed during recovery") }
+    report.flag("source_unchanged", is_same)
+    report.flag("allow_partial", is_partial)
+    report.put("copy", copied(tables, is_partial))
+    report.put("orphan_cleanup", orphans)
+    report.put("derived_metadata", mended)
+    let done = Recovery { report: .Null, is_readable: errors.is_empty(), is_sound: v.errors.is_empty(), is_complete: v.errors.is_empty() && !v.is_lossy, sessions: v.sessions, messages: v.messages }
+    let check = hermes.core.Obj.new()
+    check.put("errors", texts(v.errors))
+    check.put("warnings", texts(v.warnings))
+    check.flag("loss_detected", v.is_lossy)
+    check.put("table_counts", v.counts.done())
+    check.flag("healthy", done.is_sound)
+    check.flag("complete", done.is_complete)
+    report.put("verification", check.done())
+    report.flag("complete", done.is_complete)
+    report.flag("partial", v.is_lossy)
+    report.flag("verified", done.is_sound)
+    report.flag("installed", false)
+    let state = hermes.core.Obj.new()
+    state.text("policy", "transcript-only; runtime ledger excluded; fresh epoch on activation")
+    state.put("excluded_tables", inventory(ledger))
+    report.put("runtime_state", state.done())
+    done.report = report.done()
+    done
+}
+
+priv fn fill(mut db: bsqlite.Database, mut fresh: bsqlite.Database, mut tables: Vec<Salvage>, is_partial: bool, chunk: u64) -> (std.json.Value, std.json.Value)
+    needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let _ = fresh.exec("PRAGMA foreign_keys=OFF")?
+    for i in 0..tables.len() {
+        if tables[i].available && LAZY.split(" ").contains(tables[i].name) { hermes.store.make_lazy_tables(mut fresh)?; break }
+    }
+    for i in 0..tables.len() { copy_table(mut db, mut fresh, mut tables[i], is_partial, chunk)? }
+    let orphans = if is_partial { without_orphans(mut fresh)?.done() } else { std.json.Value.Null }
+    (orphans, mend_cells(mut fresh)?.done())
+}
+
+priv fn typed_path(args: hermes.cli.Invocation, key: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let raw = args.value(key)
+    if raw.is_empty() { raw } else { hermes.config.expand_path(raw) }
+}
+
+/// `hermes sessions recover`.
+pub fn recover_command(args: hermes.cli.Invocation) -> hermes.cli.Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    let (source, output, report_path) = (typed_path(args, "source"), typed_path(args, "output"), typed_path(args, "report"))
+    let (only_look, is_partial) = (args.has("inspect_only"), args.has("allow_partial"))
+    if !only_look && !output.is_empty() && report_path.is_empty() { report_path = "$output.recovery.json" }
+    let refused = if only_look && !output.is_empty() { "--output cannot be used with --inspect-only." }
+        else if only_look && is_partial { "--allow-partial cannot be used with --inspect-only." }
+        else if !only_look && output.is_empty() { "--output is required unless --inspect-only is used." }
+        else if !report_path.is_empty() && (try std.sys.Fs.lstat(report_path)).is_ok() { "refusing to overwrite existing report: $report_path" }
+        else { "" }
+    if !refused.is_empty() { return hermes.cli.Outcome { code: 2, text: "Error: $refused" } }
+    let chunk = if args.value("chunk_size").is_empty() { 1000u64 } else { std.num.parse_u64(args.value("chunk_size")) ?? 0 }
+    if !only_look { let _ = try std.sys.Stdio.write_out("Recovering canonical session data into a new database…\n") }
+    let found = recover_store(source, output, typed_path(args, "work_dir"), chunk, is_partial) catch {
+        e => return hermes.cli.Outcome { code: 1, text: "Error: session recovery failed: ${e.message}\nThe supplied source database was not replaced or deleted." },
+    }
+    let json = std.json.format_pretty(found.report.encode()) ?? found.report.encode()
+    let text = json.clone()
+    if !report_path.is_empty() {
+        hermes.config.write_private(report_path, std.bytes.of_str("$json\n")) catch {
+            e => return hermes.cli.Outcome { code: 1, text: "Error: could not write recovery report: ${e.path}: ${e.kind}" },
+        }
+        text = "Recovery report: $report_path"
+    }
+    if only_look { return hermes.cli.Outcome { code: if found.is_readable { 0 } else { 1 }, text } }
+    if found.is_complete {
+        return hermes.cli.Outcome { text: "$text\n✓ Recovered database verified at: $output\n  The active session database was not changed.\n  Review the JSON report before installing this database." }
+    }
+    if is_partial && found.is_sound {
+        return hermes.cli.Outcome { text: "$text\n✓ Partial recovery output verified at: $output\n  Recovered ${hermes.terminal.thousands(found.sessions)} sessions and ${hermes.terminal.thousands(found.messages)} messages.\n  The active session database was not changed.\n  This output is incomplete. Review every skipped range and orphan count in the JSON report before installing it." }
+    }
+    hermes.cli.Outcome { code: 1, text: "$text\n✗ Recovery output did not pass every verification check.\n  Do not install it. Review the JSON report for partial data or errors." }
+}

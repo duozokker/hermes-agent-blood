@@ -1,0 +1,569 @@
+/// `hermes gateway install|start|stop|restart|status|uninstall` with a unit of systemd.
+namespace hermes.ops
+
+/// Yes unless somebody says no. Without a terminal nobody is asked.
+fn agreed(question: str) -> bool needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0) { return true }
+    let answer = std.text.ascii_lower_str(answer_to("$question [Y/n] ").trim())
+    answer.is_empty() || answer == "y" || answer == "yes"
+}
+
+priv fn settings_of(s: Service) -> std.json.Value needs { std.sys.Fs } { yaml_file("${s.home}/config.yaml") ?? .Null }
+
+/// Writes the unit. What another program wrote there is kept beside it.
+priv fn write_unit(s: Service, text: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { hermes.config.ConfigError, std.sys.IoError } {
+    let old = if exists(s.path) { hermes.config.read_regular(s.path)? } else { "" }
+    if !old.is_empty() && (is_original_unit(old) || !old.contains("HERMES_SUPERVISED_CHILD=1")) {
+        let saved = "${s.path}.${std.sys.Clock.now()}.bak"
+        std.sys.Fs.copy_file(s.path, saved)?
+        say("  The definition that was there is kept: $saved")
+    }
+    hermes.config.write_file(s.path, text, .Some(0o644u32))?
+}
+
+/// Why the account of an installed system unit stays as it is. `.None`: it can be written anew.
+priv fn unclear_account(s: Service, text: str) -> Option<str> needs { std.sys.Fs } {
+    if !s.system { return .None }
+    let name = unit_account(text) ?? return .Some("✗ Not rewriting ${s.path}: its [Service] User= or DynamicUser= could not be read, so the account it runs as is unknown. Fix that line, or reinstall the unit for its account:\n  sudo ${if s.label == "hermes-gateway" { "" } else { "env HERMES_HOME=${s.home} " }}hermes gateway install --system --force --run-as-user <account>")
+    let who = s.clone()
+    let problem = account_problem(mut who, name) ?? return .None
+    .Some("  ⚠ Not rewriting ${s.path}: its User= ($name) ${if problem.starts_with("Unknown group") { "primary group has no group entry" } else { "has no account" }} on this host, so it is left as installed.")
+}
+
+/// Brings an installed unit up to what this program would write now. `.Some(code)` when that failed.
+priv fn refreshed(s: Service) -> Option<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { hermes.config.ConfigError, std.sys.IoError } {
+    let old = hermes.config.read_regular(s.path) ?? return .None
+    if is_original_unit(old) {
+        say("  ${s.label} starts the original Hermes Agent and is left as it is. This program takes its place with: ${spelled(s, "install")} --force")
+        return .None
+    }
+    if unit_value(old, "HERMES_HOME") is .Some(home) && refused_write(s, home, "rewrite") { return .None }
+    if unclear_account(s, old) is .Some(why) { say(why); return .None }
+    let text = unit_text(s, settings_of(s))
+    if same_unit(old, text) { return .None }
+    write_unit(s, text)?
+    let r = systemctl(s, ["daemon-reload"])
+    if !r.is_ok() { return .Some(told_failure(s, ["daemon-reload"], r)) }
+    say("↻ Updated gateway ${scope_word(s)} service definition to match the current Hermes install")
+    .None
+}
+
+// --- the unit of an older release ---
+
+/// `hermes.service` as releases before the new name installed it: the path and whether it is the system's.
+priv fn legacy_units() -> Vec<(str, bool)> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<(str, bool)> = []
+    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "${hermes.config.real_home()}/.config"
+    for (path, is_system) in [("$config/systemd/user/hermes.service", false), ("/etc/systemd/system/hermes.service", true)] {
+        let text = hermes.config.read_regular(path) ?? continue
+        if ["hermes_cli.main gateway", "hermes_cli/main.py gateway", "gateway/run.py", " hermes gateway ", "/hermes gateway "].any({ mark => text.contains(mark) }) { out.push((path.clone(), is_system)) }
+    }
+    out
+}
+
+priv fn warn_of_legacy() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let found = legacy_units()
+    if found.is_empty() { return }
+    say("⚠ Legacy Hermes gateway unit(s) detected from an older install:")
+    for (path, is_system) in found { say("    $path  (${if is_system { "system" } else { "user" }} scope)") }
+    say("  These run alongside the current hermes-gateway service and\n  cause SIGTERM flap loops — both try to use the same bot token.\n  Remove them with:\n    hermes gateway migrate-legacy")
+}
+
+/// Stops, disables and removes them. Answers the paths that are still there.
+fn remove_legacy(s: Service, asks: bool, is_dry: bool) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let found = legacy_units()
+    let all = found.map({ u => u.0.clone() })
+    if found.is_empty() { say("No legacy Hermes gateway units found."); return [] }
+    say("\nLegacy Hermes gateway unit(s) found:")
+    for (path, is_system) in found { say("  $path  (${if is_system { "system" } else { "user" }} scope)") }
+    say("")
+    if is_dry { say("(dry-run — nothing removed)"); return all }
+    if asks && !(std.sys.Stdio.is_tty(0) && agreed("Remove these legacy units?")) { say("Skipped. Run again with: hermes gateway migrate-legacy"); return all }
+    let (gone, left) = (0u64, Vec.new<str>())
+    for (path, is_system) in found {
+        if is_system && account_uid() != "0" {
+            say("\n⚠ System-scope legacy units require root to remove.\n  Re-run with: sudo hermes gateway migrate-legacy")
+            left.push(path.clone())
+            continue
+        }
+        let unit = s.clone()
+        unit.system = is_system
+        unit.label = "hermes.service"
+        unit.path = path.clone()
+        let (why, is_stopped) = ("", false)
+        if misread(unit, "remove") { why = "systemd reads another file of this name" }
+        for verb in ["stop", "disable"] {
+            if !why.is_empty() { break }
+            let r = systemctl(unit, [verb.clone(), "hermes.service"], if verb == "stop" { 90 } else { 30 })
+            if r.is_ok() { is_stopped = true } else { why = match r.code { .Some(code) => "systemctl $verb hermes.service exited with status $code", .None => "systemctl $verb hermes.service did not finish in time" } }
+        }
+        if why.is_empty() { if (try std.sys.Fs.remove(path)) is .Err(e) { why = "${e.kind}" } }
+        if why.is_empty() { say("  ✓ Removed $path"); gone += 1 } else {
+            say("  ⚠ Could not remove $path: $why")
+            left.push(path.clone())
+            if is_stopped { say("    It was stopped; if no other gateway runs, start it again with: systemctl ${user_flag(unit)}start hermes.service") }
+        }
+        let _ = systemctl(unit, ["daemon-reload"])
+    }
+    say(if left.is_empty() { "\n✓ Removed $gone legacy unit(s)." } else { "\n⚠ ${left.len()} legacy unit(s) still present — see messages above." })
+    left
+}
+
+/// Says that the gateway is installed for the account and for the system. True when it is.
+priv fn warn_of_both(a: Args, exe: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { hermes.config.ConfigError } {
+    let call = a.clone()
+    let _ = call.values.remove("system")
+    let user = service(call, exe, false, "")?
+    call.values.insert("system", ["True"])
+    if !exists(user.path) || !exists(service(call, exe, false, "")?.path) { return false }
+    say("⚠ Both user and system gateway services are installed (user + system).\n  This is confusing and can make start/stop/status behavior ambiguous.\n  Default gateway commands target the user service unless you pass --system.\n  Keep one of these:\n    hermes gateway uninstall\n    sudo hermes gateway uninstall --system")
+    true
+}
+
+// --- the verbs ---
+
+/// Installs the unit, or repairs one that is out of date.
+fn install_unit(a: Args, exe: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { hermes.config.ConfigError, std.sys.IoError } {
+    let s = service(a, exe, false, "")?
+    if needs_root(s, "install") { return 1 }
+    let old = if exists(s.path) { hermes.config.read_regular(s.path)? } else { "" }
+    let (replaces, moves) = (a.has("force"), a.has("force_unit_path"))
+    if s.system && (old.is_empty() || replaces || moves || a.has("run_as_user")) {
+        let mine = s.home.clone()
+        let name = match wanted_account(a) { .Ok(n) => n.clone(), .Err(why) => match unit_account(old) { .Some(n) if !old.is_empty() => n, _ => { say("✗ $why"); return 1 } } }
+        if account_problem(mut s, name) is .Some(why) { say("✗ $why"); return 1 }
+        work_in(mut s, moved_home(mine, hermes.config.real_home(), s.account))
+        if s.username != "root" && s.exe.starts_with("/root/") {
+            say("✗ ${s.username} cannot start ${s.exe}: it lies in the home of root. Put the program where every account can run it, for example /usr/local/bin/hermes, and install again.")
+            return 1
+        }
+    }
+    if unit_value(old, "HERMES_HOME") is .Some(home) && !moves {
+        // `sudo` takes HERMES_HOME away: then only the unit still knows which home is meant.
+        if s.system && std.sys.Env.var_non_empty("HERMES_HOME").is_none() { work_in(mut s, home) }
+        else if refused_write(s, home, "overwrite") { return 1 }
+    }
+    if !old.is_empty() && is_original_unit(old) && !replaces && !moves {
+        say("✗ ${s.path} starts the original Hermes Agent.\n  Keep it, or let this program take its place: ${spelled(s, "install")} --force")
+        return 1
+    }
+    if !legacy_units().is_empty() {
+        say("")
+        warn_of_legacy()
+        say("")
+        if agreed("Remove the legacy unit(s) before installing?") && remove_legacy(s, false, false).any({ path => s.system || !path.starts_with("/etc/") || account_uid() == "0" }) {
+            say("✗ Could not remove legacy unit(s); aborting install to avoid running two gateways.")
+            return 1
+        }
+    }
+    let now = if a.has("start_now") { a.value("start_now") != "False" } else { agreed("Start the gateway now after installing the service?") }
+    let login = if a.has("start_on_login") { a.value("start_on_login") != "False" } else { agreed("Start the gateway automatically on login/boot with systemd?") }
+    if now && running(s.home) && !is_active(s) {
+        say("✗ A gateway that somebody started by hand is running for ${s.home}. Stop it first: hermes gateway stop\n  Or install without starting: ${spelled(s, "install")} --no-start-now")
+        return 1
+    }
+    hermes.config.make_dir("${s.home}/logs") ?? ()
+    let is_new = old.is_empty() || replaces || moves
+    if !is_new && unclear_account(s, old) is .Some(why) { say(why); return 1 }
+    if !is_new { s = as_installed(s) }
+    let cfg = settings_of(s)
+    let text = unit_text(s, cfg)
+    if number(cfg, "gateway.systemd_watchdog_seconds", 0) > 0 { say("⚠ gateway.systemd_watchdog_seconds is set, but a gateway of this program cannot report to systemd's watchdog yet. The unit gets none.") }
+    let changes = is_new || !same_unit(old, text)
+    if is_new {
+        if s.system && a.value("run_as_user").trim() == "root" { say("⚠ Installing gateway service to run as root.\n  This is fine for LXC/container environments but not recommended on bare-metal hosts.") }
+        say("Installing ${scope_word(s)} systemd service to: ${s.path}")
+    } else if changes { say("↻ Repairing outdated ${scope_word(s)} systemd service at: ${s.path}") }
+    if changes {
+        write_unit(s, text)?
+        let r = systemctl(s, ["daemon-reload"])
+        if !r.is_ok() { return told_failure(s, ["daemon-reload"], r) }
+        if misread(s, "install") {
+            if old.is_empty() { std.sys.Fs.remove(s.path) ?? () }
+            return 1
+        }
+    }
+    if login {
+        let r = systemctl(s, ["enable", s.label.clone()])
+        if !r.is_ok() && changes { return told_failure(s, ["enable", s.label.clone()], r) }
+        if !r.is_ok() { say("⚠ could not enable ${s.label} at boot (systemctl enable exited ${r.code ?? 0}); a reboot may come up with no gateway") }
+    }
+    if !is_new {
+        if changes { say("✓ ${scope_title(s)} service definition updated") } else { say("Service already installed at: ${s.path}\nUse --force to reinstall") }
+        linger_after_install(s)
+    } else {
+        say("\n✓ ${scope_title(s)} service ${if login { "installed and enabled" } else { "installed" }}!\n\nNext steps:")
+        say("  ${spelled(s, "start")}              # Start the service\n  ${spelled(s, "status")}             # Check status\n  journalctl ${user_flag(s)}-u ${s.label} -f  # View logs\n")
+        if s.system { say("Configured to run as: ${s.username}") }
+        linger_after_install(s)
+        let _ = warn_of_both(a, exe)?
+        warn_of_legacy()
+    }
+    if now { start_unit(s)? } else { 0 }
+}
+
+/// What every verb on an installed unit refuses first. `.None`: it may go on.
+priv fn refused_verb(s: Service, verb: str) -> Option<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    if needs_root(s, verb) { return .Some(1) }
+    if verb != "stop" && !session_reached(s) { return .Some(1) }
+    if !exists(s.path) { return .Some(not_installed(s)) }
+    if refused_foreign(s, verb) || misread(s, verb) { return .Some(1) }
+    .None
+}
+
+fn start_unit(given: Service) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { hermes.config.ConfigError, std.sys.IoError } {
+    if refused_verb(given, "start") is .Some(code) { return code }
+    let s = as_installed(given)
+    if refreshed(s)? is .Some(code) { return code }
+    let argv: Vec<str> = ["start", s.label.clone()]
+    let r = systemctl(s, argv)
+    if !r.is_ok() {
+        if told_limit(s, r) { return 1 }
+        return told_failure(s, argv, r)
+    }
+    say("✓ ${scope_title(s)} service started")
+    0
+}
+
+fn stop_unit(given: Service) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    if refused_verb(given, "stop") is .Some(code) { return code }
+    let s = as_installed(given)
+    if gateway_pid(s.home) is .Some(pid) && !safe_target(pid) {
+        say("✗ Refusing to stop the gateway from inside the gateway process.\nThis command was blocked to prevent restart loops.\nUse `hermes gateway stop` from a shell outside the running gateway.")
+        return 1
+    }
+    // The unit itself notes that the end is planned, so that the gateway leaves without an error.
+    let argv: Vec<str> = ["stop", s.label.clone()]
+    let r = systemctl(s, argv, 90)
+    if r.code.is_none() {
+        say("Gateway ${scope_word(s)} service is still stopping after 90s; check `hermes gateway status` or logs for final shutdown state.")
+        return 1
+    }
+    if !r.is_ok() { return told_failure(s, argv, r) }
+    say("✓ ${scope_title(s)} service stopped")
+    0
+}
+
+fn uninstall_unit(s: Service) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    if needs_root(s, "uninstall") { return 1 }
+    if exists(s.path) {
+        let home = unit_value(hermes.config.read_regular(s.path) ?? "", "HERMES_HOME")
+        let is_other = match home { .Some(h) => foreign_home(s).is_some() || (!s.system && !same_place(h, s.home)), .None => false }
+        if is_other {
+            say("⚠ Refusing to remove ${s.path}: it runs HERMES_HOME=${home ?? ""}, but this process has HERMES_HOME=${s.home}")
+            return 1
+        }
+    }
+    if misread(s, "remove") { return 1 }
+    let _ = systemctl(s, ["stop", s.label.clone()], 90)
+    let _ = systemctl(s, ["disable", s.label.clone()])
+    if exists(s.path) {
+        if (try std.sys.Fs.remove(s.path)) is .Err(e) { return error("${s.path}: ${e.kind}") }
+        say("✓ Removed ${s.path}")
+    }
+    let r = systemctl(s, ["daemon-reload"])
+    if !r.is_ok() { return told_failure(s, ["daemon-reload"], r) }
+    say("✓ ${scope_title(s)} service uninstalled")
+    0
+}
+
+// --- restart ---
+
+/// `1min 30s`, `100ms` or a bare number of seconds, as `systemctl show` writes a time. 0 for what is none.
+fn span_seconds(text: str) -> f64 {
+    let (total, digits, unit) = (0.0f64, "", "")
+    for c in "${text.trim()} 0".chars() {
+        let is_digit = (c >= '0' && c <= '9') || c == '.'
+        if is_digit && !unit.is_empty() {
+            let each = match std.text.ascii_lower_str(unit) {
+                "us" => 0.000001, "ms" => 0.001, "s" | "sec" => 1.0, "min" => 60.0, "h" | "hr" => 3600.0, "d" => 86400.0, "w" => 604800.0,
+                "month" => 2629800.0, "y" => 31557600.0, _ => return 0.0,
+            }
+            total += (std.num.parse_f64(digits) ?? return 0.0) * each
+            digits = ""
+            unit = ""
+        }
+        if is_digit { digits.push_char(c) } else if c != ' ' { unit.push_char(c) }
+    }
+    // The last digit is the one added above.
+    if digits == "0" { total } else { std.num.parse_f64(text.trim()) ?? 0.0 }
+}
+
+priv fn limit_text(s: Service) -> str {
+    "⏳ ${scope_title(s)} service is temporarily rate-limited by systemd.\n  systemd is refusing another immediate start after repeated exits.\n  Wait for the start-limit window to expire, then run: ${spelled(s, "restart")}\n  Or clear the failed state manually: systemctl ${user_flag(s)}reset-failed ${s.label}\n  Check logs: journalctl ${user_flag(s)}-u ${s.label} -l --since '5 min ago'"
+}
+
+/// Says so when systemd refuses to start the service once more after too many starts.
+priv fn told_limit(s: Service, r: Reply) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let text = std.text.ascii_lower_str("${r.out}\n${r.err}")
+    if !text.contains("start-limit") && !text.contains("start request repeated too quickly") && !is_limited(run_state(s)) { return false }
+    say(limit_text(s))
+    true
+}
+
+/// Waits until the service runs a gateway other than `previous`. `is_new` tells whether one was seen at all.
+priv fn came_back(s: Service, previous: u64, mut is_new: bool) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let limits = shown(s, ["RestartUSec", "TimeoutStartUSec"])
+    let seconds = 60.0 + span_seconds(part(limits, "RestartUSec")) + span_seconds(part(limits, "TimeoutStartUSec"))
+    let end = std.sys.Clock.now() + (seconds * 1000000000.0).to_u64()
+    let is_told = false
+    while std.sys.Clock.now() < end {
+        let p = run_state(s)
+        let state = hermes.config.read_json("${s.home}/gateway_state.json")
+        let writer = hermes.core.uint_at(state, "pid") ?? 0
+        let pid = gateway_pid(s.home) ?? main_pid(p)
+        if (pid > 0 && pid != previous) || (writer > 0 && writer != previous) { is_new = true }
+        if part(p, "ActiveState") == "active" && pid > 0 && pid != previous {
+            let word = if writer == pid { hermes.core.text_or(state, "gateway_state", "") } else { "" }
+            if word == "running" || word == "degraded" {
+                say("✓ ${scope_title(s)} service restarted (PID $pid)")
+                if word == "degraded" { say("⚠ ${scope_title(s)} gateway is DEGRADED — see `hermes gateway status`") }
+                return true
+            }
+            if word == "startup_failed" {
+                say("⚠ ${scope_title(s)} service process restarted (PID $pid), but gateway startup failed: ${hermes.core.text_or(state, "exit_reason", "startup failed")}")
+                return false
+            }
+            if !is_told { say("⏳ ${scope_title(s)} service process started (PID $pid); waiting for gateway runtime...") }
+            is_told = true
+        }
+        if part(p, "ActiveState") == "activating" && part(p, "SubState") == "auto-restart" { std.sys.Clock.sleep(std.time.millis(1000)); continue }
+        if is_limited(p) { say(limit_text(s)); return false }
+        std.sys.Clock.sleep(std.time.millis(if is_told { 500 } else { 1000 }))
+    }
+    say("⚠ ${scope_title(s)} service did not become active within ${seconds.to_u64()}s.\n  Check status: ${if s.system { "sudo " } else { "" }}hermes gateway status\n  Check logs:   journalctl ${user_flag(s)}-u ${s.label} -l --since '2 min ago'")
+    false
+}
+
+/// Clears what went wrong before, starts or restarts the service and waits for its gateway.
+priv fn run_again(s: Service, verb: str, previous: u64) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let _ = systemctl(s, ["reset-failed", s.label.clone()])
+    let argv: Vec<str> = [verb.clone(), s.label.clone()]
+    let r = systemctl(s, argv, 90)
+    if r.code.is_none() { say("Gateway ${scope_word(s)} service is still restarting after 90s; check `hermes gateway status` or logs for final state."); return 1 }
+    if !r.is_ok() {
+        if told_limit(s, r) { return 1 }
+        return told_failure(s, argv, r)
+    }
+    let is_new = false
+    if came_back(s, previous, mut is_new) { 0 } else { 1 }
+}
+
+/// Whether the gateway `pid` has proven to do nothing any more: its own heartbeat is old. One of the original that has a
+/// second witness is never judged by the first alone.
+fn is_wedged(home: str, pid: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let path = "$home/state/gateway.heartbeat"
+    let beat = std.sys.Fs.stat(path) ?? return false
+    let note = hermes.config.read_json(path)
+    if pid == 0 || hermes.core.uint_at(note, "pid") != .Some(pid) { return false }
+    if hermes.core.at(note, "loop_tick_socket").is_some() || hermes.core.at(note, "loop_tick_tcp_port").is_some() { return false }
+    std.sys.Clock.wall().ns - beat.modified.ns > SILENT_S.to_i64() * 1_000_000_000
+}
+
+/// What a gateway that ends gracefully still waits for.
+fn drain_report(home: str, left_s: u64) -> str needs { std.sys.Fs } {
+    let out = "  ⏳ still waiting for idle — ${left_s}s left of this wait (live work is never interrupted; past it the gateway keeps its restart pending)\n"
+    let state = hermes.config.read_json("$home/gateway_state.json")
+    if hermes.core.at(state, "active_work").is_none() { out.push("     (gateway did not report what it is waiting on — pre-update gateway or unreadable state file)"); return out }
+    let work = hermes.core.items_at(state, "active_work")
+    if work.is_empty() { out.push("     (no active work reported; the gateway should exit momentarily)"); return out }
+    out.push("     waiting on ${work.len()} active work unit(s):\n")
+    for unit in work { out.push("       • ${unit_line(unit)}\n") }
+    if work.any({ unit => hermes.core.text_or(unit, "kind", "") == "chat" }) {
+        let name = std.path.file_name(home) ?? ""
+        let chat = if home.ends_with("/profiles/$name") { "hermes -p $name --tui" } else { "hermes --tui" }
+        out.push("     a chat turn waiting on an approval or clarify question can be answered now: open it with `$chat` (resume the session)\n")
+    }
+    out.push("     finish or kill the work above to restart now, or `hermes update --force` to stop it now")
+    out
+}
+
+/// How long a graceful restart may take: until the turns are over, and then the whole stop.
+fn exit_budget(cfg: std.json.Value) -> u64 needs { std.sys.Env } { budget(cfg, "restart_after_turn_timeout", "HERMES_RESTART_AFTER_TURN_TIMEOUT", 1800.0).to_u64() + stop_limit(cfg) + 15 }
+
+/// Waits for the end of `pid` and says from time to time what it still does. False when `seconds` are over.
+fn drained(home: str, pid: u64, started: Option<u64>, seconds: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let begin = std.sys.Clock.now()
+    let last = begin
+    loop {
+        if is_gone(pid, started) { return true }
+        let now = std.sys.Clock.now()
+        if now - begin >= seconds * 1_000_000_000 { return false }
+        if now - last >= REPORT_NS { last = now; say(drain_report(home, seconds - (now - begin) / 1_000_000_000)) }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+priv fn is_gone(pid: u64, started: Option<u64>) -> bool needs { std.sys.Fs } {
+    match started { .Some(at) => exited(pid, at), .None => true }
+}
+
+/// The one line instead of ending a gateway whose work outlasted the wait.
+fn left_at_work(home: str, pid: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let work = hermes.core.items_at(hermes.config.read_json("$home/gateway_state.json"), "active_work").map({ unit => unit_line(unit) })
+    let what = if work.is_empty() { "" } else { " (${std.text.join(work, "; ")})" }
+    say("  ↻ Gateway PID $pid: still running live work$what — left running; it restarts itself on the new code once idle. `hermes update --force` stops it now.")
+}
+
+fn restart_unit(given: Service) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { hermes.config.ConfigError, std.sys.IoError } {
+    if refused_verb(given, "restart") is .Some(code) { return code }
+    let s = as_installed(given)
+    if refreshed(s)? is .Some(code) { return code }
+    let p = run_state(s)
+    let main = main_pid(p)
+    let pid = gateway_pid(s.home) ?? main
+    if pid > 0 && is_wedged(s.home, pid) && pid == main {
+        say("⚠ Gateway PID $pid event loop is unresponsive — skipping graceful drain and forcing a bounded stop...")
+        let started = hermes.gateway.start_time(pid)
+        for signal in ["SIGTERM", "SIGKILL"] {
+            if is_gone(pid, started) { break }
+            let _ = systemctl(s, ["kill", "--signal=$signal", s.label.clone()])
+            let _ = comes(5, { => is_gone(pid, started) })
+        }
+        return run_again(s, "restart", pid)
+    }
+    if pid > 0 {
+        let started = hermes.gateway.start_time(pid)
+        let seconds = exit_budget(settings_of(s))
+        // The unit's own reload is the word to finish and come back. A gateway beside the unit reads it from a file.
+        let is_told = if pid == main { systemctl(s, ["reload", s.label.clone()]).is_ok() } else { ask_to_end(s.home, pid, true) is .Ok(_) }
+        if is_told && !safe_target(pid) { say("✓ Gateway (PID $pid) finishes its live work, then restarts"); return 0 }
+        if is_told {
+            say("⏳ ${scope_title(s)} service restarting gracefully (PID $pid) — waiting up to ${seconds}s for in-flight turns + drain...")
+            if !drained(s.home, pid, started, seconds) {
+                if !is_wedged(s.home, pid) { left_at_work(s.home, pid); return 0 }
+                is_told = false
+            }
+        }
+        if !is_told {
+            say("⚠ Graceful restart did not complete within ${seconds}s; forcing a service restart...")
+            return run_again(s, "restart", pid)
+        }
+        if pid != main { return run_again(s, "start", pid) }
+        // It ended with the code for "start me again": systemd does that by itself.
+        let is_new = false
+        if came_back(s, pid, mut is_new) { return 0 }
+        let after = run_state(s)
+        if is_new || is_limited(after) || after.is_empty() { return 1 }
+        if ["active", "activating", "reloading"].any({ word => word == part(after, "ActiveState") }) || part(after, "SubState") == "auto-restart" || (main_pid(after) > 0 && main_pid(after) != pid) { return 1 }
+        say("⚠ Systemd did not relaunch the gateway after its graceful exit; starting the inactive service...")
+        return run_again(s, "start", pid)
+    }
+    // A restart somebody asked for that got stuck on the way.
+    if hermes.core.flag_at(hermes.config.read_json("${s.home}/gateway_state.json"), "restart_requested") == .Some(true) {
+        let is_new = false
+        if part(p, "ActiveState") == "activating" && part(p, "SubState") == "auto-restart" {
+            say("⏳ Service restart already pending — waiting for systemd relaunch...")
+            return if came_back(s, 0, mut is_new) { 0 } else { 1 }
+        }
+        if part(p, "ActiveState") == "failed" && (part(p, "ExecMainStatus") == "75" || part(p, "Result") == "exit-code") {
+            say("↻ Clearing failed state for pending ${scope_word(s)} service restart...")
+            return run_again(s, "start", 0)
+        }
+    }
+    run_again(s, "restart", 0)
+}
+
+// --- status ---
+
+priv fn seconds_since(stamp: str) -> Option<i64> needs { std.sys.Clock } {
+    let at = (try std.time.parse_rfc3339(stamp)).ok()?
+    .Some((std.sys.Clock.wall().ns - at.ns) / 1_000_000_000)
+}
+
+/// What the gateway last wrote about its health, one line for everything that is not as it should be.
+fn health_lines(home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let state = hermes.config.read_json("$home/gateway_state.json")
+    let out: Vec<str> = []
+    if state.len() == 0 { return out }
+    let word = hermes.core.text_or(state, "gateway_state", "")
+    let why = hermes.core.text_or(state, "exit_reason", "")
+    let channels = hermes.core.at(state, "platforms") ?? .Null
+    for name in hermes.config.key_names(channels) {
+        let row = hermes.core.at(channels, name) ?? .Null
+        if hermes.core.text_or(row, "state", "") == "fatal" { out.push("⚠ $name: ${hermes.core.text_or(row, "error_message", "unknown error")}") }
+    }
+    let age = seconds_since(hermes.core.text_or(state, "updated_at", ""))
+    if ["running", "degraded", "starting", "draining"].any({ w => w == word }) && (age ?? 121) > 120 {
+        let pid = hermes.core.uint_at(state, "pid") ?? 0
+        if pid == 0 || hermes.gateway.start_time(pid).is_none() || (hermes.core.uint_at(state, "start_time") is .Some(t) && hermes.gateway.start_time(pid) != .Some(t)) {
+            out.push("⚠ Stale gateway_state.json: recorded state '$word' but the recorded process is gone (likely an ungraceful shutdown)")
+            return out
+        }
+        if word != "draining" && age is .Some(n) {
+            out.push("⚠ Gateway heartbeat stale: housekeeping has not refreshed gateway_state.json for $n s (event loop or housekeeping wedged; pid $pid alive) — restart the gateway")
+        }
+    }
+    if word == "startup_failed" && !why.is_empty() { out.push("⚠ Last startup issue: $why") }
+    else if word == "degraded" && !why.is_empty() {
+        out.push("⚠ Gateway exited degraded: ${match why {
+            "loop_liveness_watchdog" => "event loop stopped dispatching (housekeeping, cron and the kanban dispatcher froze); the liveness watchdog exited with code 75 for the supervisor to restart it",
+            "shutdown_watchdog" => "shutdown drain wedged; the shutdown watchdog forced the exit (see logs/gateway-shutdown-watchdog.log)",
+            _ => why.clone(),
+        }}")
+    } else if word == "draining" {
+        out.push("⏳ Gateway draining for ${if hermes.core.flag_at(state, "restart_requested") == .Some(true) { "restart" } else { "shutdown" }} (${hermes.core.uint_at(state, "active_agents") ?? 0} active agent(s))")
+        for unit in hermes.core.items_at(state, "active_work") { out.push("     • ${unit_line(unit)}") }
+    } else if word == "stopped" && !why.is_empty() { out.push("⚠ Last shutdown reason: $why") }
+    out
+}
+
+fn say_health(home: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let lines = health_lines(home)
+    if lines.is_empty() { return }
+    say("\nRecent gateway health:")
+    for line in lines { say("  $line") }
+}
+
+fn unit_status(a: Args, given: Service) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { hermes.config.ConfigError } {
+    let s = as_installed(given)
+    if warn_of_both(a, s.exe)? { say("") }
+    if !legacy_units().is_empty() { warn_of_legacy(); say("") }
+    let text = hermes.config.read_regular(s.path) ?? ""
+    if !is_original_unit(text) && (unclear_account(s, text).is_some() || !same_unit(text, unit_text(s, settings_of(s)))) {
+        say("⚠ Installed gateway service definition is outdated\n  Run: ${spelled(s, "restart")}  # auto-refreshes the unit\n")
+    }
+    let words: Vec<str> = ["status", s.label.clone(), "--no-pager"]
+    if a.has("full") { words.push("-l") }
+    let told = systemctl(s, words, 10)
+    // The list of processes holds their arguments, and with them keys.
+    if debug_redactor(a.home) is .Some(clean) {
+        if !told.out.is_empty() { say(hermes.safety.redact(clean, told.out).trim_end()) }
+        if !told.err.is_empty() { std.sys.Stdio.eprintln(hermes.safety.redact(clean, told.err).trim_end()) }
+    }
+    if is_active(s) { say("✓ ${scope_title(s)} gateway service is running") } else { say("✗ ${scope_title(s)} gateway service is stopped\n  Run: ${spelled(s, "start")}") }
+    if s.system && unit_account(text) is .Some(user) { say("Configured to run as: $user") }
+    say_health(s.home)
+    let p = run_state(s)
+    let (state, why) = (part(p, "ActiveState"), part(p, "Result"))
+    if state == "activating" && part(p, "SubState") == "auto-restart" { say("  ⏳ Restart pending: systemd is waiting to relaunch the gateway") }
+    else if is_limited(p) { say("  ⏳ Restart pending: systemd is temporarily rate-limiting starts\n  Run after the start-limit window expires: ${spelled(s, "restart")}\n  Or clear it manually: systemctl ${user_flag(s)}reset-failed ${s.label}") }
+    else if state == "failed" && part(p, "ExecMainStatus") == "75" { say("  ⚠ Planned restart is stuck in systemd failed state (exit 75)\n  Run: systemctl ${user_flag(s)}reset-failed ${s.label} && ${spelled(s, "start")}") }
+    else if state == "failed" && !why.is_empty() { say("  ⚠ Systemd unit result: $why") }
+    if s.system { say("✓ System service starts at boot without requiring systemd linger") } else {
+        match linger(account_name()) {
+            .Ok(true) => say("✓ Systemd linger is enabled (service survives logout)"),
+            .Ok(false) => say("⚠ Systemd linger is disabled (gateway may stop when you log out)\n  Run: sudo loginctl enable-linger $$USER"),
+            .Err(why_not) => if a.has("deep") { say("⚠ Could not verify systemd linger ($why_not)\n  If you want the gateway user service to survive logout, run:\n  sudo loginctl enable-linger $$USER") },
+        }
+    }
+    if a.has("deep") {
+        say("\nRecent logs:")
+        let argv: Vec<str> = if s.system { [] } else { ["--user"] }
+        for word in ["-u", s.label.clone(), "-n", "20", "--no-pager"] { argv.push(word.clone()) }
+        if a.has("full") { argv.push("-l") }
+        let log = answer_of("journalctl", argv, 10)
+        if debug_redactor(a.home) is .Some(clean) { say(hermes.safety.redact(clean, if log.out.is_empty() { log.why() } else { log.out }).trim_end()) }
+    }
+    0
+}
+
+/// `restart --when-idle` of a busy gateway: it takes the word, works on and restarts at its first quiet moment. False when
+/// nothing would start it again or it could not be told.
+fn once_idle(s: Service) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let pid = gateway_pid(s.home) ?? return false
+    if hermes.core.items_at(hermes.config.read_json("${s.home}/gateway_state.json"), "active_work").is_empty() || is_wedged(s.home, pid) { return false }
+    if (s.system && account_uid() != "0") || main_pid(run_state(s)) != pid || misread(s, "restart") || !systemctl(s, ["reload", s.label.clone()]).is_ok() { return false }
+    say("✓ Gateway (PID $pid) finishes its live work, then restarts")
+    true
+}

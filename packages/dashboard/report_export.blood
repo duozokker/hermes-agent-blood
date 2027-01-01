@@ -1,0 +1,168 @@
+/// `GET /api/fs/export-report/preflight` and `POST /api/fs/export-report`: a previewed Markdown report, saved as it was
+/// shown into a folder of its own beside the file. Word and PDF are made by Python packages of a skill, so here they
+/// answer as they do upstream on a computer without them.
+namespace hermes.dashboard
+
+priv const NO_DOCUMENTS: str = "documents_env_missing"
+priv const NO_DOCUMENTS_WHY: str = "the documents environment with python-docx and pypdf is required"
+priv const IMAGE_MAX_BYTES: u64 = 33_554_432
+
+priv fn availability(formats: [str]) -> std.json.Value {
+    let out = hermes.core.Obj.new()
+    for format in formats {
+        let row = hermes.core.Obj.new()
+        row.flag("available", format == "md")
+        if format != "md" { row.text("reason", NO_DOCUMENTS) }
+        out.put(format, row.done())
+    }
+    out.done()
+}
+
+pub fn report_export(r: Request, key: str) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    if r.files_root.is_empty() || r.query.contains("session_id") || hermes.core.text_at(r.body, "session_id").is_some() { return pending() }
+    let root = std.sys.Fs.resolve(r.files_root) ?? return denied()
+    if root == "/" || root != r.files_root { return denied() }
+    if key != "POST /api/fs/export-report" {
+        if !r.query.contains("path") { return invalid("path", "missing") }
+        let o = hermes.core.Obj.new()
+        o.put("formats", availability(["md", "docx", "pdf"]))
+        return result(move o)
+    }
+    let raw = hermes.core.text_at(r.body, "path") ?? return lacking(r, "path")
+    let content = hermes.core.text_at(r.body, "content") ?? return lacking(r, "content")
+    let formats: Vec<str> = []
+    if hermes.core.at(r.body, "formats").is_none() { formats = ["md", "docx", "pdf"] }
+    for format in hermes.skills.strings(r.body, "formats") { if !formats.contains(format) { formats.push(format.clone()) } }
+    if formats.is_empty() || formats.any({ f => f != "md" && f != "docx" && f != "pdf" }) { return error(400, "formats must be chosen from ['md', 'docx', 'pdf']") }
+    if content.len() > FS_WRITE_MAX_BYTES { return error(413, "Content too large") }
+    let source = match write_target(raw, root, r.home) { .Ok(path) => path, .Err(no) => return no }
+    let folder = std.path.parent(source) ?? root
+    if !hermes.ops.directory(folder) { return error(400, "Parent directory does not exist") }
+    if (try std.sys.Fs.lstat(source)) is .Ok(st) { if st.kind != .File { return error(400, "Only regular files can be exported") } }
+    else { return error(404, "File not found") }
+    let report = read_report(content)
+    if report_refusal(report) is .Some(why) { return error(422, why) }
+    if !formats.contains("md") { return error(422, NO_DOCUMENTS_WHY) }
+    let name = std.path.file_name(source) ?? ""
+    let stem = name[..(if (name.rfind(".") ?? 0) > 0 { name.rfind(".") ?? name.len() } else { name.len() })].clone()
+    let images: Vec<str> = []
+    for image in report.images { if !images.contains(image) { images.push(image.clone()) } }
+    let fence = Fence.of(r.home)
+    for image in images { if fence.hides(std.path.normalize("$folder/$image")) { return denied() } }
+    // A second export never mixes with the first, and never replaces it.
+    let target = "$folder/$stem-export"
+    if (try std.sys.Fs.lstat(target)) is .Ok(st) {
+        if st.kind != .Dir { return error(403, "Export destination is not a plain folder") }
+        target = "$target-${some_hex(10) ?? return error(500, "No random numbers for a folder")}"
+    }
+    let writes: Vec<str> = ["$stem.md", "$stem.export.json"]
+    for image in images { writes.push(image.clone()) }
+    for file in writes {
+        match write_target("$target/$file", root, r.home) { .Ok(path) => if guarded(path, r.home) { return denied() }, .Err(no) => return no }
+    }
+    let outputs = publish_report(folder, target, stem, content, images, formats) catch {
+        NotExported { why } => return error(422, "nothing published: $why"),
+        std.sys.IoError { path, kind, .. } => return error(422, "nothing published: $path: $kind"),
+    }
+    let o = exported(content, formats)
+    o.flag("ok", true)
+    o.text("out_dir", target)
+    let md = hermes.core.Obj.new()
+    md.text("path", "$target/$stem.md")
+    md.flag("verified", true)
+    md.uint("images", outputs)
+    let all = hermes.core.Obj.new()
+    all.put("md", md.done())
+    o.put("outputs", all.done())
+    o.put("formats", availability(formats.view_of()))
+    result(move o)
+}
+
+priv struct NotExported { why: str }
+
+/// What the answer and the record beside the files say alike.
+priv fn exported(content: str, formats: Vec<str>) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    o.text("snapshot_sha256", sha256_text(content))
+    o.put("requested", hermes.cron.text_list(formats))
+    let (why, codes) = (hermes.core.Obj.new(), hermes.core.Obj.new())
+    for format in formats { if format != "md" { why.text(format, NO_DOCUMENTS_WHY); codes.text(format, NO_DOCUMENTS) } }
+    o.put("unavailable", why.done())
+    o.put("unavailable_codes", codes.done())
+    o
+}
+
+priv fn some_hex(length: u64) -> Option<str> needs { std.sys.Random } {
+    let bytes: Option<Vec<u8>> = try std.sys.Random.bytes(length / 2 + 1)
+    .Some(std.enc.hex_str(bytes ?? return .None)[..length].clone())
+}
+
+/// Writes everything into a folder nobody looks into and gives it its name at the end, so there is no half export.
+/// Answers how many pictures the report shows.
+priv fn publish_report(folder: str, target: str, stem: str, content: str, images: Vec<str>, formats: Vec<str>) -> u64
+    needs { std.sys.Fs, std.sys.Random } fails { NotExported, std.sys.IoError } {
+    let stage = "$folder/.report-${some_hex(12) ?? fail NotExported { why: "no random numbers for a folder" }}"
+    std.sys.Fs.create_dir_mode(stage, 0o755u32)?
+    defer std.sys.Fs.remove_tree(stage) ?? ()
+    for image in images {
+        let bytes = picture_of(folder, image)?
+        std.sys.Fs.make_dir_all(std.path.parent("$stage/$image") ?? stage)?
+        std.sys.Fs.write("$stage/$image", bytes.view_of().to_vec())?
+    }
+    std.sys.write_text("$stage/$stem.md", content)?
+    let record = exported(content, formats)
+    record.flag("ok", true)
+    record.text("source", "$stem.md")
+    let md = hermes.core.Obj.new()
+    md.text("path", "$stem.md")
+    md.flag("verified", (std.sys.Fs.read_text("$stage/$stem.md") ?? "") == content)
+    md.uint("images", images.len())
+    let all = hermes.core.Obj.new()
+    all.put("md", md.done())
+    record.put("outputs", all.done())
+    std.sys.write_text("$stage/$stem.export.json", hermes.cron.pretty(record.done()))?
+    if (try std.sys.Fs.lstat(target)).is_ok() { fail NotExported { why: "export destination already exists; retry with a new folder" } }
+    std.sys.Fs.rename(stage, target)?
+    images.len()
+}
+
+/// The picture `image` beside the report: a plain file on a plain way, and whole.
+priv fn picture_of(folder: str, image: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { NotExported } {
+    let path = folder.clone()
+    for part in image.split("/") {
+        path.push("/$part")
+        let .Ok(st) = try std.sys.Fs.lstat(path) else { fail NotExported { why: "$image: file not found beside the report" } }
+        if st.kind == .Symlink { fail NotExported { why: "$image: is a link; only plain files are exported" } }
+        if st.len > IMAGE_MAX_BYTES { fail NotExported { why: "$image: chart exceeds the file size limit" } }
+    }
+    let name = std.path.file_name(image) ?? image
+    let bytes = match (try std.sys.Fs.read_regular_bounded_nofollow(path, IMAGE_MAX_BYTES)) {
+        .Ok(found) => move found,
+        .Err(_) => fail NotExported { why: "$image: is not a regular file" },
+    }
+    let kind = std.text.ascii_upper_str(name[(name.rfind(".") ?? 0) + 1..].clone())
+    match picture_fault(kind, bytes.view_of()) {
+        .Some(why) => fail NotExported { why: "$name: $why" },
+        .None => move bytes,
+    }
+}
+
+priv fn ends_with(data: [u8], tail: [u8]) -> bool { data.len() >= tail.len() && data[data.len() - tail.len()..] == tail }
+
+/// Whether the file is of the kind its name says and was written to its end.
+priv fn picture_fault(kind: str, data: [u8]) -> Option<str> {
+    let (starts, whole) = match kind {
+        "PNG" => (data.len() > 8 && data[..8] == b"\x89PNG\r\n\x1a\n", ends_with(data, b"IEND\xae\x42\x60\x82")),
+        "GIF" => (data.len() > 6 && data[..4] == b"GIF8", ends_with(data, b";")),
+        "BMP" => (data.len() > 6 && data[..2] == b"BM", data.len() > 6 && size_in_bmp(data) == data.len()),
+        _ => {
+            let last = if data.len() > 12 { data[data.len() - 12..] } else { data }
+            let found = false
+            for i in 1..last.len() { if last[i - 1] == 0xffu8 && last[i] == 0xd9u8 { found = true } }
+            (data.len() > 3 && data[..3] == b"\xff\xd8\xff", found)
+        },
+    }
+    if !starts { .Some("is not a $kind image or has corrupt image data") } else if !whole { .Some("incomplete $kind image") } else { .None }
+}
+
+priv fn size_in_bmp(data: [u8]) -> u64 { data[2].to_u64() + data[3].to_u64() * 256 + data[4].to_u64() * 65_536 + data[5].to_u64() * 16_777_216 }

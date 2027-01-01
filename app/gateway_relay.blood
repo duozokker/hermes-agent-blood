@@ -1,0 +1,101 @@
+/// Messages that reach a bot through a relay: written down before the connector is told that they arrived, and forgotten
+/// once the gateway has dealt with them.
+namespace hermes
+
+priv const RELAY_PREFIX: str = "gateway.relay.v1."
+
+/// One message, whoever hands it over again.
+priv fn relay_key(m: hermes.platforms.kit.Inbound) -> str {
+    let id = if m.message_id.is_empty() { std.json.encode(m) } else { "${m.source.chat_id.len()}:${m.source.chat_id}:${m.message_id}:${m.edit_revision.clone() ?? ""}" }
+    "$RELAY_PREFIX${std.enc.hex_str(std.crypto.sha256("${m.source.platform}:$id"))}"
+}
+
+/// Whether the message is written down now, and whether it is new.
+priv fn relay_record(p: hermes.gateway.Profile, m: hermes.platforms.kit.Inbound) -> Option<bool> needs { std.sys.Fs, std.sys.Stdio } {
+    if !m.message_id.is_empty() && m.edit_revision.is_none() && p.was_admitted(m.source.platform, m.source.chat_id, m.message_id) { return .Some(false) }
+    let db = hermes.store.open_existing(p.database_path) ?? return .None
+    defer bsqlite.Database.close(move db)
+    let inserted = db.exec_params("INSERT OR IGNORE INTO state_meta(key,value) VALUES(?,?)",
+        [bsqlite.OwnedVal.text(relay_key(m)), bsqlite.OwnedVal.text(std.json.encode(m))]) ?? return .None
+    .Some(inserted == 1)
+}
+
+/// What an earlier run was told about and never came to.
+fn replay_relay(p: hermes.gateway.Profile) needs { std.sys.Fs, std.sys.Stdio, hermes.platforms.kit.Inbox } {
+    let db = hermes.store.open_existing(p.database_path) ?? return
+    defer bsqlite.Database.close(move db)
+    let waiting = db.query("SELECT key,value FROM state_meta WHERE key GLOB 'gateway.relay.v1.*' ORDER BY rowid") ?? return
+    for row in waiting.rows {
+        let key = row.vals[0].as_str() ?? ""
+        let found = (try std.json.decode<hermes.platforms.kit.Inbound>(row.vals[1].as_str() ?? "")).ok()
+        let is_open = found is .Some(m) && m.source.relayed && (m.message_id.is_empty() || !p.was_admitted(m.source.platform, m.source.chat_id, m.message_id))
+        if is_open && found is .Some(m) {
+            let again = m.clone()
+            again.receipts = [key.clone()]
+            hermes.platforms.kit.Inbox.receive(.Message(again))
+            continue
+        }
+        let _ = try db.exec_params("DELETE FROM state_meta WHERE key=?", [bsqlite.OwnedVal.text(key)])
+    }
+}
+
+/// The gateway has dealt with these: its queue has them, or they needed none.
+fn settle_relayed(p: hermes.gateway.Profile, done: Vec<str>) needs { std.sys.Fs } {
+    if done.is_empty() { return }
+    let db = hermes.store.open_existing(p.database_path) ?? return
+    defer bsqlite.Database.close(move db)
+    for key in done { let _ = try db.exec_params("DELETE FROM state_meta WHERE key=?", [bsqlite.OwnedVal.text(key)]) }
+}
+
+/// Lets in whom the connector vouches for, and answers only for what is on the disk.
+layer GatewayRelay(p: hermes.gateway.Profile): hermes.platforms.relay.Admission needs { std.sys.Fs, std.sys.Stdio, hermes.platforms.kit.Inbox, hermes.platforms.kit.Access } {
+    fn connected(account: str) { hermes.platforms.kit.Inbox.receive(.Connected(account.clone())) }
+    fn allowed(source: hermes.platforms.kit.Source) -> bool { hermes.platforms.kit.Access.admits(source) != .Some(false) }
+    fn press(event: hermes.platforms.kit.Press) -> bool {
+        if hermes.platforms.kit.Access.admits(event.source) != .Some(true) { return false }
+        hermes.platforms.kit.Inbox.receive(.Pressed(event.clone()))
+        true
+    }
+    fn admit(event: hermes.platforms.kit.Inbound) -> bool {
+        let is_new = relay_record(p, event) ?? return false
+        if is_new {
+            let noted = event.clone()
+            // The gateway gives it back with its receipt: that is how it says it is done.
+            noted.receipts = [relay_key(event)]
+            hermes.platforms.kit.Inbox.receive(.Message(noted))
+        }
+        true
+    }
+}
+
+/// A name for this gateway that stays and says nothing about the machine.
+priv fn relay_name(p: hermes.gateway.Profile) -> str needs { std.sys.Fs } {
+    let machine = (try std.sys.Fs.read_regular_bounded("/etc/machine-id", 256)).ok()
+    let seed = if machine is .Some(raw) { std.enc.hex_str(std.crypto.sha256(raw)) } else { "" }
+    "gw-${std.enc.hex_str(std.crypto.sha256("$seed:${p.home}"))[0..12]}"
+}
+
+/// A relay without a key gets one where the user names an identity provider. `.Err`: it has to be tried again.
+fn relay_key_for(p: hermes.gateway.Profile, mut config: hermes.platforms.relay.Config) -> Option<str>
+    needs { hermes.core.Settings, std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+    if config.gateway_id.is_empty() { config.gateway_id = relay_name(p) }
+    if !config.secret.is_empty() || !hermes.platforms.relay.has_identity_provider() { return .None }
+    let token = hermes.platforms.relay.identity_token() catch { e => { return .Some("the relay got no identity token: ${e.message}") } }
+    let _ = hermes.platforms.relay.provision(mut config, token) catch { e => { return .Some("the relay gave this gateway no key: ${e.message}") } }
+    .None
+}
+
+/// Tells the connector which messages of a group are for the bot, where the settings say so. It filters before it sends.
+fn tell_relevance(p: hermes.gateway.Profile, config: hermes.platforms.relay.Config) needs { http.Client, std.sys.Clock } {
+    if config.secret.is_empty() { return }
+    for pair in config.identities {
+        let block = p.extra(pair.0)
+        let of: fn(std.json.Value, std.json.Value) -> std.json.Value = { own, all => if own.is_null() { all.clone() } else { own.clone() } }
+        let mention = of(hermes.core.at(block, "require_mention") ?? .Null, p.setting("require_mention"))
+        let free = of(hermes.core.at(block, "free_response_channels") ?? .Null, p.setting("free_response_channels"))
+        let bots = std.text.ascii_lower_str((p.env.get("${std.text.ascii_upper_str(pair.0)}_ALLOW_BOTS") ?? "").trim())
+        let chats = if free is .List(items) { let ids: Vec<str> = []; for i in 0..items.len() { ids.push((items[i].as_str() ?? items[i].encode()).trim()) }; ids }
+            else { hermes.gateway.listed_ids(free.as_str() ?? "") }
+        let _ = hermes.platforms.relay.declare_policy(config, pair.0, if mention.is_null() { .None } else { .Some(hermes.gateway.switched(mention) ?? false) }, chats, bots == "mentions" || bots == "all")
+    }
+}

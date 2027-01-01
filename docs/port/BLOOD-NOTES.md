@@ -93,4 +93,6 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
 ## Working fast
 
 - `bl check <package>` first, then `bl test -k <name> <file>`. The compiler reports every error at once: fix them in one pass.
+  Before a report: `bl check packages app`. It reads the tests of every package as well, about a minute. A new `needs` of a shared layer
+  refuses tests in packages nobody touched, and `bl check hermes.main app` does not see those.
 - Look at how Blood's own packages do it before guessing: `grep` the pinned source under `pkg/` and `std/`.

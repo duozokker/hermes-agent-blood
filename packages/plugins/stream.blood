@@ -1,0 +1,115 @@
+/// What plugins hear of an answer while it is written. They listen behind a line, so a slow one never holds the answer up.
+namespace hermes.plugins
+
+/// Pieces that wait for the same listener become one, up to this length.
+const PIECE_BYTES: u64 = 8_192
+
+/// Hooks whose answer nobody reads and that come while the model writes.
+fn is_heard_later(event: str) -> bool {
+    event == "on_stream_delta" || event == "on_stream_start" || event == "on_stream_end" || event == "on_interim_message"
+}
+
+/// Puts the event in line once for each listener.
+fn Runtime.tell_later(rt: Runtime, event: str, data: std.json.Value) needs { Processes, std.sys.Stdio } {
+    if !rt.hears_thoughts && hermes.core.text_or(data, "kind", "") == "reasoning" { return }
+    for (name, i) in rt.hooks {
+        if name != event { continue }
+        let o = hermes.core.Obj.new()
+        o.text("name", event)
+        o.put("payload", rt.wanted_fields(i, event, data))
+        let _ = Processes.publish(PluginEvent { name: event.clone(), payload: o.done(), profile: rt.profile.clone(), to: [rt.plugins[i].clone()], depth: rt.hook_timeout, is_stream: true })
+    }
+    for h in rt.shell {
+        if h.event != event || !applies(event, h.matcher, data) { continue }
+        let o = hermes.core.Obj.new()
+        o.put("payload", data.clone())
+        let _ = Processes.publish(PluginEvent { name: event.clone(), payload: o.done(), profile: rt.profile.clone(), to: [], depth: 0, is_stream: true, shell: .Some(h.clone()) })
+    }
+    for t in rt.webhooks {
+        if t.event == event && applies(event, t.matcher, data) { let _ = Processes.enqueue(Delivery { target: t.clone(), profile: rt.profile.clone(), data: data.clone() }) }
+    }
+}
+
+/// Who an event of a stream is for.
+priv fn listener_of(event: PluginEvent) -> str {
+    match event.shell { .Some(h) => "shell\0${h.command}\0${h.matcher}", .None => if event.to.is_empty() { "" } else { event.to[0].dir.clone() } }
+}
+
+/// The payload of a piece without its words, to tell which pieces belong together.
+priv fn around_words(event: PluginEvent) -> str { hermes.config.with_field(field(event.payload, "payload"), "delta", .Null).encode() }
+
+/// Adds the words of a piece to the last one that waits for the same listener. Answers whether that was possible.
+fn Pool.joined(mut pool: Pool, event: PluginEvent) -> bool {
+    if event.name != "on_stream_delta" { return false }
+    let who = listener_of(event)
+    let at = pool.events.len()
+    while at > 0 {
+        at -= 1
+        let old = pool.events[at]
+        if !old.is_stream || old.profile.home != event.profile.home || listener_of(old) != who { continue }
+        let words = hermes.core.text_or(field(old.payload, "payload"), "delta", "")
+        if old.name != event.name || words.len() >= PIECE_BYTES || around_words(old) != around_words(event) { return false }
+        let more = hermes.core.text_or(field(event.payload, "payload"), "delta", "")
+        let all = hermes.config.with_field(field(old.payload, "payload"), "delta", .Str("$words$more"))
+        pool.events[at].payload = hermes.config.with_field(old.payload, "payload", all)
+        return true
+    }
+    false
+}
+
+/// Makes room in a full line: the oldest word of a stream goes. Answers whether there was one.
+fn Pool.forget_stream(mut pool: Pool) -> bool {
+    for i in 0..pool.events.len() {
+        if pool.events[i].is_stream { let _ = pool.events.try_remove(i); return true }
+    }
+    false
+}
+
+/// The line of `event_worker` for a listener of a stream.
+fn tell_stream(event: PluginEvent) needs { Processes, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    if event.shell is .Some(h) { let _ = h.fire(event.profile, field(event.payload, "payload")); return }
+    for m in event.to {
+        if (try Processes.request(event.profile, m, "hook", event.payload, event.depth)) is .Err(e) {
+            std.sys.Stdio.eprintln("Plugin '${m.key}' hook ${event.name}: ${scrubbed(event.profile.redactions, e.message)}")
+        }
+    }
+}
+
+/// Tells `on_stream_start`, `on_stream_delta` and `on_stream_end` for the answers of one turn. Requests of a subagent and
+/// questions beside the conversation are not part of its answer.
+pub layer StreamHooks(session_id: str, turn_id: str, platform: str, provider: str): hermes.core.Model needs { hermes.core.Model, hermes.core.Hooks } {
+    let asked: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
+    fn send(req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        let wanted = ["on_stream_start", "on_stream_delta", "on_stream_end"].to_vec().map({ name => hermes.core.Hooks.has(name) })
+        if req.delegated || req.aside || !wanted.contains(true) { return hermes.core.Model.send(req, on)? }
+        let o = hermes.core.Obj.new()
+        o.text("turn_id", turn_id)
+        o.uint("iteration", asked.with { mut n =>
+            n += 1
+            n
+        })
+        o.text("session_id", session_id)
+        o.text("model", req.model)
+        o.text("provider", provider)
+        o.text("surface", if platform.is_empty() { "cli" } else { platform })
+        let base = o.done()
+        if wanted[0] { let _ = hermes.core.Hooks.invoke("on_stream_start", base) }
+        let reply = try hermes.core.Model.send(req, { d =>
+            let piece = match d { .Text(words) => (words.clone(), "text"), .Reasoning(words) => (words.clone(), "reasoning"), .Tool { .. } => ("", "") }
+            if wanted[1] && !piece.0.is_empty() {
+                let _ = hermes.core.Hooks.invoke("on_stream_delta", hermes.config.with_field(hermes.config.with_field(base, "delta", .Str(piece.0)), "kind", .Str(piece.1.clone())))
+            }
+            on(d)
+        })
+        if wanted[2] {
+            let (text, error) = match reply {
+                .Ok(r) => (r.message.plain(), std.json.Value.Null),
+                .Err(e) => ("", std.json.Value.Str(e.message.clone())),
+            }
+            let end = hermes.config.with_field(hermes.config.with_field(base, "final_text", .Str(text)), "finished", .Bool(reply.is_ok()))
+            let _ = hermes.core.Hooks.invoke("on_stream_end", hermes.config.with_field(end, "error", error))
+        }
+        reply?
+    }
+}

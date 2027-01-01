@@ -52,6 +52,8 @@ Every answer is about the plugin that asks and the conversation it works for.
 | `ctx.emit` | `event`, `payload` | How many plugins hear of it |
 | `ctx.broadcast_event` | `event`, `payload` | `null`. Every open window gets the event `plugin.<your key>.<event>` |
 | `ctx.emit_to_session` | `session_id`, `event`, `payload` | `true` when a window shows that session and got it |
+| `ctx.request_client` | `session_id`, `name`, `payload`, `timeout` in seconds (up to 600, default 60) | `ok` with `value`, or `ok: false` with `reason` (`unanswered` or `failed`) and `error`. Asks the plugin's own half in a window that shows the session, one window after another |
+| `ctx.session_viewers`, `ctx.active_clients` | | The windows that show the conversation, or all that are connected: `name`, `kind`, `idle_seconds`, `basis`, `can_alert`, `connection_id`. Null is unknown. Empty for a subagent |
 | `ctx.post_message`, `ctx.edit_message` | `text`, `message_id` | `ok` with `message_id`, or `error` and `detail` |
 | `ctx.inject_message` | `content`, `role`, `session_key` | True when the message is in line for the conversation of the call, or the one with that key. In a window it starts at once when nothing runs there |
 
@@ -63,7 +65,9 @@ What the user decides under `plugins.entries.KEY` in config.yaml:
 
 `ctx.call_tool` runs a tool with the same checks and questions as a call of the model, and only a tool this conversation offers, those behind `tool_search` included. A plugin cannot call its own tools that way, and its own hooks are not asked about such a call, because it is waiting for the answer. `ctx.post_message` writes to the chat or window the plugin works for. An edit replaces the message where the platform can; where it cannot, a new message is sent and the answer says `edited: false, fallback: true`. The keys `delivered` and `edit_error` of upstream are left out.
 
-Not available yet: `spawn_task`, `on_unload`, `side_question`, `fork_session`, `post_card`, `register_rpc` and `request_client`.
+Work of its own a plugin starts in its own process; nothing has to be registered for it. When Hermes ends, or the plugin is switched off, stdin reaches its end: clean up then and leave.
+
+Not available yet: `side_question`, `fork_session` and `post_card`.
 
 ### Keys and other environment values
 
@@ -77,8 +81,11 @@ The following fields in the registration result are optional.
 
 * `slack_actions` lists exact Slack button IDs or regular expressions. For example, `["pick",{"pattern":"^inbox_"}]` matches the button named `pick` and IDs starting with `inbox_`. The Slack adapter checks the user before handing the click to the first matching registration. IDs starting with `hermes_` stay with the adapter. The plugin receives the original Slack body and the selected action. Treat these as private. A failure or a three-second timeout ends that callback.
 * `hook_fields` maps hook names to arrays of accepted payload fields. For example, `{"pre_tool_call":["tool_name","args"]}` filters out fields added in later versions. Omit a hook from this map to receive its entire payload. Hermes redacts sensitive request and response keys and limits each API payload to `HERMES_PLUGIN_PAYLOAD_MAX_CHARS` (default 50,000, minimum 1,000).
+* `on_stream_start`, `on_stream_delta` (`delta`, `kind`), `on_stream_end` (`final_text`, `finished`, `error`) and `on_interim_message` come from behind a line while the model goes on. Pieces that wait for a slow plugin come as one, and when 64 wait the oldest is dropped. The model's thoughts (`kind: reasoning`) come only with `plugins.stream_reasoning_deltas: true`.
 * `subscriptions` lists events of other plugins, `PLUGIN:EVENT`. The plugin gets each as the method `event`. An event a plugin emits in answer to one counts one level deeper; at the eighth it ends. At most 64 events wait.
-* `auxiliary_tasks` lists `{"key":"summary"}` entries. The plugin may name the key as `task` in `ctx.llm`, and the user can give it a model of its own under `auxiliary.KEY` in config.yaml.
+* `auxiliary_tasks` lists `{"key":"summary"}` entries. The plugin may name the key as `task` in `ctx.llm`, and the user can give it a model of its own under `auxiliary.KEY` in config.yaml. An entry may bring `defaults` (`provider`, `model`, `timeout` and so on), which lie under what the user set, and `inherit_from`, the key of another task whose settings count where this one has none. From a task of Hermes itself the provider, the address and the key come along only with `llm.allow_task_override`.
+* `automation_blueprints` lists jobs the user can fill in with `/blueprint`, as `{key, title, description, category, schedule_template, prompt_template, slots, deliver_default, skills, tags}`. A slot is `{name, type, label, default, options, optional, help, strict}`. They appear as `PLUGIN:KEY`. One that does not fit is named on stderr and left out. Nothing is scheduled before the user fills it in.
+* `rpc_methods` lists names of methods for the plugin's own half in a window. A client calls `plugin.PLUGIN.NAME`; the plugin gets the method `rpc` with `name`, `params` and `session_id` (or null) and answers with any JSON value, or an error whose message the client sees. Any client the user signed in can call them. A plugin works on one request at a time, so a window must not call back while it answers `ctx.request_client`.
 * `cli_commands` lists `{"name":"site","description":"…"}` entries, each a `hermes site …` of its own. Hermes hands every word after the name to the method `cli`, `--help` too, prints `output` and `error` and ends with `code`. A command has ten minutes. A name of Hermes itself cannot be taken, and the first plugin keeps a name that two ask for.
 * `idle_tasks` lists `{"name":"tidy","interval_hours":24,"min_idle_hours":2,"first_run":"defer"}` entries: work of the plugin's own that belongs to no conversation. The gateway runs each at most once per interval, an hour at the least, in a process of its own that is told `register` first. The first run comes one interval after the task was first seen, or at once with `"first_run":"immediate"`. A gateway does not count its idle time, so there the interval alone decides. A task has an hour; keep it short and safe to repeat, because a gateway that stops cuts it and runs it again later. `hermes plugins idle-tasks` lists the tasks, `--pause TASK` and `--resume TASK` stop and restart one.
 * `redaction_patterns` lists regular expressions for keys Hermes does not know. Each starts with at least two literal characters. Hermes hides what they match wherever it hides keys. A pattern can only add to that.
@@ -86,7 +93,7 @@ The following fields in the registration result are optional.
 * `middleware` lists request handlers. Each receives the current and original arguments or request, `middleware_schema_version` set to `hermes.middleware.v1`, and a trace. Return a complete replacement object under the corresponding key. Optional `source`, `name` and `reason` fields describe the change. The tool chain runs before pre_tool_call. Execution middleware is not yet dispatched.
 * `system_prompt_sections` contains objects with `id`, `content`, optional `max_chars`, and position `after_memory`. They stand after the memory in the system prompt of a new conversation, and stay as they are for as long as it lasts: later words of the plugin are for new conversations. The shared budget defaults to the larger of 8,000 characters and the context file limit. Set `plugins.system_prompt_sections_max_chars` to override it. Long sections spill to `cache/spillover` under the profile home.
 * `context_references` lists prefixes handled by `rt.reference(prefix, value)`. Built-in prefixes diff, staged, file, folder, git and url are reserved. What a person types as `@prefix:value` in the terminal, the full-screen interface, a window or a chat is looked up before the turn and stands below the message as attached context. Requests of the API server, scheduled jobs, editors over ACP and other agents are not looked up.
-* `context_engine` is a name. The first registration owns the engine slot. `approval_transports` lists lowercase names up to 64 characters, starting with a letter or digit and allowing hyphens and underscores. The name builtin is reserved. Context engines are not ported yet: no turn uses one, and Hermes says so at the start when `context.engine` names one.
+* `context_engine` is a name. The first registration owns the engine slot. `approval_transports` lists lowercase names up to 64 characters, starting with a letter or digit and allowing hyphens and underscores. The name builtin is reserved. How an engine is asked is told under "Context engines" below.
 
 ### Approval transports
 
@@ -210,11 +217,75 @@ The program speaks the protocol above. Each event comes as the method `hook` wit
 
 Only `command:` events wait for the answer, ten seconds at most. The first that says `{"decision": "deny"}`, `"handled"` or `"rewrite"` with a `command_name` counts. All others go through one line in the order they happened, and no chat waits for them. A hook that fails or hangs is named on the output and the next one goes on; after a timeout it is left alone for a minute. When 64 events wait, new ones are dropped with a line that says so. A gateway that ends gives the rest five seconds.
 
+## Messaging platforms
+
+A plugin can bring a chat service Hermes does not know. Its manifest says so, and the gateway reads that without starting anything:
+
+```yaml
+name: parrot-platform
+kind: platform
+label: Parrot
+requires_env: [{name: PARROT_TOKEN, secret: true}]
+platform:
+  name: parrot                       # default: the plugin's name without -platform
+  can: [edit, delete, typing, files, buttons, threads, react]   # leave out what it cannot do
+  max_message_length: 2000           # longer answers arrive in parts
+  hint: No Markdown here.            # the model reads this in chats of the platform
+  display_tier: medium               # high, medium, low or minimal
+  pii_safe: true                     # with privacy.redact_pii, names and numbers of people leave the prompt
+  target: '(#[a-z]+)(?:/(.+))?'      # how a place is written after "parrot:", chat and thread; default chat:thread
+  allowed_users_env: PARROT_ALLOWED_USERS
+  allow_all_env: PARROT_ALLOW_ALL_USERS
+  cron_deliver_env_var: PARROT_HOME_CHANNEL
+```
+
+The name is a word of small letters, digits and `_`, and never that of a platform Hermes ships. The last three lines show the defaults. Enable the plugin in `plugins.enabled`. The platform is on once every variable of `requires_env` is set; `platforms.parrot.enabled` in config.yaml overrules that. Everything else under `platforms.parrot` reaches the plugin as its settings. From then on `/sethome`, `hermes send --to parrot:#nest`, scheduled jobs, pairing, `platform_hints`, `display.platforms` and the lists of people work as on every other platform.
+
+For a platform the gateway starts the program a second time, beside the process that serves its tools and hooks, so that a chat never waits for a tool. That process hears no `register`. It is asked:
+
+| Method | params | result |
+| --- | --- | --- |
+| `platform/open` | `name`, `data_dir`, `profile_name`, `settings`, `env`, `listen` | `{"account":"polly"}` once it is connected, within a minute. With `listen: false` (`hermes send`) only messages go out; do not fetch any |
+| `platform/send` | `chat_id`, `chat_type`, `thread_id`, `reply_to`, `text`, `notify`, `status` | `{"id":"…"}` or `{"ids":[…]}` |
+| `platform/edit` | the place, `message_id`, `text`, `final` | anything |
+| `platform/delete` | the place, `message_id` | anything |
+| `platform/files` | the place, `files` with `path` or `url`, `kind`, `caption`, `name` | `{"ids":[…]}` |
+| `platform/ask` | the place, `kind`, `id`, `text`, `buttons` with `label`, `value`, `style` | `{"ids":[…]}` |
+| `platform/settle` | the place, `id`, `token`, `message_id`, `toast`, `text` | anything. `text` replaces the question; without it the question stays |
+| `platform/thread` | `chat_id`, `name` | `{"id":"…"}` |
+| `platform/typing`, `platform/react` | the place; `message_id` and `outcome` | nothing: these have no `id` and want no answer |
+
+A refusal is a JSON-RPC error. `data.kind` says what it was: `too_long`, `bad_format`, `forbidden`, `not_found`, `rate_limited` (with `retry_after_ms`), `transient` when the message surely did not arrive, `uncertain` when nobody knows. Hermes repeats only what surely did not arrive. For `platform/open`, `data.retryable: false` keeps the platform off until the gateway starts again. An answer may take thirty seconds, files ten minutes. Hermes sends the next question without waiting for the answer to the one before, so match answers by `id`.
+
+The plugin writes what happens there whenever it comes, also while a question is open:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"platform.message","params":{"chat_id":"#nest","chat_type":"dm","user_id":"7","user_name":"Ann","message_id":"m1","text":"hello"}}
+{"jsonrpc":"2.0","id":2,"method":"platform.pressed","params":{"chat_id":"#nest","user_id":"7","kind":"approval","id":"q1","value":"once","token":"…"}}
+```
+
+`chat_id` and `user_id` are required. `chat_type` is `dm`, `group`, `channel`, `thread` or `forum`, and `group` without a word about it. A message may also have `thread_id`, `chat_name`, `chat_topic`, `scope_id`, `is_bot`, `sent_at_ms`, `addressed` (whether the bot was meant), `reply` (`message_id`, `text`, `user_id`, `user_name`, `own`) and `files` (`path`, `name`, `mime`, `kind: voice`). Hermes answers a line with an `id` as soon as the message is safely in line; mark it as read then, not before. A `message_id` that comes again within five minutes is dropped.
+
+The plugin does not decide who may write. It names the sender, and the gateway's lists and pairings decide as on every platform; a word like `admitted` or another platform's name changes nothing. Files of people who may not write are not read. Secret values are blanked in everything the plugin hands in or writes to stderr. When the program ends the gateway starts it again, later each time. To stop, Hermes closes stdin and ends what is left after a second.
+
 ## The kanban board in the dashboard
 
 The board is a plugin in upstream and part of this program. Its requests are below `/api/plugins/kanban/`, its news come over the WebSocket `/api/plugins/kanban/events`. Both need the sign-in of the dashboard, like every other route there.
 
 **All profiles of an installation share the same boards.** Whoever may sign in to the dashboard sees and changes every card, whichever profile made it, as in upstream. `profile` in the address of a request picks only whose settings, home channels and `plugins.disabled` count. A profile that lists `kanban` in `plugins.disabled` answers 404 and closes the socket with 1008. To keep work apart use boards of their own, or an installation of its own (`HERMES_KANBAN_HOME`).
+
+## Context engines
+
+A context engine decides when a long conversation is made shorter, and how. `context.engine: NAME` in config.yaml chooses it: a plugin that is on and registers `context_engine: "NAME"`, or the folder `plugins/NAME/` with `kind: exclusive` in its `plugin.yaml`, which needs no other switch. Without one the built-in compressor does this.
+
+It starts with `register` like every plugin and may bring tools there, best in the toolset `context_engine`. Everything else is the method `provider` with `{kind: "context_engine", name, session_id, method, args}`. One process serves all conversations. All `args` hold `prompt_tokens` (counted by the model's provider for the last request, 0 before the first), `context_length`, `model` and `provider`.
+
+| `method` | more `args` | result |
+| --- | --- | --- |
+| `should_compress` | `message_count` | `true` or `false`. Asked before every request, so answer at once; ten seconds at most |
+| `compress` | `messages`, `force` (the provider refused the request as too large), `memory_context` (what the memory provider wants kept) | The messages to go on with. Five minutes at most; the user may stop it |
+
+The system prompt stays as it was, whatever comes back. The rest needs a message of the user, and every tool call its result. An engine that fails, or returns something else, is named to the user, and the built-in compressor does that one. An engine that returns nothing shorter is not asked again in the same turn. `compression.enabled: false` turns engines off too. `/compress` uses the built-in compressor.
 
 ## Memory providers
 
@@ -226,6 +297,8 @@ It starts with `register` like every plugin and may register commands, skills an
 | --- | --- | --- |
 | `is_available` | `{}` | `true` when it can work. Look at settings only, no network |
 | `unavailable_reason` | `{}` | A sentence for the user |
+| `get_config_schema` | `{}` | The fields `hermes memory setup` and the dashboard ask for: `key`, `label`, `description`, `type` (`text`, `boolean`, `integer`, `number`), `choices`, `default`, `required`, `minimum`, `maximum`, `when` (`{other: value}`), `url`. With `secret: true` and `env_var` the answer goes to the profile's `.env` and never to this process |
+| `save_config` | `values`, `hermes_home` | Ignored. Keep the values in `hermes_home/NAME.json` or `hermes_home/NAME/config.json`, where Hermes looks to fill the form again. An error is shown to the user. Without this method Hermes keeps them under `memory.NAME` in config.yaml |
 | `system_prompt_block` | `{}` | Text that never changes, for the system prompt |
 | `get_tool_schemas` | `{}` | List of `{name, description, parameters}`. They belong to the toolset `memory` |
 | `initialize` | `session_id`, `hermes_home`, `platform`, `agent_context` (`primary` or `cron`), `resumed`, `message_count` | Ignored. Comes once for a conversation, and again after a failure |
@@ -237,6 +310,12 @@ It starts with `register` like every plugin and may register commands, skills an
 | `on_memory_write` | `action` (`add`, `replace`, `remove`), `target`, `content`, `metadata` | Ignored. The built-in memory saved a note |
 | `on_delegation` | `task`, `result`, `child_session_id` | Ignored |
 | `on_session_end` | `messages` | Ignored. A chat of the gateway ended for good |
+| `on_session_switch` | `new_session_id`, `parent_session_id`, `reset`, `rewound`, `reason` | Ignored. Comes after `initialize` for a branch, with the session it was taken from; before the next turn with `rewound` when the user took turns back; and with both ids the same and `reason: "compression"` when older turns became a summary. `/new` starts with `initialize` |
+| `on_pre_compress` | `messages` | What a summary of these messages should keep, as text, or nothing |
 | `shutdown` | `{}` | Ignored. Hermes ends |
 
+`external_dependencies` in the manifest names programs it needs: a list of `{name, check, install}`, each a shell line. The dashboard runs them when the user presses Setup, `check` also when it shows the provider.
+
 The user waits for `initialize`, `on_turn_start` and `prefetch`, eight seconds each at most. When one fails or takes longer, the turn goes on without the provider, the user is told once, and nobody asks it for a minute. The calls after a turn wait in a line behind the answer. Known secrets and the provider's own key are blanked in everything it is sent.
+
+During `initialize`, `on_turn_start` and `prefetch` the provider may call `ctx.rewrite_memory_query` with `{message}`. The model of `auxiliary.memory_query_rewrite` makes one question about the user of it, such as "Which tea does the user prefer?". The answer is an empty text when it cannot. Search with the message itself then.

@@ -10,6 +10,8 @@ pub struct MemoryHost {
     pub trouble: str = ""
     /// Its part of the system prompt.
     pub block: str = ""
+    /// Whether it said at the start that it can work.
+    pub ready: bool = false
 }
 
 /// How long the provider is left alone after it failed or hung.
@@ -18,10 +20,12 @@ priv const MEMORY_REST_NS: u64 = 60_000_000_000
 const MEMORY_END_SECONDS: u64 = 5
 
 /// Calls go out at once and are waited for.
-priv layer MemoryNow(p: Profile, m: Manifest): hermes.prompt.MemoryRpc needs { Processes } {
+priv layer MemoryNow(p: Profile, m: Manifest): hermes.prompt.MemoryRpc needs { Processes, hermes.core.SideModel } {
     fn invoke(home: str, params: std.json.Value, seconds: u64) -> std.json.Value fails { hermes.prompt.ProviderError } {
         if home != p.home { fail hermes.prompt.ProviderError { message: "Memory provider belongs to another profile" } }
-        Processes.request(p, m, "provider", params, seconds) catch { e => fail hermes.prompt.ProviderError { message: e.message.clone() } }
+        Processes.serve(p, m, "provider", params, seconds, { asked, args =>
+            if asked == "rewrite_memory_query" { .Ok(.Str(hermes.prompt.memory_question(hermes.core.text_or(args, "message", "")))) } else { .Err("ctx.$asked is not available here") }
+        }) catch { e => fail hermes.prompt.ProviderError { message: e.message.clone() } }
     }
 }
 
@@ -46,15 +50,9 @@ fn memory_params(name: str, session: str, method: str, args: std.json.Value) -> 
     o.done()
 }
 
-/// Starts the chosen provider like any plugin, with the tools it has. Its failures are kept for the user's first turn.
-fn Runtime.choose_memory(mut rt: Runtime, repo: str, config: std.json.Value, builtins: Builtins)
+/// Starts a plugin that one setting chose, and answers its place in `Runtime.plugins`.
+fn Runtime.start_provider(mut rt: Runtime, provider: Provider, config: std.json.Value, builtins: Builtins) -> u64
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Processes } {
-    let found = select_provider(rt.profile, repo, config, .Memory, "") catch { e => {
-        rt.memory = .Some(MemoryHost { name: hermes.core.text_or(field(config, "memory"), "provider", ""), trouble: e.message.clone() })
-        return
-    } }
-    let .Some(provider) = found else { return }
-    let host = MemoryHost { name: provider.name.clone() }
     // `plugins.enabled` may list it as well: then it stands there with the reason why it is no ordinary plugin.
     let kept: Option<u64> = .None
     for i in 0..rt.plugins.len() { if rt.plugins[i].dir == provider.plugin.dir { kept = .Some(i) } }
@@ -68,10 +66,24 @@ fn Runtime.choose_memory(mut rt: Runtime, repo: str, config: std.json.Value, bui
     let i = kept ?? rt.plugins.len()
     if kept.is_some() { rt.plugins[i] = m } else { rt.plugins.push(m) }
     rt.start_plugin(i, config, builtins)
+    i
+}
+
+/// Starts the chosen provider like any plugin, with the tools it has. Its failures are kept for the user's first turn.
+fn Runtime.choose_memory(mut rt: Runtime, repo: str, config: std.json.Value, builtins: Builtins)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Processes } {
+    let found = select_provider(rt.profile, repo, config, .Memory, "") catch { e => {
+        rt.memory = .Some(MemoryHost { name: hermes.core.text_or(field(config, "memory"), "provider", ""), trouble: e.message.clone() })
+        return
+    } }
+    let .Some(provider) = found else { return }
+    let host = MemoryHost { name: provider.name.clone() }
+    let i = rt.start_provider(provider, config, builtins)
     if rt.plugins[i].error.is_empty() {
         host.owner = .Some(i)
         // One that is not ready says so at the first turn, and has nothing to offer.
         if rt.ask_memory(i, "is_available") is .Ok(.Bool(true)) {
+            host.ready = true
             if rt.ask_memory(i, "system_prompt_block") is .Ok(.Str(text)) { host.block = scrubbed(rt.profile.redactions, text) }
             if rt.ask_memory(i, "get_tool_schemas") is .Ok(list) {
                 let tools: Vec<std.json.Value> = []
@@ -220,7 +232,18 @@ pub fn finish_memory(seconds: u64) needs { Processes, std.sys.Stdio, std.sys.Clo
 priv struct MemoryChat {
     memory: hermes.prompt.ExternalMemory
     turns: u64 = 0
+    /// The newest row after its last turn.
+    newest: str = ""
+    /// A turn of it runs.
+    busy: bool = false
+    /// When its last turn began or ended.
+    at: u64 = 0
 }
+
+/// So many conversations stay open at the provider, and for so long after their last turn. One that comes back later
+/// is opened again as a resumed one.
+const MEMORY_CHATS: u64 = 128
+const MEMORY_IDLE_NS: u64 = 3600_000_000_000
 
 priv struct MemoryChats {
     chats: Map<str, MemoryChat> = Map.new()
@@ -228,6 +251,18 @@ priv struct MemoryChats {
     rest_until: u64 = 0
     /// What the user has been told, each once.
     told: Vec<str> = []
+}
+
+/// Which conversations to forget, each given with the moment of its last turn: the ones nobody came back to, and the
+/// oldest ones beyond `most` of `all`.
+priv fn forgotten(resting: Vec<(u64, str)>, all: u64, now: u64, most: u64) -> Vec<str> {
+    let sorted = resting.clone()
+    sorted.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<str> = []
+    for (at, id) in sorted {
+        if all > most + out.len() || now.saturating_sub(at) > MEMORY_IDLE_NS { out.push(id.clone()) }
+    }
+    out
 }
 
 priv fn say_once(state: std.sync.Mutex<MemoryChats>, line: str) needs { hermes.core.Front } {
@@ -244,7 +279,7 @@ priv fn remembers(turn: hermes.core.TurnRequest) -> bool {
 
 /// Opens the conversation at the provider when it is new to this program, and returns what it recalls for the message.
 priv fn recalled(state: std.sync.Mutex<MemoryChats>, rt: Runtime, host: MemoryHost, turn: hermes.core.TurnRequest, rules: hermes.prompt.Redaction) -> str
-    needs { hermes.prompt.MemoryRpc, hermes.core.Journal, hermes.core.Front, std.sys.Clock } {
+    needs { hermes.prompt.MemoryRpc, hermes.core.Journal, hermes.core.SessionBook, hermes.core.Front, std.sys.Clock } {
     if state.with({ mut s => s.rest_until }) > std.sys.Clock.now() { return "" }
     let rows = turn.history.clone() ?? (hermes.core.Journal.load(turn.session_id) ?? [])
     let chat = state.with { mut s => s.chats.remove(turn.session_id) } ?? {
@@ -257,10 +292,21 @@ priv fn recalled(state: std.sync.Mutex<MemoryChats>, rt: Runtime, host: MemoryHo
         let started = try hermes.prompt.start_memory(inputs, opening, mut notices)
         for line in notices { say_once(state, line) }
         match started {
-            .Ok(.Some(memory)) => MemoryChat { memory: memory.clone() },
+            .Ok(.Some(opened)) => {
+                let memory = opened.clone()
+                // A branch goes on from what the provider knows of the conversation it was taken from.
+                if hermes.core.SessionBook.find(turn.session_id) is .Some(card) && !card.parent.is_empty() {
+                    let _ = try memory.switch_session(hermes.prompt.SessionSwitch { id: turn.session_id.clone(), parent: card.parent.clone() })
+                }
+                MemoryChat { memory }
+            },
             .Ok(.None) => { rest(state); return "" },
             .Err(e) => { gave_up(state, host, scrubbed(rt.profile.redactions, e.message)); return "" },
         }
+    }
+    // The user took turns back: what the provider heard last is not in the conversation any more.
+    if turn.history.is_none() && !chat.newest.is_empty() && !rows.any({ m => m.plain() == chat.newest }) {
+        let _ = try chat.memory.switch_session(hermes.prompt.SessionSwitch { id: turn.session_id.clone(), rewound: true })
     }
     chat.turns += 1
     let previous = ""
@@ -268,6 +314,8 @@ priv fn recalled(state: std.sync.Mutex<MemoryChats>, rt: Runtime, host: MemoryHo
     let message = hermes.core.Message.text(.User, turn.text)
     let note = chat.memory.begin_turn(hermes.prompt.MemoryTurn { number: chat.turns, message, previous, model: if turn.model.is_empty() { rt.model.clone() } else { turn.model.clone() } }, rules)
     if chat.memory.failure() is .Some(why) { gave_up(state, host, scrubbed(rt.profile.redactions, why)); return "" }
+    chat.busy = true
+    chat.at = std.sys.Clock.now()
     state.with { mut s => let _ = s.chats.insert(turn.session_id.clone(), chat.clone()) }
     scrubbed(rt.profile.redactions, note)
 }
@@ -284,7 +332,9 @@ priv fn gave_up(state: std.sync.Mutex<MemoryChats>, host: MemoryHost, why: str) 
 
 /// Around a turn: the provider recalls something for the message before it and hears of the exchange after it. Put it
 /// next to `TurnHooks`.
-pub layer MemoryTurns(rt: Runtime): hermes.core.Turns needs { hermes.core.Turns, hermes.core.Journal, hermes.core.Stage, Processes, std.sys.Stdio, std.sys.Clock } {
+pub layer MemoryTurns(rt: Runtime): hermes.core.Turns needs {
+    hermes.core.Turns, hermes.core.Journal, hermes.core.SessionBook, hermes.core.SideModel, hermes.core.Stage, Processes, std.sys.Stdio, std.sys.Clock,
+} {
     let state: std.sync.Mutex<MemoryChats> = std.sync.Mutex.new(MemoryChats {})
     defer { leave_memory(move state, rt) }
 
@@ -300,14 +350,55 @@ pub layer MemoryTurns(rt: Runtime): hermes.core.Turns needs { hermes.core.Turns,
         if !note.is_empty() { asked.note = "${turn.note}\n\n$note".trim().clone() }
         let report = hermes.core.Turns.run(asked)
         let known = state.with { mut s => (try s.chats.get(turn.session_id)).ok() }
-        if known is .Some(chat) && report.ending == .Answered {
-            let messages = messages_json(hermes.core.Journal.load(turn.session_id) ?? [])
+        let .Some(chat) = known else { return report }
+        let newest = chat.newest.clone()
+        if report.ending == .Answered {
+            let stored = hermes.core.Journal.load(turn.session_id) ?? []
+            let messages = messages_json(stored)
             let heard = !report.text.trim().starts_with("[SILENT]")
             let p = chat.memory.clone()
             provide { MemoryLater(rt.profile, rt.plugins[i]) } { let _ = try p.sync_turn(turn.text, report.text, messages, heard, rules) }
-            state.with { mut s => let _ = s.chats.insert(turn.session_id.clone(), MemoryChat { memory: p.clone(), turns: chat.turns }) }
+            newest = if stored.is_empty() { "" } else { stored[stored.len() - 1].plain() }
         }
+        let now = std.sys.Clock.now()
+        state.with { mut s => {
+            let _ = s.chats.insert(turn.session_id.clone(), MemoryChat { memory: chat.memory.clone(), turns: chat.turns, newest, at: now })
+            // One with a running turn stays.
+            let resting: Vec<(u64, str)> = []
+            for (id, c) in s.chats.entries() { if !c.busy { resting.push((c.at, id.clone())) } }
+            for id in forgotten(resting, s.chats.len(), now, MEMORY_CHATS) { let _ = s.chats.remove(id) }
+        } }
         report
+    }
+}
+
+/// Asks the provider what a summary of this turn's conversation should keep, and tells it when the conversation has
+/// become shorter.
+pub layer MemoryInsights(rt: Runtime, turn: hermes.core.TurnRequest): hermes.core.Insights needs { Processes } {
+    fn before_fold(session_id: str, rows: Vec<hermes.core.Message>) -> str {
+        let .Some(host) = rt.memory.clone() else { return "" }
+        let .Some(i) = host.owner else { return "" }
+        if !host.ready || session_id != turn.session_id || !remembers(turn) { return "" }
+        let o = hermes.core.Obj.new()
+        o.put("messages", hermes.prompt.Redaction { exact: rt.profile.redactions.clone() }.result(messages_json(rows)))
+        let m = rt.plugins[i]
+        // It may think about it for a moment, the summary takes longer.
+        let said = Processes.request(rt.profile, m, "provider", memory_params(host.name, session_id, "on_pre_compress", o.done()), 30) catch { _ => return "" }
+        scrubbed(rt.profile.redactions, said.as_str() ?? "")
+    }
+    fn folded(session_id: str) {
+        let .Some(host) = rt.memory.clone() else { return }
+        let .Some(i) = host.owner else { return }
+        if !host.ready || session_id != turn.session_id || !remembers(turn) { return }
+        let o = hermes.core.Obj.new()
+        o.text("new_session_id", session_id)
+        o.text("parent_session_id", session_id)
+        o.flag("reset", false)
+        o.flag("rewound", false)
+        o.text("reason", "compression")
+        provide { MemoryLater(rt.profile, rt.plugins[i]) } {
+            let _ = try hermes.prompt.MemoryRpc.invoke(rt.profile.home, memory_params(host.name, session_id, "on_session_switch", o.done()), 30)
+        }
     }
 }
 

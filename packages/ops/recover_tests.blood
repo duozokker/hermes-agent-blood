@@ -1,0 +1,164 @@
+namespace hermes.ops
+
+priv fn call_recover(source: str, output: str, flags: [str]) -> hermes.cli.Invocation {
+    let args = hermes.cli.Invocation { path: "sessions recover" }
+    args.values.insert("source", [source.clone()])
+    if !output.is_empty() { args.values.insert("output", [output.clone()]) }
+    for f in flags { args.values.insert(f.clone(), ["True"]) }
+    args
+}
+
+/// `n` messages in three conversations, long enough to fill many pages.
+priv fn old_store(path: str, n: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, hermes.store.Error } {
+    let db = hermes.store.open(path)?
+    defer bsqlite.Database.close(move db)
+    for id in ["a", "b", "c"] { hermes.store.create(mut db, hermes.store.NewSession { id: id.clone(), source: "cli" })? }
+    let filler = "ö filler 🙂 ".repeat(60)
+    for i in 1..n + 1 {
+        let _ = db.exec_params("INSERT INTO messages(id,session_id,role,content,timestamp) VALUES(?,?,'user',?,?)",
+            [.Int(i.to_i64()), bsqlite.OwnedVal.text(["a", "b", "c"][i % 3]), bsqlite.OwnedVal.text("number $i. $filler"), .Real(1700000000.0 + i.to_f64())])?
+    }
+    let _ = db.query("PRAGMA wal_checkpoint(TRUNCATE)")?
+}
+
+/// Overwrites the head of the page a text lies on. An empty text: the first page of `table`.
+priv fn break_page(path: str, table: str, text: str) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let (root, size) = {
+        let db = bsqlite.Database.open_rw_trusted(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.query("PRAGMA wal_checkpoint(TRUNCATE)")?
+        let root = db.query_params("SELECT rootpage FROM sqlite_master WHERE name=?", [bsqlite.OwnedVal.text(table)])?.rows[0].vals[0].as_i64() ?? 0
+        (root.to_u64(), (db.query("PRAGMA page_size")?.rows[0].vals[0].as_i64() ?? 0).to_u64())
+    }
+    let at = (root - 1) * size
+    if !text.is_empty() {
+        let (all, wanted) = (std.sys.Fs.read(path)?, std.bytes.of_str(text))
+        for i in size..all.len() - wanted.len() {
+            if all.view_of()[i..i + wanted.len()] == wanted { at = i / size * size; break }
+        }
+    }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, at, std.bytes.of_str("no such page"))?
+}
+
+priv fn report_of(path: str) -> std.json.Value needs { std.sys.Fs } { std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? .Null }
+
+test "the middle of two row numbers is never past the end and never overflows" {
+    assert middle(i64.MIN, i64.MAX) == -1 && middle(-1, 0) == -1 && middle(0, 1) == 0 && middle(-4, -1) == -3
+    assert middle(i64.MAX - 1, i64.MAX) == i64.MAX - 1 && middle(i64.MIN, i64.MIN + 1) == i64.MIN
+}
+
+test "a damaged stretch of messages is left out and told, every other message is saved, the source stays as it was" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("recover")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for (which, at_least) in [("number 90.", 150u64), ("number 1.", 150u64), ("number 180.", 150u64)] {
+            let dir = std.path.join(tmp.path(), which.replace(" ", "-"))
+            std.sys.Fs.make_dir_all(dir)?
+            let (source, output) = (std.path.join(dir, "state.db"), std.path.join(dir, "new.db"))
+            old_store(source, 180)?
+            break_page(source, "messages", which)?
+            let before = std.sys.Fs.read(source)?
+            let looked = recover_command(call_recover(source, "", ["inspect_only"]))
+            assert looked.code == 1 && "${looked.text}".contains("required table messages is not completely readable")
+            let strict = recover_command(call_recover(source, output, []))
+            assert strict.code == 1 && strict.text.contains("Re-run with --allow-partial") && !exists(output)
+            let done = recover_command(call_recover(source, output, ["allow_partial"]))
+            assert "${done.text}".contains("✓ Partial recovery output verified at: $output\n  Recovered 3 sessions and ") && done.code == 0
+            let report = report_of("$output.recovery.json")
+            let messages = hermes.core.at(hermes.core.at(report, "copy") ?? .Null, "messages") ?? .Null
+            let copied = hermes.core.uint_at(messages, "copied_rows") ?? 0
+            assert hermes.core.text_or(messages, "status", "") == "partial" && copied >= at_least && copied < 180
+            assert (hermes.core.uint_at(messages, "range_queries") ?? 999) < 300
+            assert "${messages.encode()}".contains("\"query_limit_reached\":false")
+            assert !exists("$output.quarantine.lock") && std.sys.Fs.read(source)?.view_of() == before.view_of()
+            for f in std.sys.Fs.list(dir)? { assert !f.name.starts_with("hermes-session-recovery-") }
+            let db = hermes.store.open(output, .Reader)?
+            defer bsqlite.Database.close(move db)
+            assert db.query("SELECT id FROM messages WHERE content LIKE 'number % ö filler 🙂 %'")?.len() == copied
+            assert !db.query("SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'filler' LIMIT 1")?.is_empty()
+            // A second run writes over nothing.
+            let again = recover_command(call_recover(source, output, ["allow_partial"]))
+            assert again.code == 2 && again.text == "Error: refusing to overwrite existing report: $output.recovery.json"
+        }
+    }
+}
+
+test "messages whose conversations cannot be read get a stand-in for each" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("standin")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (source, output) = (std.path.join(tmp.path(), "state.db"), std.path.join(tmp.path(), "new.db"))
+        old_store(source, 30)?
+        break_page(source, "sessions", "")?
+        let done = recover_store(source, output, "", 1000, true)?
+        assert "${done.report.encode()}".contains("\"sessions_reconstructed\":3,\"messages_retained\":30") && done.is_sound && !done.is_complete
+        let db = hermes.store.open(output, .Reader)?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("SELECT title,source,message_count,started_at FROM sessions ORDER BY title")?
+        assert rows.len() == 3 && rows.rows[2].vals[0].as_str() == .Some("[recovered 3] session metadata was unreadable")
+        assert rows.rows[0].vals[1].as_str() == .Some("recovered") && rows.rows[0].vals[2].as_i64() == .Some(10) && hermes.store.real(rows.rows[0].vals[3]) > 1700000000.0
+    }
+}
+
+test "a whole database is copied with what gateways made later; cells that mean nothing are put right, runtime rows stay behind" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("whole")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (source, output) = (std.path.join(tmp.path(), "state.db"), std.path.join(tmp.path(), "new.db"))
+        old_store(source, 12)?
+        {
+            let db = hermes.store.open(source)?
+            defer bsqlite.Database.close(move db)
+            hermes.store.make_lazy_tables(mut db)?
+            let _ = db.exec("""
+                INSERT INTO delivery_obligations(obligation_id,session_key,platform,chat_id,content,state,created_at,updated_at) VALUES('ob-1','k','telegram','7','hi','pending',1.0,1.0);
+                INSERT OR REPLACE INTO state_meta(key,value) VALUES('goal:a','ship it'),('fts_rebuild_progress','5');
+                UPDATE sessions SET model_config='{"half":' WHERE id='a';
+                UPDATE sessions SET last_activity_at=5.49e+246 WHERE id='b';
+                UPDATE messages SET timestamp=5.49e+246 WHERE id IN (5,6)
+                """)?
+        }
+        let done = recover_store(source, output)?
+        assert "${done.report.encode()}".contains("\"complete\":true,\"partial\":false,\"verified\":true,\"installed\":false") && done.is_complete
+        let db = hermes.store.open(output, .Reader)?
+        defer bsqlite.Database.close(move db)
+        assert db.query("SELECT 1 FROM delivery_obligations WHERE obligation_id='ob-1' AND state='pending'")?.len() == 1
+        let notes = db.query("SELECT key FROM state_meta WHERE key IN ('goal:a','fts_rebuild_progress')")?
+        assert notes.len() == 1 && notes.rows[0].vals[0].as_str() == .Some("goal:a")
+        assert db.query("SELECT 1 FROM sessions WHERE (id='a' AND model_config='{}') OR (id='b' AND last_activity_at IS NULL)")?.len() == 2
+        // Each takes the time of the message before it in the same conversation.
+        assert db.query("SELECT id FROM messages WHERE (id=5 AND timestamp=1700000002.0) OR (id=6 AND timestamp=1700000003.0)")?.len() == 2
+    }
+}
+
+test "recovery refuses to write over anything and says what is missing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("refuses")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = std.path.join(tmp.path(), "state.db")
+        old_store(source, 3)?
+        let taken = std.path.join(tmp.path(), "taken.db")
+        std.sys.Fs.write("$taken-wal", std.bytes.of_str("mine"))?
+        for (output, flags, code, text) in [
+            (taken.clone(), "", 1u8, "Refusing to overwrite existing recovery output: "),
+            (source.clone(), "", 1u8, "The recovery output must not be the source database"),
+            ("$source-wal", "", 1u8, "The recovery output must not be the source database"),
+            ("", "", 2u8, "--output is required unless --inspect-only is used."),
+            (taken.clone(), "inspect_only", 2u8, "--output cannot be used with --inspect-only."),
+            ("", "inspect_only allow_partial", 2u8, "--allow-partial cannot be used with --inspect-only."),
+        ] {
+            let out = recover_command(call_recover(source, output, flags.split_whitespace()))
+            assert "${out.code} ${out.text}".starts_with("$code Error: ") && out.text.contains(text)
+        }
+        assert std.sys.Fs.read_text("$taken-wal")? == "mine"
+        let looked = recover_command(call_recover(source, "", ["inspect_only"]))
+        assert looked.code == 0 && looked.text.contains("\"recoverable\": true") && looked.text.contains("\"source_unchanged\": true")
+        // Not a database any more: nothing is made.
+        std.sys.Fs.write(source, std.bytes.of_str("ö".repeat(3000)))?
+        let gone = recover_command(call_recover(source, std.path.join(tmp.path(), "x.db"), ["allow_partial"]))
+        assert gone.code == 1 && gone.text.contains("is not ported yet") && !exists(std.path.join(tmp.path(), "x.db"))
+        assert recover_command(call_recover(source, "", ["inspect_only"])).code == 1
+    }
+}

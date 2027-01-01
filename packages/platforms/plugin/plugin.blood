@@ -1,0 +1,591 @@
+/// The adapter for a platform that a plugin brings.
+///
+/// The plugin's program runs a second time for it, beside the one that serves its tools and hooks: a chat must not wait for a
+/// tool, and a tool not for a chat. Both sides speak JSON-RPC, one line each. Hermes asks (`platform/open`, `platform/send` …),
+/// the plugin hands in what people write (`platform.message`, `platform.pressed`) whenever it comes.
+///
+/// A plugin never says who may write. It names the sender, and the gateway's own lists and pairings decide, as on any platform.
+namespace hermes.platforms.plugin
+
+/// The longest line a program may write. One that never ends would fill the memory.
+priv const LONGEST_LINE: u64 = 8_388_608
+priv const OPEN_SECONDS: u64 = 60
+priv const ANSWER_SECONDS: u64 = 30
+/// An upload takes as long as it takes.
+priv const FILES_SECONDS: u64 = 600
+
+priv struct Pipe {
+    child: Option<std.sys.IoChild> = .None
+    got: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much of `got` was searched for the end of a line.
+    searched: u64 = 0
+    err: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv struct Line { id: u64, text: str }
+
+priv struct Mail {
+    serial: u64 = 0
+    /// Lines nobody wrote yet, and the questions that wait for an answer.
+    out: Vec<Line> = []
+    waiting: Vec<u64> = []
+    answers: Map<u64, std.json.Value> = Map.new()
+    is_up: bool = false
+    /// `listen` was called once. From then on only `listen` starts the program: two of them would both hold the account.
+    listens: bool = false
+    stopped: bool = false
+    seen: hermes.platforms.kit.Seen
+}
+
+priv fn open_pipe() -> std.sync.Shared<std.sync.Mutex<Pipe>> { std.sync.Shared.new_mutex<Pipe>(Pipe {}) }
+priv fn open_mail() -> std.sync.Shared<std.sync.Mutex<Mail>> { std.sync.Shared.new_mutex<Mail>(Mail { seen: hermes.platforms.kit.Seen.new() }) }
+priv fn close_mail(move mail: std.sync.Shared<std.sync.Mutex<Mail>>) { std.sync.Shared.release_mutex<Mail>(move mail) }
+priv fn close_pipe(move pipe: std.sync.Shared<std.sync.Mutex<Pipe>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move pipe) { move p =>
+        let Pipe { child, .. } = move p
+        if move child is .Some(c) { end_child(move c) }
+    }
+}
+
+/// Lets the program end by itself once its input is closed, and ends what is left of it. Only ever a child of this adapter.
+priv fn end_child(move c: std.sys.IoChild) needs { std.sys.Process } {
+    c.close_stdin()
+    let _ = c.wait_within(1_000_000_000) ?? .None
+    c.abort()
+}
+
+priv fn Pipe.end(mut p: Pipe) needs { std.sys.Process } {
+    let last = std.mem.replace<Option<std.sys.IoChild>>(mut p.child, .None)
+    if move last is .Some(c) { end_child(move c) }
+    p.got = std.bytes.Bytes.new()
+    p.searched = 0
+}
+
+priv fn Pipe.hold(mut p: Pipe, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let last = std.mem.replace<Option<std.sys.IoChild>>(mut p.child, .Some(move child))
+    if move last is .Some(c) { end_child(move c) }
+}
+
+/// What all the parts of one adapter share, read once before the channel opens.
+pub struct Link {
+    d: Declared
+    p: hermes.plugins.Profile
+    /// What the program gets when it opens: the settings of the platform and the variables its manifest names.
+    init: std.json.Value
+    /// The values among them that must never show.
+    secrets: Vec<str>
+    policy: hermes.platforms.kit.MediaPolicy
+}
+
+pub fn Link.load(d: Declared, home: str, profile: str) -> Link needs { std.sys.Env, std.sys.Fs, hermes.core.Settings } {
+    let p = hermes.plugins.Profile { home: home.clone(), cwd: home.clone(), name: profile.clone(), role: "gateway" }
+    p.search_path = std.sys.Env.var("PATH") ?? p.search_path.clone()
+    p.basics = hermes.plugins.basic_env()
+    let init = hermes.core.Obj.new()
+    init.text("name", d.name)
+    init.text("data_dir", hermes.plugins.state_dir(p, d.manifest.key))
+    init.text("profile_name", profile)
+    let block = hermes.core.Settings.value("platforms.${d.name}") ?? .Null
+    // `extra` is where upstream keeps a platform's own keys; what stands beside it counts as well.
+    let settings = hermes.core.Obj.new()
+    for part in [block.clone(), hermes.core.at(block, "extra") ?? .Null] {
+        hermes.core.each_field(part) { key, value => if key != "extra" { settings.put(key, value.clone()) } }
+    }
+    init.put("settings", settings.done())
+    let env = hermes.core.Obj.new()
+    for spec in hermes.plugins.declared_env(d.manifest.data) { if std.sys.Env.var_non_empty(spec.name) is .Some(v) { env.text(spec.name, v) } }
+    init.put("env", env.done())
+    let whole = init.done()
+    let secrets = hermes.plugins.handed_secrets(d.manifest.data, whole)
+    for secret in hermes.plugins.profile_secrets(home) { if !secrets.contains(secret) { secrets.push(secret.clone()) } }
+    Link { d: d.clone(), p, init: whole, secrets, policy: hermes.platforms.kit.MediaPolicy.load() }
+}
+
+priv fn request(id: u64, method: str, params: std.json.Value) -> str {
+    let o = hermes.core.Obj.new()
+    o.text("jsonrpc", "2.0")
+    if id > 0 { o.uint("id", id) }
+    o.text("method", method)
+    o.put("params", params.clone())
+    o.done().encode()
+}
+
+/// Puts a question in line. Its number brings the answer.
+priv fn Mail.post(mut m: Mail, method: str, params: std.json.Value) -> u64 {
+    m.serial += 1
+    m.out.push(Line { id: m.serial, text: request(m.serial, method, params) })
+    m.waiting.push(m.serial)
+    m.serial
+}
+
+/// Gives up on a question. Whether the program saw it.
+priv fn Mail.forget(mut m: Mail, id: u64) -> bool {
+    let was_out = m.out.any({ l => l.id == id })
+    m.out.retain { l => l.id != id }
+    m.waiting.retain { w => w != id }
+    let _ = m.answers.remove(id)
+    !was_out
+}
+
+priv fn write_line(mut child: std.sys.IoChild, text: str) -> bool needs { std.sys.Clock } {
+    let bytes: [u8] = "$text\n"
+    let sent: u64 = 0
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while sent < bytes.len {
+        match (try child.write_some(bytes[sent..bytes.len])) {
+            .Ok(n) => sent += n,
+            .Err(e) if e.kind is .WouldBlock => {
+                if std.sys.Clock.now() >= until { return false }
+                std.sys.Clock.sleep(std.time.millis(1))
+            },
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Shows what the program says on stderr, whole lines and without secrets.
+priv fn Pipe.complain(mut p: Pipe, mut child: std.sys.IoChild, link: Link, at_end: bool) needs { std.sys.Stdio } {
+    loop {
+        let more = std.bytes.Bytes.new()
+        match (try child.read_stderr_within(mut more, 0)) { .Ok(n) if n > 0 => {}, _ => break }
+        if p.err.len() < 65_536 { p.err.push_bytes(more.view_of()) }
+    }
+    if p.err.len() == 0 { return }
+    let text = p.err.to_str() ?? (if at_end || p.err.len() >= 65_536 { "(wrote bytes that are not UTF-8)\n" } else { return })
+    let whole = if at_end { text.len() } else { (text.rfind("\n") ?? return) + 1 }
+    let said = text[0..whole].clone()
+    for line in said.split("\n") {
+        if !line.trim().is_empty() { std.sys.Stdio.eprintln("[${link.d.name}] ${hermes.plugins.scrubbed(link.secrets, line)}") }
+    }
+    let rest = std.bytes.Bytes.new()
+    rest.push_str(text[whole..text.len()])
+    p.err = move rest
+}
+
+/// One round with the program: writes what waits, reads what came, for a hundredth of a second at most. `false`: it is gone.
+priv fn Pipe.turn(mut p: Pipe, link: Link, mail: std.sync.Shared<std.sync.Mutex<Mail>>) -> bool needs {
+    std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random,
+    hermes.platforms.kit.Inbox, hermes.platforms.kit.Access,
+} {
+    let taken = std.mem.replace<Option<std.sys.IoChild>>(mut p.child, .None)
+    let .Some(child) = move taken else { return false }
+    let is_alive = true
+    while is_alive {
+        let .Some(line) = std.sync.Shared.with_mutex(mail, { mut m => m.out.try_remove(0) }) else { break }
+        is_alive = write_line(mut child, line.text)
+    }
+    if is_alive {
+        match (try child.read_stdout_within(mut p.got, 10_000_000)) {
+            .Ok(0) => is_alive = false,
+            .Ok(_) => {},
+            .Err(e) if e.kind is .TimedOut => {},
+            .Err(_) => is_alive = false,
+        }
+    }
+    p.complain(mut child, link, !is_alive)
+    // What a program said before it ended still counts.
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    for i in p.searched..p.got.len() {
+        if p.got.view_of()[i] != 10u8 { continue }
+        let line = std.bytes.Bytes.new()
+        line.push_bytes(p.got.view_of()[start..i])
+        start = i + 1
+        lines.push(line.to_str() ?? "")
+    }
+    if start > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(p.got.view_of()[start..p.got.len()])
+        p.got = move rest
+    }
+    p.searched = p.got.len()
+    for line in lines {
+        let message = hermes.plugins.mask_values(std.json.Value.parse(line) ?? .Null, link.secrets, 0)
+        let method = hermes.core.text_or(message, "method", "")
+        if method.is_empty() {
+            let id = hermes.core.uint_at(message, "id") ?? 0
+            std.sync.Shared.with_mutex(mail) { mut m => if m.waiting.contains(id) { m.answers.insert(id, message.clone()) } }
+            continue
+        }
+        let said = link.take(mail, method, hermes.core.at(message, "params") ?? .Null)
+        let .Some(id) = hermes.core.at(message, "id") else { continue }
+        let o = hermes.core.Obj.new()
+        o.text("jsonrpc", "2.0")
+        o.put("id", id.clone())
+        match said {
+            .Ok(_) => o.flag("result", true),
+            .Err(why) => {
+                let e = hermes.core.Obj.new()
+                e.int("code", -32602)
+                e.text("message", why)
+                o.put("error", e.done())
+            },
+        }
+        std.sync.Shared.with_mutex(mail) { mut m => m.out.push(Line { id: 0, text: o.done().encode() }) }
+    }
+    if p.got.len() > LONGEST_LINE { is_alive = false }
+    if !is_alive {
+        end_child(move child)
+        p.got = std.bytes.Bytes.new()
+        p.searched = 0
+        std.sync.Shared.with_mutex(mail) { mut m => m.is_up = false }
+        return false
+    }
+    p.hold(move child)
+    true
+}
+
+/// A name or a number as text; platforms count their chats both ways.
+priv fn word(v: std.json.Value, key: str) -> str {
+    match hermes.core.at(v, key) ?? .Null { .Str(s) => s.trim(), .Null | .List(_) | .Object { .. } => "", other => other.encode() }
+}
+
+priv fn maybe(v: std.json.Value, key: str) -> Option<str> { let s = word(v, key); if s.is_empty() { .None } else { .Some(s) } }
+
+/// Who wrote and where, by the plugin's word. The name of the platform and who is admitted are not its to say.
+priv fn Link.source(link: Link, v: std.json.Value) -> Option<hermes.platforms.kit.Source> {
+    let chat = word(v, "chat_id")
+    if chat.is_empty() || chat.len() > 1_000 { return .None }
+    .Some(hermes.platforms.kit.Source {
+        platform: link.d.name.clone(), chat_id: chat, chat_name: maybe(v, "chat_name")
+        // Without a word about it a chat counts as a group: in one, nobody gets a pairing code and everybody is checked.
+        chat_type: match word(v, "chat_type") { "dm" => .Dm, "channel" => .Channel, "thread" => .Thread, "forum" => .Forum, _ => .Group }
+        user_id: maybe(v, "user_id"), user_name: maybe(v, "user_name"), thread_id: maybe(v, "thread_id"), chat_topic: maybe(v, "chat_topic")
+        is_bot: hermes.core.flag_at(v, "is_bot") ?? false, scope_id: maybe(v, "scope_id"), message_id: maybe(v, "message_id")
+    })
+}
+
+priv fn Link.take(link: Link, mail: std.sync.Shared<std.sync.Mutex<Mail>>, method: str, v: std.json.Value) -> Result<(), str> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random, hermes.platforms.kit.Inbox, hermes.platforms.kit.Access,
+} {
+    if method != "platform.message" && method != "platform.pressed" { return .Err("Method not found: $method") }
+    let source = link.source(v) ?? return .Err("$method needs a chat_id")
+    if source.user_id.is_none() { return .Err("$method needs a user_id: without one nobody can say whether the sender may write") }
+    if std.sync.Shared.with_mutex(mail, { mut m => m.stopped }) { return .Err("the gateway is stopping") }
+    if method == "platform.pressed" {
+        let kind: hermes.platforms.kit.PromptKind = match hermes.core.text_or(v, "kind", "") { "approval" => .Approval, "confirm" => .Confirm, "clarify" => .Clarify, _ => return .Err("platform.pressed needs the kind of the question") }
+        let press = hermes.platforms.kit.Press { source, kind, prompt_id: hermes.core.text_or(v, "id", ""), value: hermes.core.text_or(v, "value", ""), token: hermes.core.text_or(v, "token", "") }
+        if press.prompt_id.is_empty() || press.value.is_empty() { return .Err("platform.pressed needs id and value") }
+        hermes.platforms.kit.Inbox.receive(.Pressed(press))
+        return .Ok(())
+    }
+    let id = source.message_id ?? ""
+    let now = std.sys.Clock.now() / 1_000_000
+    if !id.is_empty() && std.sync.Shared.with_mutex(mail, { mut m => m.seen.contains("${source.chat_id}\0$id", now) }) { return .Ok(()) }
+    let m = hermes.platforms.kit.Inbound { source: source.clone(), text: hermes.core.text_or(v, "text", ""), message_id: id.clone() }
+    // A time that is not one counts as now.
+    m.sent_at_ms = std.num.min(hermes.core.uint_at(v, "sent_at_ms") ?? 0, std.sys.Clock.wall().ns.to_u64() / 1_000_000)
+    if m.sent_at_ms == 0 { m.sent_at_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000 }
+    m.reply_expected = hermes.core.flag_at(v, "addressed")
+    if m.text.starts_with("/") { m.kind = .Command }
+    if hermes.core.at(v, "reply") is .Some(r) && hermes.core.text_or(r, "message_id", "") != "" {
+        m.reply = .Some(hermes.platforms.kit.Quote {
+            message_id: hermes.core.text_or(r, "message_id", ""), text: hermes.core.text_at(r, "text"), author_id: hermes.core.text_at(r, "user_id")
+            author_name: hermes.core.text_at(r, "user_name"), own: hermes.core.flag_at(r, "own") ?? false
+        })
+    }
+    let files = hermes.core.items_at(v, "files")
+    // Files only of somebody who may write: a stranger fills no disk.
+    if !files.is_empty() && hermes.platforms.kit.Access.admits(source) == .Some(true) { collect(mut m, link, files) }
+    if m.text.trim().is_empty() && m.attachments.is_empty() && m.note.is_none() { return .Err("platform.message has neither text nor files") }
+    hermes.platforms.kit.Inbox.receive(.Message(m))
+    if !id.is_empty() { std.sync.Shared.with_mutex(mail) { mut b => b.seen.add("${source.chat_id}\0$id", now) } }
+    .Ok(())
+}
+
+/// Copies files the plugin laid down into the media cache, where every platform's files are.
+priv fn collect(mut m: hermes.platforms.kit.Inbound, link: Link, files: Vec<std.json.Value>) needs { std.sys.Fs, std.sys.Random } {
+    let (policy, name) = (link.policy.clone(), link.d.name.clone())
+    let notes: Vec<str> = []
+    for file in files {
+        if m.attachments.len() >= 32 { notes.push("[More files than 32 came; the rest was left out.]"); break }
+        let path = hermes.core.text_or(file, "path", "")
+        let shown = hermes.core.text_or(file, "name", std.path.file_name(path) ?? "file")
+        let limit = if policy.max_inbound_bytes > 0 { policy.max_inbound_bytes } else { 134_217_728 }
+        let kind = match hermes.core.text_or(file, "kind", "") { "voice" => hermes.platforms.kit.FileKind.Voice, _ => hermes.platforms.kit.file_kind(shown) }
+        let lost = ""
+        match (try std.sys.Fs.read_regular_bounded(path, limit)) {
+            .Ok(data) => match (try hermes.platforms.kit.save_media(data.view_of(), kind, shown, hermes.core.text_or(file, "mime", ""), policy)) {
+                .Ok(a) => {
+                    m.attachments.push(a.clone())
+                    if m.kind == .Text { m.kind = match kind { .Image => .Photo, .Animation | .Video => .Video, .Voice => .Voice, .Audio => .Audio, .Document => .Document } }
+                },
+                .Err(e) => lost = e.text(),
+            },
+            .Err(_) => lost = "it cannot be read",
+        }
+        if !lost.is_empty() { notes.push("[The file ${hermes.platforms.kit.display_name(shown)} from $name did not arrive: $lost]") }
+    }
+    if !notes.is_empty() { m.note = .Some(std.text.join(notes, "\n")) }
+}
+
+priv fn kind_of(name: str, message: str) -> hermes.platforms.kit.SendErrorKind {
+    match name {
+        "too_long" => .TooLong, "bad_format" => .BadFormat, "forbidden" => .Forbidden, "not_found" => .NotFound, "rate_limited" => .RateLimited,
+        "transient" => .Transient, "uncertain" => .Uncertain, "unsupported" => .Unsupported, "" => hermes.platforms.kit.classify(message), _ => .Unknown,
+    }
+}
+
+priv fn refusal(error: std.json.Value) -> hermes.platforms.kit.SendError {
+    let data = hermes.core.at(error, "data") ?? .Null
+    let message = hermes.core.clip(hermes.core.text_or(error, "message", "the plugin refused it"), 500)
+    hermes.platforms.kit.SendError {
+        kind: kind_of(hermes.core.text_or(data, "kind", ""), message), message
+        // An hour at most: what comes from outside is not waited for longer.
+        retry_after_ms: if hermes.core.uint_at(data, "retry_after_ms") is .Some(ms) { .Some(std.num.min(ms, 3_600_000)) } else { .None }
+    }
+}
+
+priv fn given_up(pipe: std.sync.Shared<std.sync.Mutex<Pipe>>, mail: std.sync.Shared<std.sync.Mutex<Mail>>, code: str, message: str, retryable: bool) -> hermes.platforms.kit.Fatal needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(pipe) { mut p => p.end() }
+    std.sync.Shared.with_mutex(mail) { mut m => m.is_up = false }
+    hermes.platforms.kit.Fatal { code: code.clone(), message: message.clone(), retryable }
+}
+
+/// Starts the program and waits until it is ready. Its public name on the platform.
+priv fn Link.open(link: Link, pipe: std.sync.Shared<std.sync.Mutex<Pipe>>, mail: std.sync.Shared<std.sync.Mutex<Mail>>, listens: bool) -> str needs {
+    std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random,
+    hermes.platforms.kit.Inbox, hermes.platforms.kit.Access,
+} fails { hermes.platforms.kit.Fatal } {
+    let name = link.d.name
+    let init = hermes.config.with_field(link.init, "listen", .Bool(listens))
+    let cmd = hermes.plugins.child_command(link.p, "./plugin", 0)
+    cmd.cwd = link.d.manifest.dir.clone()
+    let id = std.sync.Shared.with_mutex(mail) { mut m =>
+        m.out = []
+        m.waiting = []
+        m.answers = Map.new()
+        m.is_up = true
+        m.post("platform/open", init)
+    }
+    let started = std.sync.Shared.with_mutex(pipe) { mut p =>
+        p.end()
+        match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
+            .Ok(c) => { p.hold(move c); "" },
+            .Err(e) => e.kind.message(),
+        }
+    }
+    if !started.is_empty() { fail given_up(pipe, mail, "plugin_not_started", "$name: the plugin could not be started: $started", false) }
+    let until = std.sys.Clock.now() + OPEN_SECONDS * 1_000_000_000
+    loop {
+        let alive = std.sync.Shared.with_mutex(pipe) { mut p => p.turn(link, mail) }
+        let reply = std.sync.Shared.with_mutex(mail) { mut m => m.answers.get(id) ?? .Null }
+        if !(reply is .Null) {
+            let _ = std.sync.Shared.with_mutex(mail) { mut m => m.forget(id) }
+            if hermes.core.at(reply, "error") is .Some(e) {
+                let data = hermes.core.at(e, "data") ?? .Null
+                let code = hermes.core.text_or(data, "code", "plugin_refused")
+                fail given_up(pipe, mail, code, "$name: ${hermes.core.clip(hermes.core.text_or(e, "message", "the plugin could not connect"), 500)}", hermes.core.flag_at(data, "retryable") ?? true)
+            }
+            return hermes.core.text_or(hermes.core.at(reply, "result") ?? .Null, "account", name)
+        }
+        if !alive { fail given_up(pipe, mail, "plugin_ended", "$name: the plugin ended before it was connected", true) }
+        if std.sync.Shared.with_mutex(mail, { mut m => m.stopped }) { fail given_up(pipe, mail, "stopped", "$name: stopped", true) }
+        if std.sys.Clock.now() >= until { fail given_up(pipe, mail, "plugin_silent", "$name: the plugin did not say within $OPEN_SECONDS seconds that it is connected", true) }
+    }
+}
+
+/// Asks the program and waits for its answer. Whoever waits keeps the exchange going, so it works without a listener as well.
+priv fn Link.ask(link: Link, pipe: std.sync.Shared<std.sync.Mutex<Pipe>>, mail: std.sync.Shared<std.sync.Mutex<Mail>>, method: str, params: std.json.Value, seconds: u64) -> std.json.Value needs {
+    std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random,
+    hermes.platforms.kit.Inbox, hermes.platforms.kit.Access,
+} fails { hermes.platforms.kit.SendError } {
+    let (is_up, listens) = std.sync.Shared.with_mutex(mail) { mut m => (m.is_up, m.listens) }
+    if !is_up {
+        let away = hermes.platforms.kit.SendError { kind: .Transient, message: "${link.d.name} is not connected" }
+        if listens { fail away }
+        if (try link.open(pipe, mail, false)) is .Err(e) { away.message = e.message.clone(); fail away }
+    }
+    let id = std.sync.Shared.with_mutex(mail) { mut m => m.post(method, params) }
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000
+    loop {
+        let (answer, up) = std.sync.Shared.with_mutex(mail) { mut m => (m.answers.get(id) ?? .Null, m.is_up) }
+        if !(answer is .Null) {
+            let _ = std.sync.Shared.with_mutex(mail) { mut m => m.forget(id) }
+            if hermes.core.at(answer, "error") is .Some(e) { fail refusal(e) }
+            return hermes.core.at(answer, "result") ?? .Null
+        }
+        let is_late = std.sys.Clock.now() >= until
+        if !up || is_late {
+            let was_seen = std.sync.Shared.with_mutex(mail) { mut m => m.forget(id) }
+            fail hermes.platforms.kit.SendError {
+                kind: if was_seen { .Uncertain } else { .Transient }
+                message: if is_late { "${link.d.name} did not answer within $seconds seconds" } else { "${link.d.name} ended during $method" }
+            }
+        }
+        if std.sync.Shared.try_with_mutex(pipe, { mut p => p.turn(link, mail) }).is_none() { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}
+
+priv fn place_of(to: hermes.platforms.kit.Target) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    o.text("chat_id", to.chat_id)
+    o.text("chat_type", to.chat_type.name())
+    o.text_opt("thread_id", to.thread_id)
+    o
+}
+
+priv fn ids_of(reply: std.json.Value) -> Vec<str> {
+    let out = hermes.plugins.strings(reply, "ids")
+    if hermes.core.text_at(reply, "id") is .Some(id) && !id.is_empty() { out.push(id) }
+    out
+}
+
+/// Sends finished parts one after the other.
+priv fn Link.post(link: Link, pipe: std.sync.Shared<std.sync.Mutex<Pipe>>, mail: std.sync.Shared<std.sync.Mutex<Mail>>, to: hermes.platforms.kit.Target, parts: Vec<str>) -> hermes.platforms.kit.Sent needs {
+    std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random, hermes.platforms.kit.Inbox, hermes.platforms.kit.Access,
+} fails { hermes.platforms.kit.SendError } {
+    let ids: Vec<str> = []
+    for i in 0..parts.len() {
+        let o = place_of(to)
+        o.text("text", parts[i])
+        if i == 0 { o.text_opt("reply_to", to.reply_to) }
+        o.flag("notify", to.notify && i + 1 == parts.len())
+        o.flag("status", to.status)
+        match (try link.ask(pipe, mail, "platform/send", o.done(), ANSWER_SECONDS)) {
+            .Ok(reply) => for id in ids_of(reply) { ids.push(id.clone()) },
+            .Err(e) => {
+                // Nobody knows whether an uncertain part is out, so it is not among those that surely are not.
+                fail hermes.platforms.kit.SendError { kind: e.kind, message: e.message.clone(), retry_after_ms: e.retry_after_ms, sent: ids, rest: parts.slice(if e.kind == .Uncertain { i + 1 } else { i }, parts.len()) }
+            },
+        }
+    }
+    hermes.platforms.kit.Sent { ids }
+}
+
+pub layer PluginPlatform(link: Link): hermes.platforms.kit.Adapter needs {
+    std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random,
+    hermes.platforms.kit.Inbox, hermes.platforms.kit.Access,
+} {
+    let mail: std.sync.Shared<std.sync.Mutex<Mail>> = open_mail()
+    defer close_mail(move mail)
+    let pipe: std.sync.Shared<std.sync.Mutex<Pipe>> = open_pipe()
+    defer close_pipe(move pipe)
+
+    fn info() -> hermes.platforms.kit.Info {
+        hermes.platforms.kit.Info {
+            name: link.d.name.clone(), max_length: link.d.max_length, can_edit: link.d.can.contains("edit"), can_delete: link.d.can.contains("delete")
+            has_buttons: link.d.can.contains("buttons"), hint: link.d.hint.clone()
+        }
+    }
+
+    fn listen() fails { hermes.platforms.kit.Fatal } {
+        std.sync.Shared.with_mutex(mail) { mut m => m.listens = true; m.stopped = false }
+        let account = link.open(pipe, mail, true)?
+        hermes.platforms.kit.Inbox.receive(.Connected(account))
+        loop {
+            let alive = std.sync.Shared.with_mutex(pipe) { mut p => p.turn(link, mail) }
+            let stopped = std.sync.Shared.with_mutex(mail) { mut m => if m.stopped { m.is_up = false }; m.stopped }
+            if stopped {
+                std.sync.Shared.with_mutex(pipe) { mut p => p.end() }
+                return
+            }
+            if !alive { fail hermes.platforms.kit.Fatal { code: "plugin_ended", message: "${link.d.name}: the plugin ended", retryable: true } }
+            // A moment for who wants to send: the lock goes to nobody in particular.
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+
+    fn stop() { std.sync.Shared.with_mutex(mail) { mut m => m.stopped = true } }
+
+    fn send(to: hermes.platforms.kit.Target, text: str) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        if text.trim().is_empty() { return hermes.platforms.kit.Sent {} }
+        link.post(pipe, mail, to, hermes.platforms.kit.chunk(text, link.d.max_length))?
+    }
+
+    fn send_parts(to: hermes.platforms.kit.Target, parts: Vec<str>) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } { link.post(pipe, mail, to, parts)? }
+
+    fn edit(to: hermes.platforms.kit.Target, message_id: str, text: str, is_final: bool) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        if !link.d.can.contains("edit") { fail hermes.platforms.kit.SendError.unsupported("Editing") }
+        let parts = hermes.platforms.kit.chunk(text, link.d.max_length)
+        let o = place_of(to)
+        o.text("message_id", message_id)
+        o.text("text", parts.get(0) ?? "")
+        o.flag("final", is_final)
+        let _ = link.ask(pipe, mail, "platform/edit", o.done(), ANSWER_SECONDS)?
+        let ids: Vec<str> = [message_id.clone()]
+        if is_final && parts.len() > 1 { for id in link.post(pipe, mail, to, parts.slice(1, parts.len()))?.ids { ids.push(id.clone()) } }
+        hermes.platforms.kit.Sent { ids }
+    }
+
+    fn delete(to: hermes.platforms.kit.Target, message_id: str) fails { hermes.platforms.kit.SendError } {
+        if !link.d.can.contains("delete") { fail hermes.platforms.kit.SendError.unsupported("Deleting") }
+        let o = place_of(to)
+        o.text("message_id", message_id)
+        let _ = link.ask(pipe, mail, "platform/delete", o.done(), ANSWER_SECONDS)?
+    }
+
+    fn typing(to: hermes.platforms.kit.Target) { if link.d.can.contains("typing") { tell(mail, "platform/typing", place_of(to).done()) } }
+
+    fn react(to: hermes.platforms.kit.Target, message_id: str, outcome: hermes.platforms.kit.Outcome) {
+        if !link.d.can.contains("react") { return }
+        let o = place_of(to)
+        o.text("message_id", message_id)
+        o.text("outcome", match outcome { .Working => "working", .Success => "success", .Failure => "failure", .Cancelled => "cancelled" })
+        tell(mail, "platform/react", o.done())
+    }
+
+    fn send_files(to: hermes.platforms.kit.Target, files: Vec<hermes.platforms.kit.OutFile>) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        if !link.d.can.contains("files") { fail hermes.platforms.kit.SendError.unsupported("Sending files") }
+        let list: Vec<std.json.Value> = []
+        for f in files {
+            let o = hermes.core.Obj.new()
+            o.text(if f.at.starts_with("http://") || f.at.starts_with("https://") { "url" } else { "path" }, f.at)
+            o.text("kind", match f.kind { .Image => "image", .Animation => "animation", .Voice => "voice", .Audio => "audio", .Video => "video", .Document => "document" })
+            o.text("caption", f.caption)
+            o.text("name", hermes.platforms.kit.file_name(f))
+            list.push(o.done())
+        }
+        let o = place_of(to)
+        o.list("files", move list)
+        o.text_opt("reply_to", to.reply_to)
+        hermes.platforms.kit.Sent { ids: ids_of(link.ask(pipe, mail, "platform/files", o.done(), FILES_SECONDS)?) }
+    }
+
+    fn ask(to: hermes.platforms.kit.Target, prompt: hermes.platforms.kit.Prompt) -> hermes.platforms.kit.Sent fails { hermes.platforms.kit.SendError } {
+        if !link.d.can.contains("buttons") { fail hermes.platforms.kit.SendError.unsupported("Buttons") }
+        let buttons: Vec<std.json.Value> = []
+        for b in prompt.buttons {
+            let one = hermes.core.Obj.new()
+            one.text("label", b.label)
+            one.text("value", b.value)
+            one.text("style", match b.style { .Plain => "plain", .Primary => "primary", .Danger => "danger" })
+            buttons.push(one.done())
+        }
+        let o = place_of(to)
+        o.text("kind", match prompt.kind { .Approval => "approval", .Confirm => "confirm", .Clarify => "clarify" })
+        o.text("id", prompt.id)
+        o.text("text", prompt.text)
+        o.list("buttons", move buttons)
+        hermes.platforms.kit.Sent { ids: ids_of(link.ask(pipe, mail, "platform/ask", o.done(), ANSWER_SECONDS)?) }
+    }
+
+    fn settle(press: hermes.platforms.kit.Press, toast: str, text: Option<str>) fails { hermes.platforms.kit.SendError } {
+        if !link.d.can.contains("buttons") { fail hermes.platforms.kit.SendError.unsupported("Buttons") }
+        let o = place_of(press.source.target())
+        o.text("id", press.prompt_id)
+        o.text("token", press.token)
+        o.text_opt("message_id", press.source.message_id)
+        o.text("toast", toast)
+        o.text_opt("text", text)
+        let _ = link.ask(pipe, mail, "platform/settle", o.done(), ANSWER_SECONDS)?
+    }
+
+    fn create_thread(chat_id: str, name: str) -> str fails { hermes.platforms.kit.SendError } {
+        if !link.d.can.contains("threads") { fail hermes.platforms.kit.SendError.unsupported("Creating a thread") }
+        let o = hermes.core.Obj.new()
+        o.text("chat_id", chat_id)
+        o.text("name", name)
+        let id = ids_of(link.ask(pipe, mail, "platform/thread", o.done(), ANSWER_SECONDS)?).get(0) ?? ""
+        if id.is_empty() { fail hermes.platforms.kit.SendError { kind: .Unknown, message: "the plugin named no thread" } }
+        id
+    }
+
+    fn chat_info(chat_id: str) -> hermes.platforms.kit.ChatInfo { hermes.platforms.kit.ChatInfo { id: chat_id.clone(), name: chat_id.clone(), chat_type: .Group } }
+}
+
+/// A word that needs no answer. While the program is away it is dropped, and so are those a busy program did not read yet.
+priv fn tell(mail: std.sync.Shared<std.sync.Mutex<Mail>>, method: str, params: std.json.Value) {
+    std.sync.Shared.with_mutex(mail) { mut m => if m.is_up && m.out.len() < 32 { m.out.push(Line { id: 0, text: request(0, method, params) }) } }
+}
