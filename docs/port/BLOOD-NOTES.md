@@ -25,6 +25,9 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
 ## System
 
 - Env: `std.sys.Env.var("NAME")` gives an `Option`. Stdout: `std.sys.Stdio.write_out(text) ?? ()`. Stderr: `eprintln`.
+- `std.sys.Fs.stat` does not follow links: ask `std.sys.Fs.resolve(path)` first, or a linked file is taken for something else.
+- `std.sys.Fs.open(.., .CreateNew)` and `write_atomic` leave a file everyone on the machine can read. What may hold output, messages or
+  keys is created with `std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)` or `std.sys.AtomicFile.create(path, 0o600)`.
 - HTTP: every layer and function says `needs { http.Client }` and nothing below it (`http.Tls`, `HttpStream` and
   `std.sys.Net` stay out of product code). `app/` provides `http.Client.Reactor(config)` over AWS-LC, one per trust
   level, so FFI lives in `app/` only. Read server-sent events with `hermes.llm.EventStream`.

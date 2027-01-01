@@ -2,7 +2,7 @@
 /// knows the profile's store; also the row ids a client needs to name a message.
 namespace hermes.rpc
 
-priv const STORED_EDITS: [str; 5] = ["archive", "delete", "rewind", "branch", "compress"]
+priv const STORED_EDITS: [str; 8] = ["archive", "delete", "rewind", "branch", "compress", "sidebar", "import", "reset"]
 /// The host's own question to `HostMethods`, like `host.session_facts`.
 priv const ROWS: str = "host.row_ids"
 priv const GONE_TARGET: str = "target user message is no longer in session history"
@@ -74,10 +74,11 @@ priv fn stored_edit(h: Host, home: str, params: std.json.Value) -> std.json.Valu
     let payload = hermes.core.at(params, "payload") ?? .Null
     let id = session_id_of(params)
     if request.is_empty() || id.is_empty() || !payload.is_object() { fail refused("invalid_params") }
-    // Archiving hides a conversation and leaves its turn alone.
-    let sidebar = operation == "archive" || operation == "delete"
-    let held = held_for_edit(h, params, request, operation != "archive", sidebar)?
+    // Where a conversation is listed leaves its turn alone.
+    let listing = operation == "archive" || operation == "sidebar" || operation == "import"
+    let held = held_for_edit(h, params, request, !listing, listing || operation == "delete")?
     if !held.done.is_null() { return held.done.clone() }
+    if operation == "import" { return import_edit(h, home, id, held.profile, request, payload)? }
     let db = owned_store(home, id, held.profile)?
     defer bsqlite.Database.close(move db)
     let out = hermes.core.Obj.new()
@@ -90,6 +91,7 @@ priv fn stored_edit(h: Host, home: str, params: std.json.Value) -> std.json.Valu
             hermes.store.set_flag(mut db, id, .Archived, archived) catch { _ => fail store_refusal("cannot archive the session") }
             out.flag("archived", archived)
         },
+        "sidebar" => sidebar_edit(mut db, home, id, payload, mut out)?,
         "delete" => {
             only_keys(payload, ["keep_pinned"])?
             let keep = hermes.core.flag_at(payload, "keep_pinned") ?? false
@@ -103,10 +105,16 @@ priv fn stored_edit(h: Host, home: str, params: std.json.Value) -> std.json.Valu
             // Rows that went must not be matched to ones that stayed.
             reread_rows(h, home, id)
         },
+        "reset" => {
+            only_keys(payload, [])?
+            reset_stored(mut db, id, held, mut out)?
+            reread_rows(h, home, id)
+        },
         _ => {
             only_keys(payload, ["title", "through_message_id", "mcp_servers"])?
-            if hermes.core.at(payload, "mcp_servers") is .Some(_) { fail not_ported("session.mutate branch with mcp_servers") }
-            branch_stored(mut db, id, held, payload, mut out)?
+            let servers = if hermes.core.at(payload, "mcp_servers") is .Some(_) { named_servers(payload)? } else { std.json.Value.Null }
+            let child = branch_stored(mut db, id, held, payload, mut out)?
+            if !(servers is .Null) { change(h) { mut s => s.branch_servers.insert(child.clone(), servers.clone()) } }
         },
     }
     let left: Option<u64> = if operation == "delete" { .None } else {
@@ -137,12 +145,14 @@ priv fn finish_edit(h: Host, id: str, request: str, operation: str, left: Option
         let .Some(i) = s.session(id) else {
             let revised = hermes.config.with_field(base, "revision", std.json.Value.from_u64(0))
             let done = hermes.config.with_field(revised, "execution_generation", std.json.Value.from_u64(0))
-            if operation == "delete" { s.remember_gone(id, request, done.clone()) }
+            if operation == "delete" || operation == "import" { s.remember_gone(id, request, done.clone()) }
             return done
         }
         s.sessions[i].revision += 1
         if hermes.core.flag_at(base, "archived") is .Some(archived) { s.sessions[i].card.archived = archived }
-        if operation == "rewind" || operation == "compress" {
+        if operation == "sidebar" && hermes.core.text_at(base, "title") is .Some(title) { s.sessions[i].card.title = title.clone() }
+        if operation == "reset" { s.sessions[i].card.title = "" }
+        if operation == "rewind" || operation == "compress" || operation == "reset" {
             s.sessions[i].generation += 1
             s.sessions[i].context = 0
             if left is .Some(n) { s.sessions[i].card.messages = n }
@@ -255,8 +265,42 @@ priv fn user_turn(mut db: bsqlite.Database, id: str, target: u64) -> Option<u64>
     found
 }
 
+/// An empty conversation under the same id. What was said so far stays as a session of its own.
+priv fn reset_stored(mut db: bsqlite.Database, id: str, held: Held, mut out: hermes.core.Obj)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal }
+{
+    let messages = hermes.store.transcript(mut db, id, .Active, 0) catch { _ => fail store_refusal("cannot read the session store") }
+    out.text("target_session_id", id)
+    if messages.is_empty() {
+        out.null("previous_target_session_id")
+        return
+    }
+    let kept = copied(mut db, held, messages, .None, .None)?
+    hermes.store.start_over(mut db, id, kept) catch {
+        bsqlite.Error.Busy => fail refused("session_busy"),
+        _ => fail store_refusal("cannot reset the session"),
+    }
+    out.text("previous_target_session_id", kept)
+}
+
+/// A new session of the same kind with these messages.
+priv fn copied(mut db: bsqlite.Database, held: Held, messages: Vec<hermes.core.Message>, parent: Option<str>, mark: Option<str>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal }
+{
+    let child = fresh_id() catch { _ => fail store_refusal("no random bytes") }
+    let session = hermes.store.NewSession {
+        id: child.clone(), source: held.source.clone(), profile: held.profile.clone(), parent: parent.clone()
+        model: if held.model.is_empty() { .None } else { .Some(held.model.clone()) }
+        cwd: if held.cwd.is_empty() { .None } else { .Some(held.cwd.clone()) }
+        model_config: mark.clone()
+    }
+    hermes.store.create(mut db, session) catch { _ => fail store_refusal("cannot create the session") }
+    let _ = hermes.store.append_batch(mut db, child, messages) catch { _ => fail store_refusal("cannot copy the conversation") }
+    child
+}
+
 /// A copy of the conversation, whole or up to one row, that goes its own way.
-priv fn branch_stored(mut db: bsqlite.Database, id: str, held: Held, payload: std.json.Value, mut out: hermes.core.Obj)
+priv fn branch_stored(mut db: bsqlite.Database, id: str, held: Held, payload: std.json.Value, mut out: hermes.core.Obj) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal }
 {
     let through = hermes.core.uint_at(payload, "through_message_id")
@@ -276,18 +320,9 @@ priv fn branch_stored(mut db: bsqlite.Database, id: str, held: Held, payload: st
     }
     let messages = hermes.store.transcript(mut db, id, .Active, 0) catch { _ => fail store_refusal("cannot read the session store") }
     if messages.len() != rows.len() { fail store_refusal("the session changed while it was being copied") }
-    let child = fresh_id() catch { _ => fail store_refusal("no random bytes") }
     let mark = hermes.core.Obj.new()
     mark.text("_branched_from", id)
-    let session = hermes.store.NewSession {
-        id: child.clone(), source: held.source.clone(), profile: held.profile.clone(), parent: .Some(id.clone())
-        model: if held.model.is_empty() { .None } else { .Some(held.model.clone()) }
-        cwd: if held.cwd.is_empty() { .None } else { .Some(held.cwd.clone()) }
-        model_config: .Some(hermes.core.Obj.encode(move mark))
-    }
-    hermes.store.create(mut db, session) catch { _ => fail store_refusal("cannot create the branch") }
-    let kept = messages.slice(0, keep)
-    let _ = hermes.store.append_batch(mut db, child, kept) catch { _ => fail store_refusal("cannot copy the conversation") }
+    let child = copied(mut db, held, messages.slice(0, keep), .Some(id.clone()), .Some(hermes.core.Obj.encode(move mark)))?
     let title = if named.trim().is_empty() {
         let base = if held.title.is_empty() { "branch" } else { held.title }
         hermes.store.next_title(mut db, base) catch { _ => fail store_refusal("cannot title the branch") }
@@ -298,6 +333,7 @@ priv fn branch_stored(mut db: bsqlite.Database, id: str, held: Held, payload: st
     }
     out.text("branched_session_id", child)
     out.uint("copied_messages", keep)
+    child
 }
 
 /// `host.row_ids`: the live rows of a stored session with the ids a client names them by.
