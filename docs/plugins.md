@@ -46,8 +46,10 @@ Every answer is about the plugin that asks and the conversation it works for.
 | `ctx.ask_choice` | `question`, `choices` | The value picked, or null. Only in a slash command |
 | `ctx.request_approval` | `action`, `reason`, `rule_key` | True for a yes to this one act. Only in a tool call |
 | `ctx.emit` | `event`, `payload` | How many plugins hear of it |
+| `ctx.broadcast_event` | `event`, `payload` | `null`. Every open window gets the event `plugin.<your key>.<event>` |
+| `ctx.emit_to_session` | `session_id`, `event`, `payload` | `true` when a window shows that session and got it |
 | `ctx.post_message`, `ctx.edit_message` | `text`, `message_id` | `ok` with `message_id`, or `error` and `detail` |
-| `ctx.inject_message` | `content`, `role`, `session_key` | True when the message is in line |
+| `ctx.inject_message` | `content`, `role`, `session_key` | True when the message is in line for the conversation of the call, or the one with that key. In a window it starts at once when nothing runs there |
 
 What the user decides under `plugins.entries.KEY` in config.yaml:
 
@@ -57,7 +59,7 @@ What the user decides under `plugins.entries.KEY` in config.yaml:
 
 `ctx.call_tool` runs a tool with the same checks and questions as a call of the model, and only a tool this conversation offers, those behind `tool_search` included. A plugin cannot call its own tools that way, and its own hooks are not asked about such a call, because it is waiting for the answer. `ctx.post_message` writes to the chat or window the plugin works for. An edit replaces the message where the platform can; where it cannot, a new message is sent and the answer says `edited: false, fallback: true`. The keys `delivered` and `edit_error` of upstream are left out.
 
-Not available yet: `spawn_task`, `on_unload`, `side_question`, `fork_session`, `post_card`, `register_rpc`, `emit_to_session` and `request_client`.
+Not available yet: `spawn_task`, `on_unload`, `side_question`, `fork_session`, `post_card`, `register_rpc` and `request_client`.
 
 ### Keys and other environment values
 
@@ -156,7 +158,7 @@ Catalog refresh tries the assets feed and then the docs mirror. A cached catalog
 
 `plugins update` without a name lists what has an update and asks once; `--yes` answers for a script. A failure does not stop the others. An update from the catalog that brings new tools, hooks, middleware, sign-ins, required variables, MCP servers or a Desktop half asks first, unless the plugin is an official one in use. A new capability always asks. Without a terminal such an update is left alone. For a Git source of your own, `plugins update NAME` tells what is new and goes on.
 
-The gateway checks once a day and applies updates that need no decision, one after the other. What it did, and what waits for you, is in its log. `plugins.auto_update_check_hours` sets the hours (0 turns the check off), `plugins auto-update off` only names the updates. New code loads in new sessions; restart the gateway for its own.
+The gateway checks once a day and applies updates that need no decision, one after the other. What it finds is in its log and in `logs/update_receipts`. What it updated, and once for each version what waits for you, is told in the next turn you see. `plugins.auto_update_check_hours` sets the hours (0 turns the check off), `plugins auto-update off` only names the updates. New code loads in new sessions; restart the gateway for its own.
 
 Git runs noninteractively without personal configuration. Install and update scan the staged checkout before publication. A caution verdict needs confirmation or `--force`. A dangerous verdict always stops installation. Install records live in `plugins/.install-metadata.json`. Replacements and removals preserve the previous directory under `plugins-backup`. Reinstalls from the same Git source carry local untracked and ignored files into the new checkout. Edited tracked files are also saved separately under `plugins-backup/<name>-<revision prefix>` for manual reapplication.
 

@@ -60,6 +60,23 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
   Inside a turn it multiplies: every tool layer carries `Front`, `Front` carries `Hooks` twice, and `Hooks` carries the plugins' host.
   One dear service in `HostCalls` made `Agent` 102,307 in the terminal and 222,885 in the gateway, from 27,000 and 53,000. What has to
   be asked from deep below goes over a desk that the turn serves (`hermes.plugins.ErrandDesk`), not into `needs`.
+  `Front` itself goes over one too, and that took the gateway's `Agent` from 43,237 to 9,870 and the terminal's from 22,733 to 8,974.
+  The tools, the agent loop and all between them see `hermes.core.Front.AtDesk`, one pointer; `hermes.core.FrontServer.Real`, provided
+  right above the finished front, does beside the turn what they lay down (`packages/core/front_desk.blood`). So:
+  a wrapper of `Front` that is dear or that every tool must see goes into the list with `Answers`, above the desk. One that only the
+  loop needs goes below it. Nothing below may `need` `SideModel` or `Hooks` to reach the person. What asks the front runs inside
+  `at_front_desk`, for outside it every question is a no and every event is dropped. That part is a closure which runs beside others,
+  so it has no `std.sys.Env`: read the environment before it.
+- `fork { … }` copies every field of every service its block reaches into one packet, and the type of that packet is written out at each
+  access: the generated code grows with the square of the fields. 4,800 fields made 390 MB for one `fork`, and that was most of a build of
+  two hours. A closure handed in as a parameter (`job: || -> R`, then `fork { job() }`, like `hermes.core.beside`) is one pointer and grows
+  with the fields only. So: fork closures, and put a service with much below it on a desk before the forks (`Turns.AtDesk` and
+  `HostMethods.AtDesk`, `packages/core/desk.blood`, took the program from 21,045 fields to 5,965).
+- A development build gives every value its own place on the stack, and each thread has 8 MB. A call hands on all fields below it, eight
+  bytes each, so ten nested calls with 40,000 fields are over. Keep the function that holds the large `provide` lists apart from
+  the one that decides what to run. Only a run shows it: `blood crash: SIGSEGV … (possible stack overflow)`.
+- Open `std.sys.Signals` before the first `fork` of the program, guards and timers included. A thread that is there already takes the signal
+  with its default action, and the program is gone without closing anything.
 - `Dep.caps` must cover everything the dependency declares, its own dependencies included.
 - A package folder without a `.blood` source makes the whole workspace refuse. Add the manifest and a source together.
 - `bsqlite` has FTS5 and WAL, but no recursive CTE, `json_group_*`, right/full join or `ATTACH`.

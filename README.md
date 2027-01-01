@@ -7,7 +7,7 @@ A rewrite of [Hermes Agent](https://github.com/NousResearch/hermes-agent) in
 > affiliated with this project. For the real thing, with support, apps and docs, go to
 > [hermesagent.com](https://hermesagent.com/).
 
-**Status: work in progress.** 5,833 of 7,875 upstream behaviours are proven by a test or a recorded run
+**Status: work in progress.** 5,839 of 7,875 upstream behaviours are proven by a test or a recorded run
 against the original. What is missing says "not ported yet" instead of pretending. The lists are in
 [docs/port](docs/port).
 
@@ -31,13 +31,13 @@ Proven with the built program and fake servers on one machine. No channel or pro
 
 ## Build
 
-You need the Blood compiler, version 0.0.28, and about 12 GB of free memory. A full build of `main` currently takes more
-than an hour. Making it fast again is the next thing on the list.
+You need the Blood compiler, version 0.0.28, and about 12 GB of free memory. A development build of `main` takes about ten
+minutes.
 
 ```bash
 git clone https://github.com/duozokker/hermes-agent-blood
 cd hermes-agent-blood
-blood build --release hermes.main -o hermes
+blood build --dev hermes.main -o hermes
 ./hermes setup
 ./hermes
 ```
