@@ -3,11 +3,13 @@ namespace hermes.agent
 
 priv enum Asked {
     /// `cut` means the connection died after text was shown, so the reply holds only that text.
-    /// `began_call` means the model had started a tool call, whether or not the reply still has it.
-    Reply { reply: hermes.core.ModelReply, cut: bool, began_call: bool },
+    /// `began_call` means the model had started a tool call, whether or not the reply still has it. `began` names such calls.
+    Reply { reply: hermes.core.ModelReply, cut: bool, began_call: bool, began: Vec<str> },
     /// The model repeats itself without end; the stream was closed.
     Looping,
     Stopped { shown: str, waited_ms: u64 },
+    /// The user corrected the turn while the model was busy: `Front.hurried`.
+    Corrected { shown: str },
     /// `attempts` counts the requests that were sent.
     Failed { error: hermes.core.ModelError, shown: str, attempts: u64 },
 }
@@ -19,16 +21,22 @@ priv struct Heard {
     held: bool = true
     looping: bool = false
     began_call: bool = false
+    began: Vec<str> = []
     next_check: u64 = RUNAWAY_TEXT
+    /// Pieces of any kind so far.
+    pieces: u64 = 0
 }
 
-/// One request. A model that sends nothing cannot be asked to stop, so somebody watches the wait.
-priv fn listen(req: hermes.core.ModelRequest, heard: std.sync.Shared<std.sync.Mutex<Heard>>) -> Result<hermes.core.ModelReply, hermes.core.ModelError>
-    needs { hermes.core.Model, hermes.core.Front, std.tasks.Tasks }
+/// One request. A model that sends nothing cannot be asked to stop, so somebody watches the wait. With `steady` a
+/// correction by the user waits until the reply is there.
+priv fn listen(req: hermes.core.ModelRequest, steady: bool, patience: Vec<(u64, u64)>, heard: std.sync.Shared<std.sync.Mutex<Heard>>) -> Result<hermes.core.ModelReply, hermes.core.ModelError>
+    needs { hermes.core.Model, hermes.core.Front, std.sys.Clock, std.tasks.Tasks }
 {
     let looks: u64 = 0
+    let quiet = Unheard { since_ms: now_ms() }
     hermes.core.beside({ =>
         try hermes.core.Model.send(req, { d =>
+            std.sync.Shared.with_mutex(heard, { mut h => h.pieces += 1 })
             match d {
                 .Text(value) => {
                     let fresh = std.sync.Shared.with_mutex(heard, { mut h =>
@@ -45,28 +53,43 @@ priv fn listen(req: hermes.core.ModelRequest, heard: std.sync.Shared<std.sync.Mu
                     if !fresh.is_empty() { hermes.core.Front.emit(.Text(fresh)) }
                 },
                 .Reasoning(value) => hermes.core.Front.emit(.Reasoning(value.clone())),
-                .Tool { .. } => std.sync.Shared.with_mutex(heard, { mut h => h.began_call = true }),
+                .Tool { name, .. } => std.sync.Shared.with_mutex(heard, { mut h =>
+                    h.began_call = true
+                    if name is .Some(n) && !n.is_empty() { h.began.push(n.clone()) }
+                }),
             }
             !std.sync.Shared.with_mutex(heard, { mut h => h.looping }) && !hermes.core.Front.stopped()
         })
     }, { =>
         if hermes.core.Front.stopped() { return .Some(.Err(hermes.core.ModelError { kind: .Cancelled, message: "Stopped by the user" })) }
+        if !steady && hermes.core.Front.hurried() { return .Some(.Err(hermes.core.ModelError { kind: .Cancelled, message: "Corrected by the user" })) }
         looks += 1
+        // A look at the clock every second is enough.
+        if looks % 100 == 0 {
+            let pieces = std.sync.Shared.with_mutex(heard, { mut h => h.pieces })
+            for event in quiet.look(now_ms(), pieces, req, patience) { hermes.core.Front.emit(event.clone()) }
+        }
         std.tasks.sleep(std.time.millis(if looks < 200 { 1 } else { 10 })) ?? ()
         .None
     })
 }
 
-/// Waits, but not past a stop by the user. Answers whether the time passed.
-priv fn wait_unless_stopped(ms: u64) -> bool needs { hermes.core.Front, std.tasks.Tasks } {
+/// Waits, but not past a stop or, unless `steady`, a correction by the user. Answers whether the time passed.
+priv fn wait_unless_stopped(ms: u64, steady: bool) -> bool needs { hermes.core.Front, std.tasks.Tasks } {
     let left = ms
     while left > 0 {
-        if hermes.core.Front.stopped() { return false }
+        if hermes.core.Front.stopped() || (!steady && hermes.core.Front.hurried()) { return false }
         let step: u64 = if left < 200 { left } else { 200 }
         if (try std.tasks.sleep(std.time.millis(step.to_i64()))) is .Err(_) { return false }
         left -= step
     }
     !hermes.core.Front.stopped()
+}
+
+/// What a wait or a call that the user cut short is: a stop, or a correction the turn goes on with.
+priv fn cut_short(shown: str, waited_ms: u64, steady: bool) -> Asked needs { hermes.core.Front } {
+    if !steady && !hermes.core.Front.stopped() && hermes.core.Front.hurried() { .Corrected { shown: shown.clone() } }
+    else { .Stopped { shown: shown.clone(), waited_ms } }
 }
 
 /// `base` doubled for every earlier attempt, at most `cap`, plus up to `percent` extra so that many
@@ -99,7 +122,7 @@ priv fn refused(e: hermes.core.ModelError, shown: str, attempt: u64, max: u64, t
 /// Sends the request until it is answered, refused or given up. A model service that did its own retries
 /// (`ModelError.tries`) is asked once. Text the user has seen is never sent
 /// twice: a call that dies after its first visible piece is answered as a cut reply.
-priv fn ask(req: hermes.core.ModelRequest, max_attempts: u64, platform: str, finite: bool) -> Asked
+priv fn ask(req: hermes.core.ModelRequest, max_attempts: u64, platform: str, finite: bool, steady: bool = false, patience: Vec<(u64, u64)> = []) -> Asked
     needs { hermes.core.Model, hermes.core.Front, hermes.core.Settings, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let timer = std.time.Timer.start()
@@ -107,25 +130,25 @@ priv fn ask(req: hermes.core.ModelRequest, max_attempts: u64, platform: str, fin
     let trace: Vec<str> = []
     let away_since = std.sys.Clock.wall()
     loop (attempt: u64 = 1, cycle: u64 = 0) {
-        if hermes.core.Front.stopped() { return .Stopped { shown: "", waited_ms: timer.elapsed_ms() } }
+        if hermes.core.Front.stopped() || (!steady && hermes.core.Front.hurried()) { return cut_short("", timer.elapsed_ms(), steady) }
         let heard = std.sync.Shared.new_mutex(Heard {})
         defer std.sync.Shared.release_mutex(move heard)
-        let outcome = listen(req, heard)
-        let (shown, held, looping, began_call) = std.sync.Shared.with_mutex(heard, { mut h => (h.shown.clone(), h.held, h.looping, h.began_call) })
+        let outcome = listen(req, steady, patience, heard)
+        let (shown, held, looping, began_call, began) = std.sync.Shared.with_mutex(heard, { mut h => (h.shown.clone(), h.held, h.looping, h.began_call, h.began.clone()) })
         if looping { return .Looping }
         let echo = is_handoff_echo(shown)
         if held && !echo && !shown.is_empty() { hermes.core.Front.emit(.Text(shown.clone())) }
         if held && echo { shown = "" }
         match move outcome {
-            .Ok(reply) => return .Reply { reply, cut: false, began_call },
+            .Ok(reply) => return .Reply { reply, cut: false, began_call, began },
             .Err(e) => {
                 if e.kind == .Cancelled || hermes.core.Front.stopped() {
-                    return .Stopped { shown, waited_ms: timer.elapsed_ms() }
+                    return cut_short(shown, timer.elapsed_ms(), steady)
                 }
                 if shown.trim().len() > 0 {
                     if !e.is_retryable() { return refused(e, shown, attempt, max_attempts, trace) }
                     let message = hermes.core.Message.text(.Assistant, shown)
-                    return .Reply { reply: hermes.core.ModelReply { message, finish: .Length }, cut: true, began_call }
+                    return .Reply { reply: hermes.core.ModelReply { message, finish: .Length }, cut: true, began_call, began }
                 }
                 if !e.is_retryable() { return refused(e, shown, attempt, max_attempts, trace) }
                 let limited = e.kind == .RateLimit
@@ -144,7 +167,7 @@ priv fn ask(req: hermes.core.ModelRequest, max_attempts: u64, platform: str, fin
                     if !limited && asked > 60_000 { hermes.core.Front.emit(.Notice(line)) } else { trace.push(line) }
                     let why = if resets.is_empty() { "waiting on provider —" } else { "rate limited — resets in ${reset_hint(asked)}," }
                     hermes.core.Front.emit(.Status("⏳ $why retrying in ${seconds(wait)}s (attempt $attempt/$max_attempts)"))
-                    if !wait_unless_stopped(wait) { return .Stopped { shown: "", waited_ms: timer.elapsed_ms() } }
+                    if !wait_unless_stopped(wait, steady) { return cut_short("", timer.elapsed_ms(), steady) }
                     continue(attempt + 1, cycle)
                 }
                 if e.tries == 0 && is_outage(e) && cycle < cycles {
@@ -152,7 +175,7 @@ priv fn ask(req: hermes.core.ModelRequest, max_attempts: u64, platform: str, fin
                     let asked = e.retry_after_ms ?? 0
                     let wait = if asked > 120_000 { 120_000 } else if asked > 0 { asked } else { backoff_ms(cycle + 1, 15_000, 60_000, 20) }
                     hermes.core.Front.emit(.Notice("⏳ Provider temporarily unavailable — retrying automatically in ${seconds(wait)}s (cycle ${cycle + 1}/$cycles)${hermes.core.stop_hint(platform, finite)}"))
-                    if !wait_unless_stopped(wait) { return .Stopped { shown: "", waited_ms: timer.elapsed_ms() } }
+                    if !wait_unless_stopped(wait, steady) { return cut_short("", timer.elapsed_ms(), steady) }
                     continue(1, cycle + 1)
                 }
                 if cycle > 0 {

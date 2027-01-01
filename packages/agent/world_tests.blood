@@ -9,8 +9,12 @@ priv enum Step {
     Fail { error: hermes.core.ModelError },
     /// Streams this text and then loses the connection.
     Lose { shown: str },
+    /// The same in the middle of a call of this tool.
+    LoseCall { shown: str, name: str },
     /// The user presses stop while this text streams in.
     StopAt { shown: str },
+    /// The user corrects the turn with `words` while this text streams in.
+    Correct { shown: str, words: str },
     /// The user presses stop while the model has not sent a byte, and it never will.
     Silent,
 }
@@ -22,21 +26,38 @@ priv struct World {
     /// The answer text as it streamed past the user.
     streamed: str = ""
     extras: Vec<(str, std.json.Value)> = []
+    /// What plugins were told.
+    hooked: Vec<(str, std.json.Value)> = []
     journal: Vec<hermes.core.Message> = []
+    /// How many rows the store takes before it refuses the rest, and why it does.
+    room: Option<(u64, str)> = .None
+    refused_rows: u64 = 0
     /// Rows taken out of what the model sees, newest first.
     hidden: Vec<hermes.core.Message> = []
     ran: Vec<str> = []
     steer: Vec<str> = []
     stop: bool = false
+    hurry: bool = false
     running: u64 = 0
     most_running: u64 = 0
     settings: Vec<(str, std.json.Value)> = []
     /// What the front answers when the turn wants to end, and what it was asked with.
     checks: Vec<str> = []
+    stop_reason: str = ""
+    /// What background work answers at the end of a finite turn, and with how much time to wait it was asked.
+    late: Vec<str> = []
+    /// Of each tool call: its conversation and its task.
+    places: Vec<(str, str)> = []
+    findings: Vec<str> = []
+    late_asked: Vec<u64> = []
     endings: Vec<hermes.core.Ending> = []
     /// What the compactor answers when the provider refused a request.
     shrunk: hermes.core.Shrunk = .Off
     shrinks: Vec<hermes.core.ShrinkRequest> = []
+    /// How many models are left behind the first.
+    models_left: u64 = 0
+    /// What compaction says before the request goes out, when it may not.
+    too_large: str = ""
     /// Rows in the journal when the first tool ran.
     saved_before_tool: Option<u64> = .None
     /// Rows in the journal as each tool began.
@@ -44,6 +65,10 @@ priv struct World {
     /// For how many more looks a question stays open, a minute each, and how long it has been open.
     open_looks: u64 = 0
     waited: u64 = 0
+    /// What the turn did, step by step, in the order it happened.
+    did: Vec<str> = []
+    /// The calls in the order the user was told that they begin.
+    told: Vec<str> = []
 }
 
 priv fn model_error(kind: hermes.core.ModelErrorKind, message: str) -> hermes.core.ModelError {
@@ -52,15 +77,22 @@ priv fn model_error(kind: hermes.core.ModelErrorKind, message: str) -> hermes.co
 
 priv layer ScriptModel(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.Model needs { Naps } {
     fn send(req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        if req.next_route {
+            let is_moved = std.sync.Shared.with_mutex(w) { mut s => let left = s.models_left > 0; s.models_left = s.models_left.saturating_sub(1); left }
+            if !is_moved { return hermes.core.ModelReply { message: hermes.core.Message.text(.Assistant, ""), finish: .Stop } }
+        }
         let next = std.sync.Shared.with_mutex(w) { mut s =>
             s.requests.push(req.clone())
+            s.did.push("model")
             (try s.steps.remove(0)).ok()
         }
         let .Some(step) = next else { fail model_error(.BadRequest, "script ran out") }
         match step {
             .Say(text) => {
                 let _ = on(.Text(text.clone()))
-                reply_with_text(text)
+                let reply = reply_with_text(text)
+                reply.moved = req.next_route
+                reply
             },
             .Raw(reply) => {
                 if reply.message.plain().len() > 0 { let _ = on(.Text(reply.message.plain())) }
@@ -71,10 +103,20 @@ priv layer ScriptModel(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.M
                 let _ = on(.Text(shown.clone()))
                 fail model_error(.Network, "connection lost")
             },
+            .LoseCall { shown, name } => {
+                let _ = on(.Text(shown.clone()))
+                let _ = on(.Tool { index: 0, name: .Some(name.clone()), arguments: "{\"content\":\"lor" })
+                fail model_error(.Network, "connection lost")
+            },
             .StopAt(shown) => {
                 std.sync.Shared.with_mutex(w) { mut s => s.stop = true }
                 let _ = on(.Text(shown.clone()))
                 fail model_error(.Cancelled, "stopped")
+            },
+            .Correct { shown, words } => {
+                std.sync.Shared.with_mutex(w) { mut s => s.steer.push(words.clone()); s.hurry = true }
+                if !shown.is_empty() { let _ = on(.Text(shown.clone())) }
+                fail model_error(.Cancelled, "corrected")
             },
             .Silent => {
                 std.sync.Shared.with_mutex(w) { mut s => s.stop = true }
@@ -103,6 +145,8 @@ priv layer Lab(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.Tools nee
     fn call(name: str, args: std.json.Value, ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput {
         std.sync.Shared.with_mutex(w) { mut s =>
             s.ran.push(ctx.call_id.clone())
+            s.did.push("tool ${ctx.call_id}")
+            s.places.push((ctx.session_id.clone(), match ctx.task_id { .Some(id) => id.clone(), .None => "" }))
             if s.saved_before_tool is .None { s.saved_before_tool = .Some(s.journal.len()) }
             s.saved_at_call.push(s.journal.len())
             s.running += 1
@@ -143,10 +187,15 @@ priv layer Lab(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.Tools nee
 
 priv layer Watcher(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.Front {
     fn emit(event: hermes.core.Event) {
+        if hermes.core.plugin_event(event) is .Some(told) {
+            std.sync.Shared.with_mutex(w) { mut s => s.hooked.push(told.clone()) }
+            return
+        }
         match event {
             .Text(value) => std.sync.Shared.with_mutex(w) { mut s => s.streamed.push(value) },
             .Notice(value) => std.sync.Shared.with_mutex(w) { mut s => s.lines.push(value.clone()) },
             .Status(value) => std.sync.Shared.with_mutex(w) { mut s => s.lines.push(value.clone()) },
+            .ToolStarted { call_id, .. } => std.sync.Shared.with_mutex(w) { mut s => s.told.push(call_id.clone()) },
             .Extra { kind, data } => std.sync.Shared.with_mutex(w) { mut s => s.extras.push((kind.clone(), data.clone())) },
             _ => {},
         }
@@ -156,10 +205,32 @@ priv layer Watcher(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.Front
     fn before_end(ending: hermes.core.Ending) -> Option<str> {
         std.sync.Shared.with_mutex(w) { mut s =>
             s.endings.push(ending.clone())
+            s.did.push("check")
             (try s.checks.remove(0)).ok()
         }
     }
-    fn take_steer() -> Option<str> { std.sync.Shared.with_mutex(w) { mut s => (try s.steer.remove(0)).ok() } }
+    fn late_findings() -> Option<str> {
+        std.sync.Shared.with_mutex(w) { mut s =>
+            s.did.push("findings")
+            (try s.findings.remove(0)).ok()
+        }
+    }
+    fn late_results(most_ms: u64) -> Option<str> {
+        std.sync.Shared.with_mutex(w) { mut s =>
+            s.late_asked.push(most_ms)
+            s.did.push("late")
+            (try s.late.remove(0)).ok()
+        }
+    }
+    fn stop_reason() -> str { std.sync.Shared.with_mutex(w) { mut s => s.stop_reason.clone() } }
+    fn hurried() -> bool { std.sync.Shared.with_mutex(w) { mut s => s.hurry } }
+    fn take_steer() -> Option<str> { 
+        std.sync.Shared.with_mutex(w) { mut s =>
+            s.hurry = false
+            if !s.steer.is_empty() { s.did.push("steer") }
+            (try s.steer.remove(0)).ok()
+        }
+    }
     fn waited_ms(cap_ms: u64) -> u64 {
         std.sync.Shared.with_mutex(w) { mut s =>
             if s.open_looks > 0 {
@@ -173,7 +244,18 @@ priv layer Watcher(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.Front
 
 priv layer Diary(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.Journal {
     fn append(_session_id: str, message: hermes.core.Message, _usage: Option<hermes.core.Usage>) {
-        std.sync.Shared.with_mutex(w) { mut s => s.journal.push(message.clone()) }
+        std.sync.Shared.with_mutex(w) { mut s =>
+            let full = match s.room { .Some((n, _)) => s.journal.len() >= n, .None => false }
+            if full { s.refused_rows += 1 } else { s.journal.push(message.clone()); s.did.push("save ${message.role.name()}") }
+        }
+    }
+    fn unsaved(_session_id: str) -> Option<hermes.core.SaveFailure> {
+        std.sync.Shared.with_mutex(w) { mut s =>
+            match s.room {
+                .Some((_, why)) if s.refused_rows > 0 => .Some(hermes.core.SaveFailure { cause: why.clone(), file: "/home/me/.hermes/profiles/work/state.db" }),
+                _ => .None,
+            }
+        }
     }
     fn load(_session_id: str) -> Vec<hermes.core.Message> fails { hermes.core.JournalError } { [] }
     fn amend(_session_id: str, message: hermes.core.Message) {
@@ -191,7 +273,11 @@ priv layer Diary(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.Journal
 priv layer Shrinker(w: std.sync.Shared<std.sync.Mutex<World>>): hermes.core.Compactor {
     fn shrink(req: hermes.core.ShrinkRequest) -> hermes.core.Shrunk {
         std.sync.Shared.with_mutex(w) { mut s => s.shrinks.push(req.clone()) }
-        if req.cause == .Routine { return .NotNeeded }
+        std.sync.Shared.with_mutex(w) { mut s => s.did.push("room") }
+        if req.cause == .Routine {
+            let why = std.sync.Shared.with_mutex(w) { mut s => s.too_large.clone() }
+            return if why.is_empty() { .NotNeeded } else { .Unable(why) }
+        }
         std.sync.Shared.with_mutex(w) { mut s => s.shrunk.clone() }
     }
 }

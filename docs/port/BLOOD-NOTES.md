@@ -35,6 +35,11 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
   stops with "UseUninit: reading from an uninitialized or already-moved slot". Give one task two jobs, or split the function.
   The same message comes from a `fork` in a loop that uses a closure parameter or a layer provided in that function. Put the loop in
   a function that takes the services with `needs`.
+  Two `hermes.core.beside` in one function are refused the same way; give each a function of its own. `bl check` and the tests of the
+  package do not show any of this, `bl test app/gateway_scenario_tests.blood` does.
+  A `with_timeout` over a `Shared` and the `release_mutex_with(…) { move x => … }` of the same value in one function give it too:
+  make the timed part and the release two functions. The tests of `app/gateway_scenario_tests.blood` find such a place in about
+  five minutes, long before a full build does.
 - Inside a turn never `fork` a block that calls a service. The compiler copies everything the block can reach into one packet,
   once per use: with the layers of a turn that was over 18,000 entries and more than 48 GB while building. Use
   `hermes.core.beside({ => work }, { => watch })`; it hands the work over as one pointer. Only the build of the program shows it.
@@ -45,6 +50,16 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
 - One `provide` list is sorted by dependencies: a layer that needs `S` gets `S` with every wrapper of that list around it, also a
   wrapper written after it. A layer that must see the bare `S` goes into an outer `provide` of its own.
 - A test or `main` must `provide` every service it reaches, also one that has a `default` layer.
+- Too many layers: a full build says `[solve] unsupported generics (hermes:hermes.run)` while `check` is green. A layer carries the
+  state fields of every layer below it, once per way they are reached, and one call may carry 65,536 of them. What makes it explode is
+  a layer that offers two services out of one `needs` list: whoever needs both carries everything below twice, and so does the next one.
+  So: one service per layer when it wraps two (share the state in a `std.sync.Shared`, as `Governed` and `Controls` do), no service in
+  `needs` that is not called, one struct instead of three state fields: parameters and the `let`s of the layer both count. A field low
+  down is the dear one. `hermes.net.Tunnel` and `HostSettings` lie under almost everything, and their eight fields were half of all
+  48,530; now it is three. The time of a full build grows with the number. Every new layer in `app/main.blood` adds to it.
+  Inside a turn it multiplies: every tool layer carries `Front`, `Front` carries `Hooks` twice, and `Hooks` carries the plugins' host.
+  One dear service in `HostCalls` made `Agent` 102,307 in the terminal and 222,885 in the gateway, from 27,000 and 53,000. What has to
+  be asked from deep below goes over a desk that the turn serves (`hermes.plugins.ErrandDesk`), not into `needs`.
 - `Dep.caps` must cover everything the dependency declares, its own dependencies included.
 - A package folder without a `.blood` source makes the whole workspace refuse. Add the manifest and a source together.
 - `bsqlite` has FTS5 and WAL, but no recursive CTE, `json_group_*`, right/full join or `ATTACH`.

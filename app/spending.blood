@@ -1,0 +1,164 @@
+/// What the model calls of a turn cost, written into the session as each answer arrives: the conversation's own calls
+/// and those of its subagents into its total, calls of side models under their task.
+namespace hermes
+
+pub struct Spending {
+    pub home: str
+    /// The session store.
+    pub path: str
+    pub session: str
+    /// Where the turn's requests can go, the first choice first.
+    pub routes: Vec<hermes.llm.ResolvedRoute>
+    pub side: hermes.llm.SideRoutes
+}
+
+/// The routes a call may have gone to, and the one that answered: the reply names its model, not its provider.
+priv fn payer(routes: [hermes.llm.ResolvedRoute], req: hermes.core.ModelRequest, reply: hermes.core.ModelReply) -> Option<hermes.llm.ResolvedRoute> {
+    for name in [reply.served_model.clone() ?? "", req.model.clone()] {
+        if name.is_empty() { continue }
+        for r in routes { if r.model == name || hermes.llm.wire_model(r.provider, r.model) == name { return .Some(r.clone()) } }
+    }
+    if routes.is_empty() { .None } else { .Some(routes[0].clone()) }
+}
+
+/// The list price of an answer. The prices the program brings along come first; the model registry is read for the
+/// rest, though never for a server of the user's own.
+priv fn price(known: std.sync.Mutex<Map<str, std.json.Value>>, home: str, r: hermes.llm.ResolvedRoute, u: hermes.core.Usage) -> hermes.llm.Cost
+    needs { std.sys.Fs, std.sys.Clock, http.Client, hermes.core.Settings }
+{
+    let cost = hermes.llm.price_tokens(r.provider, r.model, u.uncached(), [])
+    if cost.usd.is_some() || r.provider == "custom" || r.provider.starts_with("custom:") || r.provider == "moa" || r.route.is_local() { return cost }
+    let key = "${r.provider}/${r.model}"
+    let row = known.with { mut rows => rows.get_cloned(key) } ?? hermes.llm.registry_entry(hermes.llm.models_dev(home).data, r.provider, r.model)
+    known.with { mut rows => let _ = rows.insert(key.clone(), row.clone()) }
+    let models = hermes.core.Obj.new()
+    models.put(r.model, row)
+    let of = hermes.core.Obj.new()
+    of.put("models", hermes.core.Obj.done(move models))
+    let all = hermes.core.Obj.new()
+    all.put(match r.provider { "openai-api" => "openai", "gemini" => "google", id => id.clone() }, hermes.core.Obj.done(move of))
+    hermes.llm.price_tokens(r.provider, r.model, u.uncached(), [], .Null, .Null, hermes.core.Obj.done(move all))
+}
+
+priv fn note(s: Spending, d: hermes.store.Delta) needs { std.sys.Fs, std.sys.Clock } {
+    let db = hermes.store.open_existing(s.path) ?? return
+    defer bsqlite.Database.close(move db)
+    // Bookkeeping never costs the user an answer.
+    let _ = try hermes.store.record_usage(mut db, s.session, d, !d.task.is_empty())
+}
+
+/// The journal counts a conversation's tokens with its rows, so only the money is added here.
+pub layer Priced(s: Spending): hermes.core.Model needs { hermes.core.Model, std.sys.Fs, std.sys.Clock, http.Client, hermes.core.Settings } {
+    let known: std.sync.Mutex<Map<str, std.json.Value>> = std.sync.Mutex.new(Map.new<str, std.json.Value>())
+    fn send(req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        let reply = hermes.core.Model.send(req, on)?
+        if s.session.is_empty() || reply.usage == (hermes.core.Usage {}) { return reply }
+        if payer(s.routes, req, reply) is .Some(r) {
+            let cost = price(known, s.home, r, reply.usage)
+            if cost.usd is .Some(usd) && usd > 0.0 {
+                note(s, hermes.store.Delta {
+                    tokens: .{}, calls: 0, model: .Some(r.model.clone()), provider: .Some(r.provider.clone()), base_url: .Some(r.route.base_url.clone())
+                    estimated: usd, cost_status: .Some(cost.status.clone())
+                })
+            }
+        }
+        reply
+    }
+}
+
+/// A mixture asks its advisers and the model that acts past the turn's own routes. Each call has the price of its model.
+pub layer PricedMixture(s: Spending): hermes.core.Model needs { hermes.core.Model, std.sys.Fs, std.sys.Clock, http.Client, hermes.core.Settings } {
+    let known: std.sync.Mutex<Map<str, std.json.Value>> = std.sync.Mutex.new(Map.new<str, std.json.Value>())
+    fn send(req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        let reply = hermes.core.Model.send(req, on)?
+        if s.session.is_empty() { return reply }
+        for part in reply.spent {
+            let r = hermes.llm.ResolvedRoute { provider: part.provider.clone(), model: part.model.clone(), route: hermes.llm.Route { base_url: "" }, mode: .ChatCompletions }
+            let cost = price(known, s.home, r, part.usage)
+            let usd = cost.usd ?? 0.0
+            if usd > 0.0 {
+                note(s, hermes.store.Delta {
+                    tokens: .{}, calls: 0, model: .Some(part.model.clone()), provider: .Some(part.provider.clone())
+                    estimated: usd, cost_status: .Some(cost.status.clone())
+                })
+            }
+        }
+        reply
+    }
+}
+
+pub layer PricedSide(s: Spending): hermes.core.SideModel needs { hermes.core.SideModel, std.sys.Fs, std.sys.Clock, http.Client, hermes.core.Settings } {
+    let known: std.sync.Mutex<Map<str, std.json.Value>> = std.sync.Mutex.new(Map.new<str, std.json.Value>())
+    fn ask(task: str, messages: Vec<hermes.core.Message>) -> str fails { hermes.core.ModelError } {
+        let reply = side_call(s, known, task, hermes.core.ModelRequest { model: "", messages: messages.clone() })?
+        let text = reply.message.plain()
+        if text.trim().is_empty() { reply.message.reasoning ?? "" } else { text }
+    }
+    fn complete(task: str, req: hermes.core.ModelRequest) -> hermes.core.ModelReply fails { hermes.core.ModelError } { side_call(s, known, task, req)? }
+}
+
+priv fn side_call(s: Spending, known: std.sync.Mutex<Map<str, std.json.Value>>, task: str, req: hermes.core.ModelRequest) -> hermes.core.ModelReply
+    needs { hermes.core.SideModel, std.sys.Fs, std.sys.Clock, http.Client, hermes.core.Settings } fails { hermes.core.ModelError }
+{
+    let reply = hermes.core.SideModel.complete(task, req)?
+    if s.session.is_empty() || task.is_empty() || reply.usage == (hermes.core.Usage {}) { return reply }
+    let routes = s.side.tasks.get(task) ?? s.side.main.clone()
+    if payer(routes, req, reply) is .Some(r) {
+        let cost = price(known, s.home, r, reply.usage)
+        note(s, hermes.store.Delta {
+            tokens: reply.usage, task: task.clone(), model: .Some(reply.served_model.clone() ?? r.model.clone()), provider: .Some(r.provider.clone())
+            base_url: .Some(r.route.base_url.clone()), estimated: cost.usd ?? 0.0, cost_status: .Some(cost.status.clone())
+        })
+    }
+    reply
+}
+
+priv layer Answering: hermes.core.Model, hermes.core.SideModel {
+    fn send(req: hermes.core.ModelRequest, _on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        let part = hermes.core.Spent { provider: "anthropic", model: "claude-haiku-4-5", usage: .{ input: 1_000_000, output: 100_000 } }
+        if req.model == "a mixture" { return hermes.core.ModelReply { message: hermes.core.Message.text(.Assistant, "ok"), finish: .Stop, spent: [
+            part.clone(), hermes.core.Spent { provider: "openai-api", model: "gpt-4.1", usage: part.usage }, hermes.core.Spent { provider: "openai-codex", model: "gpt-4.1", usage: part.usage },
+        ] } }
+        hermes.core.ModelReply { message: hermes.core.Message.text(.Assistant, "ok"), finish: .Stop, usage: .{ input: 1_000_000, output: 100_000 }, served_model: .Some(req.model.clone()) }
+    }
+    fn ask(_task: str, _messages: Vec<hermes.core.Message>) -> str fails { hermes.core.ModelError } { "ok" }
+    fn complete(_task: str, _req: hermes.core.ModelRequest) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        hermes.core.ModelReply { message: hermes.core.Message.text(.Assistant, "a title"), finish: .Stop, usage: .{ input: 300_000, cache_read: 100_000, output: 0 } }
+    }
+}
+
+test "a session knows what its answers cost and what its side models used" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), hermes.core.Settings.None, Answering } {
+        let t = std.r#test.TempDir.with_prefix("spending")?
+        defer t.close_quiet()
+        let path = hermes.store.choose_path(t.path())
+        { let db = hermes.store.open(path)?; bsqlite.Database.close(move db) }
+        let cheap = hermes.llm.ResolvedRoute { provider: "anthropic", model: "claude-haiku-4-5", route: hermes.llm.Route { base_url: "https://api.anthropic.com" }, mode: .AnthropicMessages }
+        let dear = cheap.clone()
+        dear.model = "claude-sonnet-4-6"
+        let s = Spending {
+            home: t.path(), path: path.clone(), session: "s1", routes: [dear.clone(), cheap.clone()]
+            side: hermes.llm.SideRoutes { main: [cheap.clone()], tasks: Map.new<str, Vec<hermes.llm.ResolvedRoute>>(), proxy_error: "" }
+        }
+        provide { Priced(s), PricedSide(s) } {
+            let _ = hermes.core.Model.send(hermes.core.ModelRequest { model: "claude-sonnet-4-6", messages: [] }, { _ => true })?
+            // The first model failed and the second answered.
+            let _ = hermes.core.Model.send(hermes.core.ModelRequest { model: "claude-haiku-4-5", messages: [] }, { _ => true })?
+            assert hermes.core.SideModel.ask("title_generation", [])? == "a title"
+        }
+        // Each slot at the price of its own provider: 1.5 dollars, 2.8 dollars, and nothing on a subscription.
+        let mixture = s.clone()
+        mixture.session = "s2"
+        provide { PricedMixture(mixture) } { let _ = hermes.core.Model.send(hermes.core.ModelRequest { model: "a mixture", messages: [] }, { _ => true })? }
+        let db = hermes.store.open_existing(path)?
+        defer bsqlite.Database.close(move db)
+        let row = db.query("SELECT estimated_cost_usd, api_call_count, input_tokens FROM sessions WHERE id='s1'")?.rows[0].vals.clone()
+        let spent = row[0].as_f64() ?? 0.0
+        assert spent > 5.99 && spent < 6.01
+        let both = db.query("SELECT estimated_cost_usd FROM sessions WHERE id='s2'")?.rows[0].vals[0].as_f64() ?? 0.0
+        assert both > 4.29 && both < 4.31
+        assert row[1].as_i64() == .Some(0) && row[2].as_i64() == .Some(0)
+        let side = hermes.store.auxiliary_usage(mut db, "s1")?
+        assert side.len() == 1 && side[0].task == "title_generation" && side[0].tokens.input == 200_000 && side[0].estimated > 0.209 && side[0].estimated < 0.211
+    }
+}

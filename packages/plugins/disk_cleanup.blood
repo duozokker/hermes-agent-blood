@@ -1,0 +1,535 @@
+/// The bundled `disk-cleanup` plugin: remembers the throwaway files a turn made and removes them again.
+/// Only what stands below the profile's home or `/tmp/hermes-*` is ever touched, where it stood when it was noted.
+namespace hermes.plugins
+
+priv const CLEANUP_LARGE: u64 = 524_288_000
+/// Seconds a look before a tool call is kept when no look after it follows.
+priv const LOOK_TTL: u64 = 3600
+
+priv const CLEANUP_KINDS: [str; 7] = ["chrome-profile", "cron-output", "download", "other", "research", "temp", "test"]
+/// Folders of the home whose empty folders stay, and which are never deleted as a whole.
+priv const KEPT_FOLDERS: [str; 23] = [
+    "logs", "memories", "sessions", "cron", "cronjobs", "cache", "skills", "plugins", "disk-cleanup", "optional-skills",
+    "hermes-agent", "backups", "profiles", ".worktrees", "patches", "projects", "skins", "themes", "contributors",
+    "workspace", "plans", "home", "kanban",
+]
+priv const UNSWEPT: [str; 6] = [".git", "node_modules", "venv", ".venv", "site-packages", "__pycache__"]
+/// Entries of the home in which no file is throwaway, whatever its name: state, settings and people's projects.
+priv const NEVER_NOTED: [str; 25] = [
+    "disk-cleanup", "logs", "memories", "sessions", "config.yaml", "skills", "plugins", ".env", "USER.md", "MEMORY.md", "SOUL.md",
+    "auth.json", "hermes-agent", "patches", "projects", "skins", "themes", "contributors", "profiles", "backups", "optional-skills",
+    "workspace", "plans", "home", "kanban",
+]
+
+priv const CLEANUP_HELP: str = """
+/disk-cleanup — ephemeral-file cleanup
+
+Subcommands:
+  status                     Per-category breakdown + top-10 largest
+  dry-run                    Preview what quick/deep would delete
+  quick                      Run safe cleanup now (no prompts)
+  deep                       Run quick, then list items that need prompts
+  track <path> <category>    Manually add a path to tracking
+  forget <path>              Stop tracking a path (does not delete)
+
+Categories: temp | test | research | download | chrome-profile | cron-output | other
+
+All operations are scoped to HERMES_HOME and /tmp/hermes-*.
+Test files are auto-tracked on write_file / terminal and auto-cleaned at session end.
+"""
+
+fn disk_cleanup_manifest() -> Manifest {
+    let data = parse_yaml("name: disk-cleanup\nversion: 2.0.0\nauthor: \"@LVT382009 (original), NousResearch (plugin port)\"\nprovides_hooks: [pre_tool_call, post_tool_call, on_session_end]\n")
+    data = hermes.config.with_field(data, "description", .Str("Auto-track and clean up ephemeral files (test scripts, temp outputs, cron logs) created during Hermes sessions. Runs via plugin hooks — no agent action required."))
+    Manifest { key: "disk-cleanup", name: "disk-cleanup", dir: "disk-cleanup", source: "bundled", native: true, data }
+}
+
+/// What one tool call would find missing, and which test files the running turns made.
+struct CleanupLooks {
+    before: Map<str, (u64, Vec<str>)> = Map.new<str, (u64, Vec<str>)>()
+    has_tests: bool = false
+}
+
+priv struct Noted { path: str, stamp: str, kind: str, size: u64 }
+
+/// One home. `root` is where it really is.
+priv struct Broom { home: str, root: str }
+
+priv struct Swept { deleted: u64 = 0, dirs: u64 = 0, freed: u64 = 0, errors: Vec<str> = [] }
+
+/// What the plugin answers to a request of the protocol in docs/plugins.md.
+fn CleanupLooks.answer(mut looks: CleanupLooks, p: Profile, method: str, params: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let b = Broom { home: p.home.clone(), root: hermes.git.settled(p.home) }
+    match method {
+        "register" => std.json.Value.parse(r#"{"hooks":["pre_tool_call","post_tool_call","on_session_end"],"commands":[{"name":"disk-cleanup","description":"Track and clean up ephemeral Hermes session files."}]}"#) ?? .Null,
+        "command" => .Str(b.command(hermes.core.text_or(params, "raw_args", ""))),
+        "hook" => {
+            let data = field(params, "payload")
+            match hermes.core.text_or(params, "name", "") {
+                "pre_tool_call" => looks.look(p, data),
+                "post_tool_call" => looks.compare(b, p, data),
+                "on_session_end" => {
+                    if !looks.has_tests { return .Null }
+                    looks.has_tests = false
+                    let .Ok(done) = try b.quick() else { return .Null }
+                    if done.deleted > 0 || done.dirs > 0 { b.log("AUTO_QUICK (session_end): deleted=${done.deleted} dirs=${done.dirs} freed=${shown_size(done.freed)}") }
+                },
+                _ => (),
+            }
+            .Null
+        },
+        _ => .Null,
+    }
+}
+
+/// The paths a call names: the file to write, or the absolute words of a command.
+priv fn named_paths(p: Profile, data: std.json.Value) -> Vec<str> {
+    let args = field(data, "args")
+    let raw = match hermes.core.text_or(data, "tool_name", "") {
+        "write_file" | "patch" => [hermes.core.text_or(args, "path", "")].to_vec(),
+        "terminal" => shell_tokens(hermes.core.text_or(args, "command", "")).filter({ w => w.starts_with("/") || w.starts_with("~") }),
+        _ => Vec.new<str>(),
+    }
+    let out: Vec<str> = []
+    for item in raw { if !item.is_empty() { out.push(whole_path(p, item)) } }
+    out
+}
+
+priv fn whole_path(p: Profile, path: str) -> str {
+    let user = ""
+    for row in p.basics { if row.starts_with("HOME=") { user = row[5..row.len()].clone() } }
+    if (path == "~" || path.starts_with("~/")) && !user.is_empty() { return "$user${path[1..path.len()]}" }
+    if path.starts_with("/") { path.clone() } else { std.path.join(p.cwd, path) }
+}
+
+/// Calls of two conversations may have the same id.
+priv fn look_key(data: std.json.Value) -> Option<str> {
+    let call = hermes.core.text_or(data, "tool_call_id", "")
+    if call.is_empty() { return .None }
+    let owner = hermes.core.text_or(data, "task_id", "")
+    if owner.is_empty() { owner = hermes.core.text_or(data, "session_id", "default") }
+    .Some("$owner\0$call")
+}
+
+priv fn CleanupLooks.look(mut looks: CleanupLooks, p: Profile, data: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(key) = look_key(data) else { return }
+    let names = named_paths(p, data)
+    if names.is_empty() { return }
+    let now = std.sys.Clock.now() / 1_000_000_000
+    for old in looks.before.keys_view().to_vec() {
+        let (taken, _) = looks.before.get(old) ?? continue
+        if now - taken > LOOK_TTL { let _ = looks.before.remove(old) }
+    }
+    let absent = names.filter({ n => (try std.sys.Fs.exists(n)) is .Ok(false) })
+    let _ = looks.before.insert(key, (now, absent))
+}
+
+/// Only what was missing before this very call and is there after it was made by it.
+priv fn CleanupLooks.compare(mut looks: CleanupLooks, b: Broom, p: Profile, data: std.json.Value) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(key) = look_key(data) else { return }
+    let .Some((_, absent)) = looks.before.remove(key) else { return }
+    for path in named_paths(p, data) {
+        if !absent.contains(path) || !(std.sys.Fs.exists(path) ?? false) { continue }
+        let .Some(kind) = b.guess(path) else { continue }
+        if (b.track(path, kind) ?? false) && kind == "test" { looks.has_tests = true }
+    }
+}
+
+/// The words of a command as a POSIX shell splits them; none when a quote stays open.
+fn shell_tokens(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let (is_open, quote, i) = (false, 0u8, 0u64)
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if quote != 0 {
+            if c == quote { quote = 0; continue }
+            if quote == 34 && c == 92 && i < text.len() && (text.byte(i) == 34 || text.byte(i) == 92) { word.push_byte(text.byte(i)); i += 1; continue }
+            word.push_byte(c)
+            continue
+        }
+        if c == 34 || c == 39 { quote = c; is_open = true; continue }
+        if c == 92 {
+            if i >= text.len() { return [] }
+            word.push_byte(text.byte(i))
+            i += 1
+            is_open = true
+            continue
+        }
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if is_open { words.push(word.to_str() ?? "") }
+            word.clear()
+            is_open = false
+            continue
+        }
+        word.push_byte(c)
+        is_open = true
+    }
+    if quote != 0 { return [] }
+    if is_open { words.push(word.to_str() ?? "") }
+    words
+}
+
+/// `path` below `root`, without a leading slash; empty for `root` itself.
+priv fn below(root: str, path: str) -> Option<str> {
+    if path == root { return .Some("") }
+    if path.starts_with("$root/") { .Some(path[root.len() + 1..path.len()].clone()) } else { .None }
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind is .Dir }
+
+priv fn Broom.is_safe(b: Broom, real: str) -> bool needs { std.sys.Fs } {
+    if below(b.root, real) is .Some(_) { return true }
+    below(hermes.git.settled("/tmp"), real) is .Some(rest) && rest.starts_with("hermes-")
+}
+
+priv fn Broom.is_kept(b: Broom, path: str) -> bool needs { std.sys.Fs } {
+    if !is_folder(path) { return false }
+    below(b.root, hermes.git.settled(path)) is .Some(rest) && (rest.is_empty() || KEPT_FOLDERS.any({ k => k == rest.split("/")[0] }))
+}
+
+/// The scheduler's own files are never deleted, whatever an old note says.
+priv fn Broom.runs_cron(b: Broom, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(rest) = below(b.root, hermes.git.settled(path)) else { return false }
+    ["cron", "cronjobs"].any({ top => rest == top || rest == "$top/output" || rest == "$top/jobs.json" || rest == "$top/.tick.lock" })
+}
+
+/// Whether a repository owns the file: one between it and the home, or one around the home that tracks it.
+priv fn Broom.is_versioned(b: Broom, real: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let at = std.path.parent(real) ?? return false
+    let is_above = false
+    let is_near = false
+    loop {
+        if at == b.root { is_above = true }
+        if std.sys.Fs.exists(std.path.join(at, ".git")) ?? false {
+            if !is_above { return true }
+            is_near = true
+        }
+        let up = std.path.parent(at) ?? break
+        if up == at { break }
+        at = up
+    }
+    if !is_near { return false }
+    let dir = std.path.parent(real) ?? return false
+    // When git cannot say, the file stays.
+    let repo = hermes.git.Repo.open(dir) catch { _ => return true }
+    let ran = repo.run(["ls-files", "--error-unmatch", "--", ":(literal)${std.path.file_name(real) ?? ""}"], [], 5)
+    ran.code != 1 && !ran.err.contains("not a git repository")
+}
+
+/// The kind of throwaway file this is, if it is one.
+priv fn Broom.guess(b: Broom, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let real = hermes.git.settled(path)
+    if !b.is_safe(real) { return .None }
+    if below(b.root, real) is .Some(rest) {
+        let parts = rest.split("/")
+        let top = parts[0]
+        if NEVER_NOTED.any({ n => n == top }) || b.is_kept(real) { return .None }
+        if top == "cron" || top == "cronjobs" { return if parts.len() >= 3 && parts[1] == "output" { .Some("cron-output") } else { .None } }
+        if top == "cache" { return .Some("temp") }
+    }
+    let name = std.path.file_name(path) ?? ""
+    let is_test = ["test_", "tmp_"].any({ s => name.starts_with(s) }) || [".test.py", ".test.js", ".test.ts", ".test.md"].any({ s => name.ends_with(s) })
+    if is_test && !b.is_versioned(real) { .Some("test") } else { .None }
+}
+
+priv fn shown_size(bytes: u64) -> str {
+    let n = bytes.to_f64()
+    for unit in ["B", "KB", "MB", "GB", "TB"] {
+        if n < 1024.0 { return "${std.text.fmt_f64_fixed(n, 1)} $unit" }
+        n = n / 1024.0
+    }
+    "${std.text.fmt_f64_fixed(n, 1)} PB"
+}
+
+priv fn Broom.state(b: Broom, name: str) -> str { "${b.home}/disk-cleanup/$name" }
+
+/// The folder of the notes. A profile that was deleted or renamed is not made again.
+priv fn Broom.open(b: Broom) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if b.is_gone() { fail std.sys.IoError { path: b.home.clone(), kind: .NotFound } }
+    std.sys.Fs.make_dir_all("${b.home}/disk-cleanup")?
+}
+
+priv fn Broom.is_gone(b: Broom) -> bool needs { std.sys.Fs } { hermes.config.layout_root(b.home) != b.home && !hermes.config.is_live_profile(b.home) }
+
+/// A log that cannot be written stops nothing.
+priv fn Broom.log(b: Broom, message: str) needs { std.sys.Fs, std.sys.Clock } {
+    if (try b.open()) is .Err(_) { return }
+    let .Ok(fd) = try std.sys.Fs.open(b.state("cleanup.log"), .Append) else { return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let at = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y-%m-%d %H:%M:%S")
+    std.sys.Fs.write_all(fd, std.bytes.of_str("[$at] $message\n").view_of()) ?? ()
+}
+
+priv fn noted(text: str) -> Option<Vec<Noted>> {
+    let .Ok(v) = try std.json.Value.parse(text.replace("\u{feff}", "")) else { return .None }
+    let .List(items) = v else { return .None }
+    let out: Vec<Noted> = []
+    for i in 0..items.len() {
+        let v = items[i]
+        let path = hermes.core.text_or(v, "path", "")
+        if path.is_empty() { continue }
+        out.push(Noted { path, stamp: hermes.core.text_or(v, "timestamp", ""), kind: hermes.core.text_or(v, "category", "other"), size: hermes.core.uint_at(v, "size") ?? 0 })
+    }
+    .Some(out)
+}
+
+priv fn Broom.load(b: Broom) -> Vec<Noted> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    b.open()?
+    let file = b.state("tracked.json")
+    if !std.sys.Fs.exists(file)? { return [] }
+    let text = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        _ => "",
+    }
+    if noted(text) is .Some(all) { return all }
+    if noted(std.sys.Fs.read_text("$file.bak") ?? "") is .Some(all) {
+        b.log("WARN: tracked.json corrupted — restored from .bak")
+        return all
+    }
+    b.log("WARN: tracked.json corrupted, no backup — starting fresh")
+    []
+}
+
+priv fn Broom.save(b: Broom, all: Vec<Noted>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    b.open()?
+    let rows: Vec<str> = []
+    for n in all {
+        let fields: Vec<str> = []
+        for (key, value) in [("path", n.path.clone()), ("timestamp", n.stamp.clone()), ("category", n.kind.clone())] { fields.push("    \"$key\": ${hermes.core.python_json(.Str(value.clone()))}") }
+        fields.push("    \"size\": ${n.size}")
+        rows.push("  {\n${std.text.join(fields, ",\n")}\n  }")
+    }
+    let file = b.state("tracked.json")
+    std.sys.write_text("$file.tmp", if rows.is_empty() { "[]" } else { "[\n${std.text.join(rows, ",\n")}\n]" })?
+    if std.sys.Fs.exists(file)? { std.sys.Fs.copy_file(file, "$file.bak")? }
+    std.sys.Fs.rename("$file.tmp", file)?
+}
+
+/// Notes a file or folder. False when it is noted already, not there, or none of ours to delete.
+priv fn Broom.track(b: Broom, path: str, kind: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let real = hermes.git.settled(path)
+    let .Ok(st) = try std.sys.Fs.lstat(real) else { b.log("SKIP: $real (does not exist)"); return false }
+    if !b.is_safe(real) { b.log("REJECT: $real (outside HERMES_HOME)"); return false }
+    let all = b.load()?
+    if all.any({ n => n.path == real }) { return false }
+    let size = if st.kind is .File { st.len } else { 0 }
+    let now = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y-%m-%dT%H:%M:%S")
+    all.push(Noted { path: real.clone(), stamp: "$now+00:00", kind: kind.clone(), size })
+    b.save(all)?
+    b.log("TRACKED: $real ($kind, ${shown_size(size)})")
+    true
+}
+
+priv fn Broom.forget(b: Broom, path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let real = hermes.git.settled(path)
+    let all = b.load()?
+    let kept = all.filter({ n => hermes.git.settled(n.path) != real })
+    let gone = all.len() - kept.len()
+    if gone > 0 {
+        b.save(kept)?
+        b.log("FORGOT: $real ($gone entries)")
+    }
+    gone
+}
+
+/// Whether no link that came since sends the path somewhere else. The home itself may have moved behind one.
+priv fn Broom.is_in_place(b: Broom, path: str) -> bool needs { std.sys.Fs } {
+    let real = hermes.git.settled(path)
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind is .Symlink { return false }
+    for root in [b.home.clone(), b.root.clone()] { if below(root, path) is .Some(rest) { return real == std.path.normalize(std.path.join(b.root, rest)) } }
+    let tmp = hermes.git.settled("/tmp")
+    for root in ["/tmp", tmp.clone()] { if below(root, path) is .Some(rest) { return b.is_safe(real) && real == std.path.normalize(std.path.join(tmp, rest)) } }
+    false
+}
+
+/// The notes whose path is still where it was, with their age in days.
+priv fn Broom.present(b: Broom, says: bool) -> Vec<(Noted, i64)> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let out: Vec<(Noted, i64)> = []
+    for n in b.load()? {
+        if !b.is_in_place(n.path) {
+            if says { b.log("REJECT: ${n.path} (no longer where it was tracked; removed from tracking)") }
+        } else if std.sys.Fs.exists(n.path) ?? false {
+            // Without a date it counts as new.
+            let made = match (try std.time.parse_rfc3339(n.stamp)) { .Ok(at) => at.ns, .Err(_) => std.sys.Clock.wall().ns }
+            out.push((n.clone(), (std.sys.Clock.wall().ns - made) / 86_400_000_000_000))
+        } else if says { b.log("STALE: ${n.path} (removed from tracking)") }
+    }
+    out
+}
+
+priv fn Noted.is_due(n: Noted, age: i64) -> bool { n.kind == "test" || (n.kind == "temp" && age > 7) || (n.kind == "cron-output" && age > 14) }
+
+/// What only a person decides about.
+priv fn Noted.is_question(n: Noted, age: i64) -> bool { (n.kind == "research" && age > 30) || (n.kind == "chrome-profile" && age > 14) || n.size > CLEANUP_LARGE }
+
+/// What `quick` would delete, and what needs a person.
+priv fn Broom.preview(b: Broom) -> (Vec<Noted>, Vec<Noted>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let due: Vec<Noted> = []
+    let asked: Vec<Noted> = []
+    for (n, age) in b.present(false)? {
+        if (n.kind == "cron-output" && b.guess(n.path) != .Some("cron-output")) || b.is_kept(n.path) { continue }
+        if n.is_due(age) { due.push(n.clone()) } else if n.is_question(age) { asked.push(n.clone()) }
+    }
+    (due, asked)
+}
+
+priv fn Broom.quick(b: Broom) -> Swept needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let done = Swept {}
+    let kept: Vec<Noted> = []
+    for (n, age) in b.present(true)? {
+        if n.kind == "cron-output" || n.kind == "test" {
+            // A note from before a rule changed is dropped, not followed.
+            let now = b.guess(n.path)
+            if now != .Some(n.kind.clone()) {
+                let shown = match now { .Some(kind) => "'$kind'", .None => "None" }
+                b.log("SKIP stale ${n.kind} entry: ${n.path} (re-classified as $shown${if n.kind == "test" { " — under protected tree" } else { "" }})")
+                continue
+            }
+        }
+        if b.runs_cron(n.path) { b.log("SKIP protected cron path: ${n.path}"); continue }
+        if b.is_kept(n.path) { b.log("SKIPPED: ${n.path} (protected top-level dir)"); continue }
+        if !n.is_due(age) { kept.push(n.clone()); continue }
+        match (try std.sys.Fs.remove_tree(n.path)) {
+            .Ok(_) => {
+                b.log("DELETED: ${n.path} (${n.kind}, ${shown_size(n.size)})")
+                done.freed += n.size
+                done.deleted += 1
+            },
+            .Err(e) => {
+                b.log("ERROR deleting ${n.path}: ${e.kind.message()}")
+                done.errors.push("${n.path}: ${e.kind.message()}")
+                kept.push(n.clone())
+            },
+        }
+    }
+    done.dirs = b.sweep(b.root, true)
+    b.save(kept)?
+    b.log("QUICK_SUMMARY: ${done.deleted} files, ${done.dirs} dirs, ${shown_size(done.freed)}")
+    done
+}
+
+/// Removes the empty folders below `dir`, inner ones first.
+priv fn Broom.sweep(b: Broom, dir: str, is_top: bool) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let removed: u64 = 0
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if !(entry.kind is .Dir) || UNSWEPT.any({ n => n == entry.name }) || (is_top && KEPT_FOLDERS.any({ n => n == entry.name })) { continue }
+        let path = "$dir/${entry.name}"
+        removed += b.sweep(path, false)
+        if drop_empty(path) {
+            b.log("DELETED: $path (empty dir)")
+            removed += 1
+        }
+    }
+    removed
+}
+
+priv fn is_vacant(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.list(path)) is .Ok(found) && found.is_empty() }
+
+/// Removes a folder if nothing is in it. It is moved aside first, so that nothing can come into it in between.
+priv fn drop_empty(path: str) -> bool needs { std.sys.Fs } {
+    if !is_vacant(path) { return false }
+    let aside = "$path.hermes-empty"
+    if (std.sys.Fs.exists(aside) ?? true) || (try std.sys.Fs.rename(path, aside)) is .Err(_) { return false }
+    if is_vacant(aside) && (try std.sys.Fs.remove_tree(aside)) is .Ok(_) { return true }
+    std.sys.Fs.rename(aside, path) ?? ()
+    false
+}
+
+priv fn Broom.status(b: Broom) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let all = b.load()?
+    let kinds: Vec<(str, u64, u64)> = []
+    for n in all {
+        let at: Option<u64> = .None
+        for i in 0..kinds.len() { if kinds[i].0 == n.kind { at = .Some(i) } }
+        match at {
+            .Some(i) => { kinds[i].1 += 1; kinds[i].2 += n.size },
+            .None => kinds.push((n.kind.clone(), 1, n.size)),
+        }
+    }
+    kinds.sort_by({ x, y => y.2.cmp(x.2) })
+    let lines: Vec<str> = ["Category              Files        Size", "----------------------------------------"]
+    for (kind, count, size) in kinds {
+        let line = ""
+        std.text.push_pad_end(mut line, kind, 20, std.text.Char(' '))
+        lines.push("$line ${at_right("$count", 6)}  ${at_right(shown_size(size), 10)}")
+    }
+    if kinds.is_empty() { lines.push("(nothing tracked yet)") }
+    lines.push("")
+    lines.push("Top 10 largest tracked files:")
+    let there = all.filter({ n => std.sys.Fs.exists(n.path) ?? false })
+    there.sort_by({ x, y => y.size.cmp(x.size) })
+    if there.is_empty() { lines.push("  (none)") }
+    for i in 0..std.num.min(there.len(), 10) { lines.push("  ${at_right("${i + 1}", 2)}. ${at_right(shown_size(there[i].size), 8)}  [${there[i].kind}]  ${there[i].path}") }
+    std.text.join(lines, "\n")
+}
+
+priv fn at_right(text: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, text, width, std.text.Char(' '))
+    out
+}
+
+priv fn total_size(all: Vec<Noted>) -> str {
+    let sum: u64 = 0
+    for n in all { sum += n.size }
+    shown_size(sum)
+}
+
+priv fn Swept.text(s: Swept) -> str {
+    let base = "[disk-cleanup] Cleaned ${s.deleted} files + ${s.dirs} empty dirs, freed ${shown_size(s.freed)}."
+    if s.errors.is_empty() { base } else { "$base\n  ${s.errors.len()} error(s); see cleanup.log." }
+}
+
+priv fn Broom.command(b: Broom, raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let argv = raw.split_whitespace()
+    if argv.is_empty() || argv[0] == "help" || argv[0] == "-h" || argv[0] == "--help" { return CLEANUP_HELP.clone() }
+    match (try b.subcommand(argv)) {
+        .Ok(said) => said,
+        .Err(e) => {
+            let why = "${e.path}: ${e.kind.message()}"
+            if b.is_gone() { "Profile '${std.path.file_name(b.home) ?? ""}' no longer exists; disk-cleanup stopped (files it already removed stay removed). $why" } else { "disk-cleanup: $why" }
+        },
+    }
+}
+
+priv fn Broom.subcommand(b: Broom, argv: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    match argv[0] {
+        "status" => b.status()?,
+        "dry-run" => {
+            let (due, asked) = b.preview()?
+            let lines: Vec<str> = ["Dry-run preview (nothing deleted):", "  Auto-delete : ${due.len()} files (${total_size(due)})"]
+            for n in due { lines.push("    [${n.kind}] ${n.path}") }
+            lines.push("  Needs prompt: ${asked.len()} files (${total_size(asked)})")
+            for n in asked { lines.push("    [${n.kind}] ${n.path}") }
+            for n in asked { due.push(n.clone()) }
+            lines.push("\n  Total potential: ${total_size(due)}")
+            std.text.join(lines, "\n")
+        },
+        "quick" => b.quick()?.text(),
+        "deep" => {
+            let lines: Vec<str> = [b.quick()?.text()]
+            let (_, asked) = b.preview()?
+            if !asked.is_empty() {
+                lines.push("\n${asked.len()} item(s) need confirmation (${total_size(asked)}):")
+                for n in asked { lines.push("  [${n.kind}] ${n.path}") }
+                lines.push("\nRun `/disk-cleanup forget <path>` to skip, or delete manually via terminal.")
+            }
+            std.text.join(lines, "\n")
+        },
+        "track" => {
+            if argv.len() < 3 { return "Usage: /disk-cleanup track <path> <category>" }
+            if !CLEANUP_KINDS.any({ k => k == argv[2] }) { return "Unknown category '${argv[2]}'. Allowed: [${std.text.join(CLEANUP_KINDS.to_vec().map({ k => "'$k'" }), ", ")}]" }
+            if !b.is_gone() && b.track(argv[1], argv[2])? { return "Tracked ${argv[1]} as '${argv[2]}'." }
+            "Not tracked (already present, missing, or outside HERMES_HOME): ${argv[1]}"
+        },
+        "forget" => {
+            if argv.len() < 2 { return "Usage: /disk-cleanup forget <path>" }
+            let n = b.forget(argv[1])?
+            if n == 0 { "Not found in tracking: ${argv[1]}" } else { "Removed $n tracking entr${if n == 1 { "y" } else { "ies" }} for ${argv[1]}." }
+        },
+        _ => "Unknown subcommand: ${argv[0]}\n\n$CLEANUP_HELP",
+    }
+}

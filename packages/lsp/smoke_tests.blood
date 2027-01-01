@@ -1,0 +1,132 @@
+namespace hermes.lsp
+
+priv fn steps(v: Verified) -> str {
+    let out: Vec<str> = []
+    for p in v.phases { out.push("${p.phase}=${if p.exit_code is .Some(code) { "$code" } else { "-" }}") }
+    std.text.join(out, " ")
+}
+
+priv fn verified(recipe: ProjectRecipe, plan: Smoke, root: str = "/tmp", own: Vec<hermes.terminal.EnvVar> = []) -> Verified
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, hermes.core.Front, hermes.core.Settings, http.Client }
+{
+    let env = own.clone()
+    if env.is_empty() { env = [hermes.terminal.EnvVar { name: "PATH", value: "/usr/bin:/bin" }] }
+    verify_project(root, recipe, plan, env, "")
+}
+
+test "the steps run in order in the project's folder, and the first failure ends them" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.LiteralLookup, hermes.core.Front.Silent, hermes.core.Settings.None
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })
+    } {
+        let dir = std.r#test.TempDir.with_prefix("smoke")?
+        defer dir.close_quiet()
+        std.sys.write_text("${dir.path()}/marker.txt", "here")?
+        let all = ProjectRecipe { name: "x", bootstrap: ["true"], build: ["true"], tests: ["cat marker.txt"] }
+        let good = verified(all, Smoke { skip_start: true }, dir.path())
+        assert good.ok() && steps(good) == "bootstrap=0 build=0 test=0" && good.phases[2].tail == "here"
+        let raw = good.to_json("detected").encode()
+        assert raw.contains("\"recipe\":\"x\"") && raw.contains("\"command\":\"true\"") && raw.contains("\"readiness\":null") && raw.contains("\"source\":\"detected\"")
+        assert steps(verified(all, Smoke { phases: ["test"] }, dir.path())) == "test=0"
+        let bad = verified(ProjectRecipe { name: "x", build: ["echo broken; false"], tests: ["true"], start: "sleep 30" }, Smoke {})
+        assert !bad.ok() && steps(bad) == "build=1" && bad.readiness is .None
+        let said = bad.report(ProjectRecipe { name: "x", kind: "make" }, "manifest")
+        assert said.starts_with("Recipe: x (make) — source: manifest\n\n  build  FAIL     ") && said.contains("s  echo broken; false\n\nResult: FAILED\n")
+        assert said.ends_with("\n--- output tail: build (echo broken; false) ---\nbroken")
+    }
+}
+
+test "a step that takes too long is ended with all it started" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.LiteralLookup, hermes.core.Front.Silent, hermes.core.Settings.None
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })
+    } {
+        let timer = std.time.Timer.start()
+        let late = verified(ProjectRecipe { name: "x", tests: ["sleep 20"] }, Smoke { phase_ms: 300, skip_start: true })
+        assert !late.ok() && late.phases[0].exit_code is .None && late.to_json("detected").encode().contains("\"timedOut\":true")
+        assert late.report(ProjectRecipe { name: "x" }, "detected").contains("  test  TIMEOUT  ") && timer.elapsed_ms() < 10_000
+    }
+}
+
+/// Answers one request like a web server that is still busy.
+priv fn answer_once(listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    for _ in 0..1000 {
+        let .Ok(peer) = try std.sys.Net.accept(listener) else { std.sys.Clock.sleep(std.time.millis(5)); continue }
+        defer std.sys.Net.close_quiet(move peer)
+        std.sys.Clock.sleep(std.time.millis(50))
+        std.sys.Net.send(peer, "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        return true
+    }
+    false
+}
+
+test "the project is started, asked until it answers, and ended" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.LiteralLookup, hermes.core.Front.Silent, hermes.core.Settings.None
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        let port = (std.sys.Net.local_port(listener) ?? 0).to_u64()
+        let recipe = ProjectRecipe { name: "x", start: "echo booting; sleep 30", port: 1, readiness_path: "/up" }
+        let timer = std.time.Timer.start()
+        let up = scope {
+            let server = fork { answer_once(listener) ?? false }
+            let up = verified(recipe, Smoke { phases: ["start"], port, ready_ms: 8000 })
+            let _ = std.tasks.Task.join_ok(move server)
+            up
+        }
+        std.sys.Net.close_quiet(move listener)
+        let there = up.readiness ?? Readiness { url: "" }
+        assert up.ok() && there.status == .Some(503) && there.url == "http://127.0.0.1:$port/up" && there.tail == "booting\n"
+        assert up.report(recipe, "detected").contains("Readiness: http://127.0.0.1:$port/up -> ready (HTTP 503)\n\nResult: OK")
+        // Nobody listens there any more.
+        let down = verified(recipe, Smoke { phases: ["start"], port, ready_ms: 1200 })
+        assert !down.ok() && down.report(recipe, "detected").contains("-> not ready (") && down.report(recipe, "detected").ends_with("--- output tail: start ---\nbooting")
+        assert timer.elapsed_ms() < 20_000
+        assert verified(ProjectRecipe { name: "x", tests: ["true"], start: "sleep 30" }, Smoke { skip_start: true }).readiness is .None
+    }
+}
+
+/// Puts a `docker` into `root` that notes what it is asked and answers `compose ps` with `ps`.
+priv fn put_docker(root: str, ps: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let script = r#"echo "$2:$VERIFY_PROJECT:${OPENAI_API_KEY+set}" >> calls"#
+    std.sys.write_text("$root/docker", "#!/bin/sh\n$script\nif [ $$2 = ps ]; then $ps; fi\n")?
+    let runnable = std.sys.command("/bin/chmod")
+    runnable.args = ["+x", "$root/docker"]
+    let _ = std.sys.Process.run_status(runnable)?
+}
+
+priv fn docker_env(root: str) -> Vec<hermes.terminal.EnvVar> {
+    [
+        hermes.terminal.EnvVar { name: "PATH", value: "$root:/usr/bin:/bin" }
+        hermes.terminal.EnvVar { name: "VERIFY_PROJECT", value: "demo" }
+        hermes.terminal.EnvVar { name: "OPENAI_API_KEY", value: "test-only" }
+    ]
+}
+
+test "a compose project with running containers is left alone" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.LiteralLookup, hermes.core.Front.Silent, hermes.core.Settings.None
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })
+    } {
+        let recipe = ProjectRecipe { name: "docker-compose project", kind: "compose", build: ["docker compose build"] }
+        for (ps, why) in [
+            ("echo web-1", "already has running container(s): web-1"), ("echo denied >&2; exit 1", "docker compose ps failed (exit 1): denied")
+        ] {
+            let dir = std.r#test.TempDir.with_prefix("smoke")?
+            defer dir.close_quiet()
+            put_docker(dir.path(), ps)?
+            let refused = verified(recipe, Smoke {}, dir.path(), docker_env(dir.path()))
+            assert steps(refused) == "build=1" && refused.phases[0].tail.starts_with("Refusing to run: ") && refused.phases[0].tail.contains(why)
+            // Only the look ran, and without the key.
+            assert std.sys.Fs.read("${dir.path()}/calls")?.to_str()? == "ps:demo:\n"
+        }
+        // A warning on the error channel is no container.
+        let dir = std.r#test.TempDir.with_prefix("smoke")?
+        defer dir.close_quiet()
+        put_docker(dir.path(), "echo warning >&2")?
+        assert steps(verified(recipe, Smoke {}, dir.path(), docker_env(dir.path()))) == "build=0"
+        assert std.sys.Fs.read("${dir.path()}/calls")?.to_str()? == "ps:demo:\nbuild:demo:\n"
+    }
+}

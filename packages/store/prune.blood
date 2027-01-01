@@ -1,0 +1,177 @@
+/// Bulk deletion with the filters of `hermes sessions prune`.
+namespace hermes.store
+
+/// When it was last used: by its activity, and by its start only when it has none.
+priv const LAST_ACTIVE: str = "coalesce(nullif(max(coalesce(s.last_activity_at,0),coalesce((SELECT max(timestamp) FROM messages WHERE session_id=s.id),0)),0),s.started_at)"
+priv const TOKENS: str = "(coalesce(s.input_tokens,0)+coalesce(s.output_tokens,0))"
+
+/// Conditions on the row `s` of an ended session.
+priv struct PruneFilter {
+    clauses: Vec<str> = ["s.ended_at IS NOT NULL"]
+    values: Vec<bsqlite.OwnedVal> = []
+    with_pinned: bool = false
+}
+
+priv fn PruneFilter.add(mut f: PruneFilter, clause: str, value: bsqlite.OwnedVal) {
+    f.clauses.push(clause.clone())
+    f.values.push(value.clone())
+}
+
+/// A name or a type nobody knows is refused: it must never widen what is deleted.
+priv fn prune_filter(filters: std.json.Value) -> PruneFilter needs { std.sys.Clock } fails { Error } {
+    let f = PruneFilter {}
+    let given = hermes.core.Obj.new()
+    let strange: Option<str> = .None
+    hermes.core.each_field(filters) { k, v =>
+        if v.is_null() { return }
+        given.put(k, v.clone())
+        let is_known = match k {
+            "source" | "title_like" | "end_reason" | "cwd_prefix" | "model_like" | "provider" | "user_id" | "chat_id" | "chat_type" | "branch_like" => v.as_str().is_some(),
+            "older_than_days" | "last_active_before" | "last_active_after" | "started_before" | "started_after" => !(v is .Bool(_)) && v.as_f64().is_some(),
+            "min_messages" | "max_messages" | "min_tokens" | "max_tokens" | "min_tool_calls" | "max_tool_calls" => !(v is .Bool(_)) && v.as_f64().is_some(),
+            "archived" | "include_pinned" | "lineage_tips_only" => v is .Bool(_),
+            _ => false,
+        }
+        if !is_known { strange = .Some(k.clone()) }
+    }
+    if strange is .Some(name) { fail Error.Invalid(name) }
+    let set = hermes.core.Obj.done(move given)
+    for (name, clause) in [
+        ("source", "s.source=?"), ("title_like", "instr(lower(coalesce(s.title,'')),lower(?))>0"), ("end_reason", "s.end_reason=?")
+        ("model_like", "instr(lower(coalesce(s.model,'')),lower(?))>0"), ("provider", "lower(coalesce(s.billing_provider,''))=lower(?)")
+        ("user_id", "s.user_id=?"), ("chat_id", "s.chat_id=?"), ("chat_type", "s.chat_type=?")
+        ("branch_like", "instr(lower(coalesce(s.git_branch,'')),lower(?))>0")
+    ] {
+        let text = hermes.core.text_or(set, name, "")
+        if !text.is_empty() { f.add(clause, bsqlite.OwnedVal.text(text)) }
+    }
+    let dir = hermes.core.text_or(set, "cwd_prefix", "").clone()
+    while dir.len() > 1 && (dir.ends_with("/") || dir.ends_with("\\")) { dir = dir[0..dir.len() - 1].clone() }
+    if !dir.is_empty() {
+        f.add("(s.cwd=? OR instr(s.cwd,?)=1 OR instr(s.cwd,?)=1)", bsqlite.OwnedVal.text(dir))
+        for sep in ["/", "\\"] { f.values.push(bsqlite.OwnedVal.text(if dir == "/" { "/" } else { "$dir$sep" })) }
+    }
+    for (name, clause) in [
+        ("last_active_after", "$LAST_ACTIVE>=?"), ("started_before", "s.started_at<?"), ("started_after", "s.started_at>=?")
+        ("min_messages", "s.message_count>=?"), ("max_messages", "s.message_count<=?"), ("min_tokens", "$TOKENS>=?"), ("max_tokens", "$TOKENS<=?")
+        ("min_tool_calls", "coalesce(s.tool_call_count,0)>=?"), ("max_tool_calls", "coalesce(s.tool_call_count,0)<=?")
+    ] {
+        if (hermes.core.at(set, name) ?? .Null).as_f64() is .Some(n) { f.add(clause, .Real(n)) }
+    }
+    let before = (hermes.core.at(set, "last_active_before") ?? .Null).as_f64()
+    if before is .None && hermes.core.at(set, "started_before") is .None {
+        // A request that names no age gets the usual ninety days; null lifts them.
+        let days: Option<f64> = match hermes.core.at(filters, "older_than_days") { .None => .Some(90.0), .Some(v) => v.as_f64() }
+        if days is .Some(d) {
+            if d < 0.0 { fail Error.Invalid("older_than_days") }
+            before = .Some(now() - d * 86400.0)
+        }
+    }
+    if before is .Some(cut) {
+        // One that a restart closed counts from then, or it would go before anybody can get it back.
+        f.add("$LAST_ACTIVE<? AND (coalesce(s.end_reason,'')<>'startup_orphan_reap' OR s.ended_at<?)", .Real(cut))
+        f.values.push(.Real(cut))
+    }
+    if hermes.core.flag_at(set, "archived") is .Some(on) { f.clauses.push("s.archived=${if on { "1" } else { "0" }}") }
+    if hermes.core.flag_at(set, "lineage_tips_only") == .Some(true) { f.clauses.push("coalesce(s.end_reason,'')<>'compression' AND coalesce(s.title,'')<>'Bot Chat'") }
+    f.with_pinned = hermes.core.flag_at(set, "include_pinned") == .Some(true)
+    f
+}
+
+/// Deletes the ended sessions of a profile that match `filters` and puts their ids into `removed`, which holds what is
+/// gone also when this fails half way. What works right now stays, and so does everything in `busy`. A part of a
+/// conversation stays while a later part of it stays: a chat in use must not lose its beginning.
+pub fn prune_sessions(mut db: bsqlite.Database, epoch: i64, profile: str, filters: std.json.Value, busy: [str], mut removed: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error }
+{
+    let f = prune_filter(filters)?
+    prune_found(mut db, epoch, profile, f, busy, mut removed)?
+    write_now(mut db, |mut tx: bsqlite.Database| { prune_tombstones(mut tx, now())? })?
+}
+
+/// The same for ended sessions nobody wrote in, except archived and pinned ones.
+pub fn prune_empty(mut db: bsqlite.Database, epoch: i64, profile: str, busy: [str], mut removed: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error }
+{
+    let f = PruneFilter {}
+    f.clauses.push("coalesce(s.message_count,0)=0 AND s.archived=0 AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id=s.id)")
+    prune_found(mut db, epoch, profile, f, busy, mut removed)?
+}
+
+/// Each goes in a transaction of its own, so that turns get in between.
+priv fn prune_found(mut db: bsqlite.Database, epoch: i64, profile: str, f: PruneFilter, busy: [str], mut removed: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error }
+{
+    fence(mut db, epoch)?
+    let clause = std.text.join(f.clauses, " AND ")
+    let found = db.query_params("SELECT s.id FROM sessions s WHERE $clause ORDER BY s.started_at DESC,s.id DESC", f.values)?
+    // Newest first, and again while that frees the part before it: two parts may have started in the same instant.
+    let again = true
+    while again {
+        again = false
+        for row in found.rows {
+            let id = (row.vals[0].as_str() ?? continue).clone()
+            if removed.contains(id) || busy.any({ b => b == id }) { continue }
+            let gone = try {
+                write_now(mut db, |mut tx: bsqlite.Database| -> bool { prune_one(mut tx, f, id, profile)? })?
+            } catch {
+                // Work that is queued or unfinished keeps it.
+                Error.Invalid(_) => false,
+                _ => ?,
+            }
+            if gone { removed.push(id); again = true }
+        }
+    }
+}
+
+/// What is left to do after sessions are gone from the store: their files, and large results nobody names any more.
+pub fn clean_after_removal(mut db: bsqlite.Database, sessions_dir: str, removed: [str]) needs { std.sys.Fs, std.sys.Clock } {
+    if removed.is_empty() { return }
+    remove_session_files(sessions_dir, removed)
+    // A cleanup that fails leaves its candidates for the next pass.
+    let _ = try collect_retired_spillover(mut db, store_home_of(mut db) ?? "")
+}
+
+priv fn prune_one(mut tx: bsqlite.Database, f: PruneFilter, id: str, profile: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error }
+{
+    let values = f.values.clone()
+    values.push(bsqlite.OwnedVal.text(id))
+    values.push(bsqlite.OwnedVal.text(profile))
+    // It may have been pinned, opened or used since it was found.
+    if tx.query_params("SELECT 1 FROM sessions s WHERE ${std.text.join(f.clauses, " AND ")} AND s.id=? AND (s.profile_name IS NULL OR s.profile_name=?)", values)?.is_empty() { return false }
+    let chain = lineage(mut tx, id)?
+    if chain.is_empty() || chain[chain.len() - 1] != id { return false }
+    if !f.with_pinned {
+        for part in chain { if !tx.query_params("SELECT 1 FROM sessions WHERE id=? AND pinned=1", [bsqlite.OwnedVal.text(part)])?.is_empty() { return false } }
+    }
+    if !tx.query_params("""
+        SELECT 1 FROM session_turn_leases WHERE conversation_id=?1 AND expires_at>?2
+        UNION ALL SELECT 1 FROM compression_locks WHERE session_id=?1 AND expires_at>?2
+        """, [bsqlite.OwnedVal.text(id), .Real(now())])?.is_empty() { return false }
+    drop_session(mut tx, id)?
+    true
+}
+
+/// Chats that were opened in a messenger and never used.
+pub fn never_active(mut db: bsqlite.Database, days: f64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = db.query_params("""
+        SELECT id FROM sessions WHERE session_key IS NOT NULL AND ended_at IS NULL AND title IS NULL AND last_activity_at IS NULL
+          AND coalesce(message_count,0)=0 AND coalesce(tool_call_count,0)=0 AND coalesce(api_call_count,0)=0
+          AND coalesce(input_tokens,0)=0 AND coalesce(output_tokens,0)=0 AND coalesce(pinned,0)=0 AND coalesce(archived,0)=0
+          AND started_at IS NOT NULL AND started_at<? ORDER BY id
+        """, [bsqlite.OwnedVal.Real(now() - days * 86400.0)])?
+    let ids: Vec<str> = []
+    for row in rows.rows {
+        let id = row.vals[0].as_str() ?? continue
+        // A chat begun anew is where its conversation goes on, not one nobody used.
+        if lineage(mut db, id)?.len() == 1 { ids.push(id.clone()) }
+    }
+    ids
+}
+
+/// How many messenger chats lead to this session.
+pub fn routes_to(mut db: bsqlite.Database, id: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT count(*) FROM gateway_routing WHERE json_valid(entry_json) AND json_extract(entry_json,'$.session_id')=?", [bsqlite.OwnedVal.text(id)])?
+    (rows.rows[0].vals[0].as_i64() ?? 0).to_u64()
+}

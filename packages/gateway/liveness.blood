@@ -1,0 +1,130 @@
+/// Ends a gateway whose loop hangs, so that its service starts a new one: a process that is only there keeps the lock and
+/// answers nobody.
+namespace hermes.gateway
+
+/// How often the loop is looked at, how long it may take to come round, and how many times in a row it may miss.
+pub struct LoopWatch { pub interval: f64 = 30.0, pub timeout: f64 = 10.0, pub strikes: u64 = 3 }
+
+priv fn number_of(value: std.json.Value) -> Option<f64> {
+    let n = if value is .Str(text) { (try std.num.parse_f64(text.trim())).ok() } else { value.as_f64() }
+    if n is .Some(v) && std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn Profile.within(p: Profile, key: str, fallback: f64, least: f64, most: f64) -> f64 {
+    let n = number_of(p.setting(key)) ?? fallback
+    if n >= least && n <= most { n } else { fallback }
+}
+
+/// `gateway.loop_watchdog…`; `.None` when it is off. A number out of range counts as not set.
+pub fn Profile.loop_watch(p: Profile) -> Option<LoopWatch> {
+    if !p.flag("loop_watchdog", true) { return .None }
+    .Some(LoopWatch {
+        interval: p.within("loop_watchdog_probe_interval_s", 30.0, 1.0, 3600.0)
+        timeout: p.within("loop_watchdog_probe_timeout_s", 10.0, 1.0, 600.0)
+        strikes: p.within("loop_watchdog_max_strikes", 3.0, 1.0, 1000.0).to_u64()
+    })
+}
+
+/// The count holds the rounds below this, the messages on their way to a channel above, and `LAST_BEAT` once all is over.
+priv const ONE_SEND: u64 = 1 << 40
+priv const LAST_BEAT: u64 = 1 << 62
+
+pub fn beat(beats: std.sync.Shared<std.sync.Atomic<u64>>, last: bool = false) {
+    let _ = std.sync.Shared.with(beats, |b| b.fetch_add(if last { LAST_BEAT } else { 1 }, .Relaxed))
+}
+
+/// How often the loop came round. `.None` before its first round, after its last, and while something waits for a
+/// channel: a large file on a slow line holds the loop up although nothing is wrong with it.
+pub fn beats_so_far(beats: std.sync.Shared<std.sync.Atomic<u64>>) -> Option<u64> {
+    let n = std.sync.Shared.with(beats, |b| b.load(.Relaxed))
+    if n == 0 || n >= ONE_SEND { .None } else { .Some(n) }
+}
+
+/// Counts how often the loop asks for the next message.
+pub layer Pulse(beats: std.sync.Shared<std.sync.Atomic<u64>>): Inbox needs { Inbox } {
+    fn next(timeout_ms: u64) -> Input {
+        beat(beats)
+        Inbox.next(timeout_ms)
+    }
+    ..
+}
+
+/// Counts what is on its way to a channel.
+pub layer Sending(beats: std.sync.Shared<std.sync.Atomic<u64>>): Adapter needs { Adapter } {
+    fn send(output: Output) -> Receipt {
+        let _ = std.sync.Shared.with(beats, |b| b.fetch_add(ONE_SEND, .Relaxed))
+        defer { let _ = std.sync.Shared.with(beats, |b| b.fetch_sub(ONE_SEND, .Relaxed)) }
+        Adapter.send(output)
+    }
+    ..
+}
+
+priv fn kernel_word(path: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text(path) ?? "?").trim() }
+
+/// What each thread of this process is doing, as far as the kernel tells: its name, state, system call and wait.
+priv fn thread_lines() -> str needs { std.sys.Fs } {
+    let out = ""
+    for entry in (std.sys.Fs.list("/proc/self/task") ?? []) {
+        let at = "/proc/self/task/${entry.name}"
+        out.push("${entry.name} ${kernel_word("$at/comm")}: ${proc_line("$at/status", "State")}, waits in ${kernel_word("$at/wchan")}, call ${kernel_word("$at/syscall")}\n")
+    }
+    out
+}
+
+/// Leaves for the next start, and for who looks into it, that the loop hung: a note in the log, the record of this life
+/// and the status file.
+priv fn note_hang(home: str, rules: LoopWatch) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.Log } {
+    let text = "Gateway event loop missed ${rules.strikes} consecutive liveness probes; writing down what every thread does and exiting with code $RESTART_ME so the service supervisor can restart it."
+    let facts = hermes.core.Obj.new()
+    facts.uint("strikes", rules.strikes)
+    facts.float("probe_interval_s", rules.interval)
+    facts.put("mem", memory())
+    let head = hermes.core.Obj.new()
+    head.text("event", "loop_liveness_watchdog_fired")
+    head.uint("pid", std.sys.Process.pid().to_u64())
+    head.float("delay_s", rules.timeout * rules.strikes.to_f64())
+    head.text("fired_at", std.time.format_rfc3339(std.sys.Clock.wall()))
+    head.put("snapshot", hermes.core.Obj.done(move facts))
+    std.sys.Fs.make_dir_all(std.path.join(home, "logs")) ?? ()
+    let file = std.path.OsPath.from_str(std.path.join(home, "logs/gateway-shutdown-watchdog.log"))
+    if (try std.sys.Fs.open_mode_os(file, .Append, 0o600)) is .Ok(fd) {
+        std.sys.Fs.write_all(fd, "${head.encode()}\n--- threads ---\n${thread_lines()}--- end dump ---\n") ?? ()
+        std.sys.Fs.close_quiet(move fd)
+    }
+    end_life(home, RESTART_ME, "loop_liveness_watchdog")
+    let path = std.path.join(home, "gateway_state.json")
+    let before = read_object(path) ?? .Null
+    if before.is_object() {
+        let state = without(before, "")
+        state.text("gateway_state", "degraded")
+        state.text("exit_reason", "loop_liveness_watchdog")
+        state.flag("restart_requested", true)
+        state.text("updated_at", std.time.format_rfc3339(std.sys.Clock.wall()))
+        write_atomic(path, state.encode()) ?? ()
+    }
+    std.sys.Stdio.eprintln(text)
+    std.Log.log(.Error, "gateway.run", text)
+}
+
+/// Looks after the loop until it is cancelled. `rounds` answers how often the loop came round, `.None` before its first
+/// round and after its last. It asks for nothing that the
+/// loop may hold, and `leave` has to end the process.
+pub fn watch_loop(home: str, rules: LoopWatch, rounds: || -> Option<u64>, leave: u8 -> ())
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.Log, std.tasks.Tasks } {
+    let missed: u64 = 0
+    loop {
+        std.tasks.sleep(std.time.millis((rules.interval * 1000.0).to_i64())) ?? return
+        let before = rounds()
+        let timer = std.time.Timer.start()
+        let is_alive = before.is_none()
+        while !is_alive && timer.elapsed_ms().to_f64() < rules.timeout * 1000.0 {
+            std.tasks.sleep(std.time.millis(50)) ?? return
+            is_alive = rounds() != before
+        }
+        missed = if is_alive { 0 } else { missed + 1 }
+        if missed < rules.strikes { continue }
+        note_hang(home, rules)
+        leave(RESTART_ME)
+        return
+    }
+}

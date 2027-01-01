@@ -15,6 +15,9 @@ pub struct LiveRule {
     /// `streaming.transport` other than `edit`: a draft where the platform has them, which leaves no trace when
     /// the answer turns out differently.
     pub drafts: bool = true
+    /// `streaming.fresh_final_after_seconds`: an answer that was visible this long while it grew ends as a new message,
+    /// which carries the time it was finished. `0` completes it in place.
+    pub fresh_after_ms: u64 = 0
 }
 
 /// The room a growing message keeps free below the platform's limit.
@@ -35,6 +38,7 @@ pub struct Live {
     /// The message that still grows, and what it shows.
     priv current: Option<str> = .None
     priv shown: str = ""
+    priv shown_since_ms: u64 = 0
     priv next_ms: u64 = 0
     priv strikes: u64 = 0
     /// The number of the draft that grows instead of a message, while drafts work.
@@ -71,9 +75,6 @@ pub fn Live.message_id(l: Live) -> Option<str> {
     match l.current { .Some(id) => .Some(id.clone()), .None => if l.done.is_empty() { .None } else { .Some(l.done[l.done.len() - 1].clone()) } }
 }
 
-/// Whether a send went unanswered that may have shown a message: another one would be a copy of it.
-pub fn Live.is_lost(l: Live) -> bool { l.lost }
-
 /// Shows what is new when it is time to.
 pub fn Live.tick(mut l: Live) needs { Adapter, std.sys.Clock, std.sys.Fs } {
     if l.is_frozen { return }
@@ -89,6 +90,8 @@ pub fn Live.tick(mut l: Live) needs { Adapter, std.sys.Clock, std.sys.Fs } {
     let most = if info.stream_length > 0 { info.stream_length } else { info.max_length }
     let room = if most > used * 2 { most - used } else { most / 2 }
     while length(part, info.unit) > room {
+        // More messages than one answer may take: it will be a file. What is visible stays until that has arrived.
+        if info.max_parts > 0 && l.done.len() + 2 > info.max_parts { l.is_frozen = true; return }
         if !l.seal(part, text, room, info.unit) { return }
         part = l.open_part(text)
     }
@@ -155,10 +158,18 @@ priv fn Live.show(mut l: Live, part: str, is_final: bool) -> bool needs { Adapte
         .Ok(s) => {
             l.strikes = 0
             l.shown = part.clone()
-            if l.current is .None { l.current = s.last(); if s.ids.is_empty() { l.is_frozen = true } }
+            if l.current is .None {
+                l.current = s.last()
+                l.shown_since_ms = now_ms()
+                if s.ids.is_empty() { l.is_frozen = true }
+            }
             true
         },
-        .Err(e) => { l.stumble(e); false },
+        .Err(e) => {
+            l.stumble(e)
+            if l.lost { l.shown = part.clone() }
+            false
+        },
     }
 }
 
@@ -196,10 +207,10 @@ pub fn Live.finish(mut l: Live, answer: str) -> Sent
 
 /// Ends the answer with `text`. The files of the answer are the caller's.
 pub fn Live.finish_text(mut l: Live, text: str) -> Sent
-    needs { Adapter, std.tasks.Tasks, std.sys.Random, std.sys.Fs }
+    needs { Adapter, std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Clock }
     fails { SendError }
 {
-    if !l.is_visible() { return send_answer(l.to, text, l.policy)? }
+    if !l.is_visible() && !l.lost { return send_answer(l.to, text, l.policy)? }
     if needs_file(text) {
         if send_as_file(l.to, text, l.policy) is .Some(sent) { l.retract(); return sent }
     }
@@ -215,8 +226,18 @@ pub fn Live.finish_text(mut l: Live, text: str) -> Sent
     if rest.trim().is_empty() && l.current is .None { return Sent { ids } }
     let part = match l.fence { .Some(f) => "$f\n$rest", .None => rest }
     let .Some(current) = l.current.clone() else {
-        for id in send_text(l.next_target(), part)?.ids { ids.push(id.clone()) }
+        // What may stand there already is not said again.
+        if l.lost && part.starts_with(l.shown) { part = unseen(part, l.shown, true) }
+        if !part.trim().is_empty() { for id in send_text(l.next_target(), part)?.ids { ids.push(id.clone()) } }
         return Sent { ids }
+    }
+    if l.rule.fresh_after_ms > 0 && l.done.is_empty() && now_ms() - l.shown_since_ms >= l.rule.fresh_after_ms {
+        match (try Adapter.send(l.to, part)) {
+            .Ok(sent) => { let _ = try Adapter.delete(l.to, current); return sent.clone() },
+            // It may stand there already. Completing the old one as well would say everything twice.
+            .Err(e) if e.kind == .Uncertain || !e.sent.is_empty() => fail e,
+            .Err(_) => (),
+        }
     }
     // An edit can be repeated: at worst it says the same again.
     let result = try Adapter.edit(l.to, current, part, true)
@@ -228,13 +249,22 @@ pub fn Live.finish_text(mut l: Live, text: str) -> Sent
     match result {
         .Ok(s) => for id in if s.ids.is_empty() { [current].to_vec() } else { s.ids.clone() } { ids.push(id.clone()) },
         .Err(e) => {
-            if !e.sent.is_empty() { fail with_ids(e, ids) }
             let next = l.to.clone()
             next.reply_to = .None
+            // The edit split the text and broke off on the way: the parts that are missing follow.
+            if !e.sent.is_empty() {
+                let more = try settle_send(next, "", .Err(e.clone()))
+                match more { .Ok(s) => for id in s.ids { ids.push(id.clone()) }, .Err(why) => fail with_ids(why, ids) }
+                return Sent { ids }
+            }
+            // It may say the whole answer by now, so its end must not stand below it once more.
+            if e.kind == .Uncertain { fail with_ids(e, ids) }
             if part.starts_with(l.shown) {
-                ids.push(current)
-                let unseen = part[l.shown.len()..part.len()].clone()
-                if !unseen.trim().is_empty() { for id in send_text(next, unseen)?.ids { ids.push(id.clone()) } }
+                if e.kind != .RateLimited && !l.rule.cursor.is_empty() { let _ = try Adapter.edit(l.to, current, l.shown, false) }
+                let is_replaced = resume_at(part, l.shown.len()).0 == 0 && (try Adapter.delete(l.to, current)).is_ok()
+                if !is_replaced { ids.push(current) }
+                let more = unseen(part, l.shown, is_replaced)
+                if !more.is_empty() { for id in send_text(if is_replaced { l.to.clone() } else { next }, more)?.ids { ids.push(id.clone()) } }
             } else {
                 for id in send_text(next, part)?.ids { ids.push(id.clone()) }
                 let _ = try Adapter.delete(l.to, current)
@@ -242,6 +272,36 @@ pub fn Live.finish_text(mut l: Live, text: str) -> Sent
         },
     }
     Sent { ids }
+}
+
+/// The end of `part` as a message of its own, for a chat that has read `shown`. Empty when only marks are missing.
+/// `whole` says it all again where nothing but a piece of its first word is there.
+priv fn unseen(part: str, shown: str, whole: bool) -> str {
+    let (from_byte, lead) = resume_at(part, shown.len())
+    if from_byte == 0 && !whole { from_byte = shown.len() }
+    let more = part[from_byte..part.len()].clone()
+    if more.replace("`", "").trim().is_empty() { return "" }
+    if lead.is_empty() { std.text.trim_start(more) } else { "$lead\n$more" }
+}
+
+/// Where a text goes on in a new message when the chat has read it up to `cut`, and the fence that message opens with.
+/// A word, or a line of code, that was cut in two is said again as a whole. `0`: nothing but a piece of the first word is there.
+priv fn resume_at(text: str, cut: u64) -> (u64, str) {
+    if cut == 0 || cut >= text.len() { return (cut, "") }
+    let seen = text[0..cut].clone()
+    if open_fence(seen) is .Some(fence) {
+        let at = if seen.ends_with("\n") || text.byte(cut) == '\n' { cut } else { (rfind(seen, "\n") ?? 0) + 1 }
+        if at < text.len() && text.byte(at) == '\n' { at += 1 }
+        // The cut can lie in the line that opens the block.
+        let opened = open_fence(text[0..at].clone())
+        return if opened.is_some() { (at, fence) } else { (at, "") }
+    }
+    let is_gap: fn(u8) -> bool = { b => b == ' ' || b == '\n' || b == '\t' }
+    if is_gap(text.byte(cut)) || is_gap(text.byte(cut - 1)) { return (cut, "") }
+    let space = rfind(seen, " ")
+    let line = rfind(seen, "\n")
+    if space.is_none() && line.is_none() { return (if text[cut..text.len()].trim().contains(" ") || text[cut..text.len()].trim().contains("\n") { 0 } else { cut }, "") }
+    (std.num.max(space ?? 0, line ?? 0) + 1, "")
 }
 
 /// Takes back everything that is visible.

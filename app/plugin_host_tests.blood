@@ -1,0 +1,144 @@
+namespace hermes
+
+/// A chat platform that writes down what it is told to show. It cannot change a message called `old`.
+priv layer NotesWithIds(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): hermes.gateway.Adapter {
+    fn send(output: hermes.gateway.Output) -> hermes.gateway.Receipt {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.push("${output.source.chat_id} [${output.message_id}] ${output.text}")
+            if output.message_id == "old" { return .Refused }
+            .Sent(if output.message_id.is_empty() { "n${l.len()}" } else { output.message_id.clone() })
+        }
+    }
+}
+
+test "a plugin's message goes to the chat it works for, and what it sends in is no command and no answer" {
+    provide { std.sys.Host, std.Log.Null, hermes.core.CommandGuard.AskUnlessReadOnly } {
+        let tmp = std.r#test.TempDir.with_prefix("chat-host")?
+        defer tmp.close_quiet()
+        let env = Map.new<str, str>()
+        env.insert("TELEGRAM_ALLOWED_USERS", "7")
+        let p = hermes.gateway.Profile { name: "default", home: tmp.path(), env }
+        let here = hermes.gateway.Source { profile: "default", platform: "telegram", chat_id: "42", user_id: "7" }
+        let stranger = hermes.gateway.Source { chat_id: "43", user_id: "8", ..here.clone() }
+        let state = std.sync.Shared.new_mutex(hermes.gateway.Gateway { profile: p.clone() })
+        defer std.sync.Shared.release_mutex(move state)
+        std.sync.Shared.with_mutex(state) { mut g =>
+            for (id, s) in [("s1", here.clone()), ("s2", stranger.clone())] {
+                g.active.push(hermes.gateway.Active { key: p.session_key(s), session_id: id.clone(), id: "t-$id", message: hermes.gateway.Inbound { source: s.clone(), message_id: "5", text: "hi" } })
+            }
+        }
+        let log = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move log)
+        provide { NotesWithIds(log), ChatHost(state, p, .None) } {
+            assert hermes.plugins.HostSide.post("demo", "s1", "", "half way").encode() == r#"{"ok":true,"message_id":"plugin-message:demo:n1"}"#
+            assert hermes.plugins.HostSide.post("demo", "s1", "plugin-message:demo:n1", "done").encode() == r#"{"ok":true,"message_id":"plugin-message:demo:n1","edited":true}"#
+            assert hermes.plugins.HostSide.post("demo", "s1", "plugin-message:demo:old", "new").encode() == r#"{"ok":true,"message_id":"plugin-message:demo:n4","edited":false,"fallback":true}"#
+            assert hermes.plugins.HostSide.post("demo", "s9", "", "x").encode() == r#"{"ok":false,"error":"no_conversation","detail":"session 's9' is not known to this gateway"}"#
+            assert hermes.plugins.HostSide.inject("demo", "s1", "", "/yolo")
+            // The other sender is not let in, a chat nobody knows does not exist, and nothing is nothing.
+            assert !hermes.plugins.HostSide.inject("demo", "s2", "", "hello") && !hermes.plugins.HostSide.inject("demo", "s1", "agent:main:telegram:dm:99", "x") && !hermes.plugins.HostSide.inject("demo", "s1", "", " ")
+        }
+        // A command knows its chat without a session.
+        provide { NotesWithIds(log), ChatHost(state, p, .Some(stranger)) } {
+            assert hermes.plugins.HostSide.post("demo", "", "", "from a command").encode().contains("\"ok\":true")
+        }
+        let sent = std.sync.Shared.with_mutex(log) { mut l => l.clone() }
+        assert sent == ["42 [] half way", "42 [n1] done", "42 [old] new", "42 [] new", "43 [] from a command"]
+        std.sync.Shared.with_mutex(state) { mut g =>
+            assert g.active[0].queue.len() == 1 && g.active[1].queue.is_empty() && g.pending.is_empty() && !g.active[0].yolo
+            let m = g.active[0].queue[0]
+            assert m.text == "/yolo" && m.continues && m.source.chat_id == "42"
+        }
+    }
+}
+
+/// Its tool asks Hermes for facts, a file and a word of the model, and answers with what it got.
+priv const ASKING: str = r#"#!/bin/sh
+ask() { jq -nc --arg m "$1" --argjson p "$2" '{jsonrpc:"2.0",id:"q",method:$m,params:$p}'; read -r got; out=$(printf '%s' "$got" | jq -c --argjson o "$out" '$o + [if .error then .error.message else .result end]'); }
+while read -r line; do
+  case "$(printf '%s' "$line" | jq -r .method)" in
+    register) out='{"tools":[{"name":"wonder","description":"asks","parameters":{"type":"object"}}]}' ;;
+    tool)
+      out='[]'
+      ask ctx.facts '{}'
+      ask ctx.call_tool "$(printf '%s' "$line" | jq -c '{name:"read_file",args:{path:.params.args.path}}')"
+      ask ctx.llm.complete '{"messages":[{"role":"user","content":"Which colour"}]}' ;;
+    *) out=null ;;
+  esac
+  printf '%s' "$line" | jq -c --argjson r "$out" '{jsonrpc,id,result:$r}'
+done
+"#
+
+/// Answers the requests of one turn: the tool call, the plugin's own question, then the end.
+priv fn wondering(listener: std.os.Fd, path: str) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let bodies: Vec<str> = []
+    std.sys.Net.set_nonblocking(listener, true) ?? return bodies
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    while bodies.len() < 3 && std.sys.Clock.now() < deadline {
+        let .Ok(fd) = try std.sys.Net.accept(listener) else { std.sys.Clock.sleep(std.time.millis(5)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let body = request_body(fd)
+        if !body.contains(r#""messages""#) {
+            std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").view_of()) ?? ()
+            continue
+        }
+        let args = std.json.Value.Str("{\"path\":\"$path\"}").encode()
+        let delta = if body.contains("Which colour") && !body.contains("wonder") { r#"{"content":"teal"}"# }
+            else if bodies.is_empty() { "{\"tool_calls\":[{\"id\":\"a\",\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"wonder\",\"arguments\":$args}}]}" }
+            else { r#"{"content":"Hello"}"# }
+        let is_streamed = body.contains(r#""stream":true"#)
+        let ending = if delta.contains("tool_calls") { "tool_calls" } else { "stop" }
+        let event = "{\"model\":\"demo\",\"choices\":[{\"${if is_streamed { "delta" } else { "message" }}\":$delta,\"finish_reason\":\"$ending\"}]}"
+        let reply = if is_streamed { "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: $event\n\ndata: [DONE]\n\n" }
+            else { "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${event.len()}\r\nConnection: close\r\n\r\n$event" }
+        std.sys.Net.send(fd, std.bytes.of_str(reply).view_of()) ?? ()
+        bodies.push(body)
+    }
+    bodies
+}
+
+test "a plugin's tool uses Hermes' tools and model in the middle of a turn" {
+    provide {
+        std.sys.Host, std.sys.Threads.Live, std.os.Libc, pty.PtySys, std.tasks.PoolTasks,
+        http.LiteralLookup, tls.awslc.Sys, tls.awslc.Live, TestStage, std.Log.Null, hermes.core.Front.Silent, hermes.plugins.Session,
+    } {
+        let t = std.r#test.TempDir.new_in("/tmp", "hermes-ctx")?
+        defer t.close_quiet()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let home = t.join("profile")?
+        std.sys.Fs.make_dir_all("$home/plugins/demo")?
+        std.sys.write_text("$home/plugins/demo/plugin.yaml", "name: demo")?
+        hermes.config.write_file("$home/plugins/demo/plugin", ASKING, .Some(0o755u32))?
+        let note = t.join("note.txt")?
+        std.sys.write_text(note, "the note says forty-two\n")?
+        std.sys.write_text("$home/config.yaml", "model:\n  provider: custom\n  default: demo\n  base_url: http://127.0.0.1:$port/v1\n  api_key: test-credential\nplugins:\n  enabled: [demo]\n")?
+        let env = std.sys.EnvMap.from([("HOME", t.path()), ("HERMES_HOME", home.clone()), ("PATH", "/usr/bin:/bin")])?
+        let start = provide { std.sys.Env.Fixed(env) } { startup(hermes.cli.Invocation {})? }
+        assert start.plugins.tools.len() == 1 && start.plugins.profile.role == "cli"
+        let path = hermes.store.choose_path(home)
+        let folding = compact_memory()
+        defer std.sync.Shared.release_mutex(move folding)
+        let terminal = hermes.terminal.State.new()
+        defer end_terminal(move terminal)
+        let redactor = provide { hermes.core.Settings.None } { safety_redactor(start, [])? }
+        provide {
+            hermes.config.LoadedSettings(start.settings), hermes.store.Live(path, hermes.store.Options {}),
+            http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), LocalProvider, hermes.llm.LiveWindows,
+        } {
+            provide { hermes.net.GuardedLookup(false), http.Client.Reactor(http.ClientReactorConfig {}), hermes.web.Relay.Direct, hermes.browser.LiveBrowser.None, hermes.socket.Sockets.Live, hermes.browser.Rooms.Live, ModelWire, StoreRecall(path), Mcp.Empty, hermes.connectors.Servers.Off, Background.Off, hermes.safety.Approvals.Live(safety_host(start), redactor, approval_options(start)), hermes.core.CommandGuard.AskUnlessReadOnly, Logins.AsStarted, hermes.agent.Subagents.None, hermes.core.Courier.None, CronDesk.Local, hermes.plugins.HostSide.None, Agent(start, path, folding, terminal) } {
+                scope {
+                    let server = fork { wondering(listener, note) }
+                    let result = hermes.core.Turns.run(hermes.core.TurnRequest { session_id: "s", turn_id: "t", workdir: t.path(), text: "Wonder" })
+                    let bodies = server.join_ok()
+                    assert result.ending == .Answered && result.text == "Hello"
+                    assert bodies.len() == 3 && bodies[1].contains("Which colour") && !bodies[1].contains(r#""tools""#)
+                    let last = bodies[2]
+                    assert last.contains("the note says forty-two") && last.contains("teal")
+                    assert last.contains(r#"\"process_role\":\"cli\""#) && last.contains(r#"\"session_id\":\"s\""#)
+                }
+            }
+        }
+    }
+}

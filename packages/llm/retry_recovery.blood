@@ -33,6 +33,39 @@ pub fn refuses_temperature(e: hermes.core.ModelError) -> bool {
     false
 }
 
+/// Refusals that say something about the server, not about one request.
+priv const LASTING: [str; 2] = ["multimodal_tool_content_unsupported", "llama_cpp_grammar_pattern"]
+
+/// Takes out what such a server refuses and says how much that was.
+priv fn leave_out(mut request: hermes.core.ModelRequest, reason: str) -> u64 {
+    let gone: u64 = 0
+    if reason == "llama_cpp_grammar_pattern" {
+        for i in 0..request.tools.len() {
+            let (schema, n) = wire.without_patterns(request.tools[i].parameters)
+            if n > 0 { request.tools[i].parameters = schema }
+            gone += n
+        }
+        return gone
+    }
+    // Pictures in a tool's answer; its text stays.
+    for i in 0..request.messages.len() {
+        if request.messages[i].role != .Tool { continue }
+        let .Parts(parts) = request.messages[i].content.clone() else { continue }
+        let words: Vec<str> = []
+        let pictures = false
+        for p in parts {
+            let kind = hermes.core.text_or(p,"type","")
+            if kind == "image" || kind == "image_url" || kind == "input_image" { pictures = true }
+            else if !hermes.core.text_or(p,"text","").is_empty() { words.push(hermes.core.text_or(p,"text","")) }
+        }
+        if !pictures { continue }
+        let left = if words.is_empty() { "[image content removed — provider does not accept list-type tool message content]" } else { std.text.join(words,"\n\n") }
+        request.messages[i].content = .Text(left)
+        gone += 1
+    }
+    gone
+}
+
 pub fn repair_request(mut request: hermes.core.ModelRequest, e: hermes.core.ModelError, reason: str) -> bool needs { hermes.core.Front } {
     let changed = false
     let text = std.text.ascii_lower_str(e.message)
@@ -45,7 +78,14 @@ pub fn repair_request(mut request: hermes.core.ModelRequest, e: hermes.core.Mode
         request.effort = .Some(level)
         return true
     }
-    if reason == "image_corrupt" || reason == "image_too_large" || (e.status == 400 && text.contains("image") && text.contains("not support")) {
+    if LASTING.any({ r => r == reason }) {
+        let gone = leave_out(mut request,reason)
+        if gone == 0 { return false }
+        hermes.core.Front.emit(.Notice(if reason == "llama_cpp_grammar_pattern" { "⚠️  llama.cpp rejected tool schema grammar — stripped $gone pattern/format keyword(s), retrying..." }
+            else { "📐 Provider rejected list-type tool content — downgraded screenshots to text and retrying..." }))
+        return true
+    }
+    if reason == "image_corrupt" || (e.status == 400 && text.contains("image") && text.contains("not support")) {
         for i in 0..request.messages.len() {
             if request.messages[i].content is .Parts(parts) {
                 let kept: Vec<std.json.Value> = []
@@ -81,14 +121,27 @@ pub fn repair_request(mut request: hermes.core.ModelRequest, e: hermes.core.Mode
             changed = true
         }
     } else if (e.status == 400 || e.status == 429) && (text.contains("fast") || text.contains("service_tier")) {
-        let keep: Vec<(str,std.json.Value)> = []
-        for (k,v) in request.extra {
-            if k == "speed" || k == "service_tier" { changed = true }
-            else { keep.push((k.clone(),v.clone())) }
-        }
-        request.extra = move keep
+        changed = usual_speed(mut request)
     }
     changed
+}
+
+/// Asks this route for the lane the request wants, where the maker sells one.
+pub fn hurry(mut request: hermes.core.ModelRequest, r: ResolvedRoute) {
+    if request.tier.is_empty() { return }
+    let ultra = request.tier == "ultrafast"
+    let field = hermes.core.fast_field(r.provider,r.route.base_url,request.model,ultra)
+    if field.is_empty() { return }
+    let _ = usual_speed(mut request)
+    let value = if ultra { "ultrafast" } else if field == "speed" { "fast" } else { "priority" }
+    request.extra.push((field,.Str(value.clone())))
+}
+
+/// Whether the request asked for a faster lane; it no longer does.
+pub fn usual_speed(mut request: hermes.core.ModelRequest) -> bool {
+    let before = request.extra.len()
+    request.extra.retain({ x => x.0 != "speed" && x.0 != "service_tier" })
+    request.extra.len() < before
 }
 
 pub fn recovery_delay(cycle: u64, retry_after: Option<u64>, seed: u64) -> u64 {
@@ -105,26 +158,46 @@ pub fn add_usage(mut total: hermes.core.Usage, u: hermes.core.Usage) {
     total.cache_write += u.cache_write
 }
 
+/// The rest of the turn starts at this route.
+priv fn move_on(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, start: u64) {
+    std.sync.Shared.with_mutex<RouteState,()>(cache,{ mut state => state.first = start })
+}
+
 pub fn recover_turn(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: [ResolvedRoute], request: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply
     needs { OutageStore, std.sys.Fs, std.sys.Process, Wire, hermes.core.Settings, std.sys.Clock, hermes.core.Front } fails { hermes.core.ModelError }
 {
+    if request.aside && !routes.is_empty() {
+        let once = request.clone()
+        if routes[0].model != "" { once.model = routes[0].model.clone() }
+        return Wire.send(routes[0],once,on)?
+    }
     // The main limit includes the first call. Auxiliary transient_retries counts additional calls.
     let retries = hermes.core.setting_uint("agent.api_max_retries",3).saturating_sub(1)
     let progress = SendProgress {}
     let cycles = hermes.core.setting_uint("agent.auto_recovery_cycles",5)
     let guard = hermes.core.setting_flag("agent.empty_response_guard.enabled",true)
     let req = request.clone()
+    wire.retire_tool_images(mut req.messages)
     let cycle: u64 = 0
     let since = 0.0
     let empty: u64 = 0
-    let start: u64 = 0
+    let start = std.sync.Shared.with_mutex<RouteState,u64>(cache,{ mut state => state.first })
+    if start >= routes.len() { start = 0 }
+    let moved = false
+    if request.next_route {
+        if start+1 >= routes.len() { return hermes.core.ModelReply { message: hermes.core.Message.text(.Assistant, ""), finish: .Stop } }
+        hermes.core.Front.emit(.Status("⚠️ Model returning empty responses — switching to fallback provider..."))
+        start += 1
+        move_on(cache,start)
+        moved = true
+    }
     let large = false
     let zero = false
     let continuation: u64 = 0
     let delivered = false
     let partial = ""
     let total = hermes.core.Usage {}
-    let offline_left = offline_wait_ms()
+    let offline_ms = offline_wait_ms()
     loop {
         progress.last = start
         let outcome = try send_from(cache,routes,start,req,retries,"",mut progress,{ d =>
@@ -138,18 +211,18 @@ pub fn recover_turn(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
             .Err(e) => {
                 let transient = e.kind == .Overloaded || e.kind == .Timeout || e.kind == .ServerError || e.kind == .Network
                 if e.kind == .Cancelled { let _ = outage_step(route,cycles,.Stop) }
-                // No answer at all may be this machine's own network: wait for it and spend no cycle.
-                let is_cut = e.status == 0 && e.kind == .Network
-                if !delivered && is_cut && !e.retry_forbidden && offline_left > 0 && !Wire.reachable(routes[progress.last]) {
-                    let (is_back, spent) = await_network(routes[progress.last],offline_left,hermes.core.stop_hint(req.platform,req.finite))?
-                    offline_left = if is_back { offline_left.saturating_sub(spent) } else { 0 }
+                if !delivered && transient && e.status == 0 && e.unreached {
+                    let hint = hermes.core.stop_hint(request.platform,request.finite)
+                    let is_back = wait_for_network(route,hint,mut offline_ms) catch { stopped => fail progress.failure(stopped) }
                     if is_back {
+                        progress.pending.clear()
                         progress.tries = 0
                         continue
                     }
                 }
                 if delivered || !transient || e.retry_forbidden || cycles == 0 { fail progress.report(e) }
-                let charge = outage_step(route,cycles,.Charge)
+                // A connection that failed may be this machine's own network: that spends nothing of the route's hour.
+                let charge: Option<Outage> = if e.status == 0 && e.kind == .Network { .None } else { outage_step(route,cycles,.Charge) }
                 if charge is .Some(record) {
                     if record.reason != "" {
                         hermes.core.Front.emit(.Notice(refusal_notice(record)))
@@ -188,10 +261,22 @@ pub fn recover_turn(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
                 if index != start { empty = 0; large = false; zero = false }
                 start = index
                 let u = reply.usage
-                let prompt = u.input+u.cache_read+u.cache_write
+                let prompt = u.input
                 add_usage(mut total,u)
                 let text = reply.message.plain()
-                if !delivered && text.trim() == "" && reply.finish == .Stop && reply.message.tool_calls.is_empty() {
+                // The same prompt would be declined again, so the next model gets it at once.
+                if reply.finish == .ContentFilter && start+1 < routes.len() {
+                    let other = routes[start+1]
+                    let why = hermes.core.refusal_text(reply.message)
+                    announce_fallback("⚠️ Model fallback: ${route.model} via ${route.provider} could not respond (${fallback_detail("content_policy_blocked",why,route.route)}); using ${other.model} via ${other.provider}.")
+                    start += 1
+                    move_on(cache,start)
+                    partial = ""
+                    continuation = 0
+                    req.messages.truncate(request.messages.len())
+                    continue
+                }
+                if !request.raw && !delivered && text.trim() == "" && reply.finish == .Stop && reply.message.tool_calls.is_empty() {
                     let is_zero = u.output == 0 && u.reasoning == 0 && reply.message.reasoning.is_none()
                     large = large || prompt >= 50000
                     let limit: u64 = if guard && large { 1 } else { 3 }
@@ -203,13 +288,14 @@ pub fn recover_turn(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
                     if start+1 < routes.len() {
                         hermes.core.Front.emit(.Status("⚠️ Model returning empty responses — switching to fallback provider..."))
                         start += 1
+                        move_on(cache,start)
                         empty = 0
                         large = false
                         zero = false
                         continue
                     }
                 }
-                if reply.finish == .Length && !text.is_empty() && reply.message.tool_calls.is_empty() && continuation < 4 {
+                if !request.raw && reply.finish == .Length && !text.is_empty() && reply.message.tool_calls.is_empty() && continuation < 4 {
                     let window = context_length(route.provider,route.model,route.route.base_url,load_context_cache(route.home))
                     if prompt > 0 && window.saturating_sub(prompt) < 512 {
                         hermes.core.Front.emit(.Notice("Response truncated (finish_reason='length') - the prompt filled the context window ($prompt/$window tokens)"))
@@ -224,6 +310,7 @@ pub fn recover_turn(cache: std.sync.Shared<std.sync.Mutex<RouteState>>, routes: 
                 }
                 let result = reply.clone()
                 result.usage = total
+                result.moved = moved
                 if !partial.is_empty() { partial.push(text); result.message.content = .Text(move partial) }
                 return result
             },

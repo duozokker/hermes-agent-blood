@@ -5,34 +5,37 @@ const MAX_PARALLEL: u64 = 8
 
 /// Runs one call. The tool should notice a stop itself; if it does not, or it passes the deadline, it is
 /// cancelled and the model is told that its effects are unknown.
-priv fn run_call(call: hermes.core.ToolCall, options: TurnOptions, offered: Vec<str>, deadline_ms: u64, grace_ms: u64) -> (hermes.core.ToolOutput, bool)
+priv fn run_call(call: hermes.core.ToolCall, args: std.json.Value, options: TurnOptions, offered: Vec<str>, deadline_ms: u64, grace_ms: u64) -> (hermes.core.ToolOutput, bool)
     needs {
         hermes.core.Model, hermes.core.Tools, hermes.core.Front, hermes.core.Settings, hermes.core.Journal, hermes.core.Children,
         hermes.core.CommandGuard, Subagents, hermes.core.Compactor, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks,
     }
 {
     let timer = std.time.Timer.start()
-    let args = (try std.json.Value.parse(call.arguments)).ok() ?? .Null
+    let ctx = context_for(call, options, offered)
+    if call.name == DELEGATE { hermes.core.Children.began(call.name, args, ctx) }
     let stopped_at: Option<u64> = .None
     let nap: i64 = 1
     let cut_off = false
+    let timed_out = false
     // An open question ends by itself after `approvals.timeout`; one that stays longer holds nothing up.
     let longest_wait = ((std.num.clamp(seconds_at("approvals.timeout") ?? 300.0, 0.0, 31_536_000.0) + 60.0) * 1_000.0).to_u64()
     let waited_before = hermes.core.Front.waited_ms(longest_wait)
     let output = hermes.core.beside({ =>
-        if call.name == DELEGATE { delegate(args, options) } else { hermes.core.Tools.call(call.name, args, context_for(call, options, offered)) }
+        if call.name == DELEGATE { delegate(args, options) } else { hermes.core.Tools.call(call.name, args, ctx) }
     }, { =>
         let now = timer.elapsed_ms()
         if stopped_at is .None && hermes.core.Front.stopped() { stopped_at = .Some(now) }
         // Children see the stop themselves and hand back what they have.
         if call.name != DELEGATE && stopped_at is .Some(at) && now >= at + grace_ms {
             cut_off = true
-            return .Some(hermes.core.ToolOutput { text: interrupted_text(call.name), is_error: true })
+            return .Some(hermes.core.ToolOutput { text: interrupted_text(call.name, hermes.core.Front.stop_reason()), is_error: true })
         }
         // The time a person takes to answer is not the tool's.
         if deadline_ms > 0 && now >= deadline_ms && !waits_on_people(call.name)
             && now >= deadline_ms + hermes.core.Front.waited_ms(longest_wait).saturating_sub(waited_before) {
             cut_off = true
+            timed_out = true
             let tenths = deadline_ms / 100
             return .Some(hermes.core.ToolOutput { text: "Error executing tool '${call.name}': timed out after ${tenths / 10}.${tenths % 10}s", is_error: true })
         }
@@ -40,20 +43,58 @@ priv fn run_call(call: hermes.core.ToolCall, options: TurnOptions, offered: Vec<
         if nap < 50 { nap *= 2 }
         .None
     })
+    if call.name == DELEGATE {
+        output = hermes.core.Children.answered(call.name, args, ctx, output, timer.elapsed_ms())
+    }
     hermes.core.Front.emit(.ToolFinished {
-        call_id: call.id.clone(), name: call.name.clone(), output: output.text.clone()
+        call_id: call.id.clone(), name: call.name.clone(), output: watched(output)
         is_error: output.is_error, ms: timer.elapsed_ms()
     })
+    if cut_off { tell_cut(call, args, options, output.text, true, if timed_out { .Some(deadline_ms) } else { .None }) }
     (output, cut_off)
+}
+
+/// The result as the clients get it: with the change to a file that the model is not told again.
+priv fn watched(r: hermes.core.ToolOutput) -> str {
+    if r.shown.is_empty() || r.is_error { return r.text.clone() }
+    let .Ok(.Object { keys, values }) = try std.json.Value.parse(r.text) else { return r.text.clone() }
+    let o = hermes.core.Obj.new()
+    o.text("diff", r.shown)
+    for i in 0..keys.len() { if keys[i] != "diff" { o.put(keys[i], values[i].clone()) } }
+    hermes.core.Obj.encode(move o)
 }
 
 priv fn waits_on_people(tool: str) -> bool { tool == DELEGATE || tool == "manage_connections" || tool == "clarify" }
 
-priv fn interrupted_text(tool: str) -> str {
-    "[Tool execution interrupted — $tool was already running, so its effects are unknown. Check what it changed before repeating it. Turn interrupted]"
+priv fn interrupted_text(tool: str, reason: str) -> str {
+    "[Tool execution interrupted — $tool was already running, so its effects are unknown. Check what it changed before repeating it. ${stop_words(reason)}]"
 }
 
-priv fn skipped_text(tool: str) -> str { "[Tool execution cancelled — $tool was skipped. Turn interrupted]" }
+priv fn skipped_text(tool: str, reason: str) -> str { "[Tool execution cancelled — $tool was skipped. ${stop_words(reason)}]" }
+
+/// `Front.stop_reason` for the model. What the program ended by itself must not read like the user's wish.
+priv fn stop_words(reason: str) -> str {
+    if reason.trim().is_empty() { return "Turn interrupted" }
+    if stop_issuer(reason) is .Some(who) { return "Turn aborted — ${who.replace("_", " ")}" }
+    let first = std.text.ascii_upper_str(reason[0..1].clone())
+    "$first${reason[1..reason.len()].clone()}"
+}
+
+/// The part of the program that ended the turn, as a name in exit reasons. `.None` for a person.
+priv fn stop_issuer(reason: str) -> Option<str> {
+    if reason.trim().is_empty() || reason == hermes.core.STOP_REQUESTED || reason == hermes.core.NEW_MESSAGE { return .None }
+    .Some(reason.trim().replace(" ", "_"))
+}
+
+/// How a turn ended that was stopped between two requests, or in the middle of one.
+priv fn stop_exit(asking: bool) -> str needs { hermes.core.Front } {
+    match (asking, stop_issuer(hermes.core.Front.stop_reason())) {
+        (false, .None) => "interrupted_by_user",
+        (false, .Some(who)) => "interrupted_by_system($who)",
+        (true, .None) => "interrupted_during_api_call",
+        (true, .Some(who)) => "interrupted_during_api_call($who)",
+    }
+}
 
 /// Answers for every call, in call order, plus the ruling that ends the turn if there is one.
 priv struct RoundOutcome {
@@ -125,15 +166,19 @@ priv fn run_round(
         names.push(c.name.clone())
         ids.push(c.id.clone())
     }
-    for run in plan_batch(calls, options.workdir) {
+    let beside: Vec<str> = if calls.len() > 1 { hermes.core.Children.parallel_tools() } else { [] }
+    for run in plan_batch(calls, options.workdir, beside) {
         // What is done is on record before the next step begins: were the program to end in it, a resumed
         // conversation would otherwise do the finished steps again.
         store_answers(mut out, calls, run[0], options.session_id)
         let going: Vec<u64> = []
+        // The arguments of each, as the plugins left them.
+        let given: Vec<std.json.Value> = []
         for i in run {
             let call = calls[i]
             if hermes.core.Front.stopped() {
-                out.texts[i] = skipped_text(call.name)
+                out.texts[i] = skipped_text(call.name, hermes.core.Front.stop_reason())
+                tell_cut(call, hermes.core.Obj.done(hermes.core.Obj.new()), options, out.texts[i], false, .None)
                 continue
             }
             if !has(offered, call.name) {
@@ -155,6 +200,20 @@ priv fn run_round(
                 out.texts[i] = blocked
                 continue
             }
+            if fence_refusal(options.fence, call.name, args) is .Some((tool, text)) {
+                out.texts[i] = text.clone()
+                if !has(guard.fenced, tool) { guard.fenced.push(tool.clone()) }
+                continue
+            }
+            if call.name == DELEGATE {
+                match hermes.core.Children.admit(call.name, args, context_for(call, options, offered)) {
+                    .Ok(left) => { args = left.clone() },
+                    .Err(blocked) => {
+                        out.texts[i] = blocked.text.clone()
+                        continue
+                    },
+                }
+            }
             if guard.before(call.name, args) is .Some(r) {
                 out.texts[i] = r.as_result()
                 if r.ends_turn() { out.ends = .Some(r.clone()) }
@@ -166,6 +225,7 @@ priv fn run_round(
             }
             hermes.core.Front.emit(.ToolStarted { call_id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() })
             going.push(i)
+            given.push(args.clone())
         }
         if going.is_empty() { continue }
         // How long stopped tools may take to come back by themselves.
@@ -173,7 +233,7 @@ priv fn run_round(
         let deadline = above_floors(tool_deadline_ms(going.len() > 1, options.tool_seconds), calls, going, options)
         let outputs = std.tasks.for_n_bounded(going.len(), side_by_side(calls, going), { k =>
             let call = calls[going[k]]
-            let (output, cut_off) = run_call(call, options, offered, deadline, grace)
+            let (output, cut_off) = run_call(call, given[k], options, offered, deadline, grace)
             let (short, spilled) = fit_result(output.text, call.name, call.id, limits, options.spill_dir)
             let effect = if cut_off { "unknown" } else { "" }
             let text = mark_foreign(call.name, short)
@@ -184,7 +244,7 @@ priv fn run_round(
         for k in 0..going.len() {
             let i = going[k]
             let call = calls[i]
-            let args = (try std.json.Value.parse(call.arguments)).ok() ?? .Null
+            let args = given[k].clone()
             let done = outputs[k].clone()
             out.effects[i] = done.effect.clone()
             out.stored[i] = .Some(done.text.clone())

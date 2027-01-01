@@ -7,7 +7,7 @@ A rewrite of [Hermes Agent](https://github.com/NousResearch/hermes-agent) in
 > affiliated with this project. For the real thing, with support, apps and docs, go to
 > [hermesagent.com](https://hermesagent.com/).
 
-**Status: work in progress.** 4,879 of 7,874 upstream behaviours are proven by a test or a recorded run
+**Status: work in progress.** 5,672 of 7,874 upstream behaviours are proven by a test or a recorded run
 against the original. What is missing says "not ported yet" instead of pretending. The lists are in
 [docs/port](docs/port).
 
@@ -31,7 +31,8 @@ Proven with the built program and fake servers on one machine. No channel or pro
 
 ## Build
 
-You need the Blood compiler, version 0.0.28, and about 6 GB of free memory. The build takes several minutes.
+You need the Blood compiler, version 0.0.28, and about 12 GB of free memory. A full build of `main` currently takes more
+than an hour. Making it fast again is the next thing on the list.
 
 ```bash
 git clone https://github.com/duozokker/hermes-agent-blood
@@ -45,6 +46,9 @@ The port uses the same `~/.hermes` folder as the original: `config.yaml`, `.env`
 Your old conversations are not picked up by themselves. Blood's SQLite can't open the original's `state.db`, so the port
 leaves that file alone and keeps its own `state.blood.db` next to it. Move conversations over with
 `hermes sessions export` in the original and `hermes sessions import` here.
+
+Both programs share that folder, so a full `hermes uninstall` of the port takes the original's data with it. To remove
+only the port, delete its one binary.
 
 Try it on a copy first:
 

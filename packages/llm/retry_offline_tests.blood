@@ -1,0 +1,89 @@
+namespace hermes.llm
+
+/// A server that takes no connection before `back` nanoseconds on the clock. `gone` says whether calls fail for that reason.
+priv struct Line { back: u64 = 0, gone: bool = true }
+
+priv layer CutOff(line: std.sync.Shared<std.sync.Mutex<Line>>): Wire needs { std.sys.Clock } {
+    fn send(target: ResolvedRoute, _req: hermes.core.ModelRequest, _on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        let (back,gone) = std.sync.Shared.with_mutex(line) { mut l => (l.back,l.gone) }
+        if std.sys.Clock.now() < back { fail hermes.core.ModelError { kind:.Network, message:"connection refused", unreached:gone } }
+        hermes.core.ModelReply { message:hermes.core.Message.text(.Assistant,target.model), finish:.Stop }
+    }
+    fn reachable(_target: ResolvedRoute) -> Option<bool> { .Some(std.sys.Clock.now() >= std.sync.Shared.with_mutex(line) { mut l => l.back }) }
+}
+
+priv layer Told(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>): hermes.core.Front {
+    fn emit(event: hermes.core.Event) { if event is .Notice(line) { std.sync.Shared.with_mutex(lines) { mut all => all.push(line.clone()) } } }
+    fn approve(_command: str, _rule: str, _why: str) -> hermes.core.Approval { .Deny }
+    fn stopped() -> bool { false }
+}
+
+priv struct Cut { back_s: u64, gone: bool = true, minutes: u64 = 360, cycles: u64 = 0, finite: bool = false }
+
+/// The answer, what the user read, and the seconds it took.
+priv fn cut_off(line: std.sync.Shared<std.sync.Mutex<Line>>, c: Cut) -> (str, Vec<str>, u64)
+    needs { Wire, std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    let lines = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move lines)
+    let start = std.sys.Clock.now()
+    std.sync.Shared.with_mutex(line) { mut l =>
+        l.back = start + c.back_s*1000000000
+        l.gone = c.gone
+    }
+    provide { Told(lines), hermes.core.Settings.Of([
+        ("agent.api_max_retries",std.json.Value.from_u64(1)), ("agent.auto_recovery_cycles",std.json.Value.from_u64(c.cycles)),
+        ("agent.offline_wait_minutes",std.json.Value.from_u64(c.minutes))]) } {
+        provide { FallbackModel([ResolvedRoute { provider:"custom", model:"m", mode:.ChatCompletions, route:Route { base_url:"https://models.example/v1" } }]) } {
+            let answer = match (try hermes.core.Model.send(hermes.core.ModelRequest { model:"m", messages:[], platform:"cli", finite:c.finite },{ _ => true })) {
+                .Ok(reply) => reply.message.plain(),
+                .Err(e) => "failed: ${e.message}",
+            }
+            (answer,std.sync.Shared.with_mutex<Vec<str>,Vec<str>>(lines,{ mut all => all.clone() }),(std.sys.Clock.now()-start)/1000000000)
+        }
+    }
+}
+
+test "a turn without a network waits, says so and goes on by itself" {
+    let line = std.sync.Shared.new_mutex(Line {})
+    defer std.sync.Shared.release_mutex(move line)
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, CutOff(line) } {
+        let (answer,told,seconds) = cut_off(line,Cut { back_s:60 })
+        assert answer == "m" && seconds >= 60 && seconds < 80
+        assert told.len() == 2 && told[0] == "🌐 Waiting for network — can't reach models.example:443. The turn continues by itself when it's back (up to 360 min); press Esc to stop"
+        assert told[1].starts_with("🌐 Network back after ") && told[1].ends_with("s — continuing.")
+        assert !cut_off(line,Cut { back_s:60, finite:true }).1[0].contains("Esc")
+    }
+}
+
+test "the network wait has a limit, can be off and is not for a server that took the connection" {
+    let line = std.sync.Shared.new_mutex(Line {})
+    defer std.sync.Shared.release_mutex(move line)
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, CutOff(line) } {
+        let (answer,told,seconds) = cut_off(line,Cut { back_s:3600, minutes:1 })
+        assert answer == "failed: connection refused" && seconds == 60
+        assert told[told.len()-1] == "🌐 Network wait limit reached after 1 min — giving up the wait."
+        for c in [Cut { back_s:3600, minutes:0 },Cut { back_s:3600, gone:false }] {
+            let (other,quiet,spent) = cut_off(line,c)
+            assert other == "failed: connection refused" && quiet.is_empty() && spent == 0
+        }
+        // Parts of a minute count too.
+        provide { hermes.core.Settings.Of([("agent.offline_wait_minutes",.from_f64(0.5))]) } { assert offline_wait_ms() == 30000 }
+        // The ordinary cycles come after the wait, not instead of it.
+        let (late,both,_) = cut_off(line,Cut { back_s:70, minutes:1, cycles:1 })
+        assert late == "m" && both[both.len()-1].starts_with("⏳ Provider temporarily unavailable")
+    }
+}
+
+test "only a connection that never came about counts as unreachable" {
+    let refused: http.RequestError = .Connect { detail:"refused" }
+    for (kind,open) in [(refused,false),(.Dns { host:"models.example", detail:"none" },false),(.Timeout { phase:.Connect },false),
+        (.Timeout { phase:.Header },true),(.Transport { detail:"reset" },true)] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Err { kind:kind.clone() })) } {
+            assert connects("https://models.example/v1") == .Some(open)
+        }
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status:404 })) } { assert connects("https://models.example/v1") == .Some(true) }
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Err { kind:.Cancelled })) } { assert connects("https://models.example/v1") == .None }
+    assert first_hop("http://127.0.0.1:8080/v1") == "127.0.0.1:8080" && first_hop("http://box/v1") == "box:80" && first_hop("nonsense") == ""
+}

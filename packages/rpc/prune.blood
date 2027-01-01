@@ -1,0 +1,133 @@
+/// `session.prune`: what `hermes sessions prune` and the dashboard's bulk delete ask of the program that owns the
+/// store, so that no second writer deletes under it.
+namespace hermes.rpc
+
+priv const MOST_IDS: u64 = 500
+
+priv fn prune_call(h: Host, home: str, params: std.json.Value) -> std.json.Value
+    needs { hermes.core.Hooks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refusal }
+{
+    let days = hermes.core.at(params, "never_active_days") ?? .Null
+    let ids = hermes.core.at(params, "ids") ?? .Null
+    let filters = hermes.core.at(params, "filters")
+    let empty = hermes.core.flag_at(params, "empty") == .Some(true)
+    let modes: u64 = 0
+    for on in [filters is .Some(_), !days.is_null(), !ids.is_null(), empty] { if on { modes += 1 } }
+    if modes != 1 { fail refused("invalid_params") }
+    if !days.is_null() && !((days.as_f64() ?? -1.0) >= 0.0) { fail refused_field("invalid_params", "never_active_days", "must be a number >= 0") }
+    let named = names_at(params, "ids")
+    if !ids.is_null() && (!ids.is_array() || named.len() != hermes.core.items_at(params, "ids").len() || named.len() > MOST_IDS || named.contains("")) {
+        fail refused_field("invalid_params", "ids", "must be at most $MOST_IDS session ids")
+    }
+    if filters is .Some(f) { check_filters(f)? }
+
+    let path = hermes.store.choose_path(home)
+    if !(std.sys.Fs.exists(path) ?? false) { return one("deleted", std.json.Value.from_u64(0)) }
+    let db = hermes.store.open(path) catch { _ => fail store_refusal("cannot open the session store") }
+    defer bsqlite.Database.close(move db)
+    let epoch: i64 = current_epoch(mut db) catch { _ => fail store_refusal("cannot read the session store") }
+    let (profile, busy) = change(h) { mut s =>
+        let at_work: Vec<str> = []
+        for x in s.sessions { if x.running is .Some(_) || !x.queue.is_empty() { at_work.push(x.card.id.clone()) } }
+        (s.profile.clone(), at_work)
+    }
+    let removed: Vec<str> = []
+    let done: Result<std.json.Value, Refusal> = try { prune_in(mut db, epoch, profile, params, named, busy, mut removed)? }
+    // What is committed is gone, also when the rest failed.
+    let files = std.path.join(home, "sessions")
+    hermes.store.clean_after_removal(mut db, files, removed)
+    let reason = if empty { "empty_sweep" } else if filters is .Some(_) { "prune" } else { "delete" }
+    hermes.store.emit_session_deleted(removed, reason, profile, if named.len() == 1 { .Some(named[0].clone()) } else { .None }, .Some(files))
+    if !removed.is_empty() { change(h) { mut s => s.sessions.retain({ x => !removed.contains(x.card.id) }) } }
+    done?
+}
+
+priv fn check_filters(filters: std.json.Value) fails { Refusal } {
+    if !filters.is_object() { fail refused_field("invalid_params", "filters", "must be an object") }
+    for name in ["min_cost", "max_cost"] {
+        if !(hermes.core.at(filters, name) ?? .Null).is_null() {
+            fail refused_field("invalid_params", name, "$name was removed because Hermes cannot know what a session cost. No sessions were changed. Filter by tokens or age instead.")
+        }
+    }
+}
+
+priv fn prune_in(mut db: bsqlite.Database, epoch: i64, profile: str, params: std.json.Value, named: [str], busy: [str], mut removed: Vec<str>)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { Refusal }
+{
+    let o = hermes.core.Obj.new()
+    try {
+        if hermes.core.at(params, "filters") is .Some(filters) {
+            hermes.store.prune_sessions(mut db, epoch, profile, filters, busy, mut removed)?
+            o.uint("deleted", removed.len())
+        } else if hermes.core.flag_at(params, "empty") == .Some(true) {
+            hermes.store.prune_empty(mut db, epoch, profile, busy, mut removed)?
+            o.uint("deleted", removed.len())
+        } else if (hermes.core.at(params, "never_active_days") ?? .Null).as_f64() is .Some(days) {
+            let (routes, kept, gone): (u64, u64, u64) = (0, 0, 0)
+            for id in hermes.store.never_active(mut db, days)? {
+                let to = hermes.store.routes_to(mut db, id)?
+                if delete_whole(mut db, epoch, profile, id, busy, true, mut removed)? == .Some(true) { gone += 1; routes += to } else { kept += 1 }
+            }
+            o.uint("deleted", gone)
+            o.uint("routing_deleted", routes)
+            o.uint("skipped", kept)
+        } else {
+            let skipped: Vec<std.json.Value> = []
+            let seen: Vec<str> = []
+            let gone: u64 = 0
+            for id in named {
+                if seen.contains(id) { continue }
+                seen.push(id.clone())
+                // Another part of a conversation that is gone already counts as deleted, an unknown id as nothing.
+                if removed.contains(id) { gone += 1; continue }
+                match delete_whole(mut db, epoch, profile, id, busy, false, mut removed)? { .Some(true) => gone += 1, .Some(false) => skipped.push(.Str(id.clone())), .None => () }
+            }
+            o.uint("deleted", gone)
+            o.list("skipped_ids", skipped)
+        }
+    } catch {
+        hermes.store.Error.Invalid(why) => fail refused_field("invalid_params", why, ""),
+        _ => fail store_refusal("cannot delete the sessions"),
+    }
+    hermes.core.Obj.done(move o)
+}
+
+/// Deletes a conversation with all its parts. False when something works on it, nothing when there is none.
+priv fn delete_whole(mut db: bsqlite.Database, epoch: i64, profile: str, id: str, busy: [str], keep_pinned: bool, mut removed: Vec<str>)
+    -> Option<bool> needs { std.sys.Fs, std.sys.Clock } fails { hermes.store.Error, bsqlite.Error }
+{
+    let parts = hermes.store.lineage(mut db, id)?
+    if parts.is_empty() { return .None }
+    for part in parts { if is_listed(busy, part) { return .Some(false) } }
+    let gone = try { hermes.store.delete_sessions(mut db, epoch, profile, [id.clone()], keep_pinned, true)? } catch {
+        hermes.store.Error.Invalid(why) => return if why == "not_found" { .None } else { .Some(false) },
+        _ => ?,
+    }
+    for part in gone { removed.push(part.clone()) }
+    .Some(!gone.is_empty())
+}
+
+/// `session.worktrees`: the checkouts a conversation and its subagents worked in, also one that is not loaded. Folders
+/// that are gone are finished work. The branch is the one checked out now.
+priv fn worktrees_call(h: Host, home: str, params: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Refusal }
+{
+    let id = session_id_of(params)
+    if id.is_empty() { fail refused("invalid_params") }
+    let profile = change(h) { mut s => s.profile.clone() }
+    let rows: Vec<std.json.Value> = []
+    let db = owned_store(home, id, profile)?
+    defer bsqlite.Database.close(move db)
+    let found = hermes.store.checkouts(mut db, id) catch { _ => fail store_refusal("cannot read the session store") }
+    for c in found {
+        if hermes.git.toplevel(c.path) is .None { continue }
+        let o = hermes.core.Obj.new()
+        o.text("path", c.path)
+        if hermes.git.head_branch(c.path) is .Some(branch) { o.text("branch", branch) } else { o.null("branch") }
+        o.text("repo", hermes.git.main_checkout(c.path))
+        if c.subagent is .Some(name) { o.text("subagent_id", name) } else { o.null("subagent_id") }
+        if c.goal is .Some(goal) { o.text("goal", goal) } else { o.null("goal") }
+        rows.push(hermes.core.Obj.done(move o))
+    }
+    one("worktrees", hermes.core.list(rows))
+}

@@ -1,0 +1,361 @@
+/// Subagents and processes of messaging chats that go on after the turn that started them.
+namespace hermes
+
+/// What waits to be told, and what is on its way.
+struct NewsDesk {
+    /// Results whose chat is busy.
+    waiting: Vec<hermes.agent.Report> = []
+    /// Results handed to the gateway that it has not taken on yet, by message id.
+    on_way: Vec<(str, Vec<hermes.agent.Report>)> = []
+    sent: u64 = 0
+    rounds: u64 = 0
+}
+
+/// Runs detached subagents, brings what they and the processes have to say to the chats, and ends what a chat stopped.
+fn gateway_news(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, place: LedgerPlace) needs {
+    hermes.agent.Subagents, hermes.terminal.ChatJobs, hermes.plugins.Processes, hermes.core.Turns, hermes.core.Settings,
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks,
+} {
+    recover_units(place)
+    scope {
+        let work = fork { hermes.agent.run_subagents() }
+        defer work.join_ok()
+        defer hermes.agent.Subagents.close()
+        let desk = NewsDesk {}
+        while !std.sync.Shared.with_mutex(bus, { mut b => b.shutdown || b.stopped }) {
+            news_round(state, bus, place, mut desk)
+            if (try std.tasks.sleep(std.time.millis(200))) is .Err { break }
+        }
+        // What the gateway took on last must not be told again by the next program.
+        settle_taken(state, place, mut desk)
+    }
+}
+
+/// Notes who starts subagents from a chat: the result goes to them, also when somebody else writes there meanwhile, and
+/// also from the next program.
+layer ChatWork(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>): hermes.agent.Subagents needs { hermes.agent.Subagents } {
+    fn start(units: Vec<hermes.agent.Unit>, limit: u64) -> bool {
+        let own: Vec<hermes.agent.Unit> = []
+        std.sync.Shared.with_mutex(state) { mut g =>
+            for u in units {
+                let unit = u.clone()
+                if g.homes.lookup(u.session_id) is .Some(source) {
+                    let facts = hermes.core.Obj.new()
+                    hermes.core.each_field(u.request.facts) { k, v => facts.put(k, v.clone()) }
+                    facts.put(CHAT_FACT, source.stored())
+                    unit.request.facts = facts.done()
+                    g.senders.insert(u.id.clone(), source.clone())
+                }
+                own.push(unit)
+            }
+        }
+        if hermes.agent.Subagents.start(own, limit) { return true }
+        std.sync.Shared.with_mutex(state) { mut g => for u in units { let _ = g.senders.remove(u.id) } }
+        false
+    }
+    ..
+}
+
+/// A result is written down and owed; a warning or a line about a process is not.
+priv fn is_result(r: hermes.agent.Report) -> bool { r.event is .Object { .. } }
+
+/// Marks what the gateway took on, and takes back what it could not.
+priv fn settle_taken(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, place: LedgerPlace, mut desk: NewsDesk) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    for (id, taken) in std.sync.Shared.with_mutex(state, { mut g => std.mem.take(mut g.news_fates) }) {
+        let rest: Vec<(str, Vec<hermes.agent.Report>)> = []
+        for (name, reports) in desk.on_way {
+            if name != id { rest.push((name.clone(), reports.clone())); continue }
+            for r in reports {
+                if !taken { desk.waiting.push(r.clone()); continue }
+                if !is_result(r) { continue }
+                settle_owed(place, r.unit)
+                std.sync.Shared.with_mutex(state) { mut g => let _ = g.senders.remove(r.unit) }
+            }
+        }
+        desk.on_way = move rest
+    }
+}
+
+/// One look at everything.
+priv fn news_round(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, place: LedgerPlace, mut desk: NewsDesk)
+    needs { hermes.agent.Subagents, hermes.terminal.ChatJobs, hermes.plugins.Processes, hermes.core.Settings, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+{
+    settle_taken(state, place, mut desk)
+    let (farewells, sessions) = std.sync.Shared.with_mutex(state) { mut g => (std.mem.take(mut g.farewells), g.known_sessions()) }
+    for id in farewells { let _ = hermes.agent.Subagents.stop_session(id) }
+    let is_quiet = std.sync.Shared.with_mutex(state, { mut g => g.profile.process_news() }) == "off"
+    for id in sessions {
+        // Subagents start processes of their own, which `/stop` ends too.
+        let left = hermes.agent.Subagents.members(id).map({ m => m.session_id.clone() })
+        let now = std.sys.Clock.wall().ns.to_f64() / 1000000000.0
+        let lines = hermes.agent.Subagents.members(id).map({ m => work_line(m, now) })
+        std.sync.Shared.with_mutex(state) { mut g => g.at_work.insert(id.clone(), left); g.errands_out.insert(id.clone(), lines) }
+        // Taken only once the chat rests: until then its turn may change the file a hook looked at. The user set the
+        // hook up to be woken, so the setting for processes does not silence it.
+        if hermes.plugins.Processes.has_wake(id) && !(std.sync.Shared.with_mutex(state, { mut g => g.tell(id, "", "") }) is .Later) {
+            if hermes.plugins.hook_news(id) is .Some((title, text)) {
+                desk.sent += 1
+                desk.waiting.push(hermes.agent.Report { unit: "${hermes.gateway.PROCESS_NEWS}hook-${place.pid}-${place.started}-${desk.sent}", session_id: id.clone(), title, text })
+            }
+        }
+        // The end of a process the agent waits for is told in any case; `off` silences what its output matched.
+        let news = hermes.terminal.ChatJobs.notices(id).filter({ n => !is_quiet || n.kind == "completion" })
+        if news.is_empty() { continue }
+        std.sync.Shared.with_mutex(state) { mut g => for n in news { g.receipt(id, n.event) } }
+        desk.sent += 1
+        let (title, text) = hermes.terminal.told_together(news)
+        desk.waiting.push(hermes.agent.Report { unit: "${hermes.gateway.PROCESS_NEWS}${place.pid}-${place.started}-${desk.sent}", session_id: id.clone(), title, text })
+    }
+    for r in hermes.agent.Subagents.reports("") { desk.waiting.push(r.clone()) }
+    if desk.rounds % 50 == 0 { collect_owed(state, place, mut desk) }
+    desk.rounds += 1
+    // What is on its way already may make a chat busy.
+    if std.sync.Shared.with_mutex(bus, { mut b => !b.incoming.is_empty() }) { return }
+    let later: Vec<hermes.agent.Report> = []
+    for (sender, reports) in by_sender(state, std.mem.take(mut desk.waiting)) {
+        let (due, early) = due_reports(reports)
+        for r in early { later.push(r.clone()) }
+        for r in due {
+            desk.sent += 1
+            let parts = reports.filter({ x => x.session_id == r.session_id })
+            let units = parts.filter({ x => is_result(x) }).map({ x => x.unit.clone() })
+            let id = if r.unit.starts_with(hermes.gateway.PROCESS_NEWS) && units.is_empty() { r.unit.clone() }
+                else if units.is_empty() { "${hermes.gateway.DELEGATION_NEWS}${r.unit}:${place.pid}-${place.started}-${desk.sent}" }
+                else { "${hermes.gateway.DELEGATION_NEWS}${std.text.join(units, "+")}" }
+            let answer = std.sync.Shared.with_mutex(state) { mut g => g.tell(r.session_id, id, r.text, sender) }
+            match answer {
+                .Say(message) => {
+                    desk.on_way.push((id, parts))
+                    std.sync.Shared.with_mutex(bus) { mut b => b.incoming.push(.Message(message.clone())) }
+                },
+                // As it came, so that each unit keeps its own name.
+                .Later => for x in parts { later.push(x.clone()) },
+                .Nobody => {},
+            }
+        }
+    }
+    for r in later { desk.waiting.push(r.clone()) }
+}
+
+/// The reports of each person's work apart: two people of one chat may not hear the same one's results.
+priv fn by_sender(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, all: Vec<hermes.agent.Report>) -> Vec<(Option<hermes.gateway.Source>, Vec<hermes.agent.Report>)> {
+    let out: Vec<(Option<hermes.gateway.Source>, Vec<hermes.agent.Report>)> = []
+    for r in all {
+        let sender = std.sync.Shared.with_mutex(state) { mut g => g.senders.lookup(r.unit).clone() }
+        let name = match sender { .Some(s) => s.principal(), .None => "" }
+        let at: Option<u64> = .None
+        for k in 0..out.len() { if (match out[k].0 { .Some(s) => s.principal(), .None => "" }) == name { at = .Some(k) } }
+        match at { .Some(k) => out[k].1.push(r.clone()), .None => out.push((sender, [r.clone()].to_vec())) }
+    }
+    out
+}
+
+/// Takes results an earlier program owes a chat, once the chat can hear them. Nothing is claimed for a chat that moved on or
+/// for a person who may not write here any more.
+priv fn collect_owed(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, place: LedgerPlace, mut desk: NewsDesk) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    for o in owed_by_earlier(place) {
+        if desk.waiting.any({ r => r.unit == o.id }) || desk.on_way.any({ w => w.1.any({ r => r.unit == o.id }) }) { continue }
+        let chat = hermes.core.at(o.task, CHAT_FACT) ?? continue
+        let source = hermes.gateway.stored_source(chat) ?? continue
+        if !(std.sync.Shared.with_mutex(state, { mut g => g.tell(o.session_id, "", "", .Some(source.clone())) }) is .Say { .. }) { continue }
+        let report = claim_owed(place, o) ?? continue
+        std.sync.Shared.with_mutex(state) { mut g => g.senders.insert(o.id.clone(), source.clone()) }
+        desk.waiting.push(report)
+    }
+}
+
+/// One subagent for `/agents`: what it is called, how long it works and on what.
+priv fn work_line(m: hermes.agent.Member, now: f64) -> str {
+    let goal = std.text.join(m.goal.split_whitespace(), " ")
+    if goal.char_count() > 70 { goal = "${hermes.platforms.kit.Unit.Chars.cut(goal, 67)}..." }
+    let seconds = match m.started { .Some(at) if now > at => (now - at).to_u64(), _ => 0 }
+    let state = if m.started.is_none() { "starting" } else { "running · ${if seconds < 60 { "${seconds}s" } else { "${seconds / 60}m ${seconds % 60}s" }}" }
+    "- `${m.id}` · $state${if goal.is_empty() { "" } else { " · $goal" }}"
+}
+
+/// Session `s` with a subagent and two processes.
+priv layer TwoAtWork(ended: std.sync.Shared<std.sync.Mutex<Vec<str>>>): hermes.terminal.ChatJobs, hermes.agent.Subagents {
+    fn started_by(sessions: Vec<str>) -> Vec<str> { if sessions == ["s", "s-sa-1"] { ["p1", "p2"] } else { [] } }
+    fn listed(sessions: Vec<str>, all: bool) -> Vec<hermes.terminal.Running> {
+        if all || sessions != ["s", "s-sa-1"] { return [] }
+        [hermes.terminal.Running { id: "p1", seconds: 5, command: "sleep 100" }]
+    }
+    fn end(ids: Vec<str>) -> u64 { std.sync.Shared.with_mutex(ended) { mut all => for id in ids { all.push(id.clone()) } }; ids.len() }
+    fn members(session: str) -> Vec<hermes.agent.Member> {
+        if session != "s" { return [] }
+        [hermes.agent.Member.of("s", "sa-1", "g")]
+    }
+    fn stop_session(session: str) -> u64 { if session == "s" { 1 } else { 0 } }
+}
+
+test "a result reaches its chat once the chat rests, and /stop ends what the chat left at work" {
+    provide { std.sys.Host } {
+        let ended = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move ended)
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = hermes.gateway.Profile { name: "default", home: temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS", "7")
+        let state = std.sync.Shared.new_mutex(hermes.gateway.Gateway { profile: p.clone() })
+        defer std.sync.Shared.release_mutex(move state)
+        let bus = std.sync.Shared.new_mutex(GatewayBus {})
+        defer std.sync.Shared.release_mutex(move bus)
+        provide { hermes.core.Settings.None, TwoAtWork(ended), hermes.plugins.Session } {
+            let source = hermes.gateway.Source { profile: "default", platform: "telegram", chat_id: "1", chat_type: "dm", user_id: "7" }
+            let id = p.route(source, false) ?? ""
+            assert !id.is_empty()
+            std.sync.Shared.with_mutex(state) { mut g => g.homes.insert(id.clone(), source.clone()); g.homes.insert("s", source.clone()) }
+            let report = hermes.agent.Report { unit: "deleg_1", session_id: id.clone(), title: "", text: "[ASYNC DELEGATION] three plums" }
+            let desk = NewsDesk { waiting: [report.clone(), hermes.agent.Report { unit: "deleg_2", session_id: "nobody", title: "", text: "lost" }].to_vec() }
+            let place = ledger_place(p.database(), [])
+            std.sync.Shared.with_mutex(state) { mut g => g.draining = true }
+            news_round(state, bus, place, mut desk)
+            assert desk.waiting.len() == 1 && std.sync.Shared.with_mutex(bus, { mut b => b.incoming.is_empty() })
+            std.sync.Shared.with_mutex(state) { mut g => g.draining = false }
+            news_round(state, bus, place, mut desk)
+            let told = std.sync.Shared.with_mutex(bus) { mut b => std.mem.take(mut b.incoming) }
+            assert desk.waiting.is_empty() && told.len() == 1
+            let .Message(m) = told[0] else { assert false; return }
+            assert m.origin() == "delegation_result" && m.text == "[ASYNC DELEGATION] three plums" && m.source.chat_id == "1"
+            assert std.sync.Shared.with_mutex(state, { mut g => g.at_work.lookup("s") ?? [] }).len() == 1
+            // What a hook found goes the same way, and waits with its words until the chat rests.
+            let hook = hermes.plugins.Watch { hook: hermes.plugins.ShellHook { event: "post_llm_call", command: "sh mail", async_rewake: true }, profile: hermes.plugins.Profile { home: ".", cwd: "." }, data: .Null, session: id.clone() }
+            let found = hermes.core.Obj.new()
+            found.text("parent_session_id", id)
+            found.text("event_id", "0123456789abcdef")
+            found.text("output", "two messages")
+            hermes.plugins.Processes.wake(hook, found.done())
+            std.sync.Shared.with_mutex(state) { mut g => g.draining = true }
+            news_round(state, bus, place, mut desk)
+            assert desk.waiting.is_empty() && hermes.plugins.Processes.has_wake(id)
+            std.sync.Shared.with_mutex(state) { mut g => g.draining = false }
+            news_round(state, bus, place, mut desk)
+            let woken = std.sync.Shared.with_mutex(bus) { mut b => std.mem.take(mut b.incoming) }
+            assert woken.len() == 1 && !hermes.plugins.Processes.has_wake(id)
+            let .Message(wake) = woken[0] else { assert false; return }
+            assert wake.origin() == "process_notification" && wake.text.starts_with("[IMPORTANT: Shell hook wake. Output 0123456789ab.") && wake.text.contains("\ntwo messages\n")
+            std.sync.Shared.with_mutex(state) { mut g => g.farewells.push("s") }
+            news_round(state, bus, place, mut desk)
+            assert std.sync.Shared.with_mutex(state, { mut g => g.farewells.is_empty() })
+            // The processes are the reply's business, which says how many of them ended.
+            assert std.sync.Shared.with_mutex(ended, { mut all => all.is_empty() })
+        }
+    }
+}
+
+/// One unit whose program ended after the work and before the chat heard of it.
+priv fn unit_of_gone(place: LedgerPlace, id: str, session: str, sender: hermes.gateway.Source, words: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let task = hermes.core.Obj.new()
+    task.put(CHAT_FACT, sender.stored())
+    let event = hermes.core.Obj.new()
+    event.text("delegation_id", id)
+    event.text("goal", "count plums")
+    event.text("status", "completed")
+    event.put("results", std.json.Value.parse("[{\"task_index\":0,\"status\":\"completed\",\"summary\":\"$words\"}]") ?? .Null)
+    let row = hermes.store.Delegation { id: id.clone(), origin: "gateway", session_id: session.clone(), parent: .Some(session.clone()), pid: 4194304, started: 1, task: task.done() }
+    let result = event.done()
+    with_ledger(place, ()) { mut db =>
+        let _: Option<()> = try hermes.store.dispatch(mut db, [row.clone()])
+        let _: Option<bool> = try hermes.store.complete_delegation(mut db, id, "completed", result, .Null)
+    }
+}
+
+priv fn owed_ids(place: LedgerPlace) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    with_ledger(place, Vec<str>.new()) { mut db => (hermes.store.owed_to_chats(mut db) ?? []).map({ o => o.id.clone() }) }
+}
+
+/// What the gateway got to hear in this round.
+priv fn heard_now(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>) -> Vec<hermes.gateway.Inbound> {
+    let all: Vec<hermes.gateway.Inbound> = []
+    for item in std.sync.Shared.with_mutex(bus, { mut b => std.mem.take(mut b.incoming) }) { if item is .Message(m) { all.push(m.clone()) } }
+    all
+}
+
+test "a result that was done and not told when the program ended reaches whoever asked for it, once, and nobody who lost access" {
+    provide { std.sys.Host } {
+        let ended = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move ended)
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = hermes.gateway.Profile { name: "default", home: temp.path() }
+        p.env.insert("TELEGRAM_ALLOWED_USERS", "7,8")
+        p.env.insert("TELEGRAM_GROUP_ALLOWED_USERS", "7,8")
+        let asked = hermes.gateway.Source { profile: "default", platform: "telegram", chat_id: "-5", chat_type: "group", user_id: "7" }
+        let other = asked.clone()
+        other.user_id = "8"
+        let place = ledger_place(p.database(), [])
+        let (mine, theirs) = (p.route(asked, false)?, p.route(other, false)?)
+        unit_of_gone(place, "deleg_1", mine, asked, "three plums")
+        unit_of_gone(place, "deleg_2", theirs, other, "four pears")
+        provide { hermes.core.Settings.None, TwoAtWork(ended), hermes.plugins.Session } {
+            let epoch = { let db = hermes.store.open(p.database())?; defer bsqlite.Database.close(move db); hermes.store.begin_epoch(mut db, "first")? }
+            // The second person was taken off the list meanwhile.
+            p.env.insert("TELEGRAM_ALLOWED_USERS", "7")
+            p.env.insert("TELEGRAM_GROUP_ALLOWED_USERS", "7")
+            let state = std.sync.Shared.new_mutex(hermes.gateway.Gateway { profile: p.clone(), authority_epoch: epoch })
+            defer std.sync.Shared.release_mutex(move state)
+            let bus = std.sync.Shared.new_mutex(GatewayBus {})
+            defer std.sync.Shared.release_mutex(move bus)
+            let desk = NewsDesk {}
+            news_round(state, bus, place, mut desk)
+            let told = heard_now(bus)
+            assert told.len() == 1
+            assert told[0].message_id == "delegation:deleg_1" && told[0].source.user_id == "7"
+            assert told[0].text.contains("three plums")
+            // Told is not taken on yet: until then the row stays owed, and no second message starts.
+            assert owed_ids(place).contains("deleg_2") && desk.on_way.len() == 1
+            desk.rounds = 0
+            news_round(state, bus, place, mut desk)
+            assert heard_now(bus).is_empty()
+            // The gateway takes it on, and the program ends before it marks that.
+            let input = told[0].clone()
+            assert std.sync.Shared.with_mutex(state, { mut g => g.admit(mut input, "queue") ?? false })
+            {
+                let db = hermes.store.open(p.database())?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("UPDATE async_delegations SET delivery_claim=NULL,delivery_claimed_at=NULL")?
+            }
+            let again = NewsDesk {}
+            news_round(state, bus, place, mut again)
+            assert heard_now(bus).is_empty() && owed_ids(place) == ["deleg_2"]
+            // Back on the list, the other one gets theirs.
+            std.sync.Shared.with_mutex(state) { mut g => g.profile.env.insert("TELEGRAM_GROUP_ALLOWED_USERS", "7,8"); g.profile.env.insert("TELEGRAM_ALLOWED_USERS", "7,8") }
+            again.rounds = 0
+            news_round(state, bus, place, mut again)
+            let late = heard_now(bus)
+            assert late.len() == 1 && late[0].source.user_id == "8" && late[0].text.contains("four pears")
+            // Refused while the gateway closes: kept, and told again.
+            std.sync.Shared.with_mutex(state) { mut g => g.news_fates.push((late[0].message_id.clone(), false)) }
+            news_round(state, bus, place, mut again)
+            let twice = heard_now(bus)
+            assert twice.len() == 1 && twice[0].message_id == late[0].message_id
+            std.sync.Shared.with_mutex(state) { mut g => g.news_fates.push((twice[0].message_id.clone(), true)) }
+            news_round(state, bus, place, mut again)
+            assert owed_ids(place).is_empty() && again.on_way.is_empty() && again.waiting.is_empty()
+        }
+    }
+}
+
+test "the work of a chat is written down with who asked for it, and goes to them when somebody else wrote since" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let p = hermes.gateway.Profile { name: "default", home: temp.path() }
+        let place = ledger_place(p.database(), [])
+        let asked = hermes.gateway.Source { profile: "default", platform: "slack", chat_id: "C1", chat_type: "channel", user_id: "U7" }
+        let state = std.sync.Shared.new_mutex(hermes.gateway.Gateway { profile: p.clone() })
+        defer std.sync.Shared.release_mutex(move state)
+        std.sync.Shared.with_mutex(state) { mut g => g.homes.insert("s", asked.clone()) }
+        provide { hermes.agent.Subagents.Live, Ledger(place), ChatWork(state) } {
+            assert hermes.agent.Subagents.start([hermes.agent.Unit.of(hermes.core.TurnRequest { turn_id: "t", session_id: "s", text: "" }, "deleg_9", "count plums")], 3)
+        }
+        let after = asked.clone()
+        after.user_id = "U8"
+        std.sync.Shared.with_mutex(state) { mut g => g.homes.insert("s", after) }
+        let rows = with_ledger(place, Vec<hermes.store.Inflight>.new()) { mut db => hermes.store.inflight(mut db) ?? [] }
+        assert rows.len() == 1 && (hermes.gateway.stored_source(hermes.core.at(rows[0].task, CHAT_FACT) ?? .Null) is .Some(kept) && kept.user_id == "U7")
+        let report = hermes.agent.Report { unit: "deleg_9", session_id: "s", title: "", text: "x" }
+        let sorted = by_sender(state, [report.clone(), hermes.agent.Report { unit: "warning", ..report }])
+        assert sorted.len() == 2 && (sorted[0].0 is .Some(who) && who.user_id == "U7") && sorted[1].0.is_none()
+    }
+}

@@ -1,4 +1,4 @@
-/// Upgraded connections: each is one client of the session host.
+/// Upgraded connections: each is one client of the session host, somebody who speaks or listens, or a terminal.
 namespace hermes.server
 
 priv const READ_BYTES: u64 = 65_536
@@ -43,6 +43,41 @@ pub struct Upgraded {
     pub fd: i32
     /// What came right behind the upgrade request.
     pub early: Vec<u8>
+    /// Set for a socket that carries sound or the news of a channel.
+    pub call: Option<VoiceCall> = .None
+}
+
+/// What a client opened such a socket for.
+pub struct VoiceCall {
+    pub path: str
+    pub query: std.json.Value
+}
+
+/// The pings of one socket.
+priv struct Heart {
+    pulse: Pulse
+    /// The number of the last ping, whether its answer is still out, how many stayed away, and when the last thing
+    /// happened.
+    number: u64 = 0
+    is_out: bool = false
+    missed: u64 = 0
+    since: u64
+}
+
+priv enum Beat { Fine, Ping { number: u64 }, Dead }
+
+/// What to do now that the client answered ping `answered` last.
+priv fn Heart.beat(mut h: Heart, answered: u64, time: u64) -> Beat {
+    if h.pulse.interval_ms == 0 { return .Fine }
+    if h.is_out && answered == h.number { h.is_out = false; h.missed = 0; h.since = time }
+    let is_missed = h.is_out && time - h.since >= h.pulse.timeout_ms
+    if is_missed { h.missed += 1 }
+    if h.missed >= h.pulse.strikes { return .Dead }
+    if !is_missed && (h.is_out || time - h.since < h.pulse.interval_ms) { return .Fine }
+    h.number += 1
+    h.is_out = true
+    h.since = time
+    .Ping { number: h.number }
 }
 
 /// Connections the listener has let in, on their way to the task that serves them.
@@ -54,16 +89,16 @@ priv struct Lobby {
 }
 
 /// Serves every socket that `Desk.admit` hands over until the desk closes.
-pub fn Desk.serve_sockets(d: Desk, h: hermes.rpc.Host, limits: hermes.rpc.Limits, pulse: Pulse = Pulse {})
+pub fn Desk.serve_sockets(d: Desk, site: PanelSite, h: hermes.rpc.Host, limits: hermes.rpc.Limits, env: std.sys.EnvMap)
     needs {
-        hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal
-        std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+        hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal, hermes.dashboard.Outside
+        std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, pty.PtySys, std.os.Libc
     }
 {
     scope {
         let open = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         while d.wait_socket() {
-            open.push_linear(fork { serve_client(d, h, limits.send_ms, pulse) })
+            open.push_linear(fork { serve_socket(d, site, h, limits.send_ms, env) })
             open = still_running(move open)
         }
         let waited: i64 = 0
@@ -76,16 +111,37 @@ pub fn Desk.serve_sockets(d: Desk, h: hermes.rpc.Host, limits: hermes.rpc.Limits
     }
 }
 
-priv fn serve_client(d: Desk, h: hermes.rpc.Host, send_ms: u64, pulse: Pulse)
+priv fn serve_socket(d: Desk, site: PanelSite, h: hermes.rpc.Host, send_ms: u64, env: std.sys.EnvMap)
+    needs {
+        hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal, hermes.dashboard.Outside
+        std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, pty.PtySys, std.os.Libc
+    }
+{
+    let .Some(u) = d.take_socket() else { return }
+    if u.call is .Some(c) && c.path == TERMINAL_RUN { return run_screen(d, c.query.as_u64() ?? 0) }
+    let fd = std.os.from_raw(u.fd)
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.set_nonblocking(fd, false)
+    d.count(true)
+    defer d.count(false)
+    match u.call {
+        .Some(c) => if is_channel_path(c.path) { serve_channel(d, site.pulse, c, fd, u.early, send_ms) }
+            else if c.path == TERMINAL { serve_terminal(d, site, c, fd, u.early, send_ms, env) }
+            else if c.path == CONSOLE { serve_console(d, site, c, fd, u.early, send_ms, env) }
+            else { serve_voice(d, site, c, fd, u.early, send_ms, env) },
+        .None => serve_client(d, h, fd, u.early, send_ms, site.pulse),
+    }
+}
+
+/// How often a quiet socket has to be looked after.
+priv fn look_ms(pulse: Pulse) -> i64 { if pulse.interval_ms == 0 { LOOK_MS } else { std.num.min(LOOK_MS, std.num.min(pulse.interval_ms, pulse.timeout_ms).to_i64()) } }
+
+priv fn serve_client(d: Desk, h: hermes.rpc.Host, fd: std.os.Fd, early: [u8], send_ms: u64, pulse: Pulse)
     needs {
         hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal
         std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks
     }
 {
-    let .Some(u) = d.take_socket() else { return }
-    let fd = std.os.from_raw(u.fd)
-    defer std.sys.Net.close_quiet(move fd)
-    let _ = try std.sys.Net.set_nonblocking(fd, false)
     let .Some(client) = h.connect("socket") else { return }
     h.greet(client)
     // Pongs come from the reader, everything else from the writer.
@@ -93,35 +149,84 @@ priv fn serve_client(d: Desk, h: hermes.rpc.Host, send_ms: u64, pulse: Pulse)
     // The number of the last ping the client answered.
     let answered = std.sync.Shared.new_mutex<u64>(0)
     defer std.sync.Shared.release_mutex(move answered)
-    // The last ping, whether its answer is still out, how many stayed away, and when the last thing happened.
-    let (number, is_out, missed, since) = (0u64, false, 0u64, std.sys.Clock.now() / 1_000_000)
-    let look = if pulse.interval_ms == 0 { LOOK_MS } else { std.num.min(LOOK_MS, std.num.min(pulse.interval_ms, pulse.timeout_ms).to_i64()) }
+    let heart = Heart { pulse: pulse.clone(), since: std.sys.Clock.now() / 1_000_000 }
     scope {
         let reader = fork {
-            read_client(h, client, fd, turn, u.early, send_ms, answered)
+            read_client(h, client, fd, turn, early, send_ms, answered)
             h.disconnect(client)
         }
         let sent = true
-        while h.next(client, .Some(std.time.millis(look))) is .Some(lines) {
+        while h.next(client, .Some(std.time.millis(look_ms(pulse)))) is .Some(lines) {
             for line in lines { sent = sent && send_frame(fd, turn, http.WS_OPCODE_TEXT, std.bytes.of_str(line), send_ms) }
-            if sent && pulse.interval_ms > 0 {
-                let time = std.sys.Clock.now() / 1_000_000
-                if is_out && std.sync.Shared.with_mutex(answered, { mut n => n }) == number { is_out = false; missed = 0; since = time }
-                let is_missed = is_out && time - since >= pulse.timeout_ms
-                if is_missed { missed += 1 }
-                if missed >= pulse.strikes { sent = false }
-                else if is_missed || (!is_out && time - since >= pulse.interval_ms) {
-                    number += 1
-                    is_out = true
-                    since = time
-                    sent = send_frame(fd, turn, http.WS_OPCODE_PING, std.bytes.of_str("$number"), send_ms)
-                }
-            }
+            sent = sent && keep_alive(mut heart, answered, fd, turn, send_ms)
             if !sent || d.is_closing() { h.disconnect(client) }
         }
         // 1001: the server goes away.
         if sent { let _ = send_frame(fd, turn, http.WS_OPCODE_CLOSE, [0x03, 0xe9], send_ms) }
         reader.cancel()
+    }
+}
+
+/// Sends a ping when one is due; `false` when the client is gone.
+priv fn keep_alive(mut heart: Heart, answered: std.sync.Shared<std.sync.Mutex<u64>>, fd: std.os.Fd, turn: std.sync.Semaphore, send_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    match heart.beat(std.sync.Shared.with_mutex(answered, { mut n => n }), std.sys.Clock.now() / 1_000_000) {
+        .Fine => true,
+        .Ping { number } => send_frame(fd, turn, http.WS_OPCODE_PING, std.bytes.of_str("$number"), send_ms),
+        .Dead => false,
+    }
+}
+
+/// How often what is spoken is looked for.
+priv const VOICE_LOOK_MS: i64 = 10
+
+/// Someone speaks or listens until the talk is over, the client leaves or the server closes.
+priv fn serve_voice(d: Desk, site: PanelSite, c: VoiceCall, fd: std.os.Fd, early: [u8], send_ms: u64, env: std.sys.EnvMap)
+    needs { hermes.dashboard.Outside, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let line = hermes.dashboard.VoiceLine.new()
+    defer line.release()
+    let turn = std.sync.Semaphore.new(1)
+    let answered = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move answered)
+    let heart = Heart { pulse: site.pulse.clone(), since: std.sys.Clock.now() / 1_000_000 }
+    scope {
+        let reader = fork {
+            read_voice(line, fd, turn, early, send_ms, answered)
+            line.hang_up()
+        }
+        let talk = fork {
+            talk_on(site, c, line, env)
+            line.finish()
+        }
+        let sent = true
+        while line.take() is .Some(frames) {
+            for f in frames {
+                sent = sent && match f {
+                    .Text { text } => send_frame(fd, turn, http.WS_OPCODE_TEXT, std.bytes.of_str(text), send_ms),
+                    .Sound { data } => send_frame(fd, turn, http.WS_OPCODE_BINARY, data, send_ms),
+                }
+            }
+            sent = sent && keep_alive(mut heart, answered, fd, turn, send_ms)
+            if !sent || d.is_closing() { line.hang_up() }
+            if frames.is_empty() { std.sys.Clock.sleep(std.time.millis(VOICE_LOOK_MS)) }
+        }
+        if sent { let _ = send_frame(fd, turn, http.WS_OPCODE_CLOSE, if d.is_closing() { [0x03, 0xe9] } else { [0x03, 0xe8] }, send_ms) }
+        talk.join_ok()
+        reader.cancel()
+    }
+}
+
+priv fn talk_on(site: PanelSite, c: VoiceCall, line: hermes.dashboard.VoiceLine, env: std.sys.EnvMap)
+    needs { hermes.dashboard.Outside, std.sys.Fs, std.sys.Clock }
+{
+    provide { std.sys.Env.Fixed(env.clone()) } {
+        // A profile that is not there has no speech provider either.
+        let at = scope_of(site, c.query) catch { _ => own_scope(PanelSite { home: "", ..site.clone() }) }
+        let r = site.question(at, "GET", c.path)
+        hermes.core.each_field(c.query) { key, v => r.query.insert(key.clone(), v.as_str() ?? "") }
+        hermes.dashboard.voice_talk(r, line)
     }
 }
 
@@ -138,10 +243,27 @@ priv fn send_frame(fd: std.os.Fd, turn: std.sync.Semaphore, opcode: u8, payload:
 priv fn read_client(h: hermes.rpc.Host, client: u64, fd: std.os.Fd, turn: std.sync.Semaphore, early: [u8], send_ms: u64, answered: std.sync.Shared<std.sync.Mutex<u64>>)
     needs { hermes.core.Settings, hermes.core.SessionBook, hermes.core.Journal, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
+    read_frames(fd, turn, early, send_ms, answered) { _is_text, bytes => h.receive(client, std.text.from_utf8_lossy(bytes)) }
+}
+
+priv fn read_voice(line: hermes.dashboard.VoiceLine, fd: std.os.Fd, turn: std.sync.Semaphore, early: [u8], send_ms: u64, answered: std.sync.Shared<std.sync.Mutex<u64>>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    read_frames(fd, turn, early, send_ms, answered) { is_text, bytes =>
+        let said: hermes.voice.FromCaller = if is_text { .Text { text: std.text.from_utf8_lossy(bytes) } } else { .Sound { data: bytes.to_vec() } }
+        while !line.offer(said) { std.sys.Clock.sleep(std.time.millis(VOICE_LOOK_MS)) }
+    }
+}
+
+/// Hands every whole message to `take` and answers pings.
+priv fn read_frames(fd: std.os.Fd, turn: std.sync.Semaphore, early: [u8], send_ms: u64, answered: std.sync.Shared<std.sync.Mutex<u64>>, take: |bool, [u8]|)
+    needs { std.sys.Net, std.tasks.Tasks }
+{
     let buf = std.bytes.Bytes.with_capacity(READ_BYTES)
     buf.push_bytes(early)
     // The parts of a message that is not complete.
     let message = std.bytes.Bytes.new()
+    let is_text = true
     loop {
         match http.ws_decode_frame(buf.view_of(), MESSAGE_BYTES) {
             .Incomplete => {
@@ -159,11 +281,12 @@ priv fn read_client(h: hermes.rpc.Host, client: u64, fd: std.os.Fd, turn: std.sy
                         std.sync.Shared.with_mutex(answered) { mut last => last = n }
                     },
                     http.WS_OPCODE_CLOSE => return,
-                    _ => {
+                    code => {
                         if message.len() + frame.payload.len() > MESSAGE_BYTES { return }
+                        if code != http.WS_OPCODE_CONTINUATION { is_text = code == http.WS_OPCODE_TEXT }
                         message.push_bytes(frame.payload)
                         if frame.fin {
-                            h.receive(client, std.text.from_utf8_lossy(message.view_of()))
+                            take(is_text, message.view_of())
                             message.clear()
                         }
                     },

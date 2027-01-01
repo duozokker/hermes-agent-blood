@@ -4,14 +4,21 @@ namespace hermes.server
 priv const PANEL_WORKERS: u64 = 8
 priv const HOSTED_ROOT: str = "/opt/data"
 priv const STATUS_PATH: str = "/api/status"
+/// The WebSockets: the session host's, the two that carry sound, the two of a channel, the terminal and the console.
+priv const SOCKETS: [str; 7] = ["/api/ws", "/api/audio/transcribe-stream", "/api/audio/speak-stream", "/api/pub", "/api/events", TERMINAL, CONSOLE]
 
 /// Everything under `/api/` that is not named here goes through one pattern: a path that is named for one
 /// method answers every other with 405. The open ones are named, because what is open is decided by pattern.
 priv const PANEL_ROUTES: str = """
     GET /login
     GET /auth/login
+    GET /auth/callback
     POST /auth/password-login
     POST /auth/logout
+    GET /auth/native/authorize
+    POST /auth/native/token
+    POST /auth/native/refresh
+    POST /auth/native/logout
     GET /api/auth/providers
     GET /api/auth/me
     POST /api/auth/ws-ticket
@@ -21,6 +28,8 @@ priv const PANEL_ROUTES: str = """
     GET /api/config/schema
     GET /api/model/info
     GET /api/dashboard/themes
+    GET /api/dashboard/plugins
+    GET /api/mcp/oauth/callback/*name
     GET /api/*rest
     POST /api/*rest
     PUT /api/*rest
@@ -34,9 +43,12 @@ priv const PANEL_ROUTES: str = """
 
 priv layer PanelExchange(site: PanelSite, desk: Desk): http.Exchange needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        // A worker cannot hand a connection over, so the socket is answered on the listener itself.
-        b.add_with_plan(.Get, "/api/ws", 0, .Discard)?
-        let id: u32 = 1
+        let id: u32 = 0
+        // A worker cannot hand a connection over, so a socket is answered on the listener itself.
+        for path in SOCKETS {
+            b.add_with_plan(.Get, path, id, .Discard)?
+            id += 1
+        }
         for (method, pattern) in route_lines(PANEL_ROUTES) {
             b.add_with_plan(method, pattern, id, .Worker {})?
             id += 1
@@ -45,16 +57,23 @@ priv layer PanelExchange(site: PanelSite, desk: Desk): http.Exchange needs { std
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         desk.meet(meta.conn_id)
+        // Before anything is asked of the caller: a browser sends no credential along with this question.
+        if preflight(site, req) is .Some(answer) { return .Reply(move answer) }
         desk.warn_mount(req)
         let who = desk.asker(site, meta.conn_id, req)
-        let seen = site.seen_by(who, req)
+        let seen = desk.meet_member(site.seen_by(who, req), req)
         match check_panel(seen, req, is_let_in_by_address(site, desk, req)) {
             .Some(answer) => {
-                if site.is_gated() && answer.status == 401 {
+                if answer.status == 401 && is_for_service(site, req) {
+                    desk.audit(site, who, "token_auth_failure", [("reason", "no_provider_recognises_token"), ("path", raw_path(req))])
+                } else if site.is_gated() && answer.status == 401 {
                     let reason = if caller_of(seen, req) is .Nobody { had_cookie } && had_cookie { "invalid_or_expired_session" } else { "no_cookie" }
                     desk.audit(site, who, "session_rejected", [("reason", reason), ("path", raw_path(req))])
                 }
-                .Reply(move answer)
+                if site.providers.len() == 1 && (answer.header("Location") ?? "").contains("/auth/login?provider=") {
+                    desk.audit(site, who, "login_start", [("provider", site.providers[0].name.clone()), ("reason", "auto_sso")])
+                }
+                .Reply(readable(site, req, move answer))
             },
             .None => .Proceed,
         }
@@ -62,8 +81,8 @@ priv layer PanelExchange(site: PanelSite, desk: Desk): http.Exchange needs { std
 
     /// The socket, and requests no route takes.
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if req.route_pattern() == .Some("/api/ws") { return open_socket(site, desk, desk.asker(site, meta.conn_id, req), req) }
-        .Reply(detail_reply(meta.match_status, if meta.match_status == 405 { "Method Not Allowed" } else { "Not Found" }))
+        if is_one_of(req.route_pattern() ?? "", SOCKETS) { return open_socket(site, desk, desk.asker(site, meta.conn_id, req), req) }
+        .Reply(readable(site, req, detail_reply(meta.match_status, if meta.match_status == 405 { "Method Not Allowed" } else { "Not Found" })))
     }
 
     fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
@@ -72,9 +91,9 @@ priv layer PanelExchange(site: PanelSite, desk: Desk): http.Exchange needs { std
         }
     }
 
-    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
         let (_, fd, early) = http.DetachedConn.into_raw(move detached)
-        desk.admit(Upgraded { fd, early: early.view_of().to_vec() })
+        desk.admit(Upgraded { fd, early: early.view_of().to_vec(), call: desk.called(flight.raw()) })
         .None
     }
 }
@@ -88,10 +107,20 @@ priv layer PanelHandler(site: PanelSite, desk: Desk, h: hermes.rpc.Host, client:
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let who = desk.asker(site, meta.conn_id, req)
-        let seen = site.seen_by(who, req)
+        let seen = desk.meet_member(site.seen_by(who, req), req)
+        // New tokens of an identity provider, for the cookies.
+        let renewed: Option<Member> = .None
+        if caller_of(seen, req) is .Unsure { access, refresh } && !is_one_of(req.route_pattern() ?? "", OPEN_PAGES) && (req.route_pattern() ?? "") != MCP_CALLBACK && !is_for_service(site, req) {
+            let is_public = is_open(site, req)
+            match (try find_out(seen, desk, who, req, access, if is_public { "" } else { refresh })) {
+                .Ok(.Some((m, is_new))) => { if is_new { renewed = .Some(m.clone()) }; seen.member = .Some(m) },
+                .Ok(.None) => if !is_public { return .Reply(readable(site, req, desk.turn_out(seen, who, req))) },
+                .Err(f) => if !is_public { return .Reply(readable(site, req, unreachable_reply(f.message))) },
+            }
+        }
         let answer: http.Response = if is_long_sign_in(req, req.body_bytes().len()) {
             detail_reply(413, "Request body too large")
-        } else if req.body_bytes().len() > MAX_BODY {
+        } else if req.body_bytes().len() > body_limit(req) {
             detail_reply(413, "Request body too large.")
         } else {
             match (provide { std.sys.Env.Fixed(env.clone()) } { try panel_answer(seen, desk, h, client, who, req) }) {
@@ -107,7 +136,11 @@ priv layer PanelHandler(site: PanelSite, desk: Desk, h: hermes.rpc.Host, client:
                 answer = with_session(move answer, s, is_https(site, who, req), seen.mount)
             }
         }
-        .Reply(squeezed(req.header("Accept-Encoding") ?? "", req.header("Range") is .Some(_), move answer))
+        if renewed is .Some(m) {
+            desk.audit(site, who, "refresh_success", [("provider", m.provider.clone()), ("user_id", m.user.clone())])
+            answer = with_member(move answer, m, seen)
+        }
+        .Reply(readable(site, req, squeezed(req.header("Accept-Encoding") ?? "", req.header("Range") is .Some(_), move answer)))
     }
 }
 
@@ -120,8 +153,15 @@ priv fn panel_answer(site: PanelSite, desk: Desk, h: hermes.rpc.Host, client: u6
 {
     let route = "${req.method().name()} ${req.route_pattern() ?? ""}"
     match route {
+        "GET /api/mcp/oauth/callback/*name" => mcp_way_back(req),
         "GET /login" => login_page(site, safe_next(hermes.core.text_or(query_of(req), "next", "")), "", 200),
-        "GET /auth/login" => start_login(site, req),
+        "GET /auth/login" => start_login(site, desk, who, req),
+        "GET /auth/callback" => come_back(site, desk, who, req),
+        "GET /auth/native/authorize" => start_app_login(site, desk, who, req)?,
+        "POST /auth/native/token" => give_tokens(site, desk, who, req)?,
+        "POST /auth/native/refresh" => renew_tokens(site, desk, who, req)?,
+        // Only the gateway's Webapp keeps a list of apps that signed in, and this is the dashboard.
+        "POST /auth/native/logout" => json_reply(200, wrap("revoked", .Bool(false))),
         "POST /auth/password-login" => sign_in(site, desk, who, req),
         "POST /auth/logout" => sign_out(site, desk, who, req),
         "GET /api/auth/providers" => login_providers(site),
@@ -131,12 +171,15 @@ priv fn panel_answer(site: PanelSite, desk: Desk, h: hermes.rpc.Host, client: u6
             let minted = desk.mint_ticket() catch { _ => fail refuse_with(503, "No random numbers for a ticket") }
             o.text("ticket", minted ?? fail refuse_with(503, "Too many open tickets. Try again in half a minute."))
             o.uint("ttl_seconds", TICKET_SECONDS)
-            if site.is_gated() { desk.audit(site, who, "ws_ticket_minted", [("provider", "basic"), ("user_id", match site.login { .Some(l) => l.username.clone(), .None => "" })]) }
+            if site.is_gated() {
+                let (provider, user) = match caller_of(site, req) { .User { who: m } => (m.provider.clone(), m.user.clone()), _ => ("basic", match site.login { .Some(l) => l.username.clone(), .None => "" }) }
+                desk.audit(site, who, "ws_ticket_minted", [("provider", provider), ("user_id", user)])
+            }
             json_reply(200, hermes.core.Obj.done(move o))
         },
         "GET /api/status" => panel_status(site, req)?,
         "GET /page/*path" | "POST /page/*path" => draw_page(site, h, client, req),
-        "GET /" | "GET /*path" => static_page(site, req),
+        "GET /" | "GET /*path" => if path_of(req).starts_with("/dashboard-plugins/") { plugin_file(site, req) } else { static_page(site, req) },
         _ => rest_answer(site, desk, req)?,
     }
 }
@@ -149,14 +192,19 @@ priv fn rest_answer(site: PanelSite, desk: Desk, req: http.Request) -> http.Resp
     let method = if req.method() == .Head { "GET" } else { req.method().name() }
     if path == "/api/env/reveal" && !desk.may_reveal() { fail refuse_with(429, "Too many reveal requests. Try again shortly.") }
     let query = query_of(req)
-    let body = if method == "GET" || req.body_bytes().is_empty() { std.json.Value.Null } else { body_object(req)? }
+    let files: Vec<hermes.dashboard.Upload> = []
+    let mark = if hermes.dashboard.upload_limit(path) is .Some(_) { form_mark(req.header("Content-Type") ?? "") } else { std.Option<str>.None }
+    let body = match mark {
+        .Some(word) => match read_form(word, req.body_bytes()) { .Ok((sent, fields)) => { files = sent.clone(); fields.clone() }, .Err(why) => fail refuse_with(400, why) },
+        .None => if method == "GET" || req.body_bytes().is_empty() { std.json.Value.Null } else { body_object(req)? },
+    }
     let at = scope_of(site, if hermes.core.text_or(body, "profile", "").is_empty() { query } else { body })?
     if "$method $path" == "POST /api/files/ticket" { return file_ticket(site, desk, at, body)? }
     if own_answer(site, at, "$method $path", query, body)? is .Some(done) { return done }
     let params: Vec<(str, str)> = []
     hermes.core.each_field(query) { key, v => params.push((key.clone(), v.as_str() ?? "")) }
     let on_files = ["/api/files", "/api/fs/", "/api/git/", "/api/ops/", "/api/profiles/"].any({ p => path.starts_with(p) })
-    match ask_rest(site, at, method, path, params, body, if on_files { files_root()? } else { "" }) {
+    match ask_rest(site, at, method, path, params, body, if on_files { files_root()? } else { "" }, files, mark is .Some(_)) {
         .Some(reply) if !reply.file.is_empty() => send_file(req, reply),
         .Some(reply) => json_reply(reply.status, reply.body),
         .None => detail_reply(404, "No such API endpoint: $path"),
@@ -179,18 +227,45 @@ priv fn files_root() -> str needs { std.sys.Env, std.sys.Fs } fails { Refused } 
 }
 
 /// Asks the dashboard package on behalf of someone this server let in.
-pub fn ask_rest(site: PanelSite, at: Scope, method: str, path: str, params: Vec<(str, str)>, body: std.json.Value, files: str = "") -> Option<hermes.dashboard.Reply>
+pub fn ask_rest(site: PanelSite, at: Scope, method: str, path: str, params: Vec<(str, str)>, body: std.json.Value, files: str = "", uploads: Vec<hermes.dashboard.Upload> = [], is_form: bool = false) -> Option<hermes.dashboard.Reply>
     needs { hermes.dashboard.Outside, hermes.dashboard.Actions, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process }
 {
-    let query: Map<str, str> = Map.new()
-    for (key, value) in params { query.insert(key.clone(), value.clone()) }
-    hermes.dashboard.answer(hermes.dashboard.Request {
-        method: method.clone(), path: path.clone(), query, body: body.clone(), home: at.home.clone()
-        // Anyone may ask for the status. Where people sign in it does not name folders and processes.
-        gate_passed: path != STATUS_PATH || !site.is_gated()
-        version: site.version.clone(), auth_required: site.is_gated(), serves_spa: !site.static_dir.is_empty()
-        host_role: if site.headless { "serve" } else { "dashboard" }, state_path: at.state_path.clone(), files_root: files.clone()
-    })
+    let r = site.question(at, method, path)
+    for (key, value) in params { r.query.insert(key.clone(), value.clone()) }
+    r.body = body.clone()
+    r.files_root = files.clone()
+    r.uploads = uploads.clone()
+    r.is_form = is_form
+    hermes.dashboard.answer(r)
+}
+
+/// A request to the dashboard package with what this server knows about itself.
+fn PanelSite.question(s: PanelSite, at: Scope, method: str, path: str) -> hermes.dashboard.Request {
+    let providers: Vec<str> = []
+    let issuers: Vec<(str, str)> = []
+    if s.login is .Some(_) { providers.push("basic") }
+    if !s.drain_key.is_empty() { providers.push("drain-secret") }
+    for p in s.providers { providers.push(p.name.clone()); issuers.push((p.name.clone(), p.client.clone())) }
+    if !s.deploy_token.is_empty() { providers.push("session-token") }
+    hermes.dashboard.Request {
+        method: method.clone(), path: path.clone(), home: at.home.clone(), state_path: at.state_path.clone(), launch_home: s.home.clone(), address: s.address.clone()
+        gate_passed: true, version: s.version.clone(), release_date: s.release_date.clone(), bound_host: if s.is_direct { s.host.clone() } else { "" }
+        auth_required: s.is_gated(), auth_providers: move providers, auth_issuers: issuers
+        auth_flows: if !s.is_gated() { [] } else if s.login is .Some(_) || !s.providers.is_empty() { ["cookie", "native_pkce"] } else { ["cookie"] }
+        serves_spa: !s.static_dir.is_empty(), host_role: if s.headless { "serve" } else { "dashboard" }
+    }
+}
+
+/// A file of a page a plugin brings, of the profile the address names. It needs no credential: a browser asks for
+/// scripts and styles without one, so only what a page is made of is given out.
+priv fn plugin_file(site: PanelSite, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let path = path_of(req)
+    let parts = path.split("/")
+    let whose = if parts.len() > 2 && parts[2].starts_with("@") { parts[2][1..parts[2].len()].clone() } else { hermes.core.text_or(query_of(req), "profile", "").trim() }
+    // Whether there is such a profile is nobody's business here.
+    let at = if whose.is_empty() || whose == "current" { own_scope(site) } else { named_scope(site, whose) catch { _ => return detail_reply(404, "Plugin not found") } }
+    let found = hermes.dashboard.plugin_asset(site.question(at, if req.method() == .Head { "GET" } else { req.method().name() }, path))
+    if found.file.is_empty() { json_reply(found.status, found.body) } else { send_file(req, found).with_header("Cache-Control", "no-store, no-cache, must-revalidate") }
 }
 
 /// The routes the dashboard package answers with "not ported yet". Each goes once it is there.
@@ -212,48 +287,68 @@ priv fn own_answer(site: PanelSite, at: Scope, route: str, query: std.json.Value
 }
 
 priv fn login_providers(site: PanelSite) -> http.Response {
-    if site.login is .None {
-        // The token of a deployment is nothing a browser could sign in with.
-        return if site.deploy_token.is_empty() { detail_reply(503, "no auth providers registered") } else { json_reply(200, wrap("providers", hermes.core.list([]))) }
+    let names = login_names(site)
+    // The token of a deployment is nothing a browser could sign in with.
+    if names.is_empty() && site.deploy_token.is_empty() { return detail_reply(503, "no auth providers registered") }
+    let rows: Vec<std.json.Value> = []
+    for name in names {
+        let o = hermes.core.Obj.new()
+        o.text("name", name)
+        o.text("display_name", label_of(site, name))
+        o.flag("supports_password", name == "basic")
+        rows.push(hermes.core.Obj.done(move o))
     }
-    let o = hermes.core.Obj.new()
-    o.text("name", "basic")
-    o.text("display_name", "Username & Password")
-    o.flag("supports_password", true)
-    json_reply(200, wrap("providers", hermes.core.list([hermes.core.Obj.done(move o)])))
+    json_reply(200, wrap("providers", hermes.core.list(rows)))
+}
+
+/// Who a sign-in with the password belongs to: there is one user.
+priv fn password_member(site: PanelSite) -> Member needs { std.sys.Clock } {
+    match site.login { .Some(l) => l.member(l.username), .None => Member { user: "local", name: "Local", provider: "loopback", until: 0 } }
 }
 
 priv fn who_am_i(site: PanelSite, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    let (id, name, provider, until): (str, str, str, u64) = match caller_of(site, req) {
-        .User { name } => (name.clone(), name.clone(), "basic", unix_seconds() + (match site.login { .Some(l) => l.ttl, .None => 0 })),
-        .Lapsed { .. } => match site.login { .Some(l) => (l.username.clone(), l.username.clone(), "basic", unix_seconds() + l.ttl), .None => ("", "", "", 0) },
-        .Deployment => ("deployment-token", "Deployment session token", "session-token", unix_seconds() + 86_400),
-        _ => ("local", "Local", "loopback", 0),
+    let m: Member = match caller_of(site, req) {
+        .User { who } => who.clone(),
+        .Lapsed { .. } if site.login.is_some() => password_member(site),
+        .Deployment => Member { user: "deployment-token", name: "Deployment session token", provider: "session-token", until: unix_seconds() + 86_400 },
+        _ => Member { user: "local", name: "Local", provider: "loopback", until: 0 },
     }
     let o = hermes.core.Obj.new()
-    o.text("user_id", id)
-    o.text("email", "")
-    o.text("display_name", name)
-    o.text("org_id", "")
-    o.text("provider", provider)
-    o.uint("expires_at", until)
+    o.text("user_id", m.user)
+    o.text("email", m.email)
+    o.text("display_name", m.name)
+    o.text("org_id", m.org)
+    o.text("provider", m.provider)
+    o.uint("expires_at", m.until)
     json_reply(200, hermes.core.Obj.done(move o))
+}
+
+/// Asks the identity providers who this is. `true` when the sign-in was renewed for it.
+priv fn find_out(site: PanelSite, desk: Desk, who: Asker, req: http.Request, access: str, refresh: str) -> Option<(Member, bool)>
+    needs { hermes.dashboard.Outside, std.sys.Fs, std.sys.Clock } fails { IdFault }
+{
+    let hint = if req.bearer() is .Some(_) { "" } else { cookie_of(site, req, PROVIDER_COOKIE) }
+    if desk.check_access(site, who, access, hint)? is .Some(m) { return .Some((m.clone(), false)) }
+    match desk.renew_member(site, who, refresh, hint)? { .Some(m) => .Some((m.clone(), true)), .None => .None }
+}
+
+/// The answer when no provider knows the sign-in any more: its cookies go.
+fn Desk.turn_out(d: Desk, site: PanelSite, who: Asker, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let answer = turn_away(site, req, true)
+    if req.bearer() is .Some(_) { return answer }
+    d.audit(site, who, "session_verify_failure", [("reason", "no_provider_recognises")])
+    without_session(move answer, site.mount)
 }
 
 /// Whether the server is there, how the gateway stands and what is asked of a client.
 priv fn panel_status(site: PanelSite, req: http.Request) -> http.Response
     needs { hermes.dashboard.Outside, hermes.dashboard.Actions, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused }
 {
-    let .Some(known) = ask_rest(site, scope_of(site, query_of(req))?, "GET", STATUS_PATH, [], .Null) else { fail refuse_with(503, "Status is not available") }
-    let o = hermes.core.Obj.new()
-    hermes.core.each_field(known.body) { key, v => o.put(key, v.clone()) }
-    let providers: Vec<std.json.Value> = []
-    if site.login is .Some(_) { providers.push(.Str("basic")) }
-    if !site.deploy_token.is_empty() { providers.push(.Str("session-token")) }
-    o.list("auth_providers", move providers)
-    o.list("auth_flows", if site.is_gated() && site.login is .Some(_) { [.Str("cookie")] } else { [] })
-    o.list("profiles", profile_names(site).map({ n => std.json.Value.Str(n.clone()) }))
-    json_reply(known.status, hermes.core.Obj.done(move o))
+    let r = site.question(scope_of(site, query_of(req))?, "GET", STATUS_PATH)
+    // Anyone may ask. What the gateway says in its own words is for those who could ask everything else, too.
+    r.gate_passed = !(caller_of(site, req) is .Nobody { .. })
+    let .Some(known) = hermes.dashboard.answer(r) else { fail refuse_with(503, "Status is not available") }
+    json_reply(known.status, known.body)
 }
 
 /// A file of the built dashboard, its start page for every address inside it, or a line that says what runs here.

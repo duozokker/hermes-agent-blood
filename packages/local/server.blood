@@ -1,0 +1,313 @@
+/// The model server of this program: one task owns it, and everything else asks that task.
+namespace hermes.local
+
+priv const BACKOFF: [u64; 4] = [1, 5, 15, 60]
+/// How long a loaded model may be idle before its memory is given back.
+priv const IDLE_MS: u64 = 900_000
+priv const HOLDS_MEMORY: [str; 4] = ["loaded", "loading", "sleeping", "ready"]
+pub const START_FAILED: str = "The local server could not start — check the local runtime logs"
+
+/// Asks the keeper and waits for its answer.
+fn Desk.order(d: Desk, home: str, wish: Wish) needs { std.sys.Clock } fails { Error } {
+    let number = d.state.with_mutex { mut s =>
+        s.order_count += 1
+        s.orders.push(Order { number: s.order_count, home: home.clone(), wish: wish.clone() })
+        s.order_count
+    }
+    std.sync.Shared.with(d.order_bell) { b => b.release(1) }
+    let until = now_ms() + 300_000
+    while now_ms() < until {
+        let answer: Option<str> = d.state.with_mutex { mut s =>
+            for i in 0..s.answers.len() { if s.answers[i].0 == number { return .Some((s.answers.remove(i) ?? return .None).1.clone()) } }
+            if s.is_closing { .Some("Hermes is closing") } else { .None }
+        }
+        if answer is .Some(why) { if why.is_empty() { return }; fail error(why) }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail error("The local server is still changing state. Try again in a moment.")
+}
+
+fn Desk.answer_order(d: Desk, o: Order, why: str = "") { if o.number > 0 { d.state.with_mutex { mut s => s.answers.push((o.number, why.clone())) } } }
+
+fn Desk.take_order(d: Desk) -> Option<Order> { d.state.with_mutex { mut s => (try s.orders.remove(0)).ok() } }
+
+fn Desk.keep_server(d: Desk) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Stdio } {
+    let next: Option<Order> = .None
+    while !d.is_closing() {
+        if next is .None { next = d.take_order() }
+        match next {
+            .Some(o) => next = d.obey(o),
+            .None => std.sync.Shared.with(d.order_bell) { b => b.acquire(1) },
+        }
+    }
+}
+
+/// Does what is asked while no server runs here. Serves until it ends and answers what is to be done after that.
+fn Desk.obey(d: Desk, o: Order) -> Option<Order> needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Stdio } {
+    let config = d.settings(o.home)
+    let is_forced = false
+    match o.wish {
+        .Stop => {
+            d.answer_order(o, if stop_orphan(d.root) { "" } else { "Another Hermes process owns this server, or its ownership could not be verified" })
+            return .None
+        },
+        .Refresh { needs_engine, only_ours } => {
+            if only_ours || managed(d.root) is .None || (needs_engine && d.engine(config) is .None) { d.answer_order(o); return .None }
+            let _ = stop_orphan(d.root)
+            is_forced = true
+        },
+        .Start { is_forced: forced } => {
+            is_forced = forced
+            if !forced && (!config.enabled || staged_files(d.root).is_empty()) { d.answer_order(o); return .None }
+            if managed(d.root) is .Some(_) {
+                // It serves on without a build to put in its place, and while it knows every model.
+                if d.engine(config) is .None || !are_stale(d.root) { d.answer_order(o); return .None }
+                let _ = stop_orphan(d.root)
+            }
+        },
+    }
+    let ended: Result<Option<Order>, Error> = try d.serve(o, config)
+    match ended {
+        .Ok(next) => next.clone(),
+        .Err(e) => {
+            note(d.root, "local runtime: ${e.message}")
+            d.answer_order(o, if is_forced || o.restarts == 0 { e.message } else { "" })
+            if o.restarts > 0 { d.after_crash(o) } else { .None }
+        },
+    }
+}
+
+/// Waits before the next try, longer each time. An order that comes meanwhile goes first.
+fn Desk.after_crash(d: Desk, o: Order) -> Option<Order> {
+    let wait = BACKOFF[std.num.min(o.restarts, BACKOFF.len() - 1)]
+    let _ = std.sync.Shared.with(d.order_bell) { b => b.acquire_timeout(1, std.time.seconds(wait.to_i64())) }
+    if d.is_closing() { return .None }
+    let next = d.take_order()
+    if next is .Some(_) { return next }
+    .Some(Order { number: 0, home: o.home.clone(), wish: .Start { is_forced: true }, restarts: o.restarts + 1 })
+}
+
+/// Starts the server and looks after it.
+fn Desk.serve(d: Desk, o: Order, config: Settings) -> Option<Order> needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { Error } {
+    let engine = d.engine(config) ?? fail error(NO_ENGINE)
+    let router = d.boot(o.home, config, engine)?
+    d.state.with_mutex { mut s => s.serving = engine.tag() }
+    d.answer_order(o)
+    let next = d.look_after(move router, Order { number: 0, ..o.clone() }, engine)
+    d.state.with_mutex { mut s => s.serving = "" }
+    next
+}
+
+/// Starts the server with a preset for every model. Two programs that start one at the same time do it one by one.
+fn Desk.boot(d: Desk, home: str, config: Settings, engine: Engine) -> Router needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { Error } {
+    let dir = "${d.root}/runtimes/llamacpp"
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail error("cannot write $dir") }
+    let lock = std.sys.Fs.open("$dir/boot.lock", .ReadWriteCreateNoFollow) catch { _ => fail error("cannot write $dir/boot.lock") }
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive) catch { _ => fail error("cannot lock $dir/boot.lock") }
+    if managed(d.root) is .Some(_) { fail error("another Hermes started the server first") }
+    if !engine.is_intact() { fail error("installed tool does not match the lock: llamacpp-${engine.backend}") }
+    let budget = d.budget(config)
+    let most = residents(d.root, d.shelf(), budget, config.models_max, engine.tag())
+    hermes.config.write_file("$dir/presets.ini", d.presets_now(budget, engine.tag()), .Some(0o600u32)) catch { e => fail error(e.message) }
+    let port = if config.port == 0 { available_port(18434u16) catch { _ => fail error("no free port for llama-server") } } else { config.port }
+    let router = start_while(Launch { root: d.root.clone(), profile: .Some(home.clone()), executable: engine.program(), models_max: most, port }, || !d.is_closing())?
+    move router
+}
+
+fn Desk.presets_now(d: Desk, budget: Budget, tag: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    render_presets(presets_of(d.root, d.shelf(), budget, d.machine().free_budget(budget), tag))
+}
+
+fn Desk.look_after(d: Desk, move router: Router, o: Order, engine: Engine) -> Option<Order> needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let idle: Vec<(str, u64, str)> = []
+    let refitted = now_ms()
+    let swept = refitted
+    let began = refitted
+    loop {
+        if d.is_closing() { router.stop(); return .None }
+        if d.take_order() is .Some(next) {
+            match next.wish {
+                .Start { is_forced: _ } => d.answer_order(next),
+                .Stop => { router.stop(); d.answer_order(next); return .None },
+                .Refresh { needs_engine, only_ours: _ } => {
+                    if needs_engine && d.engine(d.settings(next.home)) is .None { d.answer_order(next) }
+                    else { router.stop(); return .Some(Order { wish: .Start { is_forced: true }, ..next.clone() }) }
+                },
+            }
+            continue
+        }
+        if router.has_ended() {
+            router.stop()
+            d.state.with_mutex { mut s => s.serving = "" }
+            // One that ran for ten minutes was no failed start.
+            return d.after_crash(Order { restarts: if now_ms() > began + 600_000 { 0 } else { o.restarts }, ..o.clone() })
+        }
+        let now = now_ms()
+        if now > swept + 120_000 { swept = now; idle = sweep_idle(router.endpoint, idle, now) }
+        if now > refitted + 30_000 { refitted = now; d.refit(router.endpoint, engine, o.home) }
+        let _ = std.sync.Shared.with(d.order_bell) { b => b.acquire_timeout(1, std.time.seconds(1)) }
+    }
+}
+
+/// Plans the windows anew while nothing is loaded: other programs hold more or less of the card by now.
+fn Desk.refit(d: Desk, at: Endpoint, engine: Engine, home: str) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let path = "${d.root}/runtimes/llamacpp/presets.ini"
+    let all = models_of(at) ?? return
+    if all.any({ m => HOLDS_MEMORY.any({ h => h == m.1 }) }) { return }
+    let budget = d.budget(d.settings(home))
+    if d.machine().free_budget(budget) is .None { return }
+    let text = d.presets_now(budget, engine.tag())
+    if text == (std.sys.Fs.read_text(path) ?? "") { return }
+    let again = models_of(at) ?? return
+    if again.any({ m => HOLDS_MEMORY.any({ h => h == m.1 }) }) { return }
+    if (try hermes.config.write_file(path, text, .Some(0o600u32))) is .Ok(_) { let _ = request("${root_of(at)}/models?reload=1", at.api_key) }
+}
+
+pub fn root_of(e: Endpoint) -> str { if e.base_url.ends_with("/v1") { e.base_url[0..e.base_url.len() - 3].clone() } else { e.base_url.clone() } }
+
+/// The path to read a model's own numbers. Without the last word the read would load the model.
+priv fn child_url(e: Endpoint, what: str, model: str) -> str { "${root_of(e)}/$what?model=${quoted(model, false)}&autoload=false" }
+
+/// The models of a server as (id, status); `.None` when it does not answer.
+pub fn models_of(e: Endpoint) -> Option<Vec<(str, str)>> needs { http.Client } {
+    let r = request("${root_of(e)}/models", e.api_key) ?? return .None
+    if r.status != 200 { return .None }
+    let doc = std.json.Value.parse(r.text() ?? "") ?? return .None
+    let out: Vec<(str, str)> = []
+    for m in hermes.core.items_at(doc, "data") { out.push((hermes.core.text_or(m, "id", ""), hermes.core.text_or(hermes.core.at(m, "status") ?? .Null, "value", "unknown"))) }
+    .Some(out)
+}
+
+pub fn unload(e: Endpoint, model: str) needs { http.Client } fails { Error } {
+    let body = hermes.core.Obj.new()
+    body.text("model", model)
+    let r = request("${root_of(e)}/models/unload", e.api_key, .Some(body.encode())) ?? fail error("the local server did not answer")
+    if r.status != 200 { fail error("HTTP Error ${r.status}: ${hermes.core.clip(r.text() ?? "", 200)}") }
+}
+
+/// Gives back the memory of models that were idle for a quarter of an hour. `idle` is (model, since, counters) of the sweep
+/// before; a reply between two sweeps shows in the counters.
+priv fn sweep_idle(e: Endpoint, idle: Vec<(str, u64, str)>, now: u64) -> Vec<(str, u64, str)> needs { http.Client } {
+    let out: Vec<(str, u64, str)> = []
+    for (model, status) in models_of(e) ?? return idle.clone() {
+        if status != "loaded" && status != "ready" && status != "sleeping" { continue }
+        let before: Option<(str, u64, str)> = .None
+        for row in idle { if row.0 == model { before = .Some(row.clone()) } }
+        match counters_of(e, model) {
+            // Nobody knows: neither busy nor idle.
+            .None => if before is .Some(row) { out.push(row.clone()) },
+            .Some((is_busy, counters)) => {
+                if is_busy { continue }
+                let since = match before { .Some((_, at, old)) if old == counters => at, _ => now }
+                if now < since + IDLE_MS || (try unload(e, model)) is .Err(_) { out.push((model.clone(), since, counters.clone())) }
+            },
+        }
+    }
+    out
+}
+
+/// Whether a loaded model works on something, and its token counters.
+priv fn counters_of(e: Endpoint, model: str) -> Option<(bool, str)> needs { http.Client } {
+    let slots = request(child_url(e, "slots", model), e.api_key) ?? return .None
+    if slots.status == 400 { return .Some((false, "")) }
+    if slots.status != 200 { return .None }
+    let rows = hermes.core.Obj.new()
+    rows.put("rows", std.json.Value.parse(slots.text() ?? "") ?? return .None)
+    if hermes.core.items_at(rows.done(), "rows").any({ s => hermes.core.flag_at(s, "is_processing") ?? false }) { return .Some((true, "")) }
+    let metrics = request(child_url(e, "metrics", model), e.api_key) ?? return .None
+    if metrics.status != 200 { return .None }
+    let counters = ""
+    for line in (metrics.text() ?? "").lines() {
+        if line.starts_with("llamacpp:requests_processing") && !(line.ends_with(" 0") || line.ends_with(" 0.0")) { return .Some((true, "")) }
+        if line.starts_with("llamacpp:prompt_tokens_total ") || line.starts_with("llamacpp:tokens_predicted_total ") { counters.push("$line\n") }
+    }
+    .Some((false, counters))
+}
+
+// How far models are that are being loaded
+
+priv const TEXT_SHARE: f64 = 0.85
+
+/// One number over all stages of a load; the text model has most of it.
+pub fn load_percent(stages: Vec<str>, current: str, value: f64) -> u64 {
+    if stages.len() < 2 || !stages.contains(current) { return percent(value) }
+    let extras: u64 = 0
+    for s in stages { if s != "text_model" { extras += 1 } }
+    let each = if extras == 0 { 0.0 } else { (1.0 - TEXT_SHARE) / extras.to_f64() }
+    let at = 0.0
+    for s in stages {
+        let share = if s == "text_model" { TEXT_SHARE } else { each }
+        if s == current { return percent(at + share * value) }
+        at += share
+    }
+    percent(value)
+}
+
+priv fn percent(x: f64) -> u64 { if x <= 0.0 { 0 } else if x >= 1.0 { 100 } else { (x * 100.0 + 0.5).to_u64() } }
+
+fn DeskState.note_load(mut s: DeskState, line: str, now: u64) {
+    if !line.starts_with("data:") { return }
+    let doc = std.json.Value.parse(line[5..].trim()) ?? return
+    let model = hermes.core.text_or(doc, "model", "")
+    let event = hermes.core.text_or(doc, "event", "")
+    let data = hermes.core.at(doc, "data") ?? .Null
+    let is_loading = hermes.core.text_or(data, "status", "") == "loading"
+    let tells = event == "status_change" || event == "model_status"
+    if !tells && event != "model_remove" { return }
+    let old = Loading { model: model.clone() }
+    for l in s.loading { if l.model == model { old = l.clone() } }
+    s.loading.retain({ l => l.model != model })
+    if !tells || !is_loading { return }
+    let progress = hermes.core.at(data, "progress") ?? .Null
+    let current = hermes.core.text_or(progress, "current", "")
+    old.at = now
+    if !current.is_empty() && (hermes.core.at(progress, "value") ?? .Null).as_f64() is .Some(value) {
+        let stages: Vec<str> = []
+        for x in hermes.core.items_at(progress, "stages") { stages.push(x.as_str() ?? "") }
+        old.percent = load_percent(stages, current, value)
+        old.stage = current
+        old.value = value
+    }
+    s.loading.push(old)
+}
+
+/// Listens to the server's own news once somebody looks at the page.
+fn Desk.watch_loads(d: Desk) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    while !d.is_closing() {
+        if d.state.with_mutex({ mut s => s.is_watched }) && managed(d.root) is .Some(e) {
+            d.listen(e)
+            // What a broken line said last cannot be checked.
+            d.state.with_mutex { mut s => s.loading = [] }
+        }
+        std.sys.Clock.sleep(std.time.seconds(3))
+    }
+}
+
+fn Desk.listen(d: Desk, e: Endpoint) needs { http.Client, std.sys.Clock } {
+    let req = http.ClientRequest.get("${root_of(e)}/models/sse").with_timeout(http.ClientTimeout { total_ms: 0, idle_ms: 60_000 }).with_max_response_bytes(1 << 30)
+    for (name, value) in [("Authorization", "Bearer ${e.api_key}"), ("Accept", "text/event-stream")] { req = req.with_header(name, value) ?? return }
+    let response = http.Client.open(req) ?? return
+    let (status, _, body) = http.OpenedResponse.into_parts(move response)
+    defer { http.Client.close_body(move body) ?? () }
+    if status != 200 { return }
+    let rest = ""
+    while !d.is_closing() {
+        let chunk = http.Client.read_body(mut body, 4096) ?? return
+        rest.push(std.text.from_utf8_lossy(chunk.data))
+        while (try rest.split_once("\n")) is .Ok(cut) {
+            let now = now_ms()
+            d.state.with_mutex { mut s => s.note_load(cut.before, now) }
+            rest = cut.after.clone()
+        }
+        if chunk.done { return }
+    }
+}
+
+/// A line in the server's own log.
+priv fn note(root: str, text: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("$root/logs") ?? ()
+    let fd = std.sys.Fs.open("$root/logs/llama-server.log", .Append) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "# $text\n") ?? ()
+}

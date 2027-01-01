@@ -29,9 +29,20 @@ pub fn Profile.peek_session_id(p: Profile, s: Source) -> Option<str> needs { std
     if valid_session_id(id) { .Some(id) } else { .None }
 }
 
+/// Something else ended this conversation, a cleaner of old ones for instance. Its turn writes where nobody reads, so the
+/// next message ends that turn and finds the conversation again. One that went on after a compaction did not end.
+pub fn Profile.is_ended(p: Profile, id: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = hermes.store.open(p.database()) ?? return false
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT end_reason FROM sessions WHERE id=?", [bsqlite.OwnedVal.text(id)]) ?? return false
+    if rows.is_empty() { return false }
+    let reason = rows.rows[0].vals[0].as_str() ?? ""
+    !reason.is_empty() && reason != "compression"
+}
+
 priv enum RouteChange { None, Yolo, Model { session: str, pin: Option<Selection> }, Resume { previous: str, target: str, wide: bool } }
 
-priv fn route_entry(mut db: bsqlite.Database, p: Profile, s: Source, dir: str, key: str, reset: bool, claim: bool, change: RouteChange)
+priv fn route_entry(mut db: bsqlite.Database, p: Profile, s: Source, dir: str, key: str, reset: bool, claim: bool, change: RouteChange, is_heard: bool)
     -> (std.json.Value, bool, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let rows = db.query_params("SELECT entry_json FROM gateway_routing WHERE scope=? AND session_key=?",
         [bsqlite.OwnedVal.text(dir), bsqlite.OwnedVal.text(key)])?
@@ -41,11 +52,17 @@ priv fn route_entry(mut db: bsqlite.Database, p: Profile, s: Source, dir: str, k
     } else {
         let mirror = read_object("$dir/sessions.json") ?? std.json.Value.Null
         entry = mirror.get(key) ?? std.json.Value.Null
+        if entry is .Null { entry = adopt_slack(mut db, p, s, dir, mirror)? }
     }
     let time = std.sys.Clock.wall()
     let iso = std.time.format_rfc3339(time)
     let id = hermes.core.text_or(entry, "session_id", "")
     let row = without(entry, "is_fresh_reset")
+    // Read by the turn that starts the new conversation, and gone after it.
+    if !(hermes.core.flag_at(entry, "is_fresh_reset") ?? false) {
+        row = without(hermes.core.Obj.done(move row), "auto_reset_reason")
+        row = without(hermes.core.Obj.done(move row), "prev_session_id")
+    }
     let parent: Option<str> = .None
     let replace = reset || !valid_session_id(id) || (hermes.core.flag_at(entry, "suspended") ?? false)
     if valid_session_id(id) {
@@ -101,6 +118,11 @@ priv fn route_entry(mut db: bsqlite.Database, p: Profile, s: Source, dir: str, k
         row.text("platform", s.platform)
         row.text("chat_type", s.chat_type)
         row.text("transport_profile", p.name)
+        if replace && !reset && (hermes.core.flag_at(entry, "suspended") ?? false) {
+            row.text("auto_reset_reason", "suspended")
+            let old = hermes.core.text_or(entry, "session_id", "")
+            if !db.query_params("SELECT 1 FROM messages WHERE session_id=? LIMIT 1", [bsqlite.OwnedVal.text(old)])?.is_empty() { row.text("prev_session_id", old) }
+        }
     }
     let had_session = parent.is_some()
     hermes.store.ensure_session(mut db, hermes.store.NewSession {
@@ -127,21 +149,47 @@ priv fn route_entry(mut db: bsqlite.Database, p: Profile, s: Source, dir: str, k
             row.put("model_override",hermes.core.Obj.done(move item))
         }
     }
-    row.text("updated_at", iso)
+    // The program's own news is no sign that somebody uses the chat.
+    if is_heard || replace || hermes.core.text_or(entry,"updated_at","").is_empty() { row.text("updated_at", iso) }
     let result = hermes.core.Obj.done(move row)
     hermes.store.save_route(mut db,dir,key,result)?
     (result, fresh, had_session)
 }
 
+/// The route of a Slack chat from before keys named their workspace. It moves to the first workspace that fits, so that a
+/// second one with the same ids never reads that conversation. Ids of channels repeat across workspaces: a channel moves
+/// only when its route names this workspace.
+priv fn adopt_slack(mut db: bsqlite.Database, p: Profile, s: Source, dir: str, mirror: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    if s.platform != "slack" || s.scope_id.is_empty() { return .Null }
+    let before = s.clone()
+    before.scope_id = ""
+    let key = p.session_key(before)
+    let rows = db.query_params("SELECT entry_json FROM gateway_routing WHERE scope=? AND session_key=?", [bsqlite.OwnedVal.text(dir), bsqlite.OwnedVal.text(key)])?
+    let entry = if rows.is_empty() { mirror.get(key) ?? std.json.Value.Null } else { std.json.Value.parse(rows.rows[0].vals[0].as_str() ?? "") ?? std.json.Value.Null }
+    let id = hermes.core.text_or(entry, "session_id", "")
+    if !valid_session_id(id) { return .Null }
+    let named = hermes.core.text_or(entry.get("origin") ?? std.json.Value.Null, "scope_id", "")
+    if if named.is_empty() { s.chat_type != "dm" } else { named != s.scope_id } { return .Null }
+    // The mirror may keep a route that moved.
+    let taken = db.query_params("SELECT 1 FROM gateway_routing WHERE scope=? AND session_key<>? AND json_extract(entry_json,'$.session_id')=? LIMIT 1",
+        [bsqlite.OwnedVal.text(dir), bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(id)])?
+    if !taken.is_empty() { return .Null }
+    let _ = db.exec_params("DELETE FROM gateway_routing WHERE scope=? AND session_key=?", [bsqlite.OwnedVal.text(dir), bsqlite.OwnedVal.text(key)])?
+    let moved = without(entry, "origin")
+    moved.text("session_key", p.session_key(s))
+    moved.put("origin", s.stored())
+    moved.done()
+}
+
 /// Resolve under the same writer transaction as the reset and new session.
 /// The compatibility mirror must never override a committed database entry.
-pub fn Profile.route_info(p: Profile, s: Source, reset: bool, claim: bool) -> (std.json.Value, bool)
+pub fn Profile.route_info(p: Profile, s: Source, reset: bool, claim: bool, is_heard: bool = true) -> (std.json.Value, bool)
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, bsqlite.Error, hermes.store.Error } {
-    let (entry, fresh, _) = p.resolve_route(s,reset,claim)?
+    let (entry, fresh, _) = p.resolve_route(s,reset,claim,.None,is_heard)?
     (entry, fresh)
 }
 
-priv fn Profile.resolve_route(p: Profile, s: Source, reset: bool, claim: bool, change: RouteChange = .None) -> (std.json.Value, bool, bool)
+priv fn Profile.resolve_route(p: Profile, s: Source, reset: bool, claim: bool, change: RouteChange = .None, is_heard: bool = true) -> (std.json.Value, bool, bool)
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, bsqlite.Error, hermes.store.Error } {
     let path_dir = std.path.join(p.home, "sessions")
     let key = p.session_key(s)
@@ -151,7 +199,7 @@ priv fn Profile.resolve_route(p: Profile, s: Source, reset: bool, claim: bool, c
     let db = hermes.store.open(p.database())?
     defer bsqlite.Database.close(move db)
     let (entry, fresh, previous) = db.transaction_immediate(|mut tx: bsqlite.Database| {
-        route_entry(mut tx, p, s, dir, key, reset, claim, change)?
+        route_entry(mut tx, p, s, dir, key, reset, claim, change, is_heard)?
     })?
     if fresh {
         let id = hermes.core.text_or(entry,"session_id","")
@@ -160,13 +208,17 @@ priv fn Profile.resolve_route(p: Profile, s: Source, reset: bool, claim: bool, c
             chat_type:s.chat_type.clone(),thread:s.thread_id.clone(),user:s.user_id.clone(),origin:.Some(s.json().encode())
         })?
     }
-    if p.setting("write_sessions_json").as_bool() ?? true {
+    if p.flag("write_sessions_json", true) {
         std.sys.Fs.with_lock("$dir/sessions.json.lock", .Exclusive) {
             let path = "$dir/sessions.json"
             if (try read_object(path)) is .Ok(routes) {
                 let index = hermes.core.Obj.new()
                 index.text("_README", "LEGACY MIRROR of the gateway routing index (the primary copy lives in the gateway_routing table in ~/.hermes/state.db). Maps messaging session keys (agent:main:<platform>:...) to active session IDs. This is NOT the session list. ALL sessions (CLI, TUI, and gateway) live in ~/.hermes/state.db and are shown by `hermes sessions list` and `/sessions`. Disable this file with `gateway.write_sessions_json: false` in config.yaml.")
-                hermes.core.each_field(routes) { k, v => if !k.starts_with("_") && k != key { index.put(k, v.clone()) } }
+                hermes.core.each_field(routes) { k, v =>
+                    // A Slack route that got its workspace leaves the old key.
+                    let has_moved = s.platform == "slack" && hermes.core.text_or(v, "session_id", "") == hermes.core.text_or(entry, "session_id", "")
+                    if !k.starts_with("_") && k != key && !has_moved { index.put(k, v.clone()) }
+                }
                 index.put(key, entry.clone())
                 write_private(path, hermes.core.Obj.encode(move index)) ?? ()
             }
@@ -211,8 +263,8 @@ pub fn Profile.personal(p: Profile, s: Source) -> bool {
     if s.chat_type == "dm" {
         return s.platform != "ntfy" && s.platform != "raft" && s.platform != "a2a" && (sender || !s.chat_id.is_empty())
     }
-    sender && (p.setting("group_sessions_per_user").as_bool() ?? true)
-        && ((s.thread_id.is_empty() && s.prospective_thread_id.is_empty()) || (p.setting("thread_sessions_per_user").as_bool() ?? false))
+    sender && p.flag("group_sessions_per_user", true)
+        && ((s.thread_id.is_empty() && s.prospective_thread_id.is_empty()) || p.flag("thread_sessions_per_user", false))
 }
 
 pub fn yolo_enabled(entry: std.json.Value) -> bool {

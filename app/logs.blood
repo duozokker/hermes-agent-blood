@@ -1,9 +1,9 @@
 /// What the program writes into `logs/agent.log`, `logs/errors.log`, `logs/gateway.log` and `logs/gui.log`, in upstream's words.
 namespace hermes
 
-/// Every line on its way into a log file goes through the redaction rules of the profile.
+/// Every line on its way into a log file goes through the redaction rules of the profile, also when `security.redact_secrets` is off.
 pub layer HiddenKeys(redactor: hermes.safety.Redactor): hermes.config.Redactor {
-    fn clean(text: str) -> str { hermes.safety.redact(redactor, text) }
+    fn clean(text: str) -> str { hermes.safety.redact_log(redactor, hermes.safety.redact(redactor, text, hermes.safety.Reading { force: true })) }
 }
 
 /// The settings of `logging.*`; an unreadable logs folder must not keep the program from starting.
@@ -23,33 +23,45 @@ priv fn log_preview(text: str, most: u64) -> str {
     if line.char_count() <= most { line } else { "${hermes.store.take_chars(line, most)}..." }
 }
 
-/// Counts and times the calls of one turn to the model, and says why one failed.
-priv layer ModelLog(session: str, provider: str): hermes.core.Model needs { hermes.core.Model, std.Log, std.sys.Clock } {
-    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+/// Every request to a model with its size and time, counted by session, a failed one with how far its answer came. A
+/// person sees one short line about a failure at most, and none when the next try worked.
+pub layer LoggedWire: hermes.llm.Wire needs { hermes.llm.Wire, std.Log, std.sys.Clock } {
+    let answered: std.sync.Mutex<Map<str, u64>> = std.sync.Mutex.new(Map.new<str, u64>())
 
-    fn send(req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
-        let n = calls.fetch_add(1, std.sync.Ordering.Relaxed) + 1
+    fn send(target: hermes.llm.ResolvedRoute, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
         let timer = std.time.Timer.start()
-        match (try hermes.core.Model.send(req, on)) {
-            .Ok(reply) => {
-                let u = reply.usage
-                let input = u.input + u.cache_read + u.cache_write
+        let (pieces, first): (u64, u64) = (0, 0)
+        let sent = try hermes.llm.Wire.send(target, req, { d =>
+            if pieces == 0 { first = timer.elapsed_ms() }
+            pieces += 1
+            on(d)
+        })
+        let session = target.route.session.clone()
+        let took = "latency=${seconds_text(timer.elapsed_ms(), 1)}s"
+        let ttft = if pieces == 0 { "-" } else { "${seconds_text(first, 1)}s" }
+        match sent {
+            .Ok(r) => {
+                let u = r.usage
+                let n = answered.with { mut all => let next = (all.lookup(session) ?? 0) + 1; let _ = all.insert(session.clone(), next); next }
+                let cache = if u.cache_read > 0 && u.input > 0 { " cache=${u.cache_read}/${u.input} (${u.cache_read * 100 / u.input}%)" } else { "" }
                 std.Log.log(.Info, "agent.conversation_loop",
-                    "API call #$n: model=${reply.served_model ?? req.model.clone()} provider=$provider in=$input out=${u.output} total=${input + u.output} latency=${seconds_text(timer.elapsed_ms(), 1)}s",
+                    "API call #$n: model=${r.served_model ?? req.model.clone()} provider=${target.provider} in=${u.input} out=${u.output} total=${u.input + u.output} $took$cache ttft=$ttft",
                     [.Str("session", session)])
-                reply
+                r.clone()
             },
             .Err(e) => {
+                let what = if pieces > 0 { "Stream drop" } else { "API call failed" }
+                let status = if e.status == 0 { "-" } else { "${e.status}" }
                 if e.kind != .Cancelled {
-                    let status = if e.status == 0 { "" } else { " status=${e.status}" }
                     std.Log.log(.Warn, "agent.conversation_loop",
-                        "API call failed (call #$n) error_type=${e.kind}$status provider=$provider model=${req.model} summary=${log_preview(e.message, 500)}",
+                        "$what: error_type=${hermes.core.case_name("${e.kind}")} http_status=$status provider=${target.provider} model=${req.model} host=${hermes.llm.route_host(target.route.base_url)} chunks=$pieces $took ttft=$ttft summary=${log_preview(e.message, 500)}",
                         [.Str("session", session)])
                 }
-                fail e
+                fail e.clone()
             },
         }
     }
+    ..
 }
 
 /// A provider that fails, retries or gives up belongs in `errors.log` too, long before the turn is over.
@@ -84,21 +96,26 @@ fn log_turn_start(i: hermes.prompt.Inputs, text: str, history: u64) needs { std.
         [.Str("session", i.session_id)])
 }
 
-fn log_turn_end(r: hermes.agent.TurnResult, opts: hermes.agent.TurnOptions, history: Vec<hermes.core.Message>) needs { std.Log } {
+/// Every end of a turn with its reason, a failed one with what went wrong. `background` is set for a turn beside the conversation.
+fn log_turn_end(r: hermes.core.TurnReport, opts: hermes.agent.TurnOptions, history: Vec<hermes.core.Message>, background: str) needs { std.Log } {
     let tools: u64 = 0
     for m in history { if !m.tool_calls.is_empty() { tools += 1 } }
     let budget = if opts.max_iterations is .Some(n) { "$n" } else { "unlimited" }
-    if r.error is .Some(e) {
-        std.Log.log(.Error, "agent.conversation_loop", "Turn failed: ${log_preview(e.message, 500)} | provider=${opts.provider} model=${opts.model}", [.Str("session", opts.session_id)])
+    let reason = if r.exit_reason.is_empty() { r.reason.clone() } else { r.exit_reason.clone() }
+    let origin = if background.is_empty() { "" } else { " origin=${background.split(":")[0]}" }
+    if r.ending == .Failed && !r.error.is_empty() {
+        std.Log.log(.Error, "agent.conversation_loop", "Turn failed: ${log_preview(r.error, 500)} | provider=${opts.provider} model=${opts.model}", [.Str("session", opts.session_id)])
     }
     std.Log.log(.Info, "agent.conversation_loop",
-        "Turn ended: reason=${r.reason} model=${opts.model} api_calls=${r.model_calls}/$budget tool_turns=$tools response_len=${r.answer.char_count()} session=${opts.session_id}",
+        "Turn ended: reason=$reason model=${opts.model} api_calls=${r.calls}/$budget tool_turns=$tools response_len=${r.text.char_count()} session=${opts.session_id}$origin",
         [.Str("session", opts.session_id)])
 }
 
 /// The arrival of a message and its answer, for the file of the gateway (`gateway.run`) or of the desktop's backend.
 pub layer TurnsLog(target: str): hermes.core.Turns needs { hermes.core.Turns, std.Log, std.sys.Clock } {
     fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        // Subagents are not a message that came in.
+        if !turn.background.is_empty() { return hermes.core.Turns.run(turn) }
         let timer = std.time.Timer.start()
         std.Log.log(.Info, target, "inbound message: platform=${turn.platform} session=${turn.session_id} msg_len=${turn.text.char_count()}")
         let r = hermes.core.Turns.run(turn)
@@ -116,4 +133,76 @@ pub layer TurnsLog(target: str): hermes.core.Turns needs { hermes.core.Turns, st
 fn gateway_says(level: std.log.Level, text: str) needs { std.Log, std.sys.Stdio } {
     std.sys.Stdio.eprintln(text)
     std.Log.log(level, "gateway.run", text)
+}
+
+/// Why the gateway did not start, for `gateway.log`, before the layers of the gateway exist.
+fn gateway_refuses(start: Startup, text: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    let redactor = provide { hermes.config.LoadedSettings(start.settings) } { safety_redactor(start, []) ?? return }
+    provide { std.Log.Null, HiddenKeys(redactor), hermes.config.LogFiles(log_files(start, .Gateway)) } {
+        std.Log.log(.Warn, "gateway.run", text)
+    }
+}
+
+/// Settings that are ignored because of what they say. Told once, when the program starts.
+fn log_ignored_settings(settings: std.json.Value) needs { std.Log } {
+    let said = hermes.core.at(hermes.core.at(settings, "model") ?? .Null, "streaming") ?? .Null
+    let word = std.text.ascii_lower_str((said.as_str() ?? said.encode()).trim())
+    if !hermes.llm.wire.one_of(word, ["true", "1", "yes", "on", "false", "0", "no", "off", "null"]) {
+        std.Log.log(.Warn, "agent.agent_init", "Invalid model.streaming='$word'; expected a boolean. Using streaming (default).")
+    }
+    let length = std.text.ascii_lower_str(hermes.core.text_or(hermes.core.at(settings, "agent") ?? .Null, "text_verbosity", "").trim())
+    if !hermes.llm.wire.one_of(length, ["", "low", "medium", "high"]) {
+        std.Log.log(.Warn, "agent.agent_init", "Unknown agent.text_verbosity '$length'; expected low, medium or high — ignoring")
+    }
+    let size = hermes.core.at(hermes.core.at(settings, "compression") ?? .Null, "codex_responses_compact_threshold") ?? .Null
+    if !(size is .Null) && hermes.llm.native_number(size).is_none() {
+        std.Log.log(.Warn, "agent.agent_init", "Invalid compression.codex_responses_compact_threshold=${size.encode()}; using the automatic threshold derived from local compression.")
+    }
+}
+
+test "the end of a turn is in the log files, a failure in both, and no key in either" {
+    provide { std.sys.Host } { provide { hermes.core.Settings.None, std.sys.Env.Empty, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("logs")?
+        defer t.close_quiet()
+        let r = hermes.safety.Redactor.load(["quiet-secret-value"], [t.path()])?
+        provide { HiddenKeys(r), hermes.config.LogFiles(hermes.config.log_plan(t.path(), .Null, .Plain)) } {
+            let failed = hermes.core.TurnReport { ending: .Failed, error: "bad key quiet-secret-value\nand sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", exit_reason: "auth", calls: 3 }
+            log_turn_end(failed, hermes.agent.TurnOptions { model: "m", session_id: "s1" }, [], "review:abc")
+            log_ignored_settings(std.json.Value.parse(r#"{"model":{"streaming":"maybe"},"agent":{"text_verbosity":"chatty"},"compression":{"codex_responses_compact_threshold":-5}}"#)?)
+        }
+        let all = std.sys.Fs.read_text(std.path.join(t.path(), "logs/agent.log"))?
+        let bad = std.sys.Fs.read_text(std.path.join(t.path(), "logs/errors.log"))?
+        assert all.contains("[s1] agent.conversation_loop: Turn ended: reason=auth model=m api_calls=3/unlimited tool_turns=0 response_len=0 session=s1 origin=review") && !bad.contains("Turn ended")
+        assert all.contains("Turn failed: bad key") && bad.contains("Turn failed: bad key") && bad.contains("Invalid model.streaming='maybe'") && bad.contains("agent.text_verbosity 'chatty'") && bad.contains("codex_responses_compact_threshold=-5;")
+        assert !all.contains("quiet-secret-value") && !all.contains("sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+    } }
+}
+
+/// Fails in the middle of its first answer, then answers.
+priv layer Shaky: hermes.llm.Wire {
+    let asked: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    fn send(_target: hermes.llm.ResolvedRoute, _req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        let turn = asked.with { mut n => n += 1; n }
+        if turn == 3 { fail hermes.core.ModelError { kind: .Auth, status: 401, message: "bad key quiet-secret-value" } }
+        let _ = on(.Text { value: "a" })
+        if turn == 1 { fail hermes.core.ModelError { kind: .Network, message: "connection\nreset" } }
+        hermes.core.ModelReply { message: hermes.core.Message.text(.Assistant, "a"), finish: .Stop, usage: hermes.core.Usage { input: 100, output: 5, cache_read: 75 } }
+    }
+}
+
+test "each request to a model is in the log, a dropped one with how far it came" {
+    provide { std.sys.Host } { provide { hermes.core.Settings.None, std.sys.Env.Empty, std.Log.Null } {
+        let t = std.r#test.TempDir.with_prefix("logs")?
+        defer t.close_quiet()
+        let r = hermes.safety.Redactor.load(["quiet-secret-value"], [t.path()])?
+        provide { HiddenKeys(r), hermes.config.LogFiles(hermes.config.log_plan(t.path(), .Null, .Plain)), Shaky, LoggedWire } {
+            let target = hermes.llm.ResolvedRoute { provider: "acme", model: "m1", route: hermes.llm.Route { base_url: "https://user:pw@api.acme.test/v1", session: "s1" }, mode: .ChatCompletions }
+            for _ in 0..3 { let _ = try hermes.llm.Wire.send(target, hermes.core.ModelRequest { model: "m1", messages: [] }, { _ => true }) }
+        }
+        let all = std.sys.Fs.read_text(std.path.join(t.path(), "logs/agent.log"))?
+        assert all.contains("Stream drop: error_type=Network http_status=- provider=acme model=m1 host=api.acme.test chunks=1 ") && all.contains("summary=connection reset")
+        assert all.contains("[s1] agent.conversation_loop: API call #1: model=m1 provider=acme in=100 out=5 total=105 ") && all.contains(" cache=75/100 (75%)")
+        assert all.contains("API call failed: error_type=Auth http_status=401 ") && all.contains("chunks=0") && all.contains("ttft=-") && !all.contains("quiet-secret-value")
+    } }
 }

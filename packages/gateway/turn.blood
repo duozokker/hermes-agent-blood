@@ -10,6 +10,10 @@ pub struct Failure {
     pub message: str
     pub retryable: bool = false
     pub since: f64 = 0.0
+    /// How often in a row it was tried in vain.
+    pub attempts: u64 = 0
+    /// `/platforms pause`: it waits for `/platforms resume`.
+    pub paused: bool = false
 }
 
 /// Another gateway holds this channel's account or this identity.
@@ -48,7 +52,12 @@ pub layer ChatStage(state: std.sync.Shared<std.sync.Mutex<Gateway>>): hermes.cor
                     let is_open = msg.private_reply.is_none() && !hermes.core.Hooks.has("transform_llm_output")
                     let streams = is_open && g.profile.streaming(msg.source.platform)
                     let comments = streams || (is_open && g.profile.comments(msg))
+                    if event is .Reasoning(piece) {
+                        if g.active[i].thought_over { g.active[i].thinking = ""; g.active[i].thought_over = false }
+                        g.active[i].thinking.push(piece)
+                    }
                     if event is .ToolStarted { call_id: _, name, arguments } {
+                        g.active[i].thought_over = true
                         if comments {
                             // Words that were never shown while they grew go out now: tool lines belong below them.
                             let is_late = g.active[i].stream.preview.is_empty() && !g.active[i].stream.draft.trim().is_empty()
@@ -71,6 +80,8 @@ pub layer ChatStage(state: std.sync.Shared<std.sync.Mutex<Gateway>>): hermes.cor
                         let _ = msg.output(.Notice, g.profile.redact(text, false), "")
                         return
                     }
+                    if event is .Notice(text) && !msg.source.is_private() && is_for_owner(text) { return }
+                    if event is .Notice(text) && g.profile.hides(msg.source.platform, text) { return }
                     if event is .Text(piece) && !streams {
                         // Not shown while it grows, but as a message of its own when a tool call follows.
                         if comments { g.active[i].stream.draft.push(piece) }
@@ -97,6 +108,16 @@ pub layer ChatStage(state: std.sync.Shared<std.sync.Mutex<Gateway>>): hermes.cor
         }
     }
 
+    fn stop_reason(turn_id: str) -> str {
+        std.sync.Shared.with_mutex(state) { mut g =>
+            for a in g.active {
+                if a.id != turn_id { continue }
+                return if a.timed_out { "gateway inactivity watchdog" } else if a.queue.is_empty() { hermes.core.STOP_REQUESTED.clone() } else { hermes.core.NEW_MESSAGE.clone() }
+            }
+            "gateway shutdown"
+        }
+    }
+
     fn followed_up(turn_id: str) -> bool {
         std.sync.Shared.with_mutex(state) { mut g =>
             for a in g.active { if a.id == turn_id { return a.stopped && !a.timed_out && !a.queue.is_empty() } }
@@ -108,6 +129,9 @@ pub layer ChatStage(state: std.sync.Shared<std.sync.Mutex<Gateway>>): hermes.cor
         std.sync.Shared.with_mutex(state) { mut g =>
             for i in 0..g.active.len() {
                 if g.active[i].id == turn_id && !g.active[i].stopped {
+                    // What the model said before the correction is a message of its own.
+                    if g.active[i].hurry && !g.active[i].stream.preview.is_empty() { g.active[i].stream.cut(g.profile, g.active[i].message.clone()) }
+                    g.active[i].hurry = false
                     let words = g.active[i].take_steer(g.profile)
                     if words.is_none() { g.active[i].activity.next_call() }
                     return words
@@ -115,6 +139,10 @@ pub layer ChatStage(state: std.sync.Shared<std.sync.Mutex<Gateway>>): hermes.cor
             }
             Option.None
         }
+    }
+
+    fn hurried(turn_id: str) -> bool {
+        std.sync.Shared.with_mutex(state) { mut g => g.active.any({ a => a.id == turn_id && !a.stopped && a.hurry }) }
     }
 
     fn approve(turn_id: str, command: str, rule: str, why: str) -> hermes.core.Approval {
@@ -199,6 +227,18 @@ pub layer ChatStage(state: std.sync.Shared<std.sync.Mutex<Gateway>>): hermes.cor
     fn ask_secret(_turn_id: str, _prompt: str) -> Option<str> { .None }
 }
 
+/// A chat only its owner reads. One that all share is none, even when its platform calls it a direct one.
+pub fn Source.is_private(s: Source) -> bool {
+    !s.shared_session && (s.chat_type == "dm" || s.chat_type == "private" || s.chat_type == "direct" || s.chat_type.is_empty())
+}
+
+/// Warnings about a full conversation name counts and commands that only its owner can do something with. Words that
+/// merely sound like them are not held back.
+pub fn is_for_owner(text: str) -> bool {
+    (text.starts_with("⚠ Context is over the compression threshold (~") && text.ends_with(" Run /new to start a fresh session or /compress to retry immediately."))
+        || (text.starts_with("⚠ Automatic summaries keep refilling: the last ") && text.ends_with(" Run /compress <topic> for a narrower summary, or /new for a fresh handoff."))
+}
+
 pub fn drive(state: std.sync.Shared<std.sync.Mutex<Gateway>>, record: std.json.Value) -> u8
     needs { hermes.core.HostMethods, hermes.terminal.ChatJobs, Models, hermes.core.SideModel, std.sys.Stdio, Adapter, Inbox, Speech, hermes.core.Hooks, hermes.core.CommandGuard, hermes.core.Turns, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
     let requests = std.sync.Channel.unbounded<hermes.core.TurnRequest>()
@@ -244,9 +284,11 @@ pub fn drive(state: std.sync.Shared<std.sync.Mutex<Gateway>>, record: std.json.V
             if instant >= next_check {
                 next_check = instant + 1000000000
                 std.sync.Shared.with_mutex(state) { mut g =>
+                    g.settle_owed()
                     g.check_stalls(instant)
                     g.check_idle(instant)
                     g.heartbeat(instant)
+                    g.fade(instant)
                     g.warn_restart(instant)
                 }
             }
@@ -256,11 +298,12 @@ pub fn drive(state: std.sync.Shared<std.sync.Mutex<Gateway>>, record: std.json.V
             }
             if instant >= next_wake {
                 next_wake = instant + 5_000_000_000
-                std.sync.Shared.with_mutex(state) { mut g => g.wake() }
+                std.sync.Shared.with_mutex(state) { mut g => g.wake(); g.look_for_rest() }
             }
             if instant >= next_prune {
                 next_prune = instant + 3600_000_000_000
                 forget_old_chats(std.sync.Shared.with_mutex(state) { mut g => g.profile.clone() })
+                std.sync.Shared.with_mutex(state) { mut g => g.warn_grants() }
             }
             if !concurrent { run_errand(state) }
             if instant >= next_pulse && !home.is_empty() {
@@ -268,7 +311,7 @@ pub fn drive(state: std.sync.Shared<std.sync.Mutex<Gateway>>, record: std.json.V
                 heartbeat(home)
             }
             let next = std.sync.Shared.with_mutex(state) { mut g =>
-                for j in 0..g.active.len() { g.active[j].flush_progress(instant) }
+                for j in 0..g.active.len() { g.active[j].flush_progress(instant); g.active[j].flush_answer(g.profile, instant) }
                 if g.is_forced && !g.closing { g.shut_down(instant) }
                 g.cut_turns(instant)
                 g.sync_platforms(channels, failures)
@@ -318,6 +361,8 @@ pub fn drive(state: std.sync.Shared<std.sync.Mutex<Gateway>>, record: std.json.V
                 let typed = g.typed.clone()
                 g.typed.clear()
                 for m in typed { g.receive(m) }
+                g.tell_learned()
+                g.tell_receipts()
                 match input {
                     .Message(m) => {
                         g.draining = external
@@ -378,10 +423,29 @@ priv fn keep_typing(state: std.sync.Shared<std.sync.Mutex<Gateway>>, quiet: std.
     }
 }
 
+/// The turn with words in place of its pictures; `.None` after `/stop`, which a side model that hangs must not outlive.
+/// A function of its own: the compiler refuses two forks in one.
+priv fn told_sights(state: std.sync.Shared<std.sync.Mutex<Gateway>>, id: str, p: Profile, m: Inbound, turn: hermes.core.TurnRequest, words: str)
+    -> Option<hermes.core.TurnRequest> needs { hermes.core.SideModel, std.sys.Fs, std.tasks.Tasks } {
+    hermes.core.beside({ => Option.Some(p.described(turn.clone(), m, words)) }, { =>
+        std.tasks.sleep(std.time.millis(50)) ?? ()
+        if running(state,id) { .None } else { Option.Some(Option.None) }
+    })
+}
+
+/// What the references of a message bring along. A page that hangs must not outlive `/stop` either.
+priv fn brought_along(state: std.sync.Shared<std.sync.Mutex<Gateway>>, id: str, m: Inbound, turn: hermes.core.TurnRequest) -> Attached
+    needs { hermes.core.HostMethods, std.tasks.Tasks } {
+    hermes.core.beside({ => m.attached(turn) }, { =>
+        std.tasks.sleep(std.time.millis(50)) ?? ()
+        if running(state,id) { .None } else { Option.Some(Attached.Nothing) }
+    })
+}
+
 /// Network calls belong to the turn task. The inbox must stay available for /stop.
 priv fn execute(state: std.sync.Shared<std.sync.Mutex<Gateway>>, move turn: hermes.core.TurnRequest)
     -> (str, hermes.core.TurnReport)
-    needs { hermes.core.Turns, Speech, Adapter, hermes.core.CommandGuard, hermes.core.SideModel, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    needs { Models, hermes.core.Turns, hermes.core.HostMethods, Speech, Adapter, hermes.core.CommandGuard, hermes.core.SideModel, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let source: Option<(Profile,Inbound)> = std.sync.Shared.with_mutex(state) { mut g =>
         for a in g.active {
             if a.id == turn.turn_id && !a.stopped { return Option.Some((g.profile.clone(),a.message.clone())) }
@@ -392,9 +456,25 @@ priv fn execute(state: std.sync.Shared<std.sync.Mutex<Gateway>>, move turn: herm
     let interrupted = hermes.core.TurnReport { ending: .Interrupted }
     let .Some((p,m)) = source else { return (id,interrupted) }
     let request = turn.clone()
+    let words = m.text.clone()
     if m.voice {
-        request.text = p.turn_text(m, p.transcript(m, m.text))
+        words = p.transcript(m, m.text)
+        request.text = p.turn_text(m, words)
         if !running(state,id) { return (id,interrupted) }
+    }
+    if !request.attachments.is_empty() {
+        let used = p.default_model()
+        if !request.model.is_empty() { used.model = request.model.clone() }
+        if !request.provider.is_empty() { used.provider = request.provider.clone() }
+        if !p.sees(used.provider, used.model) {
+            let .Some(told) = told_sights(state,id,p,m,request,words) else { return (id,interrupted) }
+            request = told.clone()
+        }
+    }
+    match brought_along(state,id,m,request) {
+        .Context(text) => request.text.push(text),
+        .Refused(why) => return (id,hermes.core.TurnReport { ending: .Answered, text: why.clone() }),
+        .Nothing => {},
     }
     let notes = provide { TurnWatch(state, id.clone()) } { p.hygiene(m.source, request) ?? [] }
     if !m.source.is_bot && m.private_reply.is_none() { for note in notes { let _ = m.output(.Notice, note, "") } }
@@ -408,11 +488,12 @@ priv fn execute(state: std.sync.Shared<std.sync.Mutex<Gateway>>, move turn: herm
         if spoke { mode = "off" }
         if mode == "all" || (m.voice && mode == "voice_only") {
             let ctx = hermes.core.ToolContext { session_id: turn.session_id.clone(), platform: turn.platform.clone(), call_id: id.clone(), workdir: turn.workdir.clone() }
-            let audio = Speech.speak(p,ctx,p.redact(report.text,false))
+            let spoken = Speech.speak(p,ctx,p.redact(report.text,false))
             std.sync.Shared.with_mutex(state) { mut g =>
                 for i in 0..g.active.len() {
-                    if g.active[i].id == id && !g.active[i].stopped { g.active[i].audio = audio.clone() }
+                    if g.active[i].id == id && !g.active[i].stopped { g.active[i].audio = spoken.files.clone() }
                 }
+                g.voice_failed(m, spoken.failure)
             }
         }
     }

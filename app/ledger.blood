@@ -1,0 +1,289 @@
+/// Background subagents are written down in the session store while they work, so that a result outlives the program
+/// that waited for it, and so that a session hears what became of its subagents when the program was cut off.
+namespace hermes
+
+/// The chat a unit was started from, in the facts of its request and in its row.
+const CHAT_FACT: str = "chat"
+
+struct LedgerPlace {
+    path: str
+    pid: u64
+    started: u64
+    /// Never written down.
+    keys: Vec<str> = []
+    /// For how long and how many finished subagents can be continued.
+    limits: hermes.store.SubagentLimits = hermes.store.SubagentLimits {}
+}
+
+fn ledger_place(path: str, keys: Vec<str>) -> LedgerPlace needs { std.sys.Fs, std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    LedgerPlace { path: path.clone(), pid: pid.to_u64(), started: hermes.gateway.start_time(pid.to_u64()) ?? 0, keys: keys.clone() }
+}
+
+/// Runs `work` on the store. What fails there costs the memory of a unit, never the unit.
+priv fn with_ledger<T>(p: LedgerPlace, move fallback: T, work: |mut bsqlite.Database| -> T from { work }) -> T needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = hermes.store.open(p.path) ?? return fallback
+    defer bsqlite.Database.close(move db)
+    work(mut db)
+}
+
+/// Place over `Subagents.Live`.
+layer Ledger(p: LedgerPlace): hermes.agent.Subagents needs { hermes.agent.Subagents, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn start(units: Vec<hermes.agent.Unit>, limit: u64) -> bool {
+        let rows: Vec<hermes.store.Delegation> = []
+        let ids: Vec<str> = []
+        for u in units {
+            let chat = hermes.core.at(u.request.facts, CHAT_FACT)
+            if chat.is_none() && !["cli", "tui", "gui", "tool", "oneshot"].to_vec().contains(u.request.platform) { continue }
+            let task = std.json.Value.parse(hide_keys(u.record().encode(), p.keys)) ?? .Null
+            if chat is .Some(source) { task = hermes.config.with_field(task, CHAT_FACT, source) }
+            rows.push(hermes.store.Delegation { id: u.id.clone(), origin: if chat.is_some() { "gateway" } else { u.request.platform.clone() }, session_id: u.session_id.clone(), parent: .Some(u.session_id.clone()), pid: p.pid.to_i64(), started: p.started.to_i64(), task })
+            ids.push(u.id.clone())
+        }
+        if !rows.is_empty() { with_ledger(p, ()) { mut db =>
+            let _: Option<()> = try hermes.store.dispatch(mut db, rows)
+            let _: Option<()> = try hermes.store.prune_delegations(mut db)
+        } }
+        if hermes.agent.Subagents.start(units.map({ u => chatless(u) }), limit) { return true }
+        if !ids.is_empty() { with_ledger(p, ()) { mut db => let _: Option<()> = try hermes.store.withdraw_delegations(mut db, ids) } }
+        false
+    }
+    fn record(unit: str, entry: std.json.Value) {
+        let kept = std.json.Value.parse(hide_keys(entry.encode(), p.keys)) ?? return
+        with_ledger(p, ()) { mut db => let _: Option<()> = try hermes.store.record_delegated(mut db, unit, kept) }
+    }
+    fn finish(unit: str, report: hermes.agent.Report) {
+        hermes.agent.Subagents.finish(unit, report)
+        if !(report.event is .Object { .. }) { return }
+        let event = std.json.Value.parse(hide_keys(report.event.encode(), p.keys)) ?? return
+        let state = hermes.core.text_or(event, "status", "completed")
+        let _ = with_ledger(p, false) { mut db => hermes.store.complete_delegation(mut db, unit, state, event, event) ?? false }
+    }
+    fn enlist(members: Vec<hermes.agent.Member>) -> bool {
+        if !hermes.agent.Subagents.enlist(members) { return false }
+        for m in members {
+            let .Some(past) = m.past else { continue }
+            if !keep_child(p, past, .Running) {
+                for other in members { hermes.agent.Subagents.leave(other.id, .None) }
+                return false
+            }
+        }
+        true
+    }
+    fn leave(id: str, past: Option<hermes.agent.Past>) {
+        hermes.agent.Subagents.leave(id, past)
+        match past {
+            .Some(found) => { let _ = keep_child(p, found, hermes.store.parse_subagent_state(found.state) ?? .Resumable) },
+            .None => {
+                // It never began: what an earlier run left can still be continued.
+                let row = with_ledger(p, Option<hermes.store.SubagentRecord>.None) { mut db => hermes.store.get_subagent(mut db, id) ?? .None } ?? return
+                if row.state != .Running || row.owner_pid != .Some(p.pid.to_i64()) { return }
+                if hermes.agent.Past.from_record(id, row.document) is .Some(old) { let _ = keep_child(p, old, .Resumable) }
+            },
+        }
+    }
+    fn past(id: str) -> Option<hermes.agent.Past> {
+        if hermes.agent.Subagents.past(id) is .Some(own) { return .Some(own) }
+        let row = with_ledger(p, Option<hermes.store.SubagentRecord>.None) { mut db => hermes.store.apply_subagent_limits(mut db, p.limits, .Some(id.clone())) ?? .None } ?? return .None
+        if row.state == .Expired { return .None }
+        let past = hermes.agent.Past.from_record(id, row.document) ?? return .None
+        past.busy = is_at_work(p, row)
+        .Some(past)
+    }
+    ..
+}
+
+/// The unit as it was asked for: its chat is for the row alone.
+priv fn chatless(u: hermes.agent.Unit) -> hermes.agent.Unit {
+    if hermes.core.at(u.request.facts, CHAT_FACT).is_none() { return u.clone() }
+    let facts = hermes.core.Obj.new()
+    hermes.core.each_field(u.request.facts) { k, v => if k != CHAT_FACT { facts.put(k, v.clone()) } }
+    let rest = facts.done()
+    let own = u.clone()
+    own.request.facts = if rest is .Object { keys, .. } && keys.len() == 0 { .Null } else { rest }
+    own
+}
+
+/// Whether another program that is still there runs this subagent.
+priv fn is_at_work(p: LedgerPlace, row: hermes.store.SubagentRecord) -> bool needs { std.sys.Fs } {
+    if row.state != .Running && row.state != .Claimed { return false }
+    let pid = row.owner_pid ?? 0
+    let started = row.owner_started_at ?? 0
+    !(pid == p.pid.to_i64() && started == p.started.to_i64()) && still_there(pid, started)
+}
+
+/// Writes down where a subagent stands. False when another program runs it; a store that cannot be written costs only the
+/// memory of it.
+priv fn keep_child(p: LedgerPlace, past: hermes.agent.Past, state: hermes.store.SubagentState) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let document = std.json.Value.parse(hide_keys(past.record().encode(), p.keys)) ?? .Null
+    let running = state == .Running
+    let ends = std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0 + p.limits.ttl_hours * 3600.0
+    with_ledger(p, true) { mut db =>
+        for _ in 0..3 {
+            let before: Option<Option<hermes.store.SubagentRecord>> = try hermes.store.get_subagent(mut db, past.id)
+            let .Some(old) = before else { return true }
+            if old is .Some(row) && is_at_work(p, row) { return false }
+            let next = hermes.store.SubagentWrite {
+                state, pinned: false, document: document.clone(), owner_pid: .Some(p.pid.to_i64()), owner_started_at: .Some(p.started.to_i64())
+                expires_at: if running { .None } else { .Some(ends) }
+            }
+            let done: Option<bool> = try hermes.store.put_subagent(mut db, past.id, next, old, .Some(p.limits))
+            if done != .Some(false) { return true }
+        }
+        true
+    }
+}
+
+/// Marks a unit whose session has its result.
+fn settle_unit(p: LedgerPlace, unit: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    with_ledger(p, ()) { mut db =>
+        let mine: Option<Option<std.json.Value>> = try hermes.store.claim_delivery(mut db, unit, "here-${p.pid}")
+        if mine is .Some(.Some(_)) { let _ = hermes.store.finish_delivery(mut db, unit, "here-${p.pid}", true) ?? false }
+    }
+}
+
+/// The same for a unit that `claim_owed` may have taken already.
+fn settle_owed(p: LedgerPlace, unit: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !with_ledger(p, false, { mut db => hermes.store.finish_delivery(mut db, unit, "here-${p.pid}", true) ?? false }) { settle_unit(p, unit) }
+}
+
+/// Results of earlier programs that chats wait for. One that was told and not marked before the program ended is marked now.
+fn owed_by_earlier(p: LedgerPlace) -> Vec<hermes.store.Owed> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !(std.sys.Fs.exists(p.path) ?? false) { return [] }
+    let all = with_ledger(p, Vec<hermes.store.Owed>.new()) { mut db => hermes.store.owed_to_chats(mut db) ?? [] }
+    let out: Vec<hermes.store.Owed> = []
+    for o in all {
+        if o.pid == p.pid.to_i64() && o.started == p.started.to_i64() { continue }
+        if with_ledger(p, false, { mut db => hermes.store.was_told(mut db, hermes.gateway.DELEGATION_NEWS, o.id) ?? false }) { settle_unit(p, o.id) } else { out.push(o.clone()) }
+    }
+    out
+}
+
+/// Takes one of them to tell it. One of another program that still runs is left to it for a minute.
+fn claim_owed(p: LedgerPlace, o: hermes.store.Owed) -> Option<hermes.agent.Report> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let orphan = still_there(o.pid, o.started)
+    let event = with_ledger(p, Option<std.json.Value>.None) { mut db => hermes.store.claim_delivery(mut db, o.id, "here-${p.pid}", orphan) ?? .None } ?? return .None
+    .Some(hermes.agent.told(event, o.session_id))
+}
+
+/// Whether the process that wrote a row is still the one it was.
+priv fn still_there(pid: i64, started: i64) -> bool needs { std.sys.Fs } {
+    if pid <= 0 { return false }
+    match hermes.gateway.start_time(pid.to_u64()) { .Some(at) => started == 0 || at.to_i64() == started, .None => false }
+}
+
+/// Writes down what became of the units of programs that are gone.
+fn recover_units(p: LedgerPlace) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !(std.sys.Fs.exists(p.path) ?? false) { return }
+    let open = with_ledger(p, Vec<hermes.store.Inflight>.new()) { mut db => hermes.store.inflight(mut db) ?? [] }
+    for unit in open {
+        if still_there(unit.pid, unit.started) { continue }
+        let tails: Vec<(str, str)> = []
+        hermes.core.each_field(hermes.core.at(unit.task, "task_transcripts") ?? .Null) { i, path =>
+            let tail = log_tail(path.as_str() ?? "")
+            if !tail.is_empty() { tails.push((i.clone(), hide_keys(tail, p.keys))) }
+        }
+        let git = hermes.prompt.tree_state(hermes.core.text_or(unit.task, "owner_cwd", ""))
+        let event = hermes.agent.abandoned(unit.id, unit.session_id, unit.task, unit.done, tails, git)
+        let _ = with_ledger(p, false) { mut db => hermes.store.recover_delegation(mut db, unit, event) ?? false }
+    }
+}
+
+/// The last 20 lines, at most 2,000 characters.
+priv fn log_tail(path: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? return ""
+    let lines = text.lines()
+    let from = lines.len().saturating_sub(20)
+    let tail = std.text.join(lines.slice(from, lines.len()), "\n").trim().clone()
+    let over = std.text.char_count(tail).saturating_sub(2000)
+    if over == 0 { tail } else { "…${tail[hermes.store.take_chars(tail, over).len()..].clone()}" }
+}
+
+/// Results of earlier programs for the sessions that rest in this one. One of another program that still runs is left to
+/// it for a minute.
+fn earlier_reports(p: LedgerPlace, sessions: Vec<str>) -> Vec<hermes.agent.Report> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if sessions.is_empty() || !(std.sys.Fs.exists(p.path) ?? false) { return [] }
+    let out: Vec<hermes.agent.Report> = []
+    let owed = with_ledger(p, Vec<(str, str, i64, i64)>.new()) { mut db => hermes.store.undelivered(mut db) ?? [] }
+    for (id, session, pid, started) in owed {
+        if !sessions.contains(session) || (pid == p.pid.to_i64() && started == p.started.to_i64()) { continue }
+        let orphan = still_there(pid, started)
+        let found = with_ledger(p, Option<std.json.Value>.None) { mut db => hermes.store.claim_delivery(mut db, id, "here-${p.pid}", orphan) ?? .None }
+        if found is .Some(event) { out.push(hermes.agent.told(event, session)) }
+    }
+    out
+}
+
+/// Tells the store whether a claimed result reached its session.
+fn end_claim(p: LedgerPlace, unit: str, delivered: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let _ = with_ledger(p, false) { mut db => hermes.store.finish_delivery(mut db, unit, "here-${p.pid}", delivered) ?? false }
+}
+
+test "a unit cut off with its program comes back to its session with what is known, once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ledger")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let log = std.path.join(tmp.path(), "task-1.log")
+        std.sys.write_text(log, "one\nran sk-secret-key\n")?
+        let p = ledger_place(std.path.join(tmp.path(), "state.db"), ["sk-secret-key"])
+        let task = std.json.Value.parse("{\"goals\":[\"count pears\",\"count apples\"],\"goal\":\"count pears\",\"task_indexes\":[0,1],\"model\":\"m\",\"task_transcripts\":{\"1\":${std.json.encode(log)}}}")?
+        {
+            let db = hermes.store.open(p.path)?
+            defer bsqlite.Database.close(move db)
+            // A process that is gone, and one that runs: this one.
+            hermes.store.dispatch(mut db, [
+                hermes.store.Delegation { id: "lost", origin: "cli", session_id: "s", pid: 4194304, started: 1, task: task.clone() }
+                hermes.store.Delegation { id: "busy", origin: "cli", session_id: "s", pid: p.pid.to_i64(), started: p.started.to_i64(), task }
+            ])?
+            hermes.store.record_delegated(mut db, "lost", std.json.Value.parse(r#"{"task_index":0,"status":"completed","summary":"seven"}"#)?)?
+        }
+        recover_units(p)
+        assert earlier_reports(p, ["other"]).is_empty()
+        let found = earlier_reports(p, ["s"])
+        assert found.len() == 1 && found[0].unit == "lost" && found[0].title == "Subagent Tasks Finished with Issues: count pears; count apples (2 tasks)"
+        let text = found[0].text
+        assert text.contains("Last persisted unit status: running") && text.contains("1/2 child results were recorded") && text.contains("seven")
+        assert text.contains("--- last lines of task 1 transcript ---\none\nran [REDACTED]\n--- end ---")
+        end_claim(p, "lost", true)
+        assert earlier_reports(p, ["s"]).is_empty()
+        let left = with_ledger(p, Vec<hermes.store.Inflight>.new()) { mut db => hermes.store.inflight(mut db) ?? [] }
+        assert left.len() == 1 && left[0].id == "busy"
+    }
+}
+
+test "a finished subagent can be continued by the next program, until its time is up" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ledger")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p = ledger_place(std.path.join(tmp.path(), "state.db"), ["sk-secret-key"])
+        let past = hermes.agent.Past { id: "sa-0-1", session_id: "s-sa-0-1", model: "m", provider: "zai", endpoint: "e1", schema: .Some(.Str("sk-secret-key")) }
+        let member = hermes.agent.Member.of("s", "sa-0-1", "count")
+        member.past = .Some(past.clone())
+        provide { hermes.agent.Subagents.Live, Ledger(p) } {
+            assert hermes.agent.Subagents.enlist([member.clone()])
+            assert hermes.agent.Subagents.past("sa-0-1") is .Some(own) && !own.busy
+        }
+        // This program was cut off. Seen from another one it still works, for as long as its process is there.
+        let other = p.clone()
+        other.pid = 4194304
+        other.started = 1
+        provide { hermes.agent.Subagents.Live, Ledger(other) } {
+            assert hermes.agent.Subagents.past("sa-0-1") is .Some(seen) && seen.busy && seen.endpoint == "e1" && seen.schema == .Some(.Str("[REDACTED]"))
+            assert !hermes.agent.Subagents.enlist([member.clone()]) && hermes.agent.Subagents.members("s").is_empty()
+        }
+        provide { hermes.agent.Subagents.Live, Ledger(p) } {
+            assert hermes.agent.Subagents.enlist([member.clone()])
+            hermes.agent.Subagents.leave("sa-0-1", .Some(past.clone()))
+        }
+        provide { hermes.agent.Subagents.Live, Ledger(other) } {
+            assert hermes.agent.Subagents.past("sa-0-1") is .Some(seen) && !seen.busy && seen.provider == "zai" && seen.session_id == "s-sa-0-1"
+            assert hermes.agent.Subagents.past("sa-0-2") is .None
+        }
+        p.limits.ttl_hours = 0.0
+        provide { hermes.agent.Subagents.Live, Ledger(p) } {
+            assert hermes.agent.Subagents.enlist([member.clone()])
+            hermes.agent.Subagents.leave("sa-0-1", .Some(past.clone()))
+        }
+        provide { hermes.agent.Subagents.Live, Ledger(p) } { assert hermes.agent.Subagents.past("sa-0-1") is .None }
+    }
+}

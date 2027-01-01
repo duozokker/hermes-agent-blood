@@ -11,7 +11,10 @@ fn Inbound.payload(m: Inbound, p: Profile) -> std.json.Value {
     event.flag("voice", m.voice)
     if !m.automation.is_empty() { event.text("automation", m.automation) }
     if m.handed_back { event.flag("handed_back", true) }
+    if m.internal { event.flag("internal", true) }
     if m.reply_expected is .Some(yes) { event.flag("reply_expected", yes) }
+    if !m.skills.is_empty() { event.list("skills", [std.json.Value.Str(name.clone()) for name in m.skills]) }
+    if !m.channel_prompt.is_empty() { event.text("channel_prompt", m.channel_prompt) }
     event.text_opt("private_reply", m.private_reply)
     event.list("attachments", m.attachments.clone())
     let envelope = hermes.core.Obj.new()
@@ -40,9 +43,10 @@ fn Profile.restore(p: Profile, id: str, principal: str, input: std.json.Value) -
         note: hermes.core.text_or(event, "note", "")
         voice: hermes.core.flag_at(event, "voice") ?? false
         automation: hermes.core.text_or(event, "automation", ""), continues: hermes.core.text_at(event, "automation").is_some()
-        handed_back: hermes.core.flag_at(event, "handed_back") ?? false
+        handed_back: hermes.core.flag_at(event, "handed_back") ?? false, internal: hermes.core.flag_at(event, "internal") ?? false
         reply_expected: hermes.core.flag_at(event, "reply_expected")
         private_reply: hermes.core.text_at(event, "private_reply")
+        skills: entries(event, "skills"), channel_prompt: hermes.core.text_or(event, "channel_prompt", "")
         attachments: hermes.core.items_at(event, "attachments")
     })
 }
@@ -111,19 +115,107 @@ pub fn Inbound.cancel_queued(m: Inbound, p: Profile, epoch: i64)
     let _ = hermes.store.cancel_input(mut db, epoch, m.source.principal(), m.admission_id) ?? false
 }
 
-pub fn Profile.claim_input(p: Profile, epoch: i64, session: str, id: str) -> Option<hermes.store.Claim>
+/// Takes the rows of one turn out of the queue. `.None` when the store refuses this one now: a Stop holds the queue, or a lost turn
+/// waits for somebody to resolve it. An error is what keeps the store from answering at all.
+pub fn Profile.claim_input(p: Profile, epoch: i64, session: str, batch: [str]) -> Result<Option<hermes.store.Claim>, str>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let db = hermes.store.open(p.database()) ?? return .None
-    defer bsqlite.Database.close(move db)
-    hermes.store.claim(mut db, epoch, session, [id.clone()]) ?? .None
+    .Ok(p.claim_row(epoch, session, batch) catch {
+        hermes.store.Error.Invalid(code) if !code.contains(" ") => .None,
+        bsqlite.Error.Full => return .Err("database or disk is full"),
+        bsqlite.Error.Busy => return .Err("database is locked"),
+        _ => return .Err("the session database could not be read"),
+    })
 }
 
-pub fn Active.settle(a: Active, p: Profile, ending: hermes.core.TurnEnding, delivery: Option<(hermes.store.Reply,hermes.store.Owner)>) -> bool
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let .Some(turn) = a.claim else { return true }
-    let db = hermes.store.open(p.database()) ?? return false
+priv fn Profile.claim_row(p: Profile, epoch: i64, session: str, batch: [str]) -> Option<hermes.store.Claim>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error, hermes.store.Error } {
+    let db = hermes.store.open(p.database())?
     defer bsqlite.Database.close(move db)
+    hermes.store.claim(mut db, epoch, session, batch)?
+}
+
+/// The conversation this message goes to, whether it is new, and an id for the turn.
+pub fn Profile.claim_route(p: Profile, s: Source, is_heard: bool = true) -> Result<(std.json.Value, bool, str), str>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let (entry, fresh) = p.route_info(s, false, true, is_heard) catch {
+        bsqlite.Error.Full => return .Err("database or disk is full"),
+        bsqlite.Error.Busy => return .Err("database is locked"),
+        _ => return .Err("the session database could not be read"),
+    }
+    let random = std.sys.Random.bytes(16) ?? []
+    if hermes.core.text_or(entry, "session_id", "").is_empty() || random.len() != 16 { return .Err("the session database could not be read") }
+    .Ok((entry, fresh, std.enc.hex_str(random)))
+}
+
+/// How long the queue rests after the store could not hand out a row.
+pub struct ClaimWait { pub until: f64 = 0.0, pub seconds: f64 = 0.0, pub is_told: bool = false }
+
+/// A locked or full database hands out nothing now. The rows stay queued, and each try comes later than the last one:
+/// up to five seconds, for a full disk up to half a minute, which is said only once.
+pub fn Gateway.rest_queue(mut g: Gateway, session: str, why: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let is_full = hermes.store.describe_failure(why).code == "disk_full"
+    let (least, most): (f64, f64) = if is_full { (2.0, 30.0) } else { (0.25, 5.0) }
+    let wait = std.num.min(std.num.max(g.claim_wait.seconds * 2.0, least), most)
+    let shown = "${(wait * 10.0).to_u64() / 10}.${(wait * 10.0).to_u64() % 10}"
+    if !is_full { std.sys.Stdio.eprintln("Session $session claim deferred by storage ($why); retrying in ${shown}s") }
+    else if !g.claim_wait.is_told { std.sys.Stdio.eprintln("Session $session cannot start a turn: the state volume is full; retrying in ${shown}s (backing off to 30s)") }
+    g.claim_wait = ClaimWait { until: now() + wait, seconds: wait, is_told: is_full }
+    g.store_health("retrying")
+}
+
+/// `ok`, `unavailable` or `retrying`, for the status file. Nothing about where the store is or what it said.
+fn Gateway.store_health(mut g: Gateway, status: str) {
+    if g.session_store_status == status { return }
+    g.session_store_status = status.clone()
+    g.status_rev += 1
+}
+
+/// How a finished turn got into the store.
+pub enum Settled {
+    Done
+    /// The store cannot take it now, and why. The turn stays started, so nobody else runs its message.
+    Later(str)
+    /// Another owner has the store.
+    Lost
+}
+
+/// The end of a turn that the store could not take yet.
+pub struct Owed { pub report: hermes.core.TurnReport, pub until: f64, pub seconds: f64 }
+
+pub fn Active.settle(a: Active, p: Profile, ending: hermes.core.TurnEnding, delivery: Option<(hermes.store.Reply,hermes.store.Owner)>) -> Settled
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(turn) = a.claim else { return .Done }
     let outcome = if a.stopped || ending == .Interrupted { "interrupted" } else if ending == .Failed { "failed" } else { "completed" }
-    hermes.store.settle(mut db, turn, outcome, .Null, a.delivered, [], "", delivery) catch { _ => return false }
-    true
+    p.settle_row(turn, outcome, a.delivered, delivery) catch {
+        hermes.store.Error.Invalid(code) if !code.contains(" ") => return .Lost,
+        bsqlite.Error.Full => return .Later("database or disk is full"),
+        bsqlite.Error.Busy => return .Later("database is locked"),
+        _ => return .Later("the session database could not be written"),
+    }
+    .Done
+}
+
+priv fn Profile.settle_row(p: Profile, turn: hermes.store.Claim, outcome: str, delivered: Vec<str>, delivery: Option<(hermes.store.Reply,hermes.store.Owner)>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error, hermes.store.Error } {
+    let db = hermes.store.open(p.database())?
+    defer bsqlite.Database.close(move db)
+    hermes.store.settle(mut db, turn, outcome, .Null, delivered, [], "", delivery)?
+}
+
+/// Keeps the answer of a turn until the store takes it: a full disk or a locked database must not lose it. The chat
+/// stays busy with this turn, so its next messages wait behind it.
+pub fn Gateway.owe(mut g: Gateway, move a: Active, report: hermes.core.TurnReport, why: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let seconds = match a.owed { .None => 0.5, .Some(last) => std.num.min(std.num.max(last.seconds * 2.0, 2.0), 30.0) }
+    if a.owed.is_none() { std.sys.Stdio.eprintln("Settlement of ${a.message.admission_id} deferred by storage ($why); its answer is sent once it is recorded") }
+    a.owed = .Some(Owed { report: report.clone(), until: now() + seconds, seconds })
+    // Waiting for the disk is not the turn hanging.
+    a.activity.last_ns = .Some(std.sys.Clock.now())
+    g.active.push(move a)
+}
+
+/// Tries again to record the turns that are owed.
+pub fn Gateway.settle_owed(mut g: Gateway) needs { std.sys.Random, std.sys.Stdio, Adapter, std.sys.Fs, std.sys.Clock, hermes.core.Hooks, hermes.core.CommandGuard } {
+    let due: Vec<(str, hermes.core.TurnReport)> = []
+    for a in g.active { if a.owed is .Some(owed) && now() >= owed.until { due.push((a.id.clone(), owed.report.clone())) } }
+    for (id, report) in due { g.finish(id, report) }
 }

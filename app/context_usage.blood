@@ -1,0 +1,302 @@
+/// What fills a session's context window: `session.context_breakdown` for the desktop app and `/context [all]` in every front.
+/// Everything here is counted on this machine, except how full the window was at the last answer.
+namespace hermes
+
+priv struct ContextShare { id: str, color: str, glyph: str, label: str, tokens: u64 }
+
+/// The parts a prompt is made of.
+priv struct PromptShares { system: str, skills: str, rules: str, memory: str }
+
+priv struct ToolCost { set: str, tools: u64, tokens: u64 }
+
+priv struct SkillCost { name: str, index: u64, body: Option<u64> }
+
+priv const MOST_ROWS: u64 = 15
+
+/// Place over Controls and under what a turn adds to the tools.
+layer ContextMeter(h: hermes.rpc.Host, start: Startup, path: str): hermes.core.HostMethods needs {
+    hermes.core.HostMethods, hermes.core.Tools, hermes.core.Journal, hermes.core.Settings, hermes.core.Front,
+    std.sys.Fs, std.sys.Clock, std.sys.Process,
+} {
+    fn call(method: str, params: std.json.Value) -> hermes.core.MethodReply {
+        let typed = method == "command.dispatch" && hermes.cli.normalize(hermes.core.text_or(params, "name", "")) == "context"
+        if !typed && method != "session.context_breakdown" { return hermes.core.HostMethods.call(method, params) }
+        provide { std.sys.Env.Fixed(start.env.clone()) } {
+            let id = hermes.core.text_or(params, "session_id", "")
+            let .Some(card) = h.card(id) else {
+                if typed { return command_reply("  (._.) No active session yet. Send a message first.") }
+                return .Refused { code: 4001, message: "session not found", data: .Null }
+            }
+            let profile = start.plugins.profile
+            let turn = hermes.core.TurnRequest { session_id: id.clone(), turn_id: "", text: "", workdir: if card.cwd.is_empty() { profile.cwd.clone() } else { card.cwd.clone() }, platform: card.source.clone() }
+            let i = inputs_for(turn, profile, hermes.llm.ResolvedRoute { provider: card.provider.clone(), model: card.model.clone(), route: hermes.llm.Route { base_url: "" }, mode: .ChatCompletions })
+            let sent = h.context(id)
+            let search = hermes.tools.search_options(start.settings)
+            search.context_length = sent.window
+            let tools = provide { hermes.tools.Bridge(search) } { hermes.core.Tools.specs() }
+            for t in tools { i.tools.push(t.name.clone()) }
+            let kept: Option<str> = .None
+            if (try hermes.store.open_existing(path)) is .Ok(db) {
+                defer bsqlite.Database.close(move db)
+                kept = stored_prompt(mut db, id) ?? .None
+            }
+            let prompt = prompt_shares(i, kept)
+            let rows = (try hermes.core.Journal.load(id)).ok() ?? []
+            let shares = context_shares(prompt, tools, rows)
+            let usage = context_usage(shares, sent)
+            if !typed {
+                let files: Vec<std.json.Value> = []
+                for f in hermes.prompt.context_sources(i) { files.push(file_row(f)) }
+                return .Done { result: breakdown_json(shares, usage, sent.model, files) }
+            }
+            let lines: Vec<str> = ["🧠 Context Usage — ${sent.model}", ""]
+            lines.append_move(context_grid(shares, usage.window))
+            lines.push("")
+            lines.append_move(share_lines(shares, usage))
+            if ["all", "full", "details"].any({ w => w == std.text.ascii_lower_str(hermes.core.text_or(params, "arg", "").trim()) }) {
+                let sizes: Map<str, u64> = Map.new()
+                for s in hermes.skills.discover(slash_profile(profile.home, .Some(start.plugins.clone()), id)) {
+                    let _ = sizes.insert(if s.load.is_empty() { s.name.clone() } else { s.load.clone() }, s.raw.len())
+                }
+                lines.append_move(cost_lines(tool_costs(tools), skill_costs(prompt.skills, sizes)))
+            } else {
+                lines.push("")
+                lines.push("Use /context all for per-skill and per-toolset costs.")
+            }
+            let files = hermes.prompt.context_lines(hermes.prompt.context_sources(i))
+            if !files.is_empty() {
+                lines.push("")
+                lines.append_move(files)
+            }
+            command_reply(guard_policy([]).clean(std.text.join(lines.map({ l => if l.is_empty() { "" } else { "  $l" } }), "\n")))
+        }
+    }
+}
+
+/// `kept` is the prompt the session was opened with; before that it is built as the first turn will.
+priv fn prompt_shares(i: hermes.prompt.Inputs, kept: Option<str>) -> PromptShares needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let warnings: Vec<str> = []
+    let text = kept ?? hermes.prompt.build(i).text()
+    let taken: Vec<str> = []
+    let blocks: Vec<str> = [skills_block(text), hermes.prompt.project_context(i, i.files, mut warnings)]
+    blocks.push(if i.memory_enabled { hermes.prompt.load_memory(i.home, .Memory, i.limits, mut warnings) } else { "" })
+    blocks.push(if i.user_profile_enabled { hermes.prompt.load_memory(i.home, .User, i.limits, mut warnings) } else { "" })
+    for block in blocks {
+        // A file that changed since is still in the prompt as it was, and counts there.
+        if !block.is_empty() && text.contains(block) {
+            text = text.replace(block, "")
+            taken.push(block.clone())
+        } else { taken.push("") }
+    }
+    PromptShares { system: text.trim().clone(), skills: taken[0].clone(), rules: taken[1].clone(), memory: "${taken[2]}\n\n${taken[3]}".trim().clone() }
+}
+
+fn skills_block(text: str) -> str {
+    let from = text.find("<available_skills>") ?? return ""
+    let rest = text[from..text.len()]
+    let end = rest.find("</available_skills>") ?? return ""
+    rest[0..end + 19].clone()
+}
+
+priv fn context_shares(p: PromptShares, tools: Vec<hermes.core.ToolSpec>, rows: Vec<hermes.core.Message>) -> Vec<ContextShare> {
+    let own: Vec<hermes.core.ToolSpec> = []
+    let mcp: Vec<hermes.core.ToolSpec> = []
+    let kin: Vec<hermes.core.ToolSpec> = []
+    for t in tools {
+        if t.name.starts_with("mcp_") { mcp.push(t.clone()) } else if t.name == "delegate_task" { kin.push(t.clone()) } else { own.push(t.clone()) }
+    }
+    let all: Vec<ContextShare> = [
+        ContextShare { id: "system_prompt", color: "system", glyph: "■", label: "System prompt", tokens: hermes.compact.text_tokens(p.system) }
+        ContextShare { id: "tool_definitions", color: "tools", glyph: "▣", label: "Tool definitions", tokens: hermes.compact.tools_tokens(own) }
+        ContextShare { id: "rules", color: "rules", glyph: "▩", label: "Rules", tokens: hermes.compact.text_tokens(p.rules) }
+        ContextShare { id: "skills", color: "skills", glyph: "▤", label: "Skills", tokens: hermes.compact.text_tokens(p.skills) }
+        ContextShare { id: "mcp", color: "mcp", glyph: "▥", label: "MCP", tokens: hermes.compact.tools_tokens(mcp) }
+        ContextShare { id: "subagent_definitions", color: "subagents", glyph: "▦", label: "Subagent definitions", tokens: hermes.compact.tools_tokens(kin) }
+        ContextShare { id: "memory", color: "memory", glyph: "▧", label: "Memory", tokens: hermes.compact.text_tokens(p.memory) }
+        ContextShare { id: "conversation", color: "conversation", glyph: "▨", label: "Conversation", tokens: hermes.compact.messages_tokens(rows) }
+    ]
+    // Nothing said yet is a finding; no MCP server is only something nobody set up.
+    all.filter({ s => s.tokens > 0 || s.id == "conversation" })
+}
+
+priv struct ContextUse { window: u64, used: u64, percent: u64, estimated: bool, total: u64 }
+
+priv fn context_usage(shares: [ContextShare], sent: hermes.rpc.SentContext) -> ContextUse {
+    let total: u64 = 0
+    for s in shares { total += s.tokens }
+    let estimated = sent.used == 0
+    let used = if estimated { total } else { sent.used }
+    // One request never exceeds the window: more than that is the estimate's error.
+    if sent.window > 0 { used = std.num.min(used, sent.window) }
+    ContextUse { window: sent.window, used, percent: if sent.window == 0 { 0 } else { (used * 100 + sent.window / 2) / sent.window }, estimated, total }
+}
+
+priv fn breakdown_json(shares: [ContextShare], u: ContextUse, model: str, files: Vec<std.json.Value>) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for s in shares {
+        let row = hermes.core.Obj.new()
+        row.text("color", "var(--context-usage-${s.color})")
+        row.text("id", s.id)
+        row.text("label", s.label)
+        row.uint("tokens", s.tokens)
+        rows.push(hermes.core.Obj.done(move row))
+    }
+    let o = hermes.core.Obj.new()
+    o.list("categories", rows)
+    o.uint("estimated_total", u.total)
+    o.uint("context_max", u.window)
+    o.uint("context_percent", u.percent)
+    o.uint("context_used", u.used)
+    o.text("context_source", if u.estimated { "local_estimate" } else { "provider_usage" })
+    o.flag("context_estimated", u.estimated)
+    o.text("model", model)
+    o.list("context_files", files.clone())
+    hermes.core.Obj.done(move o)
+}
+
+priv fn file_row(f: hermes.prompt.ContextSource) -> std.json.Value {
+    let row = hermes.core.Obj.new()
+    row.text("label", f.label)
+    row.text("path", f.path)
+    row.uint("chars", f.chars)
+    row.uint("est_tokens", f.est_tokens)
+    row.flag("loaded", f.loaded)
+    row.text("status", f.status)
+    hermes.core.Obj.done(move row)
+}
+
+/// A hundred cells, one for each percent of the window.
+priv fn context_grid(shares: [ContextShare], window: u64) -> Vec<str> {
+    let cells: Vec<str> = []
+    if window > 0 {
+        for s in shares {
+            let n = (s.tokens * 100 + window / 2) / window
+            // What is there is never invisible.
+            if n == 0 && s.tokens > 0 { n = 1 }
+            for _i in 0..std.num.min(n, 100) { cells.push(s.glyph.clone()) }
+        }
+    }
+    while cells.len() < 100 { cells.push("·") }
+    let out: Vec<str> = []
+    for row in 0..5 { out.push(std.text.join(cells.slice(row * 20, row * 20 + 20), " ")) }
+    out
+}
+
+/// `n` with separators, right-aligned.
+fn wide(n: u64, width: u64) -> str { right(hermes.tools.grouped(n), width) }
+
+priv fn share_line(glyph: str, label: str, width: u64, tokens: u64, whole: u64) -> str {
+    let percent = if whole == 0 { 0.0 } else { tokens.to_f64() / whole.to_f64() * 100.0 }
+    "$glyph $label${std.text.repeat(" ", width - label.len())} ~${wide(tokens, 9)} tokens ~${right(std.text.fmt_f64_fixed_ties_even(percent, 1), 5)}%"
+}
+
+priv fn share_lines(shares: [ContextShare], u: ContextUse) -> Vec<str> {
+    let width: u64 = 10
+    for s in shares { width = std.num.max(width, s.label.len()) }
+    let whole = if u.window > 0 { u.window } else { u.total }
+    let out: Vec<str> = ["Estimated usage by category"]
+    for s in shares { out.push(share_line(s.glyph, s.label, width, s.tokens, whole)) }
+    if u.window == 0 { return out }
+    out.push(share_line("·", "Free space", width, if u.total < u.window { u.window - u.total } else { 0 }, whole))
+    out.push("")
+    let mark = if u.estimated { "~" } else { "" }
+    out.push("Context window: $mark${hermes.tools.grouped(u.used)} / ${hermes.tools.grouped(u.window)} tokens ($mark${u.percent}%)")
+    out.push("Source: ${if u.estimated { "local estimate" } else { "provider usage" }}; category counts are local estimates.")
+    out
+}
+
+/// The first toolset that lists the tool: each one is counted once.
+fn toolset_home(tool: str) -> str {
+    let home = "(unknown)"
+    hermes.core.each_field(hermes.tools.toolsets()) { name, set =>
+        if home == "(unknown)" && hermes.skills.strings(set, "tools").contains(tool) { home = name.clone() }
+    }
+    home
+}
+
+priv fn tool_costs(tools: Vec<hermes.core.ToolSpec>) -> Vec<ToolCost> {
+    let groups: Map<str, Vec<hermes.core.ToolSpec>> = Map.new()
+    for t in tools {
+        let home = toolset_home(t.name)
+        let rows = groups.remove(home) ?? []
+        rows.push(t.clone())
+        let _ = groups.insert(home, rows)
+    }
+    let out: Vec<ToolCost> = []
+    for name in groups.keys_view().to_vec() {
+        let rows = groups.remove(name) ?? []
+        out.push(ToolCost { set: name.clone(), tools: rows.len(), tokens: hermes.compact.tools_tokens(rows) })
+    }
+    out.sort_by { a, b => if a.tokens == b.tokens { std.text.cmp(a.set, b.set) } else { b.tokens.cmp(a.tokens) } }
+    out
+}
+
+/// What each skill costs in every request, and what it costs once it is loaded.
+priv fn skill_costs(block: str, sizes: Map<str, u64>) -> Vec<SkillCost> {
+    let out: Vec<SkillCost> = []
+    for line in block.lines() {
+        let row = line.trim()
+        let names: Vec<str> = []
+        if row.starts_with("- ") {
+            let rest = row[2..row.len()].clone()
+            names.push(rest.split(": ")[0].clone())
+        } else if (try row.find("[names only]: ")) is .Ok(at) {
+            let rest = row[at + 14..row.len()].clone()
+            for n in rest.split(", ") { names.push(n.clone()) }
+        }
+        for n in names { out.push(SkillCost { name: n.clone(), index: (line.len() / names.len() + 3) / 4, body: sizes.lookup(n).map({ move b => (b + 3) / 4 }) }) }
+    }
+    out.sort_by { a, b =>
+        let (x, y) = (a.body ?? 0, b.body ?? 0)
+        if x == y { std.text.cmp(a.name, b.name) } else { y.cmp(x) }
+    }
+    out
+}
+
+priv fn cost_lines(sets: Vec<ToolCost>, skills: Vec<SkillCost>) -> Vec<str> {
+    let out: Vec<str> = []
+    let fill: fn(str, u64) -> str = { s, n => if std.text.char_count(s) < n { "$s${std.text.repeat(" ", n - std.text.char_count(s))}" } else { s.clone() } }
+    if !sets.is_empty() {
+        out.push("")
+        out.push("Toolsets by schema cost (largest first)")
+        for s in sets.slice(0, std.num.min(sets.len(), MOST_ROWS)) { out.push("  ${fill(s.set, 24)} ${wide(s.tools, 3)} tools ~${wide(s.tokens, 8)} tokens") }
+        if sets.len() > MOST_ROWS { out.push("  … and ${sets.len() - MOST_ROWS} more") }
+    }
+    if !skills.is_empty() {
+        out.push("")
+        out.push("Skills by cost (index = always-on; SKILL.md = cost when loaded)")
+        for s in skills.slice(0, std.num.min(skills.len(), MOST_ROWS)) {
+            let name = if std.text.char_count(s.name) > 28 { "${hermes.platforms.kit.Unit.Chars.cut(s.name, 27)}…" } else { s.name }
+            let body = if s.body is .Some(n) { "~${wide(n, 8)}" } else { "     n/a" }
+            out.push("  ${fill(name, 28)} index ~${wide(s.index, 6)}  SKILL.md $body tokens")
+        }
+        if skills.len() > MOST_ROWS { out.push("  … and ${skills.len() - MOST_ROWS} more") }
+    }
+    out
+}
+
+test "the context table counts each part once and never hides a small one" {
+    let block = "<available_skills>\n  tools:\n    - pdf: Read PDF files\n  data [names only]: csv, sql\n</available_skills>"
+    let p = PromptShares { system: "a".repeat(4000), skills: skills_block("before\n$block\nafter"), rules: "", memory: "b".repeat(40) }
+    assert p.skills == block && skills_block("no list") == ""
+    let tools: Vec<hermes.core.ToolSpec> = [
+        hermes.core.ToolSpec { name: "read_file", description: "Reads", parameters: .Null }, hermes.core.ToolSpec { name: "mcp__x__y", description: "Far", parameters: .Null }
+        hermes.core.ToolSpec { name: "delegate_task", description: "Kin", parameters: .Null }
+    ]
+    let shares = context_shares(p, tools, [])
+    assert std.text.join(shares.map({ s => s.id.clone() }), " ") == "system_prompt tool_definitions skills mcp subagent_definitions memory conversation"
+    let guess = context_usage(shares, hermes.rpc.SentContext { window: 10_000, used: 0, model: "m" })
+    assert guess.estimated && guess.used == guess.total && guess.percent == 11
+    let measured = context_usage(shares, hermes.rpc.SentContext { window: 10_000, used: 12_000, model: "m" })
+    assert !measured.estimated && measured.used == 10_000 && measured.percent == 100
+    let grid = context_grid(shares, 10_000)
+    assert grid.len() == 5 && grid[0].starts_with("■ ■ ■ ■ ■ ■ ■ ■ ■ ■ ▣ ▤ ▥ ▦ ▧ ·") && grid[4].ends_with("· ·")
+    let lines = std.text.join(share_lines(shares, guess), "\n")
+    assert lines.contains("■ System prompt        ~    1,000 tokens ~ 10.0%") && lines.contains("Free space") && lines.contains("Context window: ~1,0") && lines.contains("Source: local estimate;")
+    let json = breakdown_json(shares, measured, "m", [])
+    assert hermes.core.items_at(json, "categories").len() == 7 && hermes.core.text_or(json, "context_source", "") == "provider_usage"
+    let sizes: Map<str, u64> = Map.new()
+    let _ = sizes.insert("sql", 400)
+    let costs = std.text.join(cost_lines(tool_costs(tools), skill_costs(block, sizes)), "\n")
+    assert costs.contains("  file ") && costs.contains("  (unknown) ") && costs.contains("  sql                          index ~") && costs.contains("SKILL.md ~     100 tokens") && costs.contains("SKILL.md      n/a tokens")
+}

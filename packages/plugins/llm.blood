@@ -1,0 +1,336 @@
+/// `ctx.llm`: an answer of the user's own model for a plugin, which sees neither the key nor the address. What a
+/// plugin may choose itself is named in `plugins.entries.<plugin>.llm`; without an entry it is nothing.
+namespace hermes.plugins
+
+/// The side tasks of the program itself. A plugin borrows one only with `allow_task_override`.
+const BUILT_IN_TASKS: str = "vision compression web_extract session_search approval review mcp title_generation tts_audio_tags voice_chat triage_specifier kanban_decomposer kanban_estimator profile_describer goal_judge group_router curator monitor background_review memory_query_rewrite skills_hub flush_memories"
+
+/// A request of a plugin that may go out.
+priv struct LlmAsk {
+    request: hermes.core.ModelRequest
+    task: str = ""
+    provider: str = ""
+    agent: str = ""
+    profile: str = ""
+    /// What the answer has to fit, for `complete_structured`.
+    structured: bool = false
+    json: bool = false
+    schema: std.json.Value = .Null
+    schema_name: str = ""
+}
+
+fn wish(args: std.json.Value, key: str) -> str { hermes.core.text_or(args, key, "") }
+
+priv fn allowed(entry: std.json.Value, flag: str) -> bool {
+    let v = field(field(entry, "llm"), flag)
+    hermes.core.flag_at(field(entry, "llm"), flag) ?? (if v is .Number(_) { v.encode() == "1" } else { truthy(v.as_str() ?? "") })
+}
+
+priv fn denied(key: str, what: str, flag: str) -> str {
+    "Plugin '$key' cannot $what (set plugins.entries.$key.llm.$flag to true to allow)."
+}
+
+/// Why the plugin may not choose this provider or model; empty when it may.
+priv fn choice_refusal(key: str, entry: std.json.Value, kind: str, wanted: str) -> str {
+    if wanted.is_empty() { return "" }
+    if !allowed(entry, "allow_${kind}_override") { return denied(key, "override the $kind", "allow_${kind}_override") }
+    let .Some(.List(_)) = hermes.core.at(field(entry, "llm"), "allowed_${kind}s") else { return "" }
+    let names = strings(field(entry, "llm"), "allowed_${kind}s").map({ n => std.text.ascii_lower_str(n.trim()) })
+    if names.contains("*") || names.contains(std.text.ascii_lower_str(wanted.trim())) { return "" }
+    "Plugin '$key' $kind override '$wanted' is not in plugins.entries.$key.llm.allowed_${kind}s."
+}
+
+/// Every wish is weighed on its own, the task first.
+priv fn llm_refusal(key: str, entry: std.json.Value, owned: Vec<str>, args: std.json.Value) -> str {
+    let task = wish(args, "task").trim()
+    if !task.is_empty() && std.text.ascii_lower_str(task) != "auto" && !owned.contains(task) {
+        if !std.text.split_whitespace(BUILT_IN_TASKS).contains(task) {
+            return "Plugin '$key' cannot route through auxiliary task '$task' — a plugin may only pass a task key it registered itself via ctx.register_auxiliary_task() (or a built-in key when plugins.entries.$key.llm.allow_task_override is true)."
+        }
+        if !allowed(entry, "allow_task_override") { return denied(key, "route through the built-in auxiliary task '$task'", "allow_task_override") }
+    }
+    for kind in ["provider", "model"] {
+        let refusal = choice_refusal(key, entry, kind, wish(args, kind))
+        if !refusal.is_empty() { return refusal }
+    }
+    if !wish(args, "agent_id").is_empty() && !allowed(entry, "allow_agent_id_override") {
+        return denied(key, "run completions against a non-default agent id", "allow_agent_id_override")
+    }
+    if !wish(args, "profile").is_empty() && !allowed(entry, "allow_profile_override") {
+        return denied(key, "override the auth profile", "allow_profile_override")
+    }
+    ""
+}
+
+priv fn text_part(text: str) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("type", "text")
+    o.text("text", text)
+    o.done()
+}
+
+/// One block of `input`: text, or a picture as an address or as base64 in `data`.
+priv fn input_part(block: std.json.Value) -> Result<std.json.Value, str> {
+    match hermes.core.text_or(block, "type", "") {
+        "text" => {
+            let .Some(text) = hermes.core.text_at(block, "text") else { return .Err("text input block requires 'text' string") }
+            .Ok(text_part(text))
+        },
+        "image" => {
+            let data = hermes.core.text_or(block, "data", "")
+            let url = hermes.core.text_or(block, "url", "")
+            if data.is_empty() && url.is_empty() { return .Err("image input block requires 'data' bytes or 'url'") }
+            if url.is_empty() {
+                let mime = hermes.core.text_or(block, "mime_type", "")
+                url = "data:${if mime.is_empty() { "image/png" } else { mime.clone() }};base64,$data"
+            }
+            let picture = hermes.core.Obj.new()
+            picture.text("url", url)
+            let o = hermes.core.Obj.new()
+            o.text("type", "image_url")
+            o.put("image_url", picture.done())
+            .Ok(o.done())
+        },
+        kind => .Err("Unknown input block type: '$kind'"),
+    }
+}
+
+priv fn structured_messages(ask: LlmAsk, args: std.json.Value) -> Result<Vec<hermes.core.Message>, str> {
+    let rules: Vec<str> = []
+    if !wish(args, "system_prompt").is_empty() { rules.push(wish(args, "system_prompt").trim().clone()) }
+    if ask.json { rules.push("Respond with a single JSON object that matches the requested shape. Do not include prose or markdown fences.") }
+    let out: Vec<hermes.core.Message> = []
+    if !rules.is_empty() { out.push(hermes.core.Message.text(.System, std.text.join(rules, "\n\n"))) }
+    let header = wish(args, "instructions").trim().clone()
+    if !ask.schema_name.is_empty() { header = "$header\n\nSchema name: ${ask.schema_name}" }
+    if !(ask.schema is .Null) { header = "$header\n\nJSON schema:\n${hermes.core.python_json(sorted_json(ask.schema, 0))}" }
+    let parts: Vec<std.json.Value> = [text_part(header)]
+    for block in hermes.core.items_at(args, "input") {
+        match input_part(block) { .Ok(part) => parts.push(part.clone()), .Err(e) => return .Err(e.clone()) }
+    }
+    out.push(hermes.core.Message { role: .User, content: .Parts(move parts) })
+    .Ok(out)
+}
+
+/// The same value with the keys of every object in order.
+priv fn sorted_json(v: std.json.Value, depth: u64) -> std.json.Value {
+    if depth > 64 { return v.clone() }
+    if v is .List(items) {
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() { out.push(sorted_json(items.get(i), depth + 1)) }
+        return hermes.core.list(move out)
+    }
+    if !object(v) { return v.clone() }
+    let names: Vec<str> = []
+    hermes.core.each_field(v) { k, _ => names.push(k.clone()) }
+    names.sort()
+    let o = hermes.core.Obj.new()
+    for name in names { o.put(name, sorted_json(field(v, name), depth + 1)) }
+    o.done()
+}
+
+/// The request a plugin's call comes to, or why it does not go out.
+priv fn llm_request(key: str, entry: std.json.Value, owned: Vec<str>, args: std.json.Value, structured: bool) -> Result<LlmAsk, str> {
+    if structured {
+        if wish(args, "instructions").trim().is_empty() { return .Err("complete_structured requires non-empty instructions") }
+        if hermes.core.items_at(args, "input").is_empty() { return .Err("complete_structured requires at least one input block") }
+    }
+    let refusal = llm_refusal(key, entry, owned, args)
+    if !refusal.is_empty() { return .Err(refusal) }
+    let task = wish(args, "task").trim().clone()
+    let schema = field(args, "json_schema")
+    let ask = LlmAsk {
+        request: hermes.core.ModelRequest { model: wish(args, "model").trim().clone(), messages: [] }
+        task: if std.text.ascii_lower_str(task) == "auto" { "" } else { task }
+        provider: wish(args, "provider").trim().clone(), agent: wish(args, "agent_id"), profile: wish(args, "profile").trim().clone()
+        structured, schema_name: wish(args, "schema_name")
+        json: structured && ((hermes.core.flag_at(args, "json_mode") ?? false) || !(schema is .Null))
+    }
+    ask.schema = schema
+    ask.request.temperature = field(args, "temperature").as_f64()
+    ask.request.max_tokens = hermes.core.uint_at(args, "max_tokens")
+    ask.request.run_left_ms = ((field(args, "timeout").as_f64() ?? 0.0) * 1000.0).to_u64()
+    if !ask.profile.is_empty() {
+        let who = hermes.core.Obj.new()
+        who.text("auth_profile", ask.profile)
+        ask.request.extra.push(("metadata", who.done()))
+    }
+    if structured {
+        match structured_messages(ask, args) { .Ok(list) => ask.request.messages = list.clone(), .Err(e) => return .Err(e.clone()) }
+        if ask.json { ask.request.extra.push(("response_format", answer_shape(ask.schema))) }
+        return .Ok(ask)
+    }
+    for item in hermes.core.items_at(args, "messages") {
+        let .Some(message) = hermes.core.Message.from_json(item) else { return .Err("complete requires messages with a role and content") }
+        ask.request.messages.push(message.clone())
+    }
+    if ask.request.messages.is_empty() { return .Err("complete requires at least one message") }
+    .Ok(ask)
+}
+
+priv fn answer_shape(schema: std.json.Value) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    if schema is .Null {
+        o.text("type", "json_object")
+        return o.done()
+    }
+    let named = hermes.core.Obj.new()
+    named.text("name", "plugin_structured_output")
+    named.put("schema", schema.clone())
+    named.flag("strict", false)
+    o.text("type", "json_schema")
+    o.put("json_schema", named.done())
+    o.done()
+}
+
+/// What stands in the first fenced block, else the whole text.
+priv fn unfenced(text: str) -> str {
+    let .Ok(start) = try text.find("```") else { return text.trim().clone() }
+    let body = text[start + 3..text.len()].clone()
+    let .Ok(end) = try body.find("```") else { return text.trim().clone() }
+    let inner = body[0..end].trim().clone()
+    if std.text.ascii_lower_str(inner).starts_with("json") { inner = inner[4..inner.len()].trim().clone() }
+    if inner.is_empty() { text.trim().clone() } else { inner }
+}
+
+/// The JSON value of a reply. `.Ok(.None)` when there is none, an error when it does not fit the schema.
+priv fn parsed_reply(text: str, schema: std.json.Value) -> Result<Option<std.json.Value>, str> {
+    if text.is_empty() { return .Ok(.None) }
+    let (fenced, whole) = (unfenced(text), text.trim().clone())
+    let misfit = ""
+    for candidate in [fenced.clone(), whole.clone()] {
+        let .Ok(value) = try std.json.Value.parse(candidate) else { continue }
+        let problem = if schema is .Null { "" } else { misfit_of(value, schema, 0) }
+        if problem.is_empty() { return .Ok(.Some(value.clone())) }
+        // Trying the whole reply never adds an error of its own.
+        if misfit.is_empty() && candidate == fenced { misfit = problem }
+    }
+    if misfit.is_empty() { .Ok(.None) } else { .Err("Plugin LLM structured output did not match schema: $misfit") }
+}
+
+priv fn is_type(v: std.json.Value, kind: str) -> bool {
+    match kind {
+        "object" => object(v), "array" => v is .List(_), "string" => v is .Str(_), "null" => v is .Null, "boolean" => v is .Bool(_),
+        "number" => v is .Number(_), "integer" => v is .Number(_) && (v.as_f64() ?? 0.5) == std.f64.floor(v.as_f64() ?? 0.5),
+        _ => true,
+    }
+}
+
+/// How a value fails a JSON schema, in the words of upstream's checker; empty when it fits. It knows the words plugins
+/// use: `type`, `enum`, `const`, the limits of numbers, texts and lists, `properties`, `required`,
+/// `additionalProperties`, `items`, `anyOf`, `oneOf` and `allOf`.
+pub fn misfit_of(v: std.json.Value, schema: std.json.Value, depth: u64) -> str {
+    if depth > 64 { return "nested too deeply" }
+    if schema is .Bool(any) { return if any { "" } else { "False schema does not allow ${shown_value(v)}" } }
+    let kind = field(schema, "type")
+    let kinds: Vec<str> = if kind is .Str(one) { [one.clone()] } else { strings(schema, "type") }
+    if !kinds.is_empty() && !kinds.any({ k => is_type(v, k) }) {
+        return "${shown_value(v)} is not of type ${std.text.join(kinds.map({ k => "'$k'" }), ", ")}"
+    }
+    if field(schema, "enum") is .List(_) {
+        let choices = hermes.core.items_at(schema, "enum")
+        if !choices.any({ c => c.encode() == v.encode() }) { return "${shown_value(v)} is not one of [${std.text.join(choices.map({ c => shown_value(c) }), ", ")}]" }
+    }
+    if hermes.core.at(schema, "const") is .Some(only) && only.encode() != v.encode() { return "${shown_value(only)} was expected" }
+    for piece in hermes.core.items_at(schema, "allOf") {
+        let problem = misfit_of(v, piece, depth + 1)
+        if !problem.is_empty() { return problem }
+    }
+    for word in ["anyOf", "oneOf"] {
+        let pieces = hermes.core.items_at(schema, word)
+        let fits = pieces.filter({ p => misfit_of(v, p, depth + 1).is_empty() }).len()
+        if !pieces.is_empty() && fits == 0 { return "${shown_value(v)} is not valid under any of the given schemas" }
+        if word == "oneOf" && fits > 1 { return "${shown_value(v)} is valid under each of the given schemas" }
+    }
+    if v.as_f64() is .Some(n) && v is .Number(_) {
+        if field(schema, "minimum").as_f64() is .Some(low) && n < low { return "${v.encode()} is less than the minimum of ${field(schema, "minimum").encode()}" }
+        if field(schema, "maximum").as_f64() is .Some(high) && n > high { return "${v.encode()} is greater than the maximum of ${field(schema, "maximum").encode()}" }
+    }
+    if v is .Str(text) {
+        let n = std.text.char_count(text)
+        if hermes.core.uint_at(schema, "minLength") is .Some(low) && n < low { return "${shown_value(v)} is too short" }
+        if hermes.core.uint_at(schema, "maxLength") is .Some(high) && n > high { return "${shown_value(v)} is too long" }
+    }
+    if v is .List(items) {
+        if hermes.core.uint_at(schema, "minItems") is .Some(low) && items.len() < low { return "${shown_value(v)} is too short" }
+        if hermes.core.uint_at(schema, "maxItems") is .Some(high) && items.len() > high { return "${shown_value(v)} is too long" }
+        if hermes.core.at(schema, "items") is .Some(each) {
+            for i in 0..items.len() {
+                let problem = misfit_of(items.get(i), each, depth + 1)
+                if !problem.is_empty() { return problem }
+            }
+        }
+    }
+    if !object(v) { return "" }
+    let known = field(schema, "properties")
+    let problem = ""
+    hermes.core.each_field(known) { k, spec =>
+        if problem.is_empty() && hermes.core.at(v, k) is .Some(value) { problem = misfit_of(value, spec, depth + 1) }
+    }
+    if !problem.is_empty() { return problem }
+    for name in strings(schema, "required") { if hermes.core.at(v, name).is_none() { return "'$name' is a required property" } }
+    let .Some(others) = hermes.core.at(schema, "additionalProperties") else { return "" }
+    let odd: Vec<str> = []
+    hermes.core.each_field(v) { k, value =>
+        if hermes.core.at(known, k).is_none() {
+            if others is .Bool(false) { odd.push("'$k'") } else if problem.is_empty() { problem = misfit_of(value, others, depth + 1) }
+        }
+    }
+    if odd.is_empty() { return problem }
+    "Additional properties are not allowed (${std.text.join(odd, ", ")} ${if odd.len() == 1 { "was" } else { "were" }} unexpected)"
+}
+
+/// Runs a plugin's request. `owned` are the side tasks it registered itself.
+fn llm_call(key: str, entry: std.json.Value, owned: Vec<str>, args: std.json.Value, structured: bool) -> Result<std.json.Value, str>
+    needs { HostSide, hermes.core.SideModel, hermes.core.Settings, std.Log } {
+    let name = if structured { "complete_structured" } else { "complete" }
+    let ask = match llm_request(key, entry, owned, args, structured) { .Ok(a) => a.clone(), .Err(e) => { std.Log.log(.Warn, "agent.plugin_llm", "plugin_llm denied: $e"); return .Err(e.clone()) } }
+    let got = try send_ask(ask)
+    if got is .Err(e) && e.kind == .BadRequest && !ask.request.extra.is_empty() && e.message.contains("response_format") {
+        // Not every provider knows the field, and the wish stands in the prompt as well.
+        ask.request.extra.retain({ x => x.0 != "response_format" })
+        got = try send_ask(ask)
+    }
+    let reply = match got { .Ok(r) => r.clone(), .Err(e) => return .Err(e.message.clone()) }
+    let text = reply.message.plain()
+    if !structured && text.trim().is_empty() { text = reply.message.reasoning.clone() ?? text }
+    let o = hermes.core.Obj.new()
+    o.text("text", text)
+    let model = reply.served_model.clone() ?? ask.request.model.clone()
+    let provider = ask.provider.clone()
+    if provider.is_empty() && !ask.task.is_empty() { provider = hermes.core.setting_text("auxiliary.${ask.task}.provider", "") }
+    if provider.is_empty() || provider == "auto" { provider = hermes.core.setting_text("model.provider", "") }
+    o.text("provider", if provider.is_empty() { "auto" } else { provider.clone() })
+    o.text("model", if model.is_empty() { "default" } else { model.clone() })
+    o.text("agent_id", if ask.agent.is_empty() { "default" } else { ask.agent.clone() })
+    let usage = hermes.core.Obj.new()
+    usage.uint("input_tokens", reply.usage.input)
+    usage.uint("output_tokens", reply.usage.output)
+    usage.uint("total_tokens", reply.usage.input + reply.usage.output)
+    usage.uint("cache_read_tokens", reply.usage.cache_read)
+    usage.uint("cache_write_tokens", reply.usage.cache_write)
+    o.put("usage", usage.done())
+    let audit = hermes.core.Obj.new()
+    audit.text("plugin_id", key)
+    audit.text("purpose", wish(args, "purpose"))
+    audit.text("profile", ask.profile)
+    let kind = ""
+    if structured {
+        let found: Option<std.json.Value> = .None
+        if ask.json { match parsed_reply(text, ask.schema) { .Ok(v) => found = v.clone(), .Err(e) => return .Err(e.clone()) } }
+        kind = if found.is_some() { "json" } else { "text" }
+        o.put("parsed", found ?? .Null)
+        o.text("content_type", kind)
+        audit.text("schema_name", ask.schema_name)
+    }
+    audit.text("task", ask.task)
+    o.put("audit", audit.done())
+    let as_what = if kind.is_empty() { "" } else { "content_type=$kind " }
+    std.Log.log(.Info, "agent.plugin_llm", "plugin_llm.$name plugin=$key provider=$provider model=$model task=${ask.task} purpose=${hermes.core.clip(wish(args, "purpose"), 200)} ${as_what}tokens=${reply.usage.input + reply.usage.output}")
+    .Ok(o.done())
+}
+
+priv fn send_ask(ask: LlmAsk) -> hermes.core.ModelReply needs { HostSide, hermes.core.SideModel } fails { hermes.core.ModelError } {
+    if ask.provider.is_empty() { return hermes.core.SideModel.complete(if ask.task.is_empty() { "plugin_llm" } else { ask.task.clone() }, ask.request)? }
+    HostSide.complete(ask.provider, ask.request)?
+}

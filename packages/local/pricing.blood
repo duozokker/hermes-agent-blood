@@ -1,0 +1,277 @@
+/// What a model needs in memory and which context window it starts with on a machine. Estimates only: the engine
+/// decides at launch, and a shape nobody knows is counted too large.
+namespace hermes.local
+
+/// The smallest window a model starts with, unless its own maximum is smaller.
+pub const FLOOR: u64 = 65_536
+/// The window at which shortening a conversation becomes the exception.
+priv const TARGET_WINDOW: u64 = 147_456
+priv const GROWTH: f64 = 1.5
+priv const GROW_AT: f64 = 0.85
+/// Tokens a second below which a larger window is not worth it.
+priv const SPEED_FLOOR: f64 = 6.0
+/// How much of the card a window may take when the weights do not fit anyway.
+priv const EARLY_SHARE: f64 = 0.15
+/// What a load costs beyond weights and window.
+pub const RUNTIME_OVERHEAD: u64 = 1_610_612_736
+priv const SMALL_BATCH: u64 = 512
+priv const LARGE_BATCH: u64 = 2048
+priv const RECURRENT_STATE: f64 = 4_194_304.0
+
+pub enum LayerKind { Full, Sliding, Recurrent }
+
+/// A model as the estimate sees it, from the catalog or from the header of its file.
+pub struct Profile {
+    pub name: str
+    /// Without `lazy_bytes`; [[as_loaded]] adds them where the engine loads them up front.
+    pub weights_bytes: u64
+    pub native_window: u64
+    /// Bytes a token takes in each layer at f16.
+    pub layers: Vec<(LayerKind, u64)>
+    pub sliding_window: u64 = 0
+    pub is_moe: bool = false
+    pub architecture: str = ""
+    pub vocab: u64 = 0
+    /// A model that drafts its own next tokens keeps a second small context.
+    pub window_scale: f64 = 1.0
+    /// Bytes of feed-forward weights by block; empty when unknown.
+    pub ffn_bytes: Vec<(u64, u64)> = []
+    /// Tensors the engine reads from disk when it needs them.
+    pub lazy_bytes: u64 = 0
+    /// Compute buffer for each token of the window, as [[plan_launch]] sets it.
+    pub compute_per_token: u64 = 0
+    /// What the catalog measured for it; 0 takes the price of the architecture.
+    pub measured_compute: u64 = 0
+    pub state_bytes: u64 = 0
+    /// Whether the window can be kept at 8 bit.
+    pub has_small_cache: bool = true
+}
+
+/// The memory a plan may use.
+pub struct Budget {
+    pub usable_bytes: u64
+    pub device_bytes: u64
+    /// Memory beside the card that weights may spill into.
+    pub ram_bytes: u64 = 0
+    /// The card and the system share one memory.
+    pub is_unified: bool = false
+    pub gpu_name: str = ""
+    pub reads_lazily: bool = true
+    pub is_cpu: bool = false
+}
+
+pub struct Decision {
+    pub window: u64 = 0
+    /// Weights that do not fit the card at this window.
+    pub spill_bytes: u64 = 0
+    pub reason: str = ""
+    /// Why this machine cannot run the model at all; empty when it can.
+    pub refusal: str = ""
+}
+
+pub fn Decision.is_refused(d: Decision) -> bool { !d.refusal.is_empty() }
+pub fn Decision.is_spilled(d: Decision) -> bool { d.spill_bytes > 0 }
+
+pub struct LaunchPlan {
+    pub decision: Decision
+    /// Reads prompts in the larger batches.
+    pub is_large_batch: bool
+    pub overhead_bytes: u64
+    pub profile: Profile
+}
+
+/// The windows a model grows through, its own maximum last.
+pub fn ladder(native: u64) -> Vec<u64> {
+    let rungs: Vec<u64> = []
+    let step = FLOOR.to_f64()
+    while step < native.to_f64() {
+        rungs.push(step.to_u64())
+        step *= GROWTH
+    }
+    rungs.push(native)
+    rungs
+}
+
+pub fn as_loaded(p: Profile, budget: Budget) -> Profile {
+    if p.lazy_bytes == 0 || budget.reads_lazily { return p.clone() }
+    Profile { weights_bytes: p.weights_bytes + p.lazy_bytes, lazy_bytes: 0, ..p.clone() }
+}
+
+/// The memory that grows with the window.
+pub fn Profile.window_bytes(p: Profile, window: u64, is_small: bool = true) -> u64 {
+    let factor = if is_small && p.has_small_cache { 34.0 / 32.0 / 2.0 } else { 1.0 }
+    let total = 0.0
+    for (kind, cost) in p.layers {
+        total += match kind {
+            .Recurrent => RECURRENT_STATE,
+            .Sliding => cost.to_f64() * factor * std.num.min(window, p.sliding_window).to_f64(),
+            .Full => cost.to_f64() * factor * window.to_f64(),
+        }
+    }
+    (total * p.window_scale).to_u64() + p.compute_per_token * window
+}
+
+pub fn Profile.footprint(p: Profile, window: u64, overhead: u64) -> u64 { p.weights_bytes + p.window_bytes(window) + overhead }
+
+priv fn Profile.compute_bytes(p: Profile) -> u64 {
+    if p.measured_compute > 0 { p.measured_compute } else if p.architecture == "qwen4exp" { 46 } else { 0 }
+}
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn native_of(p: Profile) -> u64 { if p.native_window == 0 { FLOOR } else { p.native_window } }
+
+priv fn gib(n: u64) -> str { std.text.fmt_f64_fixed(n.to_f64() / 1073741824.0, 1) }
+
+/// Why even the smallest window does not fit card and memory together, or nothing.
+priv fn refusal(p: Profile, budget: Budget, floor: u64, overhead: u64) -> str {
+    let need = p.footprint(std.num.min(floor, if p.native_window == 0 { floor } else { p.native_window }), overhead)
+    let have = budget.usable_bytes + budget.ram_bytes
+    if need <= have { return "" }
+    "${p.name}: needs ~${gib(need)} GiB at the ${floor / 1024}K floor but only ~${gib(have)} GiB of VRAM+RAM are available — try a smaller model or a supported smaller quant"
+}
+
+/// The largest window that keeps everything on the card; the floor when the weights spill anyway.
+pub fn initial_window(p: Profile, budget: Budget, overhead: u64 = 0) -> Decision {
+    let why = refusal(p, budget, FLOOR, overhead)
+    if !why.is_empty() { return Decision { refusal: why } }
+    let native = native_of(p)
+    let rungs = ladder(native)
+    let window: u64 = 0
+    for rung in rungs {
+        if p.footprint(rung, overhead) > budget.usable_bytes { break }
+        window = rung
+    }
+    let lowest = std.num.min(FLOOR, native)
+    let reason = "largest zero-spill rung (${window / 1024}K)"
+    if window < lowest {
+        let cap = (budget.usable_bytes.to_f64() * EARLY_SHARE).to_u64()
+        window = lowest
+        for rung in rungs {
+            if rung < window { continue }
+            if p.window_bytes(rung) > cap || p.footprint(rung, overhead) > budget.usable_bytes + budget.ram_bytes { break }
+            window = rung
+        }
+        reason = "floor held at ${window / 1024}K; weights spill (deliberate price of the guarantee)"
+    }
+    Decision { window, reason, spill_bytes: less(p.footprint(window, overhead), budget.usable_bytes) }
+}
+
+/// The buffers for the next token's scores, which grow with batch and vocabulary.
+pub fn score_bytes(vocab: u64, drafts: bool, is_large_batch: bool) -> u64 {
+    if !drafts { return (if is_large_batch { LARGE_BATCH } else { SMALL_BATCH }) * vocab * 4 }
+    if is_large_batch { 2048 * vocab * 6 } else { 512 * vocab * 8 }
+}
+
+priv fn candidate(p: Profile, budget: Budget, drafts: bool, fixed: u64, wanted: u64, is_large: bool) -> (LaunchPlan, Decision) {
+    let batch = if is_large { LARGE_BATCH } else { SMALL_BATCH }
+    let at = Profile { compute_per_token: p.compute_bytes() * batch * (if drafts { 2u64 } else { 1u64 }), ..p.clone() }
+    let overhead = fixed + score_bytes(p.vocab, drafts, is_large)
+    let first = initial_window(at, budget, overhead)
+    let decision = first.clone()
+    if !first.is_refused() && wanted > 0 {
+        let target = if p.native_window == 0 { wanted } else { std.num.min(wanted, p.native_window) }
+        if target > first.window && refusal(at, budget, target, overhead).is_empty() {
+            decision = Decision { window: target, spill_bytes: less(at.footprint(target, overhead), budget.usable_bytes), reason: "grown window restored (${target / 1024}K)" }
+        }
+    }
+    (LaunchPlan { decision, is_large_batch: is_large, overhead_bytes: overhead, profile: at }, first)
+}
+
+/// Window first, then the batch size. `wanted` is a window an earlier session grew to.
+pub fn plan_launch(p: Profile, budget: Budget, drafts: bool = false, fixed: u64 = RUNTIME_OVERHEAD, wanted: u64 = 0, only_large: bool = false) -> LaunchPlan {
+    let p = if drafts && p.window_scale == 1.0 { Profile { window_scale: 1.2, ..p.clone() } } else { p.clone() }
+    let (large, large_first) = candidate(p, budget, drafts, fixed, wanted, true)
+    if !drafts && only_large { return large }
+    let (small, small_first) = candidate(p, budget, drafts, fixed, wanted, false)
+    if large.decision.is_refused() { return small }
+    if small.decision.is_refused() { return large }
+    if !drafts {
+        if small.decision.is_spilled() { return large }
+        if large.decision.is_spilled() || large.decision.window < small.decision.window { return small }
+        return large
+    }
+    if large.decision.window < small.decision.window { return small }
+    if !large.decision.is_spilled() { return large }
+    // A window that was granted before keeps its spill unless the small batch makes it fit.
+    if wanted > 0 && !large_first.is_spilled() && large_first.window >= small_first.window && large.decision.window > large_first.window && small.decision.is_spilled() { return large }
+    small
+}
+
+/// Narrows a plan to what the card has free now. Weights never move off the card for a momentary reading.
+pub fn fit_to_free(plan: LaunchPlan, p: Profile, live: Budget, drafts: bool = false, fixed: u64 = RUNTIME_OVERHEAD, only_large: bool = false) -> LaunchPlan {
+    let was = plan.decision.clone()
+    if was.is_refused() || was.is_spilled() { return plan.clone() }
+    let now = plan_launch(p, live, drafts, fixed, 0, only_large)
+    if !now.decision.is_refused() && !now.decision.is_spilled() {
+        let window = std.num.min(now.decision.window, was.window)
+        if window == was.window && now.is_large_batch == plan.is_large_batch { return plan.clone() }
+        let reason = if window == was.window { "${was.window / 1024}K held at the default microbatch beside other programs' GPU memory" }
+            else { "${window / 1024}K fits beside other programs' GPU memory (${was.window / 1024}K would not)" }
+        return LaunchPlan { decision: Decision { window, reason, ..now.decision.clone() }, ..now.clone() }
+    }
+    let floor = std.num.min(FLOOR, native_of(p))
+    if was.window <= floor { return plan.clone() }
+    LaunchPlan { decision: Decision { window: floor, reason: "floor held at ${floor / 1024}K; other programs hold most of the GPU memory" }, ..plan.clone() }
+}
+
+pub enum Growth { Grow { window: u64 }, Hold { why: str }, Compress { why: str } }
+
+/// Whether a session gets a larger window at the end of a turn. `is_due` says the caller already found it full.
+pub fn growth(p: Profile, live: Budget, window: u64, tokens: u64, speed: Option<f64>, is_idle: bool, is_due: bool = false) -> Growth {
+    if !is_due && tokens.to_f64() < window.to_f64() * GROW_AT { return .Hold { why: "session below growth occupancy" } }
+    let native = if p.native_window == 0 { window } else { p.native_window }
+    if window >= native { return .Compress { why: "at native window; compression is the only move" } }
+    if !is_idle { return .Hold { why: "server busy; re-grant deferred to idle" } }
+    if speed is .Some(s) && s < SPEED_FLOOR {
+        return .Compress { why: "decode ${std.text.fmt_f64_fixed(s, 1)} tok/s below the ~6 tok/s floor; growth is now an explicit per-session choice" }
+    }
+    let next = native
+    for rung in ladder(native) { if rung > window { next = rung; break } }
+    if p.weights_bytes + p.window_bytes(next) > live.usable_bytes + live.ram_bytes { return .Compress { why: "next rung exceeds physics; compression instead" } }
+    .Grow { window: next }
+}
+
+/// Which weights go to the system's memory when a model spills: experts first, so that the window stays on the card.
+priv fn spilled_tensors(p: Profile, spill: u64) -> str {
+    if p.is_moe { return r"blk\.\d+\.ffn_.*_exps\.weight=CPU" }
+    let all: Vec<str> = []
+    let chosen: Vec<str> = []
+    let covered: u64 = 0
+    let is_known = true
+    for i in 0..p.layers.len() {
+        if !(p.layers[i].0 is .Recurrent) { continue }
+        all.push("$i")
+        let size: Option<u64> = .None
+        for (block, bytes) in p.ffn_bytes { if block == i { size = .Some(bytes) } }
+        match size {
+            .Some(bytes) => if covered < spill { chosen.push("$i"); covered += bytes },
+            .None => is_known = false,
+        }
+    }
+    let blocks = if is_known { chosen } else { all }
+    if blocks.is_empty() { "" } else { "blk\\.(${std.text.join(blocks, "|")})\\.ffn_.*\\.weight=CPU" }
+}
+
+/// The lines of a model's section in `presets.ini` that carry out `plan`.
+pub fn launch_keys(plan: LaunchPlan, drafts: bool, draft_depth: u64, is_unified: bool) -> Vec<(str, str)> {
+    let p = plan.profile
+    let keys: Vec<(str, str)> = [("ctx-size", "${plan.decision.window}")]
+    if drafts {
+        keys.push(("spec-type", "draft-mtp"))
+        keys.push(("spec-draft-n-max", "$draft_depth"))
+    }
+    if plan.is_large_batch {
+        keys.push(("batch-size", if drafts { "4096" } else { "2048" }))
+        keys.push(("ubatch-size", "2048"))
+    }
+    let cache = if p.has_small_cache { "q8_0" } else { "f16" }
+    keys.push(("cache-type-k", cache.clone()))
+    keys.push(("cache-type-v", cache))
+    keys.push(("flash-attn", "on"))
+    if plan.decision.is_spilled() && !is_unified {
+        let moved = spilled_tensors(p, plan.decision.spill_bytes)
+        if !moved.is_empty() { keys.push(("override-tensor", moved)) }
+    }
+    keys
+}

@@ -1,0 +1,270 @@
+namespace hermes.local
+
+/// `llama-server` for these tests: a program of that name whose child answers, because a server only counts as ours
+/// when its process runs the very file that was installed.
+priv const LAUNCHER: str = """
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    char script[4096], *args[64];
+    snprintf(script, sizeof script, "%.*s.py", 4000, argv[0]);
+    args[0] = "python3"; args[1] = script;
+    int i = 1;
+    for (; i < argc && i < 62; i++) args[i + 1] = argv[i];
+    args[i + 1] = 0;
+    if (fork() == 0) { execvp("python3", args); _exit(127); }
+    int code;
+    wait(&code);
+    return WEXITSTATUS(code);
+}
+"""
+
+/// Serves the models of its preset file; each is loaded until somebody unloads it.
+priv const SCRIPT: str = r#"
+import json, os, re, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+if "--help" in sys.argv: print("--api-key-file --load-mode"); sys.exit(0)
+arg = lambda name: sys.argv[sys.argv.index(name) + 1]
+key = open(arg("--api-key-file")).read().strip()
+state = {m: "loaded" for m in re.findall(r"^\[(.+)\]$", open(arg("--models-preset")).read(), re.M) if m != "*"}
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def say(self, status, doc):
+        body = json.dumps(doc).encode()
+        self.send_response(status); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def do_GET(self):
+        at = urlparse(self.path)
+        if at.path == "/health": return self.say(200, {"status": "ok"})
+        if at.path == "/crash": os._exit(3)
+        if self.headers.get("Authorization") != "Bearer " + key: return self.say(401, {})
+        if at.path == "/models": return self.say(200, {"data": [{"id": m, "status": {"value": s}} for m, s in state.items()]})
+        if at.path == "/props" and parse_qs(at.query).get("autoload") == ["false"]: return self.say(200, {"default_generation_settings": {"n_ctx": 65536}})
+        self.say(404, {})
+    def do_POST(self):
+        model = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["model"]
+        if self.path != "/models/unload" or model not in state: return self.say(400, {"error": "unknown"})
+        state[model] = "unloaded"; self.say(200, {})
+ThreadingHTTPServer(("127.0.0.1", int(arg("--port"))), H).serve_forever()
+"#
+
+/// Writes `llama-server` and what it starts to `dir`.
+priv fn build_server(dir: str) needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/launcher.c", LAUNCHER)?
+    std.sys.write_text("$dir/llama-server.py", SCRIPT)?
+    let cc = std.sys.argv_command(["cc", "-o", "$dir/llama-server", "$dir/launcher.c"])
+    cc.stderr = .Capture
+    let out = std.sys.Process.run(cc) catch { _ => fail error("this test needs a C compiler") }
+    if !(out.status is .Code(0)) { fail error("cc: ${out.stderr}") }
+    std.sys.Fs.remove("$dir/launcher.c")?
+}
+
+/// Installs the build the lock pins for the CPU, as far as the desk can tell.
+priv fn install_fake(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error, std.sys.IoError } {
+    let target = look_around().target
+    let tool = pin(packaged_engines(), "llamacpp-cpu", target)?
+    let entry = "llamacpp-cpu-${tool.version}-$target"
+    let dir = "${tools_of(root)}/$entry"
+    build_server(dir)?
+    let row = hermes.core.Obj.new()
+    row.text("version", tool.version)
+    row.text("entry", entry)
+    row.text("target", target)
+    row.text("digest", tree_digest(dir)?)
+    let rows = hermes.core.Obj.new()
+    rows.put("llamacpp-cpu", row.done())
+    record(tools_of(root), rows.done())?
+}
+
+priv fn asked(d: Desk, home: str, key: str, body: str = "", item: str = "", is_kept_away: bool = false) -> str
+    needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    let ask = Ask { key: key.replace(" /", " /api/local-models/"), item: item.clone(), body: std.json.Value.parse(body) ?? .Null, home: home.clone(), is_kept_away }
+    match (try d.answer(ask)) { .Ok(doc) => doc.encode(), .Err(r) => "${r.status} ${r.text}" }
+}
+
+/// The job an answer names, once it is over: `done`, or what went wrong.
+priv fn finished(d: Desk, home: str, answer: str) -> str needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    let id = hermes.core.text_or(std.json.Value.parse(answer) ?? .Null, "job_id", "")
+    if id.is_empty() { return answer.clone() }
+    for _ in 0..600 {
+        let job = std.json.Value.parse(asked(d, home, "GET /jobs/{job_id}", "", id)) ?? .Null
+        match hermes.core.text_or(job, "status", "") { "running" => std.sys.Clock.sleep(std.time.millis(100)), "error" => return hermes.core.text_or(job, "error", ""), s => return s.clone() }
+    }
+    "still running"
+}
+
+priv fn said(text: str, key: str) -> str { match hermes.core.at(std.json.Value.parse(text) ?? .Null, key) { .Some(v) => v.encode(), .None => "" } }
+
+test "a job tells how far it is, pauses while bytes move, and goes on" {
+    provide { std.sys.Host } {
+        let d = Desk.new("/nonexistent")
+        defer Desk.release(move d)
+        let id = d.begin(Job { id: "", kind: "model-download", target: "Demo (Q4)", model_id: "demo", home: "/nonexistent", work: .Activate, can_pause: true })
+        assert (d.job(id) ?? fail std.NotFound {}).view().encode().contains("\"can_pause\":true")
+        d.step(id, "downloading", "Downloading Demo")?
+        assert d.tick(id, 25, 100)
+        let half = (d.job(id) ?? fail std.NotFound {}).view()
+        assert hermes.core.uint_at(half, "percent") == .Some(25) && hermes.core.uint_at(half, "done_bytes") == .Some(25)
+        d.edit(id) { mut j => j.wants_pause = true }
+        assert !d.tick(id, 30, 100)
+        assert (try d.step(id, "starting-server", "")) is .Err(e) && e.is_pause()
+        d.settle(id, .Err(error(PAUSED)))
+        let paused = (d.job(id) ?? fail std.NotFound {}).view().encode()
+        assert paused.contains("\"status\":\"paused\"") && paused.contains("\"can_resume\":true") && paused.contains("\"error\":null")
+        assert d.resume(id) && !d.resume(id)
+        d.settle(id, .Err(error("no space")))
+        assert (d.job(id) ?? fail std.NotFound {}).view().encode().contains("\"error\":\"no space\"")
+        // One setup at a time, until it is over.
+        let setup = d.begin_only(Job { id: "", kind: "quickstart", target: "Demo", home: "", work: .Setup { model: "" } }) ?? fail std.NotFound {}
+        assert d.begin_only(Job { id: "", kind: "quickstart", target: "Demo", home: "", work: .Setup { model: "" } }) is .None
+        d.settle(setup, .Ok(()))
+        assert d.begin_only(Job { id: "", kind: "quickstart", target: "Demo", home: "", work: .Setup { model: "" } }) is .Some(_)
+        assert d.job_views().len() == 3 && hermes.core.text_or(d.job_views()[0], "kind", "") == "quickstart"
+    }
+}
+
+test "the rate is that of the last seconds, and none is told where it would be a guess" {
+    assert rate_of([], 100) == (.None, .None) && rate_of([(0, 0)], 100) == (.None, .None)
+    assert rate_of([(0, 0), (400, 50)], 100) == (.None, .None) && rate_of([(0, 50), (2000, 50)], 100) == (.None, .None)
+    assert rate_of([(0, 0), (2000, 50)], 100) == (.Some(25.0), .Some(2)) && rate_of([(0, 0), (2000, 50)], 0) == (.Some(25.0), .None)
+}
+
+test "how far a load is counts the text model most, over all its stages" {
+    assert load_percent(["text_model"], "text_model", 0.5) == 50
+    assert load_percent(["text_model", "mmproj_model"], "text_model", 1.0) == 85
+    assert load_percent(["text_model", "mmproj_model"], "mmproj_model", 0.5) == 93
+    let s = DeskState { shelf: Catalog { models: [] } }
+    s.note_load(r#"data: {"model":"m","event":"status_change","data":{"status":"loading","progress":{"stages":["text_model"],"current":"text_model","value":0.25}}}"#, 5)
+    assert s.loading.len() == 1 && s.loading[0].percent == 25 && s.loading[0].stage == "text_model"
+    s.note_load(r#"data: {"model":"m","event":"status_change","data":{"status":"loaded"}}"#, 6)
+    assert s.loading.is_empty()
+}
+
+test "what cannot be done is refused with the words the page shows" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("desk")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        std.sys.write_text("$home/config.yaml", "local_runtime: {backend: cpu}\n")?
+        let d = Desk.new(home)
+        defer Desk.release(move d)
+        assert asked(d, home, "POST /download/pause", "{\"job_id\":\"x\"}") == "404 unknown download job"
+        assert asked(d, home, "POST /download/resume", "{\"job_id\":\"x\"}") == "404 unknown download job"
+        assert asked(d, home, "GET /jobs/{job_id}", "", "x") == "404 job not found"
+        assert asked(d, home, "GET /jobs") == "{\"jobs\":[]}"
+        assert asked(d, home, "DELETE /models/{model_id}", "", "x") == "404 model not found"
+        assert asked(d, home, "POST /server", "{\"action\":\"jump\"}") == "400 action must be 'stop' or 'start'"
+        assert asked(d, home, "POST /eject", "{\"model_id\":\"x\"}") == "409 local server is not running"
+        assert asked(d, home, "POST /activate", "{\"model_id\":\"x\"}") == "404 x is not downloaded"
+        assert asked(d, home, "POST /download", "{\"model_id\":\"x\"}") == "404 unknown model x"
+        assert asked(d, home, "POST /quickstart", "{\"model_id\":\"x\"}") == "404 unknown model x"
+        assert asked(d, home, "POST /download-browsed", "{\"repo\":\"a/b\",\"paths\":[\"x.bin\"]}") == "422 no .gguf files given"
+        assert asked(d, home, "POST /sideload", "{\"path\":\"/etc/hostname\"}") == "422 Pick a .gguf model file"
+        assert asked(d, home, "POST /runtime/install", "{\"backend\":\"warp\"}") == "400 unknown backend warp"
+        let status = asked(d, home, "GET /status")
+        assert said(status, "runtime_installed") == "false" && said(status, "server_running") == "false" && said(status, "enabled") == "false"
+        assert said(status, "tag") == said(status, "configured_tag") && said(status, "tag").starts_with("\"b") && said(status, "models") == "[]"
+        d.close()
+        assert asked(d, home, "POST /server", "{\"action\":\"start\"}") == "502 Hermes is closing"
+        // A package manager's home is told before anything is fetched or stopped.
+        std.sys.write_text("$home/.managed", "")?
+        for (key, action) in [("POST /quickstart", "set up the local model"), ("POST /server", "change the local server state"), ("POST /activate", "activate a local model")] {
+            assert asked(d, home, key, "{\"action\":\"stop\"}").starts_with("409 Cannot $action: ")
+        }
+    }
+}
+
+test "the list prices every model for this machine, and Hugging Face is asked once for the same question" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("desk")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        std.sys.write_text("$home/config.yaml", "local_runtime: {backend: cpu}\n")?
+        let d = Desk.new(home)
+        defer Desk.release(move d)
+        d.state.with_mutex { mut s => s.machine = .Some((now_ms() + 3_600_000, Machine { target: "linux-x64", ram_bytes: 64 * GIB, free_ram_bytes: 60 * GIB })) }
+        let rows = hermes.core.items_at(std.json.Value.parse(asked(d, home, "GET /catalog"))?, "models")
+        assert rows.len() == packaged_catalog().entries().len()
+        for r in rows {
+            let fits = hermes.core.flag_at(r, "fits") == .Some(true)
+            assert !hermes.core.text_or(r, "fit_summary", "").is_empty() && hermes.core.text_or(r, "size_label", "").ends_with(" GB")
+            assert fits == !hermes.core.text_or(r, "model_id", "").is_empty() && fits == hermes.core.text_or(r, "fit_detail", "").is_empty()
+        }
+        let hardware = asked(d, home, "GET /hardware")
+        assert said(hardware, "ram_total_bytes") == "${64 * GIB}" && said(hardware, "gpu_name") == "null"
+        http.ClientStubCtrl.on_get("/api/models", 200, r#"[{"id":"a/b-GGUF","downloads":7,"likes":2,"lastModified":"2026-01-01","gated":"auto"}]"#)
+        let ask = Ask { key: "GET /api/local-models/search", home: home.clone() }
+        assert d.answer(ask)?.encode() == "{\"hits\":[]}"
+        ask.query.insert("q", "demo")
+        let first = d.answer(ask)?.encode()
+        assert first == r#"{"hits":[{"repo":"a/b-GGUF","downloads":7,"likes":2,"updated":"2026-01-01","gated":true}]}"#
+        let calls = http.ClientStubCtrl.requests().len()
+        assert d.answer(ask)?.encode() == first && http.ClientStubCtrl.requests().len() == calls
+    }
+}
+
+test "a model that is on this machine becomes the default: the server starts, learns of new models, gives memory back and stops" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("desk")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        install_fake(home)?
+        std.sys.write_text("$home/config.yaml", "model: {provider: custom, default: old, base_url: 'http://127.0.0.1:9/v1', api_key: k}\nlocal_runtime: {backend: cpu, port: ${available_port(0u16)?}}\n")?
+        std.sys.Fs.make_dir_all("$home/models")?
+        std.sys.Fs.make_dir_all("$home/elsewhere")?
+        write_gguf("$home/models/demo.gguf", llama())?
+        write_gguf("$home/elsewhere/second.gguf", llama())?
+        let env = std.sys.Env.snapshot()
+        provide { std.sys.Env.Fixed(env), std.sys.Stdio.Capture, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+            let d = Desk.new(home)
+            defer Desk.release(move d)
+            let log: Vec<(str, bool)> = []
+            scope {
+                let running = fork { d.run(home) }
+                defer running.join_ok()
+                defer d.close()
+                log.push(("nothing starts that was not turned on", said(asked(d, home, "GET /status"), "server_running") == "false"))
+                let job = finished(d, home, asked(d, home, "POST /activate", "{\"model_id\":\"demo\"}"))
+                log.push(("activate: $job", job == "done"))
+                let file = "$home/runtimes/llamacpp/server.json"
+                let state = hermes.config.read_json(file)
+                let names: Vec<str> = ["base_url", "api_key", "pid", "create_time", "start_time", "executable", "owner_pid", "owner_create_time", "owner_start_time"]
+                log.push(("what the state file tells: ${state.encode()}", names.all({ n => hermes.core.at(state, n) is .Some(v) && !v.is_null() }) && hermes.core.uint_at(state, "owner_pid") == .Some(std.sys.Process.pid().to_u64())))
+                log.push(("only its owner reads it", (std.sys.Fs.stat(file)?.mode & 0o777u16) == 0o600u16))
+                let status = asked(d, home, "GET /status")
+                log.push(("status: $status", said(status, "server_running") == "true" && said(status, "enabled") == "true" && said(status, "active_model_id") == "\"demo\"" && said(status, "loaded_models") == "{\"demo\":\"loaded\"}"))
+                log.push(("placement: $status", said(status, "placement").contains("\"granted_window_label\":\"64K\"")))
+                let cfg = std.sys.Fs.read_text("$home/config.yaml") ?? ""
+                log.push(("settings: $cfg", cfg.contains("llamacpp") && !cfg.contains("127.0.0.1:9") && !cfg.contains("api_key")))
+                let added = asked(d, home, "POST /sideload", "{\"path\":\"$home/elsewhere/second.gguf\"}", "", true)
+                log.push(("sideload: $added", said(added, "model_id") == "\"second\"" && said(added, "companions") == "[]"))
+                log.push(("the server knows it", (models_of(managed(home) ?? Endpoint { base_url: "" }) ?? []).any({ m => m.0 == "second" })))
+                log.push(("again", said(asked(d, home, "POST /sideload", "{\"path\":\"$home/elsewhere/second.gguf\"}"), "already_present") == "true"))
+                log.push(("eject", asked(d, home, "POST /eject", "{\"model_id\":\"second\"}") == "{\"ok\":true}"))
+                log.push(("ejected", said(asked(d, home, "GET /status"), "loaded_models") == "{\"demo\":\"loaded\"}"))
+                log.push(("delete", asked(d, home, "DELETE /models/{model_id}", "", "second") == "{\"ok\":true}"))
+                log.push(("the original stays", is_file("$home/elsewhere/second.gguf") && !is_file("$home/models/second.gguf")))
+                let first = managed(home) ?? Endpoint { base_url: "" }
+                let _ = request("${root_of(first)}/crash", first.api_key)
+                let back = false
+                for _ in 0..60 {
+                    std.sys.Clock.sleep(std.time.millis(250))
+                    let now = hermes.core.uint_at(hermes.config.read_json(file), "pid")
+                    if now.is_some() && now != hermes.core.uint_at(state, "pid") && managed(home) is .Some(e) && models_of(e) is .Some(_) { back = true; break }
+                }
+                log.push(("a server that crashed comes back", back))
+                let off = asked(d, home, "POST /server", "{\"action\":\"stop\"}")
+                log.push(("stop: $off", off == "{\"ok\":true,\"action\":\"stop\"}"))
+                let after = asked(d, home, "GET /status")
+                log.push(("off: $after", said(after, "server_running") == "false" && said(after, "enabled") == "false"))
+                log.push(("start", asked(d, home, "POST /server", "{\"action\":\"start\"}") == "{\"ok\":true,\"action\":\"start\"}" && managed(home) is .Some(_)))
+            }
+            log.push(("the server ends with its desk", managed(home) is .None && !(std.sys.Fs.exists("$home/runtimes/llamacpp/server.json") ?? true)))
+            let wrong: Vec<str> = []
+            for (what, is_right) in log { if !is_right { wrong.push(what.clone()) } }
+            assert std.text.join(wrong, "\n") == ""
+        }
+    }
+}

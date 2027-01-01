@@ -1,0 +1,128 @@
+/// The program's side of what a plugin may ask while it works (`ctx`): MCP servers and models in a turn, messages in
+/// the chats of the gateway and in the windows of this machine. A plugin never names the chat it writes to.
+namespace hermes
+
+/// What a turn adds: its MCP servers, and models of providers the user's settings let a plugin choose.
+layer TurnHost(turn_id: str, main: Vec<hermes.llm.ResolvedRoute>, auth: std.json.Value, env: std.sys.EnvMap): hermes.plugins.HostSide needs {
+    hermes.plugins.HostSide, Mcp, hermes.llm.Wire, hermes.core.Settings, hermes.core.Front, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    fn mcp(server: str, tool: str, args: std.json.Value) -> Option<hermes.core.ToolOutput> { Mcp.call(turn_id, hermes.mcp.tool_name(server, tool), args, "") }
+    fn complete(provider: str, request: hermes.core.ModelRequest) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        let routes = provide { std.sys.Env.Fixed(env.clone()) } {
+            hermes.llm.side_task(main, .Null, auth, hermes.llm.RouteOptions { provider: provider.clone(), model: request.model.clone() })
+        }
+        provide { hermes.llm.Auxiliary(hermes.llm.SideRoutes { main: move routes, tasks: Map.new() }) } { hermes.core.SideModel.complete("plugin_llm", request)? }
+    }
+    ..
+}
+
+/// The answer to `ctx.post_message` for a message that is out.
+priv fn posted(plugin: str, id: str) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    o.flag("ok", true)
+    if id.is_empty() { o.null("message_id") } else { o.text("message_id", "plugin-message:$plugin:$id") }
+    o
+}
+
+/// A window of this machine shows a notice; one with the same key takes its place.
+layer WindowHost(h: hermes.rpc.Host): hermes.plugins.HostSide needs { std.sys.Random } {
+    fn post(plugin: str, session: str, id: str, text: str) -> std.json.Value {
+        let own = "plugin-message:$plugin:"
+        let name = if id.is_empty() { std.enc.hex_str(std.sys.Random.bytes(6) ?? []) } else { id[own.len()..id.len()].clone() }
+        let o = hermes.core.Obj.new()
+        o.text("text", text)
+        o.text("level", "info")
+        o.text("kind", "sticky")
+        for key in ["key", "id"] { o.text(key, "$own$name") }
+        h.announce(session, "notification.show", o.done())
+        let out = posted(plugin, name)
+        if !id.is_empty() { out.flag("edited", true) }
+        out.done()
+    }
+}
+
+/// The chats of a gateway. `at` is where a typed command came from; a turn is found by its session.
+layer ChatHost(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, p: hermes.gateway.Profile, at: Option<hermes.gateway.Source>): hermes.plugins.HostSide
+    needs { hermes.gateway.Adapter, hermes.core.CommandGuard, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Log } {
+    fn post(plugin: str, session: str, id: str, text: str) -> std.json.Value {
+        let to: Option<hermes.gateway.Source> = match at { .Some(s) => .Some(s.clone()), .None => std.sync.Shared.with_mutex(state) { mut g => source_in(g, session) } }
+        let .Some(source) = to else { return hermes.plugins.refused_post("no_conversation", "session '$session' is not known to this gateway") }
+        let m = hermes.gateway.Inbound { source, message_id: "", text: "" }
+        let own = "plugin-message:$plugin:"
+        let words = p.redact(text, false)
+        let old = if id.starts_with(own) { id[own.len()..id.len()].clone() } else { "" }
+        if !old.is_empty() && m.output(.Notice, words, old) is .Sent(name) {
+            let out = posted(plugin, if name.is_empty() { old.clone() } else { name.clone() })
+            out.flag("edited", true)
+            return out.done()
+        }
+        // A platform that cannot change a message gets a new one, and the plugin its name.
+        let out = match m.output(.Notice, words, "") {
+            .Sent(name) => posted(plugin, name),
+            .Partly { reason } | .Permanent { reason } | .Retry { reason } => return hermes.plugins.refused_post("send_failed", reason),
+            .Refused => return hermes.plugins.refused_post("adapter_unavailable", "no connected ${m.source.platform} adapter answers this chat"),
+            .Ambiguous => return hermes.plugins.refused_post("send_failed", "${m.source.platform} did not confirm the message"),
+        }
+        if !id.is_empty() {
+            out.flag("edited", false)
+            out.flag("fallback", true)
+        }
+        out.done()
+    }
+    /// The text waits behind the chat's turn as Hermes' own message. It is never read as a command or an answer.
+    fn inject(plugin: str, session: str, key: str, text: str) -> bool {
+        if text.trim().is_empty() { return false }
+        let done = std.sync.Shared.with_mutex(state) { mut g =>
+            if g.closing || g.restart || g.draining { return false }
+            let busy: Option<u64> = .None
+            for i in 0..g.active.len() {
+                let a = g.active[i]
+                if !a.task && !a.stopped && (if key.is_empty() { a.session_id == session } else { a.key == key }) { busy = .Some(i) }
+            }
+            let source = match busy { .Some(i) => g.active[i].message.source.clone(), .None => known_source(p, key) ?? return false }
+            if !p.authorized(source) || busy is .Some(i) && g.active[i].is_full() { return false }
+            source.message_id = ""
+            let m = hermes.gateway.Inbound { source, message_id: "", text: text.clone(), continues: true }
+            if !(g.admit(mut m, "queue") ?? false) { return false }
+            if busy is .Some(i) { g.active[i].queue.push(move m) } else { g.pending.push(move m) }
+            true
+        }
+        std.Log.log(if done { .Info } else { .Warn }, "gateway.run", "Plugin message injection ${if done { "admitted" } else { "refused" }}: plugin=$plugin session=${if key.is_empty() { session.clone() } else { key.clone() }}")
+        done
+    }
+}
+
+priv fn source_in(g: hermes.gateway.Gateway, session: str) -> Option<hermes.gateway.Source> {
+    for a in g.active { if a.session_id == session && !a.stopped { return .Some(a.message.source.clone()) } }
+    .None
+}
+
+/// Who last wrote in the chat with this key, from the list of conversations.
+priv fn known_source(p: hermes.gateway.Profile, key: str) -> Option<hermes.gateway.Source> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if key.is_empty() { return .None }
+    let db = hermes.store.open(p.database()) ?? return .None
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT entry_json FROM gateway_routing WHERE scope=? AND session_key=?", [bsqlite.OwnedVal.text(std.path.join(p.home, "sessions")), bsqlite.OwnedVal.text(key)]) ?? return .None
+    if rows.is_empty() { return .None }
+    let source = hermes.gateway.stored_source(hermes.core.at(std.json.Value.parse(rows.rows[0].vals[0].as_str() ?? "") ?? .Null, "origin") ?? .Null)
+    if source is .Some(s) && p.session_key(s) == key { .Some(s.clone()) } else { .None }
+}
+
+/// A plugin's own command, typed by a person. The plugin may ask Hermes while it works on it.
+fn plugin_command(rt: hermes.plugins.Runtime, env: std.sys.EnvMap, seat: hermes.plugins.Seat, name: str, input: str) -> std.json.Value
+    needs { hermes.plugins.Processes, hermes.plugins.HostSide, hermes.core.SideModel, hermes.core.Settings, hermes.core.Front, std.sys.Env, std.sys.Fs, std.sys.Clock, std.Log, std.tasks.Tasks }
+    fails { hermes.plugins.PluginError } {
+    let desk = hermes.plugins.errands()
+    defer std.sync.Shared.release_mutex(move desk)
+    provide { hermes.plugins.HostCalls(rt, env, seat, desk) } {
+        rt.attended(desk, { => try rt.run_command_in(env, name, input) })?
+    }
+}
+
+/// Where this process stands among the programs of Hermes, for `ctx.process_role`.
+fn process_role(env: std.sys.EnvMap, call: hermes.cli.Invocation) -> str {
+    if env.get("HERMES_KANBAN_TASK") is .Some(id) && !id.is_empty() { return "worker" }
+    if call.path.starts_with("gateway") { return "gateway" }
+    if call.path == "dashboard" || call.path == "serve" { return "serve" }
+    if takes_screen(call) { "tui" } else { "cli" }
+}

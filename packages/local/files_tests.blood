@@ -1,0 +1,201 @@
+namespace hermes.local
+
+priv enum Fact { Number { value: u64 }, Text { value: str } }
+
+priv fn put(mut out: Vec<u8>, value: u64, width: u64) { for i in 0..width { out.push(((value >> (i * 8)) & 255).to_u8()) } }
+
+priv fn put_text(mut out: Vec<u8>, text: str) {
+    put(mut out, text.len(), 8)
+    for b in std.bytes.of_str(text) { out.push(b) }
+}
+
+/// A small GGUF file: numbers and texts, and one-dimensional tensors as (name, elements, type).
+priv fn write_gguf(path: str, facts: Vec<(str, Fact)>, tensors: Vec<(str, u64, u64)> = []) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.of_str("GGUF")
+    put(mut out, 3, 4)
+    put(mut out, tensors.len(), 8)
+    put(mut out, facts.len(), 8)
+    for (key, fact) in facts {
+        put_text(mut out, key)
+        match fact {
+            .Number { value } => { put(mut out, 4, 4); put(mut out, value, 4) },
+            .Text { value } => { put(mut out, 8, 4); put_text(mut out, value) },
+        }
+    }
+    for (name, elements, kind) in tensors {
+        put_text(mut out, name)
+        put(mut out, 1, 4)
+        put(mut out, elements, 8)
+        put(mut out, kind, 4)
+        put(mut out, 0, 8)
+    }
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn llama(more: Vec<(str, u64)> = [], name: str = "llama") -> Vec<(str, Fact)> {
+    let out: Vec<(str, Fact)> = [("general.architecture", .Text { value: name.clone() })]
+    for (key, value) in [("block_count", 12u64), ("context_length", 65536u64), ("attention.head_count", 8u64), ("attention.head_count_kv", 2u64), ("attention.key_length", 128u64), ("attention.value_length", 128u64)] {
+        if !more.any({ m => m.0 == key }) { out.push(("$name.$key", .Number { value })) }
+    }
+    for (key, value) in more { out.push(("$name.$key", .Number { value })) }
+    out
+}
+
+priv fn hybrid_tensors() -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = [("token_embd.weight", 64, 0)]
+    for i in 0..12 {
+        for (name, n) in [("attn_norm", 16u64), ("ffn_norm", 16u64), ("ffn_up", 256u64), ("ffn_down", 240u64)] { out.push(("blk.$i.$name.weight", n, 0)) }
+    }
+    out
+}
+
+test "a hybrid model moves only as many feed-forward blocks as the spill needs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gguf")?
+        defer tmp.close_quiet()
+        let path = "${tmp.path()}/hybrid.gguf"
+        write_gguf(path, llama([("full_attention_interval", 4)], "qwen35"), hybrid_tensors())?
+        let h = read_header(path)?
+        let block: u64 = 2048
+        assert h.ffn_bytes.len() == 12 && h.ffn_bytes.all({ b => b.1 == 2048 })
+        assert h.cache_heads() == [0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 2]
+        assert spilled_tensors(h.profile("m"), 4 * block + 1) == r"blk\.(0|1|2|4|5)\.ffn_.*\.weight=CPU"
+        // The same model in three files, its first part next to empty.
+        let all = hybrid_tensors()
+        for (i, from, to) in [(1u64, 0u64, 1u64), (2u64, 1u64, 37u64), (3u64, 37u64, 49u64)] {
+            let some: Vec<(str, u64, u64)> = []
+            for k in from..to { some.push(all[k].clone()) }
+            write_gguf("${tmp.path()}/split-0000$i-of-00003.gguf", if i == 1 { llama([("full_attention_interval", 4)]) } else { [("split.no", .Number { value: i - 1 })] }, some)?
+        }
+        let split = read_header("${tmp.path()}/split-00001-of-00003.gguf")?
+        assert split.tensor_bytes == h.tensor_bytes && spilled_tensors(split.profile("m"), 2 * block) == r"blk\.(0|1)\.ffn_.*\.weight=CPU"
+        // A part cut short is left out, and a name alone makes no split.
+        std.sys.write_text("${tmp.path()}/split-00002-of-00003.gguf", "GGUF")?
+        assert read_header("${tmp.path()}/split-00001-of-00003.gguf")?.tensor_bytes == 256 + 3 * 4 * 528
+        write_gguf("${tmp.path()}/half-00001-of-00003.gguf", llama(), [("blk.0.attn_q.weight", 16 << 20, 0)])?
+        assert read_header("${tmp.path()}/half-00001-of-00003.gguf")?.tensor_bytes == 64 << 20
+        std.sys.write_text("${tmp.path()}/cut.gguf", "GGUF")?
+        assert (try read_header("${tmp.path()}/cut.gguf")) is .Err(e) && e.message.starts_with("truncated GGUF header: ")
+        std.sys.write_text("$path.txt", "not a model at all")?
+        assert (try read_header("$path.txt")) is .Err(e) && e.message.starts_with("not a GGUF file: ")
+    }
+}
+
+test "tensor sizes by type, the state of recurrent blocks and a cache that cannot be small" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gguf")?
+        defer tmp.close_quiet()
+        let path = "${tmp.path()}/m.gguf"
+        for (kind, elements, bytes) in [(39u64, 64u64, 34u64), (40u64, 128u64, 72u64), (41u64, 256u64, 36u64), (42u64, 128u64, 36u64), (0u64, 16u64, 64u64)] {
+            write_gguf(path, [], [("blk.0.ssm_in.weight", elements, kind)])?
+            assert read_header(path)?.tensor_bytes == bytes
+        }
+        write_gguf(path, [], [("x", 16, 77)])?
+        assert (try read_header(path)) is .Err(e) && e.message.starts_with("unknown ggml tensor type 77")
+        let blocks: Vec<(str, u64, u64)> = [("token_embd.weight", 64, 0)]
+        for i in 0..64 { if (i + 1) % 4 != 0 { blocks.push(("blk.$i.ssm_conv1d.weight", 16, 0)) } }
+        write_gguf(path, llama([("block_count", 64), ("ssm.inner_size", 6144), ("ssm.state_size", 128), ("ssm.conv_kernel", 4), ("ssm.group_count", 16)], "qwen35"), blocks)?
+        assert read_header(path)?.profile("m").state_bytes == 48 * 4 * (6144 * 128 + 3 * (6144 + 2 * 16 * 128))
+        // 72 is no multiple of 32: the engine refuses an 8-bit cache, so it is priced and started at f16.
+        write_gguf(path, llama([("attention.value_length", 72)]), [])?
+        let odd = read_header(path)?.profile("m")
+        assert !odd.has_small_cache && odd.window_bytes(FLOOR) == odd.window_bytes(FLOOR, false)
+        let keys = launch_keys(LaunchPlan { decision: Decision { window: FLOOR }, is_large_batch: false, overhead_bytes: 0, profile: odd }, false, 3, false)
+        assert keys.contains(("cache-type-k", "f16")) && keys.contains(("cache-type-v", "f16"))
+        write_gguf(path, llama(), [])?
+        let even = read_header(path)?.profile("m")
+        assert even.has_small_cache && even.window_bytes(FLOOR) < even.window_bytes(FLOOR, false)
+    }
+}
+
+priv const MODEL: str = "Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-Q4_K_M"
+priv const PROJECTOR: str = "mmproj-Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-f16.gguf"
+
+priv fn roomy() -> Budget { Budget { usable_bytes: 109_951_162_777, device_bytes: 137_438_953_472, is_unified: true } }
+
+priv fn key_of(p: Preset, key: str) -> str { for (k, v) in p.keys { if k == key { return v.clone() } }; "" }
+
+priv fn plain(root: str, id: str) -> Preset needs { std.sys.Fs } {
+    preset_of(root, "$root/models/$id.gguf", Catalog { models: [] }, roomy(), .None, "") ?? Preset { id: "unreadable" }
+}
+
+test "a projector and a head go with the model they name, or with the only one there" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("companions")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let models = "$root/models"
+        std.sys.Fs.make_dir_all("$models/assets")?
+        write_gguf("$models/$MODEL.gguf", llama())?
+        write_gguf("$models/mmproj-F16.gguf", [])?
+        assert staged_files(root) == ["$models/$MODEL.gguf"]
+        assert key_of(plain(root, MODEL), "mmproj") == "$models/mmproj-F16.gguf"
+        // A second model makes the nameless one ambiguous.
+        write_gguf("$models/Other-Model-Q4_K_M.gguf", llama())?
+        write_gguf("$models/mmproj-Other-Model-f16.gguf", [])?
+        assert key_of(plain(root, MODEL), "mmproj") == ""
+        write_gguf("$models/$PROJECTOR", [])?
+        let before = plain(root, MODEL)
+        assert key_of(before, "mmproj") == "$models/$PROJECTOR" && key_of(before, "spec-type") == "" && key_of(before, "model-draft") == ""
+        let head = "$models/mtp-Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-Q8_0.gguf"
+        write_gguf(head, [])?
+        let after = plain(root, MODEL)
+        assert key_of(after, "model-draft") == head && key_of(after, "spec-type") == "draft-mtp" && key_of(after, "backend-sampling") == "on"
+        assert staged_files(root).len() == 2
+        // A projector made for another width would keep the model from loading.
+        write_gguf("$models/$MODEL.gguf", llama([("embedding_length", 2048)]))?
+        write_gguf("$models/$PROJECTOR", [("general.architecture", .Text { value: "clip" }), ("clip.vision.projection_dim", .Number { value: 4096 })])?
+        assert key_of(plain(root, MODEL), "mmproj") == ""
+    }
+}
+
+test "a declared companion stays through every rewrite and a broken file is left to the user" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("declared")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/models")?
+        std.sys.Fs.make_dir_all("$root/elsewhere")?
+        std.sys.Fs.make_dir_all("$root/runtimes/llamacpp")?
+        write_gguf("$root/models/$MODEL.gguf", llama())?
+        write_gguf("$root/elsewhere/vision.gguf", [])?
+        declare(root, MODEL, "mmproj", "$root/elsewhere/vision.gguf")?
+        for _ in 0..2 {
+            std.sys.write_text("$root/runtimes/llamacpp/presets.ini", render_presets(presets_of(root, Catalog { models: [] }, roomy(), .None, "")))?
+            let back = read_presets(root)
+            assert back.len() == 1 && back[0].id == MODEL && back[0].window == 65536 && key_of(back[0], "mmproj") == "$root/elsewhere/vision.gguf"
+            assert !are_stale(root)
+        }
+        write_gguf("$root/models/New.gguf", llama())?
+        assert are_stale(root)
+        forget(root, MODEL)?
+        assert declarations(root) is .Some(rest) && rest.encode() == "{}"
+        let broken = r#"{"mine": {"mmproj": "x.gguf"},}"#
+        std.sys.write_text(declarations_at(root), broken)?
+        declare(root, "Another", "mmproj", "y.gguf")?
+        forget(root, MODEL)?
+        assert std.sys.Fs.read_text(declarations_at(root))? == broken
+        // A file added from elsewhere brings what lies beside it.
+        std.sys.Fs.remove(declarations_at(root))?
+        write_gguf("$root/elsewhere/Zed-Q4_K_M.gguf", llama())?
+        std.sys.Fs.rename("$root/elsewhere/vision.gguf", "$root/elsewhere/mmproj-F16.gguf")?
+        assert adopt_beside(root, "$root/elsewhere/Zed-Q4_K_M.gguf", "Zed-Q4_K_M")? == ["mmproj"]
+        assert declared(root, "Zed-Q4_K_M", "mmproj") is .Some(path) && path.ends_with("/elsewhere/mmproj-F16.gguf")
+    }
+}
+
+priv fn picked(paths: Vec<str>, model: str) -> str {
+    let out: Vec<str> = []
+    for (kind, path) in pick_companions(paths, model) { out.push("$kind=$path") }
+    std.text.join(out, " ")
+}
+
+test "browsing takes one projector and one head for the chosen model" {
+    let listing: Vec<str> = ["Model-Q4_K_M.gguf", "Model-Q8_0.gguf", "mmproj-Model-BF16.gguf", "mmproj-Model-F16.gguf", "mmproj-Model-F32.gguf", "mtp-Model-Q8_0.gguf", "README.md"]
+    assert picked(listing, "Model-Q4_K_M.gguf") == "mmproj=mmproj-Model-F16.gguf mtp_head=mtp-Model-Q8_0.gguf"
+    assert picked(["A-Q4_K_M.gguf", "mmproj-B-F16.gguf"], "A-Q4_K_M.gguf") == ""
+    assert picked(["A-Q4_K_M.gguf", "B-Q4_K_M.gguf", "mmproj-F16.gguf", "mmproj-A-BF16.gguf"], "A-Q4_K_M.gguf") == "mmproj=mmproj-A-BF16.gguf"
+    assert picked(["A-Q4_K_M.gguf", "B-Q4_K_M.gguf", "mmproj-F16.gguf"], "A-Q4_K_M.gguf") == ""
+    assert picked(["sub/A-Q4_K_M.gguf", "mmproj-F16.gguf", "sub/mmproj-BF16.gguf"], "sub/A-Q4_K_M.gguf") == "mmproj=sub/mmproj-BF16.gguf"
+    assert picked(["gemma-3-4b-it-Q4_K_M.gguf", "mmproj-model-f16.gguf"], "gemma-3-4b-it-Q4_K_M.gguf") == "mmproj=mmproj-model-f16.gguf"
+}

@@ -479,8 +479,8 @@ Order matters: the first match names the prompt. Osascript findings are checked 
 - [ ] TLC-304 Command-position `sudo` is rewritten to `sudo -S -p ''` (or an askpass form) when a password exists, one line per invocation prepended to stdin; sources: `SUDO_PASSWORD`, session cache, prompt (45 s) (terminal_backends/sudo.py:494-569)
 - [ ] TLC-305 Passwordless sudo (`sudo -n true` in the backend) skips the prompt; delegate children and `-q` runs never prompt (terminal_backends/sudo.py:530-560)
 - [ ] TLC-306 The hidden-input box "🔐 SUDO PASSWORD REQUIRED", Enter skips; the password never reaches the model and is masked in output (terminal_backends/sudo.py:222-300)
-- [ ] TLC-307 Rejected password clears the cache and appends "⚠️ Sudo authentication failed — cached password cleared. …" plus `sudo_auth_failed` (terminal_backends/sudo.py:140-170, tools/terminal_tool_result.py:140-159)
-- [ ] TLC-308 Headless sudo failure appends the "💡 Tip: … add SUDO_PASSWORD to ~/.hermes/.env …" line (terminal_backends/sudo.py:109-127)
+- [x] TLC-307 Rejected password clears the cache and appends "⚠️ Sudo authentication failed — cached password cleared. …" plus `sudo_auth_failed` (terminal_backends/sudo.py:140-170, tools/terminal_tool_result.py:140-159) (hermes.terminal "the password is asked once, reaches sudo and stays out of the output", "a rejected password is recognised in every form")
+- [x] TLC-308 Headless sudo failure appends the "💡 Tip: … add SUDO_PASSWORD to ~/.hermes/.env …" line (terminal_backends/sudo.py:109-127) (hermes.terminal "the password is asked once, reaches sudo and stays out of the output")
 
 ### 3.13 Background processes and `process_manage`
 

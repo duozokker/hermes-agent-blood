@@ -84,6 +84,93 @@ priv fn gateway_curates(home: str, bus: std.sync.Shared<std.sync.Mutex<GatewayBu
     }
 }
 
+/// Once a minute the space held back on the disk and the checkpoints that are due, once an hour old files. Apart from the
+/// other chores: packing a large store takes minutes, and deleting a paste waits for a server.
+priv fn gateway_cleans(p: hermes.gateway.Profile, path: str, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.Log, hermes.core.Settings, http.Client, hermes.gateway.Adapter,
+} {
+    let up = std.time.Timer.start()
+    let minute = 0u64
+    while !std.sync.Shared.with_mutex(bus, { mut b => b.shutdown || b.stopped }) {
+        if up.elapsed_ms() / 60_000 >= minute {
+            minute += 1
+            gateway_cleaning(p.home, path, minute % 60 == 0)
+            // Not in the first minute, while the channels may still be connecting.
+            if minute > 1 && p.has_home() && hermes.cli.prune_question(p.home) is .Some(question) { p.ask_about_space(question) }
+        }
+        std.tasks.sleep(std.time.millis(200)) ?? ()
+    }
+}
+
+/// When the gateway starts and then every few minutes: are updates of the plugins due? One check a day does it. It runs
+/// apart from the other chores, since it may fetch from many places.
+priv fn gateway_updates_plugins(home: str, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.Log, http.Client,
+} {
+    let up = std.time.Timer.start()
+    let turn = 0u64
+    while !std.sync.Shared.with_mutex(bus, { mut b => b.shutdown || b.stopped }) {
+        if up.elapsed_ms() / 300_000 >= turn {
+            turn += 1
+            let p = hermes.plugins.Profile { home: home.clone(), cwd: home.clone(), role: "gateway" }
+            for (is_warning, line) in hermes.plugins.update_tick(p) { std.Log.log(if is_warning { .Warn } else { .Info }, "gateway.run", line) }
+        }
+        std.tasks.sleep(std.time.millis(200)) ?? ()
+    }
+}
+
+priv fn gateway_keeps_house(p: hermes.gateway.Profile, path: str, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.Log, hermes.core.Settings, hermes.core.SideModel, http.Client, hermes.gateway.Adapter,
+} {
+    let home = p.home.clone()
+    scope {
+        let curator = fork { gateway_curates(home, bus) }
+        defer std.tasks.Task.cancel(move curator)
+        let updates = fork { gateway_updates_plugins(home, bus) }
+        defer std.tasks.Task.cancel(move updates)
+        gateway_cleans(p, path, bus)
+    }
+}
+
+fn gateway_cleaning(home: str, path: str, hourly: bool) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Stdio, std.Log, hermes.core.Settings, http.Client,
+} {
+    // All profiles below one root share the reserve, so its size is the root's setting.
+    let root = hermes.config.layout_root(home)
+    if hermes.config.release_reserve_if_full(root) {
+        let now = if hermes.config.is_disk_full(root) {
+            "Hermes deleted its emergency reserve, but the disk is still full: a filesystem snapshot (Time Machine, btrfs, ZFS) may still hold its space."
+        } else { "Hermes deleted its emergency reserve so it can keep working for now." }
+        std.Log.log(.Warn, "gateway.run", hermes.store.disk_full_notice(root, now))
+    } else {
+        let size = hermes.config.value_at(hermes.config.load_config(root, .None, false).values, "runtime.disk_reserve_mb") ?? .Null
+        hermes.config.keep_reserve(root, size.as_u64() ?? 0)
+    }
+    if hourly {
+        for (kind, gone) in hermes.gateway.sweep_caches(home) { std.Log.log(.Info, "gateway.run", "$kind cache cleanup: removed $gone stale file(s)") }
+        let gone = sweep_archives(home, path, hermes.tools.archive_days(hermes.core.Settings.value("sessions") ?? .Null))
+        if gone > 0 { std.Log.log(.Info, "gateway.run", "Spillover cache cleanup: removed $gone stale file(s)") }
+        hermes.ops.sweep_pastes(home)
+    }
+    // Only a folder that is there already: its own stamp says when the hour is over.
+    let scratch = std.path.join(home, "cache/scratch")
+    if (std.sys.Fs.exists(scratch) ?? false) && hermes.config.start_prune(scratch) { std.Log.log(.Info, "gateway.run", "Scratch prune: started the idle pass for $home") }
+    if (try hermes.checkpoint.prune(checkpoint_config(home), true)) is .Err(e) { std.Log.log(.Debug, "gateway.run", "Checkpoint prune tick error: ${e.path}") }
+}
+
+/// Sends what other processes put into the queue of messages as soon as its file changes, not only with the next tick of the
+/// ticker. Gives back the file's stamp. Sending changes the file as well, which costs one pass that finds nothing.
+fn post_queued(place: hermes.cron.Place, seen: str) -> str needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.Log, hermes.core.Settings, hermes.core.Courier,
+} {
+    let stamp = ""
+    for name in ["deliveries.db", "deliveries.db-wal"] {
+        if (try std.sys.Fs.stat(std.path.join(place.home, "cron/$name"))) is .Ok(file) { stamp.push("$name ${file.modified.ns} ${file.len};") }
+    }
+    if stamp != seen && (try hermes.cron.drain(place)) is .Err(e) { std.Log.log(.Debug, "gateway.run", "Cron durable delivery queue drain error: ${e.why}") }
+    stamp
+}
+
 /// Runs due jobs until the gateway shuts down. Jobs at work then have `agent.cron_drain_timeout` seconds.
 /// Without `ticks` it only keeps house.
 fn gateway_schedule(place: hermes.cron.Place, p: hermes.gateway.Profile, names: Vec<str>, secrets: hermes.prompt.Redaction,
@@ -99,12 +186,17 @@ fn gateway_schedule(place: hermes.cron.Place, p: hermes.gateway.Profile, names: 
         scope {
             let ticker = fork { if ticks { hermes.cron.keep_ticking(place, stop, 60_000, grace) } }
             let revoked = fork { hermes.skills.watch_revocations(place.home, || -> bool { std.sync.Shared.with_mutex(stop) { mut s => s } }) }
-            let curator = fork { gateway_curates(p.home, bus) }
-            defer std.tasks.Task.cancel(move curator)
+            let keeper = fork { gateway_keeps_house(p, hermes.store.choose_path(p.home), bus) }
+            defer std.tasks.Task.cancel(move keeper)
             let up = std.time.Timer.start()
             let minute = 0u64
+            let (second, queue) = (0u64, "")
             while !std.sync.Shared.with_mutex(bus, { mut b => b.shutdown || b.stopped }) {
                 std.tasks.sleep(std.time.millis(200)) ?? ()
+                if ticks && up.elapsed_ms() / 1000 > second {
+                    second = up.elapsed_ms() / 1000
+                    queue = post_queued(place, queue)
+                }
                 if up.elapsed_ms() / 60_000 > minute {
                     minute += 1
                     let sessions = hermes.core.Settings.value("sessions") ?? .Null
@@ -124,7 +216,7 @@ fn gateway_watchers(place: hermes.cron.Place, p: hermes.gateway.Profile, names: 
     env: std.sys.EnvMap, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, redactor: hermes.safety.Redactor,
     media: hermes.platforms.kit.MediaPolicy, state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, retires: bool) needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Net, std.tasks.Tasks, std.Log,
-    hermes.core.Settings, hermes.core.CommandGuard, hermes.core.SideModel, hermes.core.Turns, hermes.core.Hooks,
+    hermes.core.Settings, hermes.core.CommandGuard, hermes.core.SideModel, hermes.core.Turns, hermes.core.Hooks, hermes.agent.Subagents, hermes.terminal.ChatJobs, hermes.plugins.Processes,
     http.Client, hermes.net.Targets, hermes.gateway.Adapter, hermes.gateway.Inbox,
 } {
     let ticks = !std.sync.Shared.with_mutex(state) { mut g => g.sessions_only }
@@ -133,6 +225,8 @@ fn gateway_watchers(place: hermes.cron.Place, p: hermes.gateway.Profile, names: 
         scope {
             let cron = fork { gateway_schedule(place, p, names, secrets, bus, ticks) }
             defer cron.join_ok()
+            let news = fork { gateway_news(state, bus, ledger_place(p.database(), [])) }
+            defer news.join_ok()
             let control = fork { hermes.gateway.serve_control(state, { => std.sync.Shared.with_mutex(bus) { mut b => b.stopped } }) }
             defer {
                 if !control.join_ok() { gateway_says(.Warn, "The control socket could not be opened; `hermes update` and other programs cannot ask this gateway.") }

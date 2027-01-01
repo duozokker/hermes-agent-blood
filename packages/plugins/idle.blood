@@ -1,0 +1,141 @@
+/// Work a plugin does while Hermes is idle, at most once per interval: one task at a time, in a process of its own.
+/// Its state is `<plugin data>/idle-tasks/<name>.json`, which `hermes plugins idle-tasks` lists and pauses.
+namespace hermes.plugins
+
+pub struct IdleTask {
+    pub name: str
+    pub hours: f64
+    /// How long nothing may have happened before it runs.
+    pub idle_hours: f64
+    /// Runs when it is first seen, instead of one interval later.
+    pub immediate: bool = false
+    pub owner: u64
+}
+
+/// How long a task may take.
+const IDLE_SECONDS: u64 = 3600
+
+priv fn task_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let plain = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        if !plain && (i == 0 || (c != 95u8 && c != 45u8)) { return false }
+    }
+    true
+}
+
+priv fn hours_at(spec: std.json.Value, key: str, otherwise: Option<f64>) -> f64 fails { PluginError } {
+    let value = field(spec, key)
+    if value is .Null && otherwise is .Some(n) { return n }
+    let n = value.as_f64() ?? fail PluginError { message: "interval_hours and min_idle_hours must be numbers" }
+    if !(n > -1.0e9 && n < 1.0e9) { fail PluginError { message: "interval_hours and min_idle_hours must be finite" } }
+    n
+}
+
+priv fn idle_task(spec: std.json.Value, owner: u64) -> IdleTask fails { PluginError } {
+    let name = hermes.core.text_or(spec, "name", "")
+    if !task_name(name) { fail PluginError { message: "the name must match ^[a-z0-9][a-z0-9_-]{0,63}$$" } }
+    let first = hermes.core.text_or(spec, "first_run", "defer")
+    if first != "defer" && first != "immediate" { fail PluginError { message: "first_run must be 'defer' or 'immediate'" } }
+    let hours = hours_at(spec, "interval_hours", .None)?
+    let idle_hours = hours_at(spec, "min_idle_hours", .Some(2.0))?
+    IdleTask { name, hours, idle_hours: if idle_hours < 0.0 { 0.0 } else { idle_hours }, immediate: first == "immediate", owner }
+}
+
+fn Runtime.add_idle_tasks(mut rt: Runtime, i: u64, reply: std.json.Value) needs { std.sys.Stdio } {
+    let key = rt.plugins[i].key.clone()
+    for spec in hermes.core.items_at(reply, "idle_tasks") {
+        match (try idle_task(spec, i)) {
+            .Err(e) => std.sys.Stdio.eprintln("Plugin '$key' cannot register idle task '${hermes.core.text_or(spec, "name", "")}': ${e.message}"),
+            .Ok(found) => {
+                let task = found.clone()
+                if task.hours < 1.0 {
+                    std.sys.Stdio.eprintln("Plugin '$key' idle task '${task.name}': interval_hours floored to 1")
+                    task.hours = 1.0
+                }
+                rt.idle_tasks = rt.idle_tasks.filter({ t => t.owner != i || t.name != task.name })
+                rt.idle_tasks.push(move task)
+            },
+        }
+    }
+}
+
+/// The state as it stands, with nothing else in it than the fields known here.
+priv fn idle_state(path: str, plugin: str, task: str) -> std.json.Value needs { std.sys.Fs } {
+    let old = read_json(path)
+    let o = hermes.core.Obj.new()
+    o.text("plugin", plugin)
+    o.text("task", task)
+    for key in ["last_run_at", "last_summary", "last_status", "last_error", "last_run_duration_seconds", "interval_hours"] { o.put(key, field(old, key)) }
+    o.uint("run_count", hermes.core.uint_at(old, "run_count") ?? 0)
+    o.flag("paused", hermes.core.flag_at(old, "paused") ?? false)
+    o.done()
+}
+
+/// Whether the task runs now. Seen for the first time, it is written down and waits one interval.
+priv fn idle_due(task: IdleTask, state: std.json.Value, path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if hermes.core.flag_at(state, "paused") ?? false { return false }
+    let now = std.sys.Clock.wall()
+    let .Ok(last) = try std.time.parse_rfc3339(hermes.core.text_or(state, "last_run_at", "")) else {
+        if task.immediate { return true }
+        let seeded = hermes.config.with_field(state, "last_run_at", .Str(std.time.format_rfc3339(now)))
+        save(path, hermes.config.with_field(seeded, "interval_hours", std.json.Value.from_f64(task.hours)))?
+        return false
+    }
+    (now.ns - last.ns).to_f64() / 3.6e12 >= task.hours
+}
+
+/// Runs one task if it is due and no other process is at it. A run that `stopped` ends writes nothing down, so it
+/// comes again.
+priv fn Runtime.run_idle_task(rt: Runtime, task: IdleTask, config: std.json.Value, idle_seconds: f64, stopped: || -> bool)
+    needs { Processes, std.sys.Fs, std.sys.Clock, std.Log } fails { std.sys.IoError } {
+    if idle_seconds < task.idle_hours * 3600.0 { return }
+    let m = rt.plugins[task.owner]
+    let dir = "${state_dir(rt.profile, m.key)}/idle-tasks"
+    std.sys.Fs.make_dir_all(dir)?
+    if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { return }
+    let .Some(guard) = std.sys.Fs.try_lock_path("$dir/${task.name}.json")? else { return }
+    defer guard.release()
+    let path = "$dir/${task.name}.json"
+    let state = idle_state(path, m.key, task.name)
+    if !idle_due(task, state, path)? { return }
+    let started = std.sys.Clock.wall()
+    let up = std.time.Timer.start()
+    let params = hermes.core.Obj.new()
+    params.text("name", task.name)
+    params.put("idle_for_seconds", std.json.Value.from_f64(idle_seconds))
+    params.put("last_run_at", field(state, "last_run_at"))
+    params.uint("run_count", hermes.core.uint_at(state, "run_count") ?? 0)
+    let answer: Result<std.json.Value, PluginError> = try {
+        // The process is a new one: it hears what it is and what it may know first.
+        let _ = Processes.request_until(rt.profile, m, "register", registration(rt.profile, m, config, rt.env), 60, stopped)?
+        Processes.request_until(rt.profile, m, "idle_task", params.done(), IDLE_SECONDS, stopped)?
+    }
+    if stopped() { return }
+    let (status, summary, error) = match answer {
+        .Ok(v) => ("ok", hermes.core.clip((v.as_str() ?? "").trim(), 2000).clone(), ""),
+        .Err(e) => ("error", "", hermes.core.clip(e.message, 500).clone()),
+    }
+    // Read again: it may have been paused meanwhile.
+    let fresh = idle_state(path, m.key, task.name)
+    let runs = (hermes.core.uint_at(fresh, "run_count") ?? 0) + 1
+    for (key, value) in [
+        ("last_run_at", std.json.Value.Str(std.time.format_rfc3339(started))), ("run_count", std.json.Value.from_u64(runs)), ("last_status", .Str(status.clone())),
+        ("last_summary", if summary.is_empty() { .Null } else { .Str(summary) }), ("last_error", if error.is_empty() { .Null } else { .Str(error.clone()) }),
+        ("interval_hours", std.json.Value.from_f64(task.hours)), ("last_run_duration_seconds", std.json.Value.from_f64(up.elapsed_ms().to_f64() / 1000.0)),
+    ] { fresh = hermes.config.with_field(fresh, key, value) }
+    save(path, fresh)?
+    std.Log.log(if error.is_empty() { .Info } else { .Warn }, "hermes_cli.plugins", "plugin idle task plugin=${m.key} task=${task.name} status=$status${if error.is_empty() { "" } else { ": $error" }}")
+}
+
+/// Runs the tasks that are due, one after the other. Lay a `Session` of its own around it: a long task must not keep
+/// a conversation from the plugin.
+pub fn Runtime.run_idle_tasks(rt: Runtime, config: std.json.Value, idle_seconds: f64, stopped: || -> bool) needs { Processes, std.sys.Fs, std.sys.Clock, std.Log } {
+    for task in rt.idle_tasks {
+        if stopped() { return }
+        if (try rt.run_idle_task(task, config, idle_seconds, stopped)) is .Err(e) {
+            std.Log.log(.Debug, "hermes_cli.plugins", "Failed to save idle task state of ${task.name}: ${e.path}")
+        }
+    }
+}

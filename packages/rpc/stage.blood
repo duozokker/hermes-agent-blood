@@ -5,6 +5,7 @@ namespace hermes.rpc
 priv const APPROVAL_SECONDS: u64 = 300
 priv const CLARIFY_SECONDS: u64 = 90
 priv const SECRET_SECONDS: u64 = 120
+priv const SUDO_SECONDS: u64 = 120
 /// What the model reads when nobody saw the question, in upstream's words.
 priv const UNDELIVERED: str = "[clarify prompt could not be delivered]"
 /// How much of a tool's output an event carries; the transcript has the rest.
@@ -13,15 +14,32 @@ priv const RESULT_BYTES: u64 = 4096
 /// Answers `hermes.core.Stage` for every turn `Host.serve` runs. Provide it around the `Turns` layer.
 pub layer HostStage(host: Host): hermes.core.Stage needs { hermes.core.Settings, std.sys.Clock, std.sys.Random } {
     fn emit(turn_id: str, event: hermes.core.Event) {
-        change(host) { mut s =>
-            let .Some(i) = s.running_turn(turn_id) else { return }
-            if s.sessions[i].stopping && event is .Text { .. } { return }
-            show(mut s, i, event)
+        // Text beside a call is a message of its own, unless that is switched off.
+        let interim = event is .ToolStarted { .. } && hermes.core.setting_flag("display.interim_assistant_messages", true)
+        let is_foreign = change(host) { mut s =>
+            let .Some(i) = s.running_turn(turn_id) else {
+                if event is .ToolStarted { name, .. } { s.preview_says(turn_id, "Running $name") }
+                return false
+            }
+            if s.sessions[i].stopping && event is .Text { .. } { return false }
+            show(mut s, i, event, interim)
+            event is .ToolFinished { call_id, .. } && s.sessions[i].foreign.contains(call_id)
+        }
+        // Looked through outside the lock; a long page takes a while.
+        if is_foreign && event is .ToolFinished { call_id, name, output, .. } && hermes.core.setting_text("display.tool_progress", "all") != "off" {
+            let found = hermes.prompt.threats(output, false)
+            if !found.is_empty() { host.warn_of(turn_id, call_id, name, found) }
         }
     }
 
     /// The first line of `why` says what the command does, the rest why this one is asked.
     fn approve(turn_id: str, command: str, rule: str, why: str) -> hermes.core.Approval {
+        let keys: Vec<str> = change(host) { mut s =>
+            let found: Vec<str> = []
+            for p in s.proposed { if p.0 == turn_id && p.1 == command { found = p.2.clone() } }
+            s.proposed.retain { p => p.0 != turn_id || p.1 != command }
+            found
+        }
         // Read now, not when the turn began: switching it on or off counts for the running turn too.
         let unasked = !hermes.core.needs_person(rule) && change(host) { mut s =>
             match s.running_turn(turn_id) { .Some(i) => !s.sessions[i].stopping && s.sessions[i].card.yolo, .None => false }
@@ -36,11 +54,28 @@ pub layer HostStage(host: Host): hermes.core.Stage needs { hermes.core.Settings,
         o.text("description", short)
         if !reason.is_empty() { o.text("why", reason) }
         let limit = hermes.core.setting_uint("approvals.timeout", APPROVAL_SECONDS)
-        match ask_user(host, turn_id, .Approval, move o, choices, limit) {
-            .Some("once") => .Once,
-            .Some("session") => .Session,
-            .Some("always") => .Always,
-            _ => .Deny,
+        let done = settled_question(host, turn_id, .Approval, move o, choices, limit, keys)
+        if denial_of(done) is .Some(how) {
+            let now = unix_now()
+            change(host) { mut s => s.note_no(turn_id, command, how, done, keys, now) }
+        }
+        match done {
+            .Some(q) => match q.answer { .Some("once") => .Once, .Some("session") => .Session, .Some("always") => .Always, _ => .Deny },
+            .None => .Deny,
+        }
+    }
+
+    fn proposes(turn_id: str, command: str, keys: [str]) {
+        change(host) { mut s =>
+            if s.proposed.len() >= NOS_KEPT { let _ = try s.proposed.remove(0) }
+            s.proposed.push((turn_id.clone(), command.clone(), keys.to_vec()))
+        }
+    }
+
+    fn denial(turn_id: str, command: str) -> Option<hermes.core.Denial> {
+        change(host) { mut s =>
+            for n in s.nos { if n.0 == turn_id && n.1 == command { return .Some(n.2.clone()) } }
+            .None
         }
     }
 
@@ -50,15 +85,12 @@ pub layer HostStage(host: Host): hermes.core.Stage needs { hermes.core.Settings,
         }
     }
 
-    fn followed_up(turn_id: str) -> bool {
-        change(host) { mut s =>
-            let .Some(i) = s.running_turn(turn_id) else { return false }
-            if !s.sessions[i].stopping { return false }
-            // Only a message sent to interrupt goes to the front; a plain stop leaves the queue as it was.
-            for a in s.sessions[i].queue { if a.first && !a.held { return true } }
-            false
-        }
+    fn stop_reason(turn_id: str) -> str {
+        let closing = std.sync.Shared.with_mutex(host.state) { mut s => s.closing }
+        if closing { "gateway shutdown" } else if replaced(host, turn_id) { hermes.core.NEW_MESSAGE.clone() } else { hermes.core.STOP_REQUESTED.clone() }
     }
+
+    fn followed_up(turn_id: str) -> bool { replaced(host, turn_id) }
 
     fn take_steer(turn_id: str) -> Option<str> {
         change(host) { mut s =>
@@ -66,8 +98,13 @@ pub layer HostStage(host: Host): hermes.core.Stage needs { hermes.core.Settings,
             if s.sessions[i].steers.is_empty() { return .None }
             let text = std.text.join(s.sessions[i].steers, "\n\n")
             s.sessions[i].steers = []
+            s.sessions[i].hurry = false
             .Some(text)
         }
+    }
+
+    fn hurried(turn_id: str) -> bool {
+        change(host) { mut s => match s.running_turn(turn_id) { .Some(i) => s.sessions[i].hurry && !s.sessions[i].stopping, .None => false } }
     }
 
     fn clarify(turn_id: str, question: str, choices: [str]) -> Option<str> {
@@ -95,23 +132,104 @@ pub layer HostStage(host: Host): hermes.core.Stage needs { hermes.core.Settings,
         o.text("prompt", prompt)
         ask_user(host, turn_id, .Secret, move o, [], SECRET_SECONDS)
     }
+
+    fn ask_sudo(turn_id: str, command: str) -> Option<str> {
+        let able = change(host) { mut s => match s.running_turn(turn_id) { .Some(i) => can_answer_requests(s, i), .None => false } }
+        if !able { return .None }
+        let o = hermes.core.Obj.new()
+        o.text("command", command)
+        .Some(ask_user(host, turn_id, .Sudo, move o, [], SUDO_SECONDS) ?? "")
+    }
+}
+
+/// Tells the viewers that a result holds what reads like orders to the model. It is a badge; nothing is held back.
+priv fn Host.warn_of(h: Host, turn_id: str, call_id: str, name: str, found: Vec<str>) {
+    let o = hermes.core.Obj.new()
+    o.text("tool_id", call_id)
+    o.text("name", name)
+    o.text("risk", "high")
+    o.list("findings", [.Str(f.clone()) for f in found])
+    o.flag("redacted", false)
+    let badge = hermes.core.Obj.done(move o)
+    change(h) { mut s => if s.running_turn(turn_id) is .Some(i) { s.publish(i, "tool.output_risk", badge.clone(), .None) } }
+}
+
+/// Whether strangers can write what a call brings back: the web, a browser, an MCP server, also through the bridge for
+/// tools that are not loaded.
+priv fn reads_strangers(name: str, args: std.json.Value) -> bool {
+    if name == "web_extract" || name == "web_search" || name.starts_with("browser_") || name.starts_with("mcp_") { return true }
+    if name != "tool_call" { return false }
+    let calls = hermes.core.items_at(args, "calls")
+    if calls.is_empty() { calls = [args.clone()] }
+    calls.any({ c =>
+        let inner = hermes.core.text_or(c, "name", "").trim().clone()
+        inner != "tool_call" && reads_strangers(inner, .Null)
+    })
+}
+
+priv fn empty() -> std.json.Value { hermes.core.Obj.done(hermes.core.Obj.new()) }
+
+/// Ends the text that streamed before a call, so that the call stands below it.
+priv fn seal(mut s: State, i: u64, interim: bool) {
+    let said = std.mem.take(mut s.sessions[i].said)
+    if said.is_empty() { return }
+    let o = hermes.core.Obj.new()
+    if interim && !said.trim().is_empty() {
+        o.text("text", said.trim())
+        o.flag("already_streamed", true)
+        s.publish(i, "message.interim", hermes.core.Obj.done(move o), .None)
+        return
+    }
+    o.null("text")
+    s.publish(i, "message.delta", hermes.core.Obj.done(move o), .None)
+}
+
+/// Whether a call writes the task list, also through the bridge for tools that are not loaded.
+priv fn writes_todos(name: str, args: std.json.Value) -> bool {
+    if name == "todo_list" || name == "todo" { return true }
+    if name != "tool_call" { return false }
+    let calls = hermes.core.items_at(args, "calls")
+    if calls.is_empty() { calls = [args.clone()] }
+    let inner = hermes.core.text_or(calls[0], "name", "").trim()
+    calls.len() == 1 && (inner == "todo_list" || inner == "todo")
+}
+
+/// The task list an answer carries. One that was never written says nothing.
+priv fn todo_state(output: str) -> Option<(std.json.Value, u64)> {
+    let v = (try std.json.Value.parse(output)).ok()?
+    let todos = hermes.core.at(v, "todos")?
+    let revision = hermes.core.uint_at(v, "revision") ?? 0
+    if !todos.is_array() || (todos.len() == 0 && revision == 0) { return .None }
+    .Some((todos, revision))
 }
 
 /// Sends one agent event the way clients expect it.
-priv fn show(mut s: State, i: u64, event: hermes.core.Event) {
+priv fn show(mut s: State, i: u64, event: hermes.core.Event, interim: bool) {
     let o = hermes.core.Obj.new()
+    if event is .Text { .. } | .ToolStarted { .. } { s.sessions[i].musing = false }
     let kind = match event {
-        .Text { value } => { o.text("text", value); "message.delta" },
+        .Text { value } => { s.sessions[i].said.push(value); o.text("text", value); "message.delta" },
         .Reasoning { value } => {
-            if s.sessions[i].option("show_reasoning") == .Some("0") { return }
+            // It says only that the model thinks, so it is sent also where the thoughts are not shown.
+            if !s.sessions[i].musing {
+                s.sessions[i].musing = true
+                s.publish(i, "reasoning.started", empty(), .None)
+            }
+            if value.is_empty() || s.sessions[i].option("show_reasoning") == .Some("0") { return }
             o.text("text", value)
             "reasoning.delta"
         },
         .ToolStarted { call_id, name, arguments } => {
             o.text("tool_id", call_id)
             o.text("name", name)
-            if (try std.json.Value.parse(arguments)) is .Ok(args) && args.is_object() { o.put("args", args) }
+            if reads_strangers(name, (try std.json.Value.parse(arguments)).ok() ?? .Null) { s.sessions[i].foreign.push(call_id.clone()) }
+            if (try std.json.Value.parse(arguments)) is .Ok(args) && args.is_object() {
+                o.text("context", hermes.core.call_preview(name, args, 80, { text => text.clone() }))
+                if writes_todos(name, args) { s.sessions[i].plans.push(call_id.clone()) }
+                o.put("args", args)
+            }
             o.text("args_text", arguments)
+            seal(mut s, i, interim)
             "tool.start"
         },
         .ToolFinished { call_id, name, output, is_error, ms } => {
@@ -120,17 +238,57 @@ priv fn show(mut s: State, i: u64, event: hermes.core.Event) {
             o.float("duration_s", ms.to_f64() / 1000.0)
             o.text("result_text", hermes.core.clip(output, RESULT_BYTES))
             if is_error { o.flag("is_error", true) }
-            "tool.complete"
+            else if name == "patch" || name == "write_file" || name == "skill_manage" {
+                let diff = hermes.core.text_or(std.json.Value.parse(output) ?? .Null, "diff", "")
+                if !diff.trim().is_empty() { o.text("inline_diff", hermes.core.clip(diff, RESULT_BYTES).trim_end()) }
+            }
+            let list: Option<(std.json.Value, u64)> = if s.sessions[i].plans.contains(call_id) { todo_state(output) } else { .None }
+            if list is .Some(now) {
+                o.put("todos", now.0.clone())
+                o.uint("revision", now.1)
+            }
+            s.publish(i, "tool.complete", hermes.core.Obj.done(move o), .None)
+            if list is .Some(now) {
+                let all = hermes.core.Obj.new()
+                all.put("todos", now.0.clone())
+                all.uint("revision", now.1)
+                s.publish(i, "todo.updated", hermes.core.Obj.done(move all), .None)
+            }
+            s.look_at_control(i, false)
+            return
         },
         .Notice { value } => { o.text("kind", "notice"); o.text("text", value); "status.update" },
         .Status { value } => { o.text("kind", "status"); o.text("text", value); "status.update" },
         .Extra { kind, data } => {
+            if kind == MODEL_CALL { s.count_call(i, data); return }
+            if kind == "session:compress" { s.sessions[i].compressions += 1 }
+            if kind == "subagent.start" || kind == "subagent.complete" {
+                let who = hermes.core.text_or(data, "subagent_id", "")
+                s.sessions[i].helpers.retain { x => x != who }
+                if kind == "subagent.start" { s.sessions[i].helpers.push(who) }
+            }
+            // A step follows a finished call, whose tools are done by now.
+            if kind == "thinking.delta" && s.sessions[i].untold && !hermes.core.text_or(data, "text", "").is_empty() { s.tell_usage(i) }
+            let hides_thoughts = s.sessions[i].option("show_reasoning") == .Some("0")
+            if hides_thoughts && is_listed(["reasoning.available", "moa.reference", "moa.progress", "moa.phase"], kind) { return }
+            if hides_thoughts && kind == "subagent.thinking" {
+                // That a subagent thinks may be seen, not what.
+                let bare = hermes.core.Obj.new()
+                hermes.core.each_field(data) { k, v => if k != "text" { bare.put(k, v.clone()) } }
+                s.publish(i, kind, hermes.core.Obj.done(move bare), .None)
+                return
+            }
             // Anything a client could not know would only be noise on its stream.
             if event_shape(kind) is .Some(_) { s.publish(i, kind, data.clone(), .None) }
             return
         },
         // The host sends its own start and end, with what clients need to settle the message.
-        .TurnStarted { .. } | .TurnFinished { .. } => return,
+        .TurnStarted { .. } => return,
+        .TurnFinished { .. } => {
+            // Only an answer is final; a turn that was stopped or has none just ends.
+            if !s.sessions[i].stopping && !s.sessions[i].said.trim().is_empty() { s.publish(i, "turn.finishing", empty(), .None) }
+            return
+        },
     }
     s.publish(i, kind, hermes.core.Obj.done(move o), .None)
 }
@@ -190,7 +348,7 @@ priv fn ask_user(h: Host, turn_id: str, kind: QuestionKind, move prompt: hermes.
 }
 
 /// The question after it was answered or given up; `.None` when it could not be put.
-priv fn settled_question(h: Host, turn_id: str, kind: QuestionKind, move prompt: hermes.core.Obj, choices: Vec<str>, seconds: u64) -> Option<Question>
+priv fn settled_question(h: Host, turn_id: str, kind: QuestionKind, move prompt: hermes.core.Obj, choices: Vec<str>, seconds: u64, keys: Vec<str> = []) -> Option<Question>
     needs { std.sys.Clock, std.sys.Random }
 {
     let .Ok(unique) = try fresh_id() else { return .None }
@@ -200,7 +358,7 @@ priv fn settled_question(h: Host, turn_id: str, kind: QuestionKind, move prompt:
     let open: Option<u64> = change(h) { mut s =>
         let .Some(i) = s.running_turn(turn_id) else { return .None }
         if s.sessions[i].stopping { return .None }
-        if kind == .Secret && !can_answer_requests(s, i) { return .None }
+        if (kind == .Secret || kind == .Sudo) && !can_answer_requests(s, i) { return .None }
         let .Some(bell) = s.take_bell() else { return .None }
         let generation = s.sessions[i].generation
         if kind.request() is .Some(_) {
@@ -219,7 +377,7 @@ priv fn settled_question(h: Host, turn_id: str, kind: QuestionKind, move prompt:
             }
         }
         s.ask(i, Question {
-            id: id.clone(), kind, generation, bell, seconds, deadline, choices: choices.clone()
+            id: id.clone(), kind, generation, bell, seconds, deadline, choices: choices.clone(), keys: keys.clone()
             prompt: hermes.core.Obj.done(prompt.clone())
         })
         .Some(bell)
@@ -257,4 +415,15 @@ priv fn can_answer_requests(s: State, i: u64) -> bool {
         if s.can_answer(v.client, .Secret) { return true }
     }
     false
+}
+
+/// Whether the turn was stopped for a newer message, which now stands first.
+priv fn replaced(host: Host, turn_id: str) -> bool {
+    change(host) { mut s =>
+        let .Some(i) = s.running_turn(turn_id) else { return false }
+        if !s.sessions[i].stopping { return false }
+        // Only a message sent to interrupt goes to the front; a plain stop leaves the queue as it was.
+        for a in s.sessions[i].queue { if a.first && !a.held { return true } }
+        false
+    }
 }

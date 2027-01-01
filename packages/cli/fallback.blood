@@ -81,8 +81,74 @@ priv fn saved_chain(home: str, entries: [std.json.Value]) -> Option<Outcome> nee
     .None
 }
 
-/// What one entry would do if the primary failed now. Nothing is sent.
-priv fn check_entry(entry: std.json.Value, auth: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Clock, hermes.core.Settings } {
+/// What one real request came to: how long it took, which model answered, and why it does not count.
+priv struct Reached {
+    ms: u64
+    served: str = ""
+    class: str = ""
+    trouble: str = ""
+}
+
+/// Whether the provider's own name for the model is the one asked for, or a dated edition of it.
+priv fn same_model(wanted: str, served: str) -> bool {
+    if served.is_empty() { return true }
+    let want = std.text.lower(wanted.trim()).split(":")
+    let got = std.text.lower(served.trim()).split(":")
+    if got.len() > 1 && (want.len() < 2 || got[1] != want[1]) { return false }
+    let a = want[0].clone()
+    let b = got[0].clone()
+    if !a.contains("/") || !b.contains("/") {
+        let left = a.split("/")
+        let right = b.split("/")
+        a = left[left.len() - 1].clone()
+        b = right[right.len() - 1].clone()
+    }
+    let tail = std.text.strip_prefix(b, a) ?? return false
+    if tail.is_empty() || tail == "-latest" { return true }
+    if !tail.starts_with("-") { return false }
+    let digits = tail.replace("-", "")
+    let date: Option<u64> = try std.num.parse_u64(digits)
+    (digits.len() == 4 || digits.len() == 8) && date.is_some()
+}
+
+priv fn failure_class(e: hermes.core.ModelError) -> str {
+    if e.kind == .Malformed { return "live_response" }
+    if !e.reason.is_empty() { return "live_${e.reason}" }
+    match e.kind {
+        .Auth => "live_auth", .Billing => "live_billing", .RateLimit => "live_rate_limit", .Overloaded => "live_overloaded",
+        .ServerError => "live_server_error", .Timeout | .Network => "live_timeout", .ModelNotFound => "live_model_not_found",
+        .ContextOverflow => "live_context_overflow", .PayloadTooLarge => "live_payload_too_large", .BadRequest => "live_format_error",
+        _ => "live_unknown",
+    }
+}
+
+/// One small request, without a second try. Its answer has to hold a text.
+priv fn reach(target: hermes.llm.ResolvedRoute) -> Reached needs { hermes.llm.Wire, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    // Room for models that think first.
+    let req = hermes.core.ModelRequest { model: target.model.clone(), messages: [hermes.core.Message.text(.User, "Reply with exactly: OK")], max_tokens: .Some(512), finite: true, run_left_ms: 30000 }
+    let answer = try hermes.llm.Wire.send(target, req, |_| -> bool { true })
+    let ms = (std.sys.Clock.now() - began) / 1000000
+    match answer {
+        .Err(e) => {
+            let why = clean(hermes.core.clip(e.message, 300))
+            if target.route.api_key.len() >= 8 { why = why.replace(target.route.api_key, "***") }
+            Reached { ms, class: failure_class(e), trouble: why }
+        },
+        .Ok(r) => {
+            // A server of one's own often names the file it loaded, a router the model it picked.
+            let host = std.text.lower(target.route.base_url)
+            let proves = target.mode is .ChatCompletions && !hermes.llm.local_address(host) && !host.contains(".azure.") && !target.model.starts_with("openrouter/auto") && !target.model.contains("@preset/")
+            let served = if proves { r.served_model ?? "" } else { "" }
+            if r.message.plain().trim().is_empty() { return Reached { ms, served, class: "live_response", trouble: "the provider answered without a usable completion" } }
+            if !same_model(target.model, served) { return Reached { ms, served, class: "model_mismatch", trouble: "requested '${clean(target.model)}' but '${clean(served)}' answered" } }
+            Reached { ms, served }
+        },
+    }
+}
+
+/// What one entry would do if the primary failed now. Something is only sent for `live`.
+priv fn check_entry(entry: std.json.Value, auth: std.json.Value, live: bool) -> std.json.Value needs { std.sys.Env, std.sys.Clock, hermes.core.Settings, hermes.llm.Wire } {
     let opts = hermes.llm.route_options(entry)
     // As in a real switch: a variable that is not set leaves the provider's own credentials.
     if opts.api_key.is_empty() && (std.sys.Env.var(opts.key_env) ?? "").trim().is_empty() { opts.key_env = "" }
@@ -91,6 +157,7 @@ priv fn check_entry(entry: std.json.Value, auth: std.json.Value) -> std.json.Val
     let source = ""
     let trouble = ""
     let kind = ""
+    let reached: Option<Reached> = .None
     match (try hermes.llm.resolve_route(opts, auth)) {
         .Ok(r) => {
             url = r.route.base_url.clone()
@@ -100,6 +167,8 @@ priv fn check_entry(entry: std.json.Value, auth: std.json.Value) -> std.json.Val
             }
             source = if !opts.api_key.is_empty() || !opts.key_env.is_empty() { "explicit" } else { "" }
             for e in r.credentials.entries { if e.token == r.route.api_key { source = e.source.clone() } }
+            // `auto` picks per call and `moa` is several models: one request proves nothing there.
+            if live && r.provider != "auto" && r.provider != "moa" { reached = .Some(reach(r)) }
         },
         .Err(e) => {
             trouble = clean(e.message)
@@ -115,22 +184,33 @@ priv fn check_entry(entry: std.json.Value, auth: std.json.Value) -> std.json.Val
     o.text("auth_source", source)
     o.flag("configured", kind != "config")
     o.flag("auth_ready", ok)
-    o.null("inference_ready")
-    o.null("latency_ms")
-    o.text("model_returned", "")
+    let status = if ok { "ready (static)" } else { kind.clone() }
+    if reached is .Some(r) {
+        ok = r.class.is_empty()
+        kind = r.class.clone()
+        trouble = r.trouble.clone()
+        status = if ok { "ready" } else { kind.clone() }
+        o.flag("inference_ready", ok)
+        o.uint("latency_ms", r.ms)
+        o.text("model_returned", r.served)
+    } else {
+        o.null("inference_ready")
+        o.null("latency_ms")
+        o.text("model_returned", "")
+    }
     o.text("error_class", kind)
     o.text("error", trouble)
     o.flag("ready", ok)
-    o.text("status", if ok { "ready (static)" } else { kind })
+    o.text("status", status)
     hermes.core.Obj.done(move o)
 }
 
-priv fn check_chain(home: str, chain: FallbackChain, as_json: bool) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, hermes.core.Settings } {
+priv fn check_chain(home: str, chain: FallbackChain, as_json: bool, live: bool) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, hermes.core.Settings, hermes.llm.Wire } {
     let auth = hermes.llm.load_auth(home) ?? .Null
     let results: Vec<std.json.Value> = []
     let ready = true
     for entry in chain.entries {
-        let r = check_entry(entry, auth)
+        let r = check_entry(entry, auth, live)
         if hermes.core.flag_at(r, "ready") != .Some(true) { ready = false }
         results.push(move r)
     }
@@ -138,7 +218,7 @@ priv fn check_chain(home: str, chain: FallbackChain, as_json: bool) -> Outcome n
     if as_json {
         let o = hermes.core.Obj.new()
         o.text("profile", hermes.config.profile_of(home) ?? "default")
-        o.flag("live", false)
+        o.flag("live", live)
         o.flag("ready", ready)
         o.text("checked_at", std.time.format_rfc3339(std.sys.Clock.wall()))
         o.list("results", move results)
@@ -157,11 +237,13 @@ priv fn check_chain(home: str, chain: FallbackChain, as_json: bool) -> Outcome n
             let signed_in = hermes.core.flag_at(r, "auth_ready") == .Some(true)
             let label = hermes.store.take_chars("${hermes.core.text_or(r, "provider", "")} / ${hermes.core.text_or(r, "model", "")}", 43)
             let login = if !configured { "—" } else if signed_in { "ok" } else { "FAIL" }
-            out.push("  ${padded_cell("${i+1}", 3)}${padded_cell(label, 44)}${padded_cell(if configured { "ok" } else { "FAIL" }, 8)}${padded_cell(login, 8)}—       —         ${hermes.core.text_or(r, "status", "")}\n")
+            let sent = match hermes.core.flag_at(r, "inference_ready") { .Some(true) => "ok", .Some(false) => "FAIL", .None => "—" }
+            let took = if hermes.core.uint_at(r, "latency_ms") is .Some(ms) { "$ms ms" } else { "—" }
+            out.push("  ${padded_cell("${i+1}", 3)}${padded_cell(label, 44)}${padded_cell(if configured { "ok" } else { "FAIL" }, 8)}${padded_cell(login, 8)}${padded_cell(sent, 8)}${padded_cell(took, 10)}${hermes.core.text_or(r, "status", "")}\n")
             let trouble = hermes.core.text_or(r, "error", "")
             if !trouble.is_empty() { out.push("     $trouble\n") }
         }
-        out.push("\n  Static check only (no inference request sent).\n")
+        out.push(if live { "\n" } else { "\n  Static check only (no inference request sent). Use --live to send one minimal request per entry.\n" })
     }
     if !chain.dropped.is_empty() { out.push("\n${dropped_text(chain)}") }
     Outcome { code, text: clean(out) }
@@ -218,8 +300,7 @@ fn fallback(home: str, args: Invocation) -> Outcome
     let blank = chain.entries.is_empty()
     match args.path {
         "fallback check" => {
-            if args.has("live") { return missing("fallback check --live") }
-            check_chain(home, chain, args.has("json"))
+            provide { hermes.llm.ChatWire } { check_chain(home, chain, args.has("json"), args.has("live")) }
         },
         "fallback add" => {
             if !std.sys.Stdio.is_tty(0) { return failure("Error: 'hermes ${args.path}' requires an interactive terminal.\nIt cannot be run through a pipe or non-interactive subprocess.\nRun it directly in your terminal instead.") }

@@ -1,0 +1,136 @@
+/// Model files of many gigabytes: fetched in one stream that can stop at any point and go on later, also after a
+/// restart. What has arrived waits in `cache/partials` under the root until the file is whole.
+namespace hermes.local
+
+/// What an interrupted download fails with. It is no fault: the same call goes on where it stopped.
+pub const PAUSED: str = "download paused"
+
+pub fn Error.is_pause(e: Error) -> bool { e.message == PAUSED }
+
+/// The part of a file that is on disk, bound to the version of the file it came from.
+priv struct Partial { path: str, etag: str = "", total: u64 = 0 }
+
+priv fn partial_of(root: str, url: str) -> Partial {
+    Partial { path: "$root/cache/partials/${std.enc.hex_str(std.crypto.sha256(url))}" }
+}
+
+priv fn Partial.read(mut p: Partial) needs { std.sys.Fs } {
+    let doc = hermes.config.read_json("${p.path}.json")
+    p.etag = hermes.core.text_or(doc, "etag", "")
+    p.total = hermes.core.uint_at(doc, "total") ?? 0
+}
+
+priv fn note_partial(p: Partial, url: str) needs { std.sys.Fs, std.sys.Env } {
+    let doc = hermes.core.Obj.new()
+    doc.text("url", url)
+    doc.text("etag", p.etag)
+    doc.uint("total", p.total)
+    let _ = try hermes.config.write_json("${p.path}.json", doc.done())
+}
+
+/// How many bytes of a file have arrived. Without a strong tag nothing could prove that the rest belongs to them.
+priv fn Partial.arrived(p: Partial) -> u64 needs { std.sys.Fs } {
+    if !is_strong(p.etag) || p.total == 0 { return 0 }
+    let n = size_at("${p.path}.part")
+    if n > p.total { 0 } else { n }
+}
+
+priv fn is_strong(etag: str) -> bool { etag.len() > 2 && etag.starts_with("\"") }
+
+/// `(first, total)` of `Content-Range: bytes 100-199/200`.
+priv fn range_of(header: str) -> Option<(u64, u64)> {
+    if !header.starts_with("bytes ") { return .None }
+    let cut = header[6..].split_once("/") ?? return .None
+    let ends = cut.before.split_once("-") ?? return .None
+    .Some((std.num.parse_u64(ends.before) ?? return .None, std.num.parse_u64(cut.after) ?? return .None))
+}
+
+/// Brings `url` to `dest` and answers its size. `tick` hears how much there is and how much there will be, 0 when the
+/// server does not say; answering `false` pauses.
+pub fn fetch(root: str, url: str, dest: str, tick: |u64, u64| -> bool) -> u64 needs { http.Client, std.sys.Fs, std.sys.Env } fails { Error } {
+    let p = partial_of(root, url)
+    std.sys.Fs.make_dir_all("$root/cache/partials") catch { _ => fail error("cannot write download") }
+    std.sys.Fs.make_dir_all(std.path.parent(dest) ?? ".") catch { _ => fail error("cannot write download") }
+    let was_there = is_file(dest)
+    let fd = open_part("${p.path}.part")?
+    defer std.sys.Fs.close_quiet(move fd)
+    if !was_there && is_file(dest) {
+        // Somebody else brought it while this one waited.
+        std.sys.Fs.remove("${p.path}.part") ?? ()
+        return size_at(dest)
+    }
+    p.read()
+    let have = p.arrived()
+    let first: Result<u64, Error> = try receive_rest(mut p, fd, url, have, tick)
+    let size = match first {
+        .Ok(n) => n,
+        // The server has another version of the file by now, or nothing after these bytes.
+        .Err(e) => if e.message == MOVED_ON { receive_rest(mut p, fd, url, 0, tick)? } else { fail e.clone() },
+    }
+    std.sys.Fs.sync(fd, .Ordered) catch { _ => fail error("cannot write download") }
+    std.sys.Fs.rename("${p.path}.part", dest) catch { _ => fail error("cannot publish download") }
+    std.sys.Fs.remove("${p.path}.json") ?? ()
+    size
+}
+
+/// Opens the file the bytes go into, alone. Whoever had it before has made it the finished file when it lets go: then
+/// this handle is that file, and writing to it would destroy it.
+priv fn open_part(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) catch { _ => fail error("cannot write download") }
+    let is_locked = (try std.sys.Fs.lock(fd, .Exclusive)) is .Ok(_)
+    let mine: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+    let named: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if is_locked && mine is .Some(a) && named is .Some(b) && a.inode == b.inode && a.dev == b.dev { return move fd }
+    std.sys.Fs.close_quiet(move fd)
+    if !is_locked { fail error("cannot write download") }
+    open_part(path)?
+}
+
+priv const MOVED_ON: str = "the file changed"
+
+priv fn receive_rest(mut p: Partial, fd: std.os.Fd, url: str, have: u64, tick: |u64, u64| -> bool) -> u64 needs { http.Client, std.sys.Fs, std.sys.Env } fails { Error } {
+    let at = hermes.net.parse(url) catch { _ => fail error("invalid download URL") }
+    if at.scheme is .Http && !loopback(at) { fail error("downloads require HTTPS") }
+    for _ in 0..6 {
+        // A stream that stands still for a minute is broken; how long the whole takes is nobody's business.
+        let req = http.ClientRequest.get(http.url_text(at)).with_max_response_bytes(1 << 40).with_timeout(http.ClientTimeout { total_ms: 0, idle_ms: 60_000 })
+        let wanted: Vec<(str, str)> = [("User-Agent", "hermes-local-runtime"), ("Accept-Encoding", "identity")]
+        if have > 0 { wanted.push(("Range", "bytes=$have-")); wanted.push(("If-Range", p.etag.clone())) }
+        for (name, value) in wanted { req = req.with_header(name, value) catch { _ => fail error("invalid request") } }
+        let response = http.Client.open(req) catch { _ => fail Error { message: "download failed", transport: true } }
+        let (status, headers, body) = http.OpenedResponse.into_parts(move response)
+        defer { http.Client.close_body(move body) ?? () }
+        if http.is_redirect(status) { at = redirected(at, headers)?; continue }
+        if status == 416 && have > 0 { fail error(MOVED_ON) }
+        if status != 200 && status != 206 { fail Error { message: "download returned HTTP $status", transport: true } }
+        let start: u64 = 0
+        let total = std.num.parse_u64(headers.get("Content-Length") ?? "") ?? 0
+        if status == 206 {
+            let (first, whole) = range_of(headers.get("Content-Range") ?? "") ?? fail error("incomplete download")
+            if first != have || (p.total > 0 && whole != p.total) { fail error(MOVED_ON) }
+            start = first
+            total = whole
+        }
+        p.etag = headers.get("ETag") ?? ""
+        p.total = total
+        note_partial(p, url)
+        std.sys.Fs.truncate(fd, start) catch { _ => fail error("cannot write download") }
+        return copy_body(mut body, fd, start, total, tick)?
+    }
+    fail error("too many redirects")
+}
+
+priv fn copy_body(mut body: http.BodyHandle, fd: std.os.Fd, start: u64, total: u64, tick: |u64, u64| -> bool) -> u64 needs { http.Client, std.sys.Fs } fails { Error } {
+    let at = start
+    if !tick(at, total) { fail error(PAUSED) }
+    loop {
+        let chunk = http.Client.read_body(mut body, 1048576) catch { _ => fail Error { message: "download interrupted", transport: true } }
+        if !chunk.data.is_empty() { let _ = std.sys.Fs.write_at(fd, at, chunk.data) catch { _ => fail error("cannot write download") } }
+        at += chunk.data.len()
+        let goes_on = tick(at, total)
+        if chunk.done { break }
+        if !goes_on { fail error(PAUSED) }
+    }
+    if at == 0 || (total > 0 && at != total) { fail Error { message: "incomplete download", transport: true } }
+    at
+}

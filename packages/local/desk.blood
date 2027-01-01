@@ -1,0 +1,352 @@
+/// The jobs of the local models page: setting up, fetching, making a model the default. They outlive the request that
+/// starts them, and the page asks how far they are.
+namespace hermes.local
+
+enum Work {
+    Engine { backend: str },
+    Model { entry: str, variant: str },
+    Browsed { repo: str, paths: Vec<str> },
+    /// Everything from nothing to a default model; `model` when one was asked for.
+    Setup { model: str },
+    Activate,
+    /// The server is told of a model that came or went. Nobody sees this one.
+    Rescan { needs_engine: bool },
+}
+
+struct Job {
+    id: str
+    kind: str
+    target: str
+    model_id: str = ""
+    home: str
+    work: Work
+    /// `running`, `paused`, `done` or `error`.
+    status: str = "running"
+    phase: str = "starting"
+    detail: str = ""
+    total: u64 = 0
+    done: u64 = 0
+    /// Seconds since 1970.
+    started_at: f64 = 0.0
+    error: str = ""
+    can_pause: bool = false
+    wants_pause: bool = false
+    /// (milliseconds, bytes) of the last seconds.
+    samples: Vec<(u64, u64)> = []
+    /// What a pause must not forget: whether a build was there before, whether the server still has to start again, and
+    /// how often it had been turned off when the job began.
+    had_engine: bool = false
+    owes_restart: bool = false
+    stops: str = ""
+}
+
+priv const MOVING: [str; 4] = ["starting", "installing-runtime", "downloading-runtime", "downloading"]
+/// The rate is that of the last seconds: long enough that a burst does not show, short enough to be what the line does now.
+priv const RATE_MS: u64 = 8000
+
+/// (bytes a second, seconds left), each only where it can be told.
+priv fn rate_of(samples: Vec<(u64, u64)>, total: u64) -> (Option<f64>, Option<u64>) {
+    if samples.len() < 2 { return (.None, .None) }
+    let (first_at, first) = samples[0]
+    let (last_at, last) = samples[samples.len() - 1]
+    if last_at < first_at + 500 || last <= first { return (.None, .None) }
+    let rate = (last - first).to_f64() * 1000.0 / (last_at - first_at).to_f64()
+    (.Some(rate), if total == 0 { .None } else { .Some((less(total, last).to_f64() / rate + 0.5).to_u64()) })
+}
+
+priv fn is_moving(phase: str) -> bool { MOVING.any({ p => p == phase }) }
+
+fn Job.can_be_paused(j: Job) -> bool { j.can_pause && j.status == "running" && !j.wants_pause && is_moving(j.phase) }
+
+fn Job.view(j: Job) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    for (key, value) in [("job_id", j.id.clone()), ("kind", j.kind.clone()), ("target", j.target.clone())] { o.text(key, value) }
+    if j.model_id.is_empty() { o.null("model_id") } else { o.text("model_id", j.model_id) }
+    for (key, value) in [("status", j.status.clone()), ("phase", j.phase.clone()), ("detail", j.detail.clone())] { o.text(key, value) }
+    if j.total == 0 { o.null("total_bytes") } else { o.uint("total_bytes", j.total) }
+    o.uint("done_bytes", j.done)
+    o.float("started_at", j.started_at)
+    if j.error.is_empty() { o.null("error") } else { o.text("error", j.error) }
+    o.flag("pause_requested", j.wants_pause && j.status == "running")
+    o.flag("can_pause", j.can_be_paused())
+    o.flag("can_resume", j.status == "paused")
+    if j.total > 0 { o.uint("percent", std.num.min(100, (j.done.to_f64() / j.total.to_f64() * 100.0 + 0.5).to_u64())) }
+    let (speed, left) = rate_of(j.samples, j.total)
+    if j.status == "running" && speed is .Some(rate) {
+        o.float("bytes_per_sec", rate)
+        if left is .Some(n) { o.uint("eta_seconds", n) } else { o.null("eta_seconds") }
+    }
+    o.done()
+}
+
+enum Wish { Start { is_forced: bool }, Stop, Refresh { needs_engine: bool, only_ours: bool } }
+
+/// Something the keeper of the server is asked to do. Number 0: nobody waits for the answer.
+struct Order { number: u64 = 0, home: str, wish: Wish, restarts: u64 = 0 }
+
+struct Loading { model: str, stage: str = "", value: f64 = 0.0, percent: u64 = 0, at: u64 = 0 }
+
+struct DeskState {
+    jobs: Vec<Job> = []
+    queue: Vec<str> = []
+    /// The job that sets everything up; there is one at a time.
+    setup: str = ""
+    orders: Vec<Order> = []
+    answers: Vec<(u64, str)> = []
+    order_count: u64 = 0
+    is_closing: bool = false
+    /// The release of the server that runs here; empty while none does.
+    serving: str = ""
+    loading: Vec<Loading> = []
+    is_watched: bool = false
+    shelf: Catalog
+    is_shelf_due: bool = false
+    machine: Option<(u64, Machine)> = .None
+    /// What a build says the card can give out, by its folder.
+    pools: Vec<(str, u64)> = []
+    /// Answers of Hugging Face, by address, with the millisecond they came.
+    searches: Vec<(str, u64, std.json.Value)> = []
+}
+
+/// Holds reference counts: it ends in `Desk.release`.
+pub struct Desk {
+    priv root: str
+    priv lock: std.json.Value
+    priv state: std.sync.Shared<std.sync.Mutex<DeskState>>
+    priv bell: std.sync.Shared<std.sync.Semaphore>
+    priv order_bell: std.sync.Shared<std.sync.Semaphore>
+}
+
+/// Models and server belong to the machine: every profile of `home`'s root shares them.
+pub fn Desk.new(home: str) -> Desk needs { std.sys.Fs } {
+    Desk {
+        root: hermes.config.layout_root(home), lock: packaged_engines(), state: std.sync.Shared.new_mutex(DeskState { shelf: packaged_catalog() })
+        bell: std.sync.Shared.new(std.sync.Semaphore.new(0)), order_bell: std.sync.Shared.new(std.sync.Semaphore.new(0))
+    }
+}
+
+pub fn Desk.release(move d: Desk) {
+    let Desk { state, bell, order_bell, .. } = move d
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release(move bell)
+    std.sync.Shared.release(move order_bell)
+}
+
+/// Ends [[Desk.run]]: downloads stop where they are, and the server this program started goes with it.
+pub fn Desk.close(d: Desk) {
+    d.state.with_mutex { mut s =>
+        s.is_closing = true
+        for i in 0..s.jobs.len() { if s.jobs[i].status == "running" { s.jobs[i].wants_pause = true } }
+    }
+    std.sync.Shared.with(d.bell) { b => b.release(1) }
+    std.sync.Shared.with(d.order_bell) { b => b.release(1) }
+}
+
+fn Desk.is_closing(d: Desk) -> bool { d.state.with_mutex { mut s => s.is_closing } }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+// Jobs
+
+fn DeskState.at(s: DeskState, id: str) -> Option<u64> {
+    for i in 0..s.jobs.len() { if s.jobs[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Desk.job(d: Desk, id: str) -> Option<Job> { d.state.with_mutex { mut s => match s.at(id) { .Some(i) => .Some(s.jobs[i].clone()), .None => .None } } }
+
+/// Changes a job, when it is still there.
+fn Desk.edit(d: Desk, id: str, change: |mut Job| -> ()) { d.state.with_mutex { mut s => if s.at(id) is .Some(i) { change(mut s.jobs[i]) } } }
+
+/// Starts a job and answers its id.
+fn Desk.begin(d: Desk, j: Job) -> str needs { std.sys.Clock, std.sys.Random } {
+    let id = std.enc.hex_str(std.sys.Random.bytes(6) ?? [])
+    let job = Job { id: id.clone(), started_at: std.sys.Clock.wall().ns.to_f64() / 1000000000.0, ..j.clone() }
+    d.state.with_mutex { mut s =>
+        // The page shows twenty that are over.
+        let over: u64 = 0
+        for k in s.jobs { if k.status == "done" || k.status == "error" { over += 1 } }
+        while over > 40 {
+            for i in 0..s.jobs.len() { if s.jobs[i].status == "done" || s.jobs[i].status == "error" { let _ = try s.jobs.remove(i); break } }
+            over -= 1
+        }
+        if job.kind == "quickstart" { s.setup = job.id.clone() }
+        s.jobs.push(job.clone())
+        s.queue.push(job.id.clone())
+    }
+    std.sync.Shared.with(d.bell) { b => b.release(1) }
+    id
+}
+
+/// As [[Desk.begin]], for the job that sets everything up; `.None` while another one does.
+fn Desk.begin_only(d: Desk, j: Job) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
+    let is_free = d.state.with_mutex { mut s =>
+        if !s.setup.is_empty() { return false }
+        s.setup = "starting"
+        true
+    }
+    if is_free { .Some(d.begin(j)) } else { .None }
+}
+
+/// Goes on with a paused job; `false` when it is not one, or another request was faster.
+fn Desk.resume(d: Desk, id: str) -> bool {
+    let is_on = d.state.with_mutex { mut s =>
+        let i = s.at(id) ?? return false
+        if s.jobs[i].status != "paused" || s.is_closing { return false }
+        s.jobs[i].status = "running"
+        s.jobs[i].wants_pause = false
+        s.jobs[i].error = ""
+        s.jobs[i].samples = []
+        s.queue.push(id.clone())
+        true
+    }
+    if is_on { std.sync.Shared.with(d.bell) { b => b.release(1) } }
+    is_on
+}
+
+/// What a job works on now. A pause that was asked for while bytes were moving stops it here.
+fn Desk.step(d: Desk, id: str, phase: str, detail: str) fails { Error } {
+    let is_paused = d.state.with_mutex { mut s =>
+        let i = s.at(id) ?? return false
+        if s.jobs[i].wants_pause && !is_moving(phase) && is_moving(s.jobs[i].phase) { return true }
+        s.jobs[i].phase = phase.clone()
+        s.jobs[i].detail = detail.clone()
+        false
+    }
+    if is_paused { fail error(PAUSED) }
+}
+
+/// Notes how far a download is; `false` when somebody wants it to pause.
+fn Desk.tick(d: Desk, id: str, done: u64, total: u64) -> bool needs { std.sys.Clock } {
+    let now = now_ms()
+    d.state.with_mutex { mut s =>
+        let i = s.at(id) ?? return false
+        s.jobs[i].done = done
+        s.jobs[i].total = total
+        s.jobs[i].samples.push((now, done))
+        s.jobs[i].samples.retain({ p => p.0 + RATE_MS >= now })
+        !s.jobs[i].wants_pause
+    }
+}
+
+fn Desk.settle(d: Desk, id: str, ended: Result<(), Error>) {
+    d.state.with_mutex { mut s =>
+        let i = s.at(id) ?? return
+        let status = match ended { .Ok(_) => "done", .Err(e) => if e.is_pause() { "paused" } else { "error" } }
+        if ended is .Err(e) && !e.is_pause() { s.jobs[i].error = e.message.clone() }
+        s.jobs[i].status = status.clone()
+        s.jobs[i].wants_pause = false
+        if status != "paused" && s.setup == id { s.setup = "" }
+        if s.jobs[i].kind == "rescan" { let _ = try s.jobs.remove(i) }
+    }
+}
+
+/// The jobs that are not over, then the last twenty that are; the newest first.
+fn Desk.job_views(d: Desk) -> Vec<std.json.Value> {
+    d.state.with_mutex { mut s =>
+        let active: Vec<std.json.Value> = []
+        let recent: Vec<std.json.Value> = []
+        for k in 0..s.jobs.len() {
+            let j = s.jobs[s.jobs.len() - 1 - k]
+            if j.kind == "rescan" { continue }
+            if j.status == "running" || j.status == "paused" { active.push(j.view()) } else if recent.len() < 20 { recent.push(j.view()) }
+        }
+        for r in recent { active.push(r.clone()) }
+        active
+    }
+}
+
+/// Does the jobs and looks after the server until [[Desk.close]]. A server that `home` has turned on starts right away.
+pub fn Desk.run(d: Desk, home: str) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    d.state.with_mutex { mut s => s.orders.push(Order { home: home.clone(), wish: .Start { is_forced: false } }) }
+    scope {
+        let server = fork { d.keep_server() }
+        let loads = fork { d.watch_loads() }
+        d.run_jobs()
+        server.join_ok()
+        std.tasks.Task.cancel(move loads)
+    }
+}
+
+fn Desk.run_jobs(d: Desk) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let open = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            std.sync.Shared.with(d.bell) { b => b.acquire(1) }
+            if d.is_closing() { break }
+            open.push_linear(fork { d.perform_next() })
+            open = unfinished(move open)
+        }
+        let waited: u64 = 0
+        while !open.is_empty() && waited < 5000 {
+            std.sys.Clock.sleep(std.time.millis(50))
+            waited += 50
+            open = unfinished(move open)
+        }
+        Vec.drain_with(move open) { move t => t.cancel() }
+    }
+}
+
+priv fn unfinished(move all: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+    let still = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    loop {
+        let .Ok(t) = try all.pop_linear() else { break () }
+        if t.is_finished() { t.join_ok() } else { still.push_linear(move t) }
+    }
+    Vec.drain_with(move all) { move t => t.join_ok() }
+    still
+}
+
+/// Does what is first in the queue; the bell rings once for each.
+fn Desk.perform_next(d: Desk) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    let first: Option<str> = d.state.with_mutex { mut s => (try s.queue.remove(0)).ok() }
+    let id = first ?? return
+    if id.is_empty() {
+        // The catalog is due: models come without a new release of this program.
+        let shelf = d.state.with_mutex { mut s => s.shelf.clone() }
+        let _ = shelf.refresh()
+        d.state.with_mutex { mut s => s.shelf = shelf.clone(); s.is_shelf_due = false }
+        return
+    }
+    let job = d.job(id) ?? return
+    d.settle(id, try d.work(job))
+}
+
+// The machine
+
+/// The memory and cards of this machine, read at most every four seconds.
+fn Desk.machine(d: Desk) -> Machine needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = now_ms()
+    let known: Option<Machine> = d.state.with_mutex { mut s => match s.machine { .Some((at, m)) if at + 4000 > now => .Some(m.clone()), _ => .None } }
+    if known is .Some(m) { return m.clone() }
+    let m = look_around()
+    d.state.with_mutex { mut s => s.machine = .Some((now, m.clone())) }
+    m
+}
+
+fn Desk.settings(_d: Desk, home: str) -> Settings needs { std.sys.Fs, std.sys.Env, std.sys.Clock } { settings(hermes.config.load_config(home).values) }
+
+fn Desk.engine(d: Desk, config: Settings, only_current: bool = false) -> Option<Engine> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    installed_engine(d.root, d.lock, config.backend, d.machine(), only_current)
+}
+
+/// The memory a model may use with this profile's build.
+fn Desk.budget(d: Desk, config: Settings, for_planning: bool = true) -> Budget needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let m = d.machine()
+    let engine = d.engine(config)
+    let name = match engine {
+        .Some(e) => e.backend.clone(),
+        .None => match (try select_engine(d.lock, config, m.vendor, m.target)) { .Ok(p) => p.name.replace("llamacpp-", ""), .Err(_) => "cpu" },
+    }
+    m.budget(name, if engine is .Some(e) && e.backend == "cuda" && m.gpu is .Some(_) { d.pool(e) } else { 0 }, for_planning)
+}
+
+fn Desk.pool(d: Desk, e: Engine) -> u64 needs { std.sys.Process } {
+    let known: Option<u64> = d.state.with_mutex { mut s => for (dir, n) in s.pools { if dir == e.dir { return .Some(n) } }; .None }
+    if known is .Some(n) { return n }
+    let n = pool_of(output_of([e.program(), "--list-devices"], 20))
+    d.state.with_mutex { mut s => s.pools.push((e.dir.clone(), n)) }
+    n
+}
+
+fn Desk.shelf(d: Desk) -> Catalog { d.state.with_mutex { mut s => s.shelf.clone() } }

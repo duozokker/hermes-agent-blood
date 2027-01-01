@@ -34,16 +34,139 @@ priv layer LiveWords: hermes.core.Settings needs { hermes.core.Settings } {
     ..
 }
 
+/// At most every 0.7 s the preview hears the whole utterance again, from 0.6 s of sound, and no longer than 30 s.
+priv const PREVIEW_EVERY_MS: u64 = 700
+priv const PREVIEW_LEAST: u64 = 9_600
+priv const PREVIEW_MOST: u64 = 480_000
+/// A 100 ms window this loud is speech; a quiet room reads under 200.
+priv const SPEECH_RMS: f64 = 500.0
+priv const PREVIEW_ONLY: str = "live preview only: transcribe the recorded clip"
+
+/// Who transcribes a passing preview: `.None` where there is a live connection, or where another run would cost
+/// money the user did not opt into. A provider on this machine previews unless `voice.streaming_stt` is off.
+priv fn preview_provider(conversation: bool) -> Option<str> needs { hermes.core.Settings, hermes.web.Profile } {
+    if !hermes.core.setting_flag("stt.enabled", true) || can_stream(conversation) { return .None }
+    let v = hermes.web.selection("stt", "local")
+    if v == "local" && !hermes.web.env("HERMES_LOCAL_STT_COMMAND", "").is_empty() { v = "local_command" }
+    let mode = match hermes.core.Settings.value("voice.streaming_stt") {
+        // YAML reads a bare on or off as a truth value.
+        .Some(.Bool(on)) => if on { "on" } else { "off" },
+        .Some(.Str(said)) => std.text.ascii_lower_str(said.trim()),
+        _ => "auto",
+    }
+    let wanted = if v is "local" | "local_command" { mode != "off" }
+        else { mode == "on" || !conversation && hermes.core.setting_flag("stt.streaming", false) }
+    if wanted { .Some(v) } else { .None }
+}
+
+/// Whether any 100 ms window of `samples` from `from` on is louder than a quiet room.
+priv fn has_speech(samples: Vec<i16>, from: u64) -> bool {
+    let at = from
+    while at + 1_600 <= samples.len() {
+        let window: Vec<i16> = []
+        for i in at..at + 1_600 { window.push(samples[i]) }
+        if rms(window) >= SPEECH_RMS { return true }
+        at += 1_600
+    }
+    false
+}
+
+/// Whether a token is more than punctuation. Anything outside ASCII counts as a letter, but for an ellipsis.
+priv fn has_letter(word: str) -> bool {
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if std.text.is_ascii_alnum(b) || b == 95 { return true }
+    }
+    !word.is_ascii() && word != "…"
+}
+
+/// A partial as it is shown: the punctuation a cut-off clip ends in is dropped.
+priv fn shown_text(transcript: str) -> str {
+    let words: Vec<str> = []
+    for w in transcript.split_whitespace() { words.push(w.clone()) }
+    while words.len() > 1 && !has_letter(words[words.len() - 1]) { let _ = words.try_remove(words.len() - 1) }
+    std.text.join(words, " ")
+}
+
+/// The words of everything heard so far, or "" when they cannot be had.
+priv fn preview_words(provider: str, samples: Vec<i16>) -> str
+    needs { hermes.core.Settings, hermes.web.Profile, http.Client, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    let .Ok(dir) = try hermes.web.audio_workspace() else { return "" }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let path = std.path.join(dir, "take.wav")
+    if (try std.sys.Fs.write_atomic(path, wav(samples, MIC_RATE))) is .Err(_) { return "" }
+    // A passing guess never downloads a model: the local engine gets no connection.
+    let result = if provider == "local" { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { hermes.web.transcribe(path) } }
+        else { hermes.web.transcribe(path) }
+    if hermes.core.flag_at(result, "success") ?? false { shown_text(hermes.web.field(result, "transcript")) } else { "" }
+}
+
+/// Partials from transcribing the growing utterance again and again. There is never a final transcript: the
+/// caller transcribes its own recording, so what the agent is told does not depend on the preview.
+priv fn preview_stream(conversation: bool, provider: str)
+    needs { Caller, hermes.core.Settings, hermes.web.Profile, http.Client, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+{
+    let .Text { text } = Caller.next(30_000) else { return }
+    let hz = hermes.core.uint_at(std.json.Value.parse(text) ?? .Null, "sample_rate") ?? 0
+    if hz < 8_000 || hz > 48_000 { return }
+    let rate = Rate.new(hz.to_u32(), MIC_RATE)
+    let heard: Vec<i16> = []
+    let spoke = false
+    let checked: u64 = 0
+    let sent: u64 = 0
+    let over = false
+    let timer = std.time.Timer.start()
+    let due = PREVIEW_EVERY_MS
+    let wait: u64 = 50
+    loop {
+        match Caller.next(wait) {
+            .Sound { data } => {
+                // Everything already queued is taken in before the next run.
+                wait = 0
+                if over { continue }
+                for sample in rate.convert(samples_of(data.view_of())) { heard.push(sample) }
+                if heard.len() > PREVIEW_MOST { over = true; heard = [] }
+                continue
+            },
+            .Text { text } => {
+                if hermes.core.flag_at(std.json.Value.parse(text) ?? .Null, "eos") ?? false { send_event("error", [("message", PREVIEW_ONLY)]); return }
+                continue
+            },
+            .Gone => return,
+            .Quiet => wait = 50,
+        }
+        if over { continue }
+        if !spoke && heard.len() >= checked + 1_600 {
+            spoke = has_speech(heard, checked)
+            checked = heard.len() - (heard.len() - checked) % 1_600
+        }
+        if !spoke || heard.len() <= sent || heard.len() < PREVIEW_LEAST || timer.elapsed_ms() < due { continue }
+        // The profile may have moved to a provider this preview never admitted.
+        if preview_provider(conversation) != .Some(provider.clone()) { over = true; heard = []; continue }
+        sent = heard.len()
+        let words = preview_words(provider, heard)
+        if !words.is_empty() { send_event("partial", [("text", words)]) }
+        // Counted from the end of the run: a slow provider never queues a backlog.
+        due = timer.elapsed_ms() + PREVIEW_EVERY_MS
+    }
+}
+
 /// `/api/audio/transcribe-stream`. The caller sends `{"sample_rate": N}`, sound as signed 16 bit mono, then
 /// `{"eos": true}`; it reads `partial`, then `final` or `error`. After an error it uploads its recording.
-/// `preview` asks a provider without a live connection for passing words, which is not ported yet.
+/// `preview` asks a provider without a live connection for passing words.
 pub fn transcribe_stream(conversation: bool, preview: bool)
     needs {
         Caller, hermes.core.Settings, hermes.web.Profile, http.Client, hermes.socket.Sockets
         std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock
     }
 {
-    if preview || !can_stream(conversation) { send_event("error", [("message", "no live STT for the configured provider")]); return }
+    if preview {
+        let .Some(provider) = preview_provider(conversation) else { send_event("error", [("message", "no live STT for the configured provider")]); return }
+        preview_stream(conversation, provider)
+        return
+    }
+    if !can_stream(conversation) { send_event("error", [("message", "no live STT for the configured provider")]); return }
     let .Text { text } = Caller.next(30_000) else { return }
     let hz = hermes.core.uint_at(std.json.Value.parse(text) ?? .Null, "sample_rate") ?? 0
     if hz < 8_000 || hz > 48_000 { return }
@@ -87,13 +210,23 @@ pub fn speak_stream()
         std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock
     }
 {
+    // A voice that sends sound while it makes it is used as such; every other one speaks a sentence at a time.
+    let streamer = hermes.web.streaming_voice()
     let cutter = sentences_of()
     let ready: Vec<str> = []
+    // What the caller sent while a sentence was being spoken.
+    let held: Vec<str> = []
     let done = false
+    let stopped = false
     let quiet: u64 = 0
     let played: u32 = 0
     loop {
-        match Caller.next(if done || !ready.is_empty() { 0 } else { 500 }) {
+        let incoming = if held.is_empty() { Caller.next(if done || !ready.is_empty() { 0 } else { 500 }) } else {
+            let first = held[0].clone()
+            held.drop_front(1)
+            FromCaller.Text { text: first }
+        }
+        match incoming {
             .Text { text } => {
                 let frame = std.json.Value.parse(text) ?? return
                 quiet = 0
@@ -115,23 +248,51 @@ pub fn speak_stream()
             if cutter.rests(quiet >= 4) && cutter.flush() is .Some(s) { ready.push(s) }
             continue
         }
-        let words = script(ready[0])
+        let words = hermes.web.spoken_script(ready[0])
         ready.drop_front(1)
         if words.is_empty() { continue }
-        let failure: Option<AudioReply> = .None
-        match (try synthesise(words)) {
-            .Err(e) => { failure = .Some(e.clone()) },
-            .Ok(made) => match (try samples_from(made.0, made.1)) {
-                .Err(e) => { failure = .Some(e.clone()) },
-                .Ok(sound) => {
-                    if played == 0 { played = sound.1; start_event(played) }
-                    let rate = Rate.new(sound.1, played)
-                    Caller.sound(bytes_of(rate.convert(sound.0)))
+        let failure: Option<str> = .None
+        if !streamer.is_empty() {
+            for piece in hermes.web.speech_pieces(words, hermes.web.speech_limit(streamer)) {
+                let result = try hermes.web.stream_speech(streamer, piece, |hz, pcm| {
+                    // The user talks over the reply: nothing more of this sentence is wanted.
+                    loop {
+                        match Caller.next(0) {
+                            .Text { text } => {
+                                let frame = std.json.Value.parse(text) ?? .Null
+                                if frame.is_null() || (hermes.core.flag_at(frame, "stop") ?? false) { stopped = true; break }
+                                held.push(text.clone())
+                            },
+                            .Quiet => break,
+                            .Sound { .. } | .Gone => { stopped = true; break },
+                        }
+                    }
+                    if stopped { return false }
+                    if played == 0 { played = hz; start_event(hz) }
+                    if hz == played { Caller.sound(pcm.clone()) } else {
+                        let rate = Rate.new(hz, played)
+                        Caller.sound(bytes_of(rate.convert(samples_of(pcm.view_of()))))
+                    }
+                    true
+                })
+                if stopped { return }
+                if result is .Err(e) { failure = .Some(e.message.clone()); break }
+            }
+        } else {
+            match (try synthesise(words)) {
+                .Err(e) => { failure = .Some(hermes.web.field(e.body, "detail")) },
+                .Ok(made) => match (try samples_from(made.0, made.1)) {
+                    .Err(e) => { failure = .Some(hermes.web.field(e.body, "detail")) },
+                    .Ok(sound) => {
+                        if played == 0 { played = sound.1; start_event(played) }
+                        let rate = Rate.new(sound.1, played)
+                        Caller.sound(bytes_of(rate.convert(sound.0)))
+                    },
                 },
-            },
+            }
         }
-        if failure is .Some(e) {
-            if played == 0 { send_event("fallback", [("error", hermes.web.field(e.body, "detail"))]); return }
+        if failure is .Some(why) {
+            if played == 0 { send_event("fallback", [("error", why.clone())]); return }
             break
         }
     }

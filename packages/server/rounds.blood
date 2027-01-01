@@ -1,0 +1,586 @@
+/// The way of a browser or an app through an identity provider and back, and the sign-ins that come of it.
+namespace hermes.server
+
+/// What a sign-in on its way has to come back with, for ten minutes.
+priv const ROUND_COOKIE: str = "hermes_session_pkce"
+priv const ROUND_SECONDS: u64 = 600
+/// Set when a page was sent to the provider without asking, so that one that sends people back is not asked again.
+priv const TRIED_COOKIE: str = "hermes_sso_attempt"
+priv const TRIED_SECONDS: u64 = 60
+/// How long a token counts after its signature was checked, like the keys it was checked with.
+priv const CHECKED_SECONDS: u64 = 300
+priv const MAX_MEMBERS: u64 = 1024
+priv const MAX_FLIGHTS: u64 = 256
+/// How long what came of renewing a sign-in is told to others who ask with the same old token.
+priv const RENEWED_SECONDS: u64 = 30
+priv const REFUSED_SECONDS: u64 = 5
+priv const MAX_NATIVE: u64 = 256
+priv const MAX_NATIVE_EACH: u64 = 8
+priv const CODE_SECONDS: u64 = 120
+priv const DONE_SECONDS: u64 = 120
+priv const MAX_DONE: u64 = 1024
+priv const HOPPED: str = "public_host_hop"
+
+/// Somebody renews a sign-in, or did a moment ago.
+struct Flight { key: str, busy: bool = true, until: u64 = 0, member: Option<Member> = .None, is_forgotten: bool = false }
+/// An app that waits for its user to sign in in the browser.
+struct AppWaiting { id: str, challenge: str, back: str, state: str, address: str, until: u64 }
+/// The code such an app trades for its tokens.
+struct AppCode { code: str, challenge: str, member: Member, until: u64 }
+/// A sign-in that came back, for a browser that opens the same address twice.
+struct Landed { key: str, until: u64, is_app: bool, landing: str }
+
+/// What the desk knows about people who signed in elsewhere.
+struct Roll {
+    known: Vec<IdKnown> = []
+    /// By the digest of the access token, with the second its signature was checked.
+    members: Vec<(str, u64, Member)> = []
+    /// Digests of the refresh tokens that came through here.
+    logins: Vec<str> = []
+    flights: Vec<Flight> = []
+    waiting: Vec<AppWaiting> = []
+    codes: Vec<AppCode> = []
+    done: Vec<Landed> = []
+}
+
+priv fn digest_of(token: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token).view_of())) }
+
+fn Desk.id_known(d: Desk, name: str) -> IdKnown {
+    d.state.with_mutex { mut s =>
+        for k in s.roll.known { if k.name == name { return k.clone() } }
+        IdKnown { name: name.clone() }
+    }
+}
+
+/// Whether the addresses of a provider may be asked for now. After a failure one caller may, every [[KEYS_PAUSE]] seconds.
+fn Desk.may_ask_places(d: Desk, name: str, now: u64) -> bool {
+    d.state.with_mutex { mut s =>
+        for i in 0..s.roll.known.len() {
+            if s.roll.known[i].name != name || s.roll.known[i].places_failure.is_empty() { continue }
+            if s.roll.known[i].places_failed_at + KEYS_PAUSE > now { return false }
+            s.roll.known[i].places_failed_at = now
+        }
+        true
+    }
+}
+
+/// The same for its keys.
+fn Desk.may_ask_keys(d: Desk, name: str, now: u64) -> bool {
+    d.state.with_mutex { mut s =>
+        for i in 0..s.roll.known.len() {
+            if s.roll.known[i].name != name || s.roll.known[i].failure.is_empty() { continue }
+            if s.roll.known[i].failed_at + KEYS_PAUSE > now { return false }
+            s.roll.known[i].failed_at = now
+        }
+        true
+    }
+}
+
+fn Desk.id_keep(d: Desk, k: IdKnown) {
+    d.state.with_mutex { mut s =>
+        s.roll.known.retain({ o => o.name != k.name })
+        s.roll.known.push(k.clone())
+    }
+}
+
+/// Notes a sign-in whose token was checked just now.
+fn Desk.remember(d: Desk, m: Member) needs { std.sys.Clock } {
+    let now = unix_seconds()
+    let (access, refresh) = (digest_of(m.access), if m.refresh.is_empty() { "" } else { digest_of(m.refresh) })
+    let kept = Member { access: "", refresh: "", ..m.clone() }
+    d.state.with_mutex { mut s =>
+        s.roll.members.retain({ o => o.0 != access && o.1 + CHECKED_SECONDS > now })
+        while s.roll.members.len() >= MAX_MEMBERS { let _ = try s.roll.members.remove(0) }
+        s.roll.members.push((access.clone(), now, kept.clone()))
+        if refresh.is_empty() || s.roll.logins.contains(refresh) { return }
+        while s.roll.logins.len() >= MAX_MEMBERS { let _ = try s.roll.logins.remove(0) }
+        s.roll.logins.push(refresh.clone())
+    }
+}
+
+/// Who a token belongs to when it was checked a short while ago.
+fn Desk.member_of(d: Desk, token: str) -> Option<Member> needs { std.sys.Clock } {
+    if token.is_empty() { return .None }
+    let now = unix_seconds()
+    let key = digest_of(token)
+    d.state.with_mutex { mut s =>
+        for m in s.roll.members { if m.0 == key && m.1 + CHECKED_SECONDS > now && m.2.until > now { return .Some(m.2.clone()) } }
+        .None
+    }
+}
+
+/// The site for a request of somebody the desk knows.
+fn Desk.meet_member(d: Desk, site: PanelSite, req: http.Request) -> PanelSite needs { std.sys.Clock } {
+    if site.providers.is_empty() || !site.is_gated() { return site.clone() }
+    let token = req.bearer() ?? cookie_of(site, req, ACCESS_COOKIE)
+    let refresh = cookie_of(site, req, REFRESH_COOKIE)
+    let member = d.member_of(token)
+    let knows = member is .Some(_) || (!refresh.is_empty() && { let key = digest_of(refresh); d.state.with_mutex { mut s => s.roll.logins.contains(key) } })
+    PanelSite { member, knows_login: knows, ..site.clone() }
+}
+
+/// The providers, the one that gave the sign-in first.
+priv fn in_turn(site: PanelSite, hint: str) -> Vec<IdProvider> {
+    let out = site.providers.filter({ p => p.name == hint })
+    for p in site.providers { if p.name != hint { out.push(p.clone()) } }
+    out
+}
+
+/// Asks every provider whose access token this is. Fails with the name of one that could not say.
+fn Desk.check_access(d: Desk, site: PanelSite, who: Asker, token: str, hint: str) -> Option<Member>
+    needs { hermes.dashboard.Outside, std.sys.Fs, std.sys.Clock } fails { IdFault }
+{
+    if token.is_empty() { return .None }
+    let silent = ""
+    for p in in_turn(site, hint) {
+        match (try { p.member(p.claims(d, token)?, token, "")? }) {
+            .Ok(m) => { d.remember(m); return .Some(m.clone()) },
+            .Err(f) => if f.is_down {
+                d.audit(site, who, "session_verify_failure", [("provider", p.name.clone()), ("reason", "provider_unreachable")])
+                if silent.is_empty() { silent = p.name.clone() }
+            },
+        }
+    }
+    if !silent.is_empty() { fail down(silent) }
+    .None
+}
+
+priv enum Turn { Wait, Done(Option<Member>), Go }
+
+/// Renews a sign-in. Pages ask for many things at once, each with the same old token, and a provider that sees one
+/// twice ends the whole sign-in: so one request asks, and the others get what came of it.
+fn Desk.renew_member(d: Desk, site: PanelSite, who: Asker, refresh: str, hint: str) -> Option<Member>
+    needs { hermes.dashboard.Outside, std.sys.Fs, std.sys.Clock } fails { IdFault }
+{
+    if refresh.is_empty() || site.providers.is_empty() { return .None }
+    let key = digest_of(refresh)
+    loop {
+        let now = unix_seconds()
+        let turn: Turn = d.state.with_mutex { mut s =>
+            s.roll.flights.retain({ f => f.busy || f.until > now })
+            for f in s.roll.flights { if f.key == key { return if f.busy { .Wait } else { .Done(f.member.clone()) } } }
+            if s.roll.flights.len() >= MAX_FLIGHTS { s.roll.flights.retain({ f => f.busy }) }
+            s.roll.flights.push(Flight { key: key.clone() })
+            .Go
+        }
+        match turn {
+            .Done(m) => return m.clone(),
+            .Go => break (),
+            .Wait => std.sys.Clock.sleep(std.time.millis(20)),
+        }
+    }
+    let got = try d.ask_renewal(site, who, refresh, hint)
+    let end = unix_seconds()
+    d.state.with_mutex { mut s =>
+        for i in 0..s.roll.flights.len() {
+            if s.roll.flights[i].key != key { continue }
+            let was = s.roll.flights.remove(i) ?? return
+            // Signed out meanwhile, or nobody could say: the next one asks again.
+            if !was.is_forgotten && got is .Ok(m) {
+                s.roll.flights.push(Flight { key: key.clone(), busy: false, until: end + (if m is .Some(_) { RENEWED_SECONDS } else { REFUSED_SECONDS }), member: m.clone() })
+            }
+            return
+        }
+    }
+    let found = got?
+    if found is .Some(m) { d.remember(m) }
+    found
+}
+
+priv fn Desk.ask_renewal(d: Desk, site: PanelSite, who: Asker, refresh: str, hint: str) -> Option<Member>
+    needs { hermes.dashboard.Outside, std.sys.Fs, std.sys.Clock } fails { IdFault }
+{
+    let silent = ""
+    for p in in_turn(site, hint) {
+        match (try p.renew(d, refresh)) {
+            .Ok(m) => return .Some(m.clone()),
+            .Err(f) => {
+                d.audit(site, who, "refresh_failure", [("provider", p.name.clone()), ("reason", if f.is_down { "provider_unreachable" } else { "refresh_expired" })])
+                if f.is_down && silent.is_empty() { silent = p.name.clone() }
+            },
+        }
+    }
+    if !silent.is_empty() { fail down(silent) }
+    .None
+}
+
+/// Ends a sign-in with the providers and forgets what would let its tokens in without asking them.
+fn Desk.forget_member(d: Desk, site: PanelSite, access: str, refresh: str) needs { hermes.dashboard.Outside, std.sys.Clock } {
+    if site.providers.is_empty() { return }
+    for p in site.providers { p.revoke(d, refresh) }
+    let (a, r) = (digest_of(access), digest_of(refresh))
+    d.state.with_mutex { mut s =>
+        s.roll.members.retain({ m => m.0 != a })
+        s.roll.logins.retain({ l => l != r })
+        s.roll.flights.retain({ f => f.busy || f.key != r })
+        for i in 0..s.roll.flights.len() { if s.roll.flights[i].key == r { s.roll.flights[i].is_forgotten = true } }
+    }
+}
+
+/// 503 while a provider does not answer: the cookies stay, as nobody said that they are over.
+priv fn unreachable_reply(name: str) -> http.Response { detail_reply(503, "Auth provider '$name' unreachable") }
+
+// ---- what the browser carries
+
+/// The fields as the cookie holds them: JSON with its keys in order, in letters that need no quotes.
+priv fn round_text(fields: Vec<(str, str)>) -> str {
+    let sorted = fields.clone()
+    sorted.sort_by({ a, b => a.0.cmp(b.0) })
+    let o = hermes.core.Obj.new()
+    for (k, v) in sorted { o.text(k, v) }
+    std.enc.base64_str(std.bytes.of_str(o.encode()).view_of(), .UrlNoPad)
+}
+
+/// Reads it back. An older server wrote `state=…;verifier=…`, as it is or escaped once.
+priv fn round_fields(raw: str) -> std.json.Value {
+    let bare = raw.clone()
+    while bare.ends_with("=") { bare = bare[0..bare.len() - 1].clone() }
+    if (try std.enc.base64_decode_vec(bare, .UrlNoPad)) is .Ok(bytes) {
+        let v = std.json.Value.parse(std.text.from_utf8_lossy(bytes.view_of())) ?? .Null
+        if v.is_object() { return v }
+    }
+    let flat = raw.clone()
+    if !raw.contains(";") {
+        flat = ""
+        std.enc.push_percent_decode(mut flat, raw) catch { _ => return .Null }
+    }
+    let o = hermes.core.Obj.new()
+    for part in flat.split(";") { if (try part.split_once("=")) is .Ok(cut) { o.text(cut.before, cut.after) } }
+    o.done()
+}
+
+priv fn round_of(site: PanelSite, req: http.Request) -> std.json.Value {
+    let raw = cookie_of(site, req, ROUND_COOKIE)
+    if raw.is_empty() { .Null } else { round_fields(raw) }
+}
+
+/// It has to come back from another site, so over https it is not kept to this one.
+priv fn with_round(move r: http.Response, site: PanelSite, fields: Vec<(str, str)>) -> http.Response {
+    let options = http.CookieOptions { secure: site.over_https, max_age: .Some(ROUND_SECONDS), path: cookie_path(site.mount), same_site: if site.over_https { .None } else { .Lax } }
+    let line = http.Cookie.format(cookie_name(ROUND_COOKIE, site.over_https, site.mount), round_text(fields), options) ?? return r
+    r.with_added_header("Set-Cookie", line)
+}
+
+/// Ends a cookie under every name it may have been given.
+priv fn without_cookie(move r: http.Response, name: str, site: PanelSite, same: http.SameSite = .Lax) -> http.Response {
+    for prefix in ["__Host-", "__Secure-", ""] {
+        let is_own = !prefix.is_empty()
+        let options = http.CookieOptions {
+            secure: is_own || (site.over_https && same is .None), max_age: .Some(0), path: if prefix == "__Host-" { "/" } else { cookie_path(site.mount) }
+            same_site: if is_own || site.over_https { same } else { .Lax }
+        }
+        if http.Cookie.format("$prefix$name", "", options) is .Some(line) { r = r.with_added_header("Set-Cookie", line) }
+    }
+    r
+}
+
+priv fn with_member(move r: http.Response, m: Member, site: PanelSite) -> http.Response needs { std.sys.Clock } {
+    let now = unix_seconds()
+    let left = if m.until > now + 60 { m.until - now } else { 60 }
+    with_tokens(move r, m.access, left, m.refresh, m.provider, site.over_https, site.mount)
+}
+
+// ---- out and back
+
+/// The address the provider sends the browser back to.
+priv fn way_back(site: PanelSite, req: http.Request) -> str {
+    "${own_address(site, req)}/auth/callback"
+}
+
+/// Where the browser of a request finds this server.
+priv fn own_address(site: PanelSite, req: http.Request) -> str {
+    if !site.public_url.is_empty() { return site.public_url.clone() }
+    "${if site.over_https { "https" } else { "http" }}://${req.header("Host") ?? ""}${site.mount}"
+}
+
+/// The cookie of a sign-in belongs to the name the browser used, and the provider sends it to the public one: a
+/// sign-in that starts under another name starts again there, once.
+priv fn to_public_host(site: PanelSite, req: http.Request) -> Option<http.Response> {
+    let query = std.text.from_utf8_lossy(req.query())
+    if site.public_url.is_empty() || !hermes.core.text_or(query_of(req), HOPPED, "").is_empty() { return .None }
+    let forwarded = first_of(req.header("X-Forwarded-Host") ?? "").trim()
+    if host_name(if forwarded.is_empty() { req.header("Host") ?? "" } else { forwarded }) == site.public_host() { return .None }
+    .Some(see_other("${site.public_url}${raw_path(req)}?${if query.is_empty() { "" } else { "$query&" }}$HOPPED=1"))
+}
+
+fn provider_named(site: PanelSite, name: str) -> Option<IdProvider> {
+    for p in site.providers { if p.name == name { return .Some(p.clone()) } }
+    .None
+}
+
+/// Sends the browser to a provider. `extra` is what this server wants to know again when it comes back.
+priv fn depart(site: PanelSite, desk: Desk, who: Asker, req: http.Request, p: IdProvider, extra: Vec<(str, str)>, is_noted: bool) -> http.Response
+    needs { hermes.dashboard.Outside, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let out = p.depart(desk, way_back(site, req)) catch {
+        f => {
+            if is_noted { desk.audit(site, who, "login_failure", [("provider", p.name.clone()), ("reason", "provider_unreachable")]) }
+            return detail_reply(503, "Provider unreachable: ${f.message}")
+        },
+    }
+    let fields = [("provider", p.name.clone()), ("state", out.state.clone()), ("verifier", out.verifier.clone())].to_vec()
+    for f in extra { fields.push(f.clone()) }
+    with_round(see_other(out.url), site, fields)
+}
+
+/// `GET /auth/login`: a client that knows a provider by name starts there. The one with a password has its form.
+priv fn start_login(site: PanelSite, desk: Desk, who: Asker, req: http.Request) -> http.Response needs { hermes.dashboard.Outside, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let query = query_of(req)
+    let name = hermes.core.text_at(query, "provider") ?? return detail_reply(422, "provider is required")
+    if to_public_host(site, req) is .Some(there) { return there }
+    let next = safe_next(hermes.core.text_or(query, "next", ""))
+    if provider_named(site, name) is .Some(p) {
+        let extra: Vec<(str, str)> = if next.is_empty() { [] } else { [("next", next.clone())] }
+        let answer = depart(site, desk, who, req, p, extra, true)
+        if answer.status == 302 { desk.audit(site, who, "login_start", [("provider", name.clone())]) }
+        return answer
+    }
+    if name == "session-token" && !site.deploy_token.is_empty() { return detail_reply(404, "Provider has no interactive login: '$name'") }
+    if name != "basic" || site.login is .None { return detail_reply(404, "Unknown provider: '$name'") }
+    see_other("${site.mount}/login${if next.is_empty() { "" } else { "?next=${url_component(next)}" }}")
+}
+
+/// `GET /auth/callback`: the browser is back from the provider. What to do next comes from the cookie alone, as
+/// anybody can write an address.
+priv fn come_back(site: PanelSite, desk: Desk, who: Asker, req: http.Request) -> http.Response needs { hermes.dashboard.Outside, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let query = query_of(req)
+    let state = hermes.core.text_or(query, "state", "")
+    if desk.landed(state) is .Some(done) {
+        let again = if done.is_app { app_done_page() } else { see_other(done.landing) }
+        // A cookie with another state belongs to a newer sign-in.
+        return if hermes.core.text_or(round_of(site, req), "state", "") == state { without_cookie(move again, ROUND_COOKIE, site, .None) } else { again }
+    }
+    let round = round_of(site, req)
+    if round is .Null {
+        desk.audit(site, who, "login_failure", [("reason", "missing_pkce_cookie")])
+        return detail_reply(400, "Missing PKCE state cookie")
+    }
+    let name = hermes.core.text_or(round, "provider", "")
+    let .Some(p) = provider_named(site, name) else { return detail_reply(400, "Unknown provider in cookie: '$name'") }
+    let problem = hermes.core.text_or(query, "error", "")
+    if !problem.is_empty() {
+        desk.audit(site, who, "login_failure", [("provider", name.clone()), ("reason", "idp_error"), ("error", problem.clone())])
+        return detail_reply(400, "OAuth error from provider: $problem (${hermes.core.text_or(query, "error_description", "")})")
+    }
+    if state.is_empty() || !is_same_secret(state, hermes.core.text_or(round, "state", "")) {
+        desk.audit(site, who, "login_failure", [("provider", name.clone()), ("reason", "state_mismatch")])
+        return detail_reply(400, "OAuth state mismatch (CSRF check failed)")
+    }
+    let m = match (try p.arrive(desk, hermes.core.text_or(query, "code", ""), hermes.core.text_or(round, "verifier", ""), way_back(site, req))) {
+        .Ok(m) => m.clone(),
+        .Err(f) => {
+            desk.audit(site, who, "login_failure", [("provider", name.clone()), ("reason", if f.is_down { "provider_unreachable" } else { "invalid_code" })])
+            return if f.is_down { detail_reply(503, "Provider unreachable: ${f.message}") } else { detail_reply(400, "Invalid code: ${f.message}") }
+        },
+    }
+    desk.remember(m)
+    let (to, is_app) = match finish_login(site, desk, who, m, hermes.core.text_or(round, "broker", ""), hermes.core.text_or(round, "next", "")) {
+        .Ok(way) => way,
+        .Err(why) => return detail_reply(400, why),
+    }
+    let answer = see_other(to)
+    if !is_app { answer = with_member(move answer, m, site) }
+    answer = without_cookie(without_cookie(move answer, ROUND_COOKIE, site, .None), TRIED_COOKIE, site)
+    desk.land(state, is_app, if is_app { "" } else { to })
+    answer
+}
+
+/// Where somebody who just signed in goes, and whether that is an app which waits for them.
+priv fn finish_login(site: PanelSite, desk: Desk, who: Asker, m: Member, broker: str, next: str) -> Result<(str, bool), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    desk.audit(site, who, "login_success", [("provider", m.provider.clone()), ("user_id", m.user.clone()), ("email", m.email.clone()), ("org_id", m.org.clone())])
+    if broker.is_empty() {
+        let to = safe_next(next)
+        return .Ok((site.outside(if to.is_empty() { "/" } else { to }), false))
+    }
+    let .Some(w) = desk.app_code(broker, m) else {
+        desk.audit(site, who, "native_token_failure", [("provider", m.provider.clone()), ("reason", "pending_not_found")])
+        return .Err("Native login expired or unknown; restart sign-in.")
+    }
+    desk.audit(site, who, "native_code_issued", [("provider", m.provider.clone()), ("user_id", m.user.clone())])
+    .Ok(("${w.1}${if w.1.contains("?") { "&" } else { "?" }}${form_text([("code", w.0.clone()), ("state", w.2.clone())])}", true))
+}
+
+fn Desk.landed(d: Desk, state: str) -> Option<Landed> needs { std.sys.Clock } {
+    if state.is_empty() { return .None }
+    let (now, key) = (unix_seconds(), digest_of(state))
+    d.state.with_mutex { mut s =>
+        for l in s.roll.done { if l.key == key && l.until > now { return .Some(l.clone()) } }
+        .None
+    }
+}
+
+fn Desk.land(d: Desk, state: str, is_app: bool, landing: str) needs { std.sys.Clock } {
+    let (now, key) = (unix_seconds(), digest_of(state))
+    d.state.with_mutex { mut s =>
+        s.roll.done.retain({ l => l.until > now && l.key != key })
+        while s.roll.done.len() >= MAX_DONE { let _ = try s.roll.done.remove(0) }
+        s.roll.done.push(Landed { key: key.clone(), until: now + DONE_SECONDS, is_app, landing: landing.clone() })
+    }
+}
+
+priv fn app_done_page() -> http.Response {
+    page(200, "Signed in — Hermes Agent", "<h1>Signed in</h1><p>The app has your sign-in. You can close this page and go back to it.</p>")
+}
+
+// ---- apps that sign in through the browser
+
+/// The address of an app on the same machine, spelled the one way every reader understands alike.
+priv fn app_address(raw: str) -> str fails { Refused } {
+    if raw.is_empty() { fail refuse_with(400, "redirect_uri required") }
+    for i in 0..raw.len() { if raw.byte(i) <= 32 || raw.byte(i) >= 127 || raw.byte(i) == '\\' { fail refuse_with(400, "native redirect_uri must use a canonical loopback URL") } }
+    let cut = raw.find("://") ?? fail refuse_with(400, "native redirect_uri must be http:// on the loopback interface")
+    if std.text.ascii_lower_str(raw[0..cut].clone()) != "http" { fail refuse_with(400, "native redirect_uri must be http:// on the loopback interface") }
+    if raw.contains("#") { fail refuse_with(400, "native redirect_uri must not contain a fragment") }
+    let rest = raw[cut + 3..raw.len()]
+    let end = rest.len()
+    for i in 0..rest.len() { if rest.byte(i) == '/' || rest.byte(i) == '?' { end = i; break () } }
+    let (authority, tail) = (rest[0..end].clone(), rest[end..rest.len()].clone())
+    if authority.contains("@") { fail refuse_with(400, "native redirect_uri must not contain userinfo") }
+    let host = if authority.starts_with("[::1]") { "[::1]" } else { authority.split(":")[0].clone() }
+    if host != "127.0.0.1" && host != "[::1]" { fail refuse_with(400, "native redirect_uri host must be a loopback IP literal (127.0.0.1 / ::1)") }
+    let port = authority[host.len()..authority.len()]
+    if !port.is_empty() {
+        let n = if port.starts_with(":") { std.text.parse_u64(port[1..port.len()]) ?? 99_999 } else { 99_999 }
+        if n > 65_535 || ":$n" != port { fail refuse_with(400, "native redirect_uri must use a canonical loopback authority") }
+    }
+    "http://$authority${if tail.is_empty() || tail.starts_with("?") { "/" } else { "" }}$tail"
+}
+
+/// Every way to sign in here, the one with a password first.
+priv fn login_names(site: PanelSite) -> Vec<str> {
+    let out: Vec<str> = if site.login is .Some(_) { ["basic"] } else { [] }
+    for p in site.providers { out.push(p.name.clone()) }
+    out
+}
+
+/// `GET /auth/native/authorize`: an app opened the browser for its user to sign in.
+priv fn start_app_login(site: PanelSite, desk: Desk, who: Asker, req: http.Request) -> http.Response
+    needs { hermes.dashboard.Outside, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused }
+{
+    if to_public_host(site, req) is .Some(there) { return there }
+    let query = query_of(req)
+    if std.text.ascii_upper_str(hermes.core.text_or(query, "code_challenge_method", "")) != "S256" { fail refuse_with(400, "code_challenge_method must be S256") }
+    let challenge = hermes.core.text_or(query, "code_challenge", "")
+    if challenge.is_empty() { fail refuse_with(400, "code_challenge required") }
+    let back = app_address(hermes.core.text_or(query, "redirect_uri", ""))?
+    let name = hermes.core.text_or(query, "provider", "")
+    let names = login_names(site)
+    if name.is_empty() {
+        if names.len() > 1 { return app_choice(site, names, challenge, back, hermes.core.text_or(query, "state", "")) }
+        name = if names.is_empty() { "" } else { names[0].clone() }
+    }
+    if name == "session-token" && !site.deploy_token.is_empty() { fail refuse_with(400, "Provider does not support native login: '$name'") }
+    if name.is_empty() || !names.contains(name) { fail refuse_with(404, "Unknown provider: '$name'") }
+    let id = match desk.app_waits(challenge, back, hermes.core.text_or(query, "state", ""), who.address) { .Ok(id) => id.clone(), .Err(why) => fail refuse_with(503, why) }
+    let answer = match provider_named(site, name) {
+        .Some(p) => depart(site, desk, who, req, p, [("broker", id)], false),
+        .None => with_round(see_other("${site.mount}/login"), site, [("provider", name.clone()), ("broker", id)]),
+    }
+    if answer.status == 302 { desk.audit(site, who, "native_authorize_start", [("provider", name)]) }
+    answer
+}
+
+priv fn label_of(site: PanelSite, name: str) -> str { match provider_named(site, name) { .Some(p) => p.label.clone(), .None => "Username & Password" } }
+
+priv fn app_choice(site: PanelSite, names: Vec<str>, challenge: str, back: str, state: str) -> http.Response {
+    let rows = names.map({ n =>
+        let query = form_text([("code_challenge", challenge.clone()), ("code_challenge_method", "S256"), ("redirect_uri", back.clone()), ("state", state.clone()), ("provider", n.clone())])
+        "<p><a href=\"${escape_html("${site.mount}/auth/native/authorize?$query")}\">Sign in with ${escape_html(label_of(site, n))}</a></p>"
+    })
+    page(200, "Sign in — Hermes Agent", "<h1>Hermes Agent</h1>${std.text.join(rows, "")}")
+}
+
+/// Notes an app that waits, under a name only its browser gets to know.
+fn Desk.app_waits(d: Desk, challenge: str, back: str, state: str, address: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Random } {
+    let id = random_text(32) catch { _ => return .Err("no random numbers for a sign-in") }
+    let now = unix_seconds()
+    d.state.with_mutex { mut s =>
+        s.roll.waiting.retain({ w => w.until >= now })
+        s.roll.codes.retain({ c => c.until >= now })
+        if s.roll.waiting.len() + s.roll.codes.len() >= MAX_NATIVE { return .Err("native-flow authorization store at capacity") }
+        if !address.is_empty() && s.roll.waiting.filter({ w => w.address == address }).len() >= MAX_NATIVE_EACH { return .Err("too many pending native authorizations from this address") }
+        s.roll.waiting.push(AppWaiting { id: id.clone(), challenge: challenge.clone(), back: back.clone(), state: state.clone(), address: address.clone(), until: now + ROUND_SECONDS })
+        .Ok(id.clone())
+    }
+}
+
+/// The code for the app that waits under this name, its address and its own word; each name works once.
+fn Desk.app_code(d: Desk, id: str, m: Member) -> Option<(str, str, str)> needs { std.sys.Clock, std.sys.Random } {
+    let code = random_text(32) catch { _ => return .None }
+    let now = unix_seconds()
+    d.state.with_mutex { mut s =>
+        for i in 0..s.roll.waiting.len() {
+            if s.roll.waiting[i].id != id { continue }
+            let w = s.roll.waiting.remove(i) ?? return .None
+            if w.until < now { return .None }
+            s.roll.codes.push(AppCode { code: code.clone(), challenge: w.challenge.clone(), member: m.clone(), until: now + CODE_SECONDS })
+            return .Some((code.clone(), w.back.clone(), w.state.clone()))
+        }
+        .None
+    }
+}
+
+/// Takes a code back. It is gone whatever comes of it, so nobody can try two secrets with it.
+fn Desk.redeem_code(d: Desk, code: str, verifier: str) -> Option<Member> needs { std.sys.Clock } {
+    let now = unix_seconds()
+    let found: Option<AppCode> = d.state.with_mutex { mut s =>
+        for i in 0..s.roll.codes.len() { if is_same_secret(code, s.roll.codes[i].code) { return (try s.roll.codes.remove(i)).ok() } }
+        .None
+    }
+    let .Some(c) = found else { return .None }
+    if c.until < now || !is_same_secret(s256(verifier), c.challenge) { .None } else { .Some(c.member.clone()) }
+}
+
+priv fn app_tokens(m: Member) -> http.Response {
+    let o = hermes.core.Obj.new()
+    o.text("access_token", m.access)
+    o.text("refresh_token", m.refresh)
+    o.text("token_type", "Bearer")
+    o.uint("expires_at", m.until)
+    o.text("provider", m.provider)
+    o.text("user_id", m.user)
+    json_reply(200, o.done())
+}
+
+priv fn app_body(req: http.Request, wanted: Vec<str>) -> std.json.Value fails { Refused } {
+    let body = std.json.Value.parse(std.text.from_utf8_lossy(req.body_bytes())) ?? .Null
+    // What was sent is not repeated: it may be a secret.
+    for key in wanted { if hermes.core.text_at(body, key) is .None { fail refuse_with(422, "$key is required") } }
+    body
+}
+
+/// `POST /auth/native/token`
+priv fn give_tokens(site: PanelSite, desk: Desk, who: Asker, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let body = app_body(req, ["code", "code_verifier"])?
+    let .Some(m) = desk.redeem_code(hermes.core.text_or(body, "code", ""), hermes.core.text_or(body, "code_verifier", "")) else {
+        desk.audit(site, who, "native_token_failure", [("reason", "invalid_code_or_pkce")])
+        fail refuse_with(400, "Invalid or expired authorization code.")
+    }
+    desk.audit(site, who, "native_token_success", [("provider", m.provider.clone()), ("user_id", m.user.clone())])
+    app_tokens(m)
+}
+
+/// `POST /auth/native/refresh`
+priv fn renew_tokens(site: PanelSite, desk: Desk, who: Asker, req: http.Request) -> http.Response
+    needs { hermes.dashboard.Outside, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused }
+{
+    let body = app_body(req, ["refresh_token"])?
+    let refresh = hermes.core.text_or(body, "refresh_token", "")
+    if refresh.is_empty() { fail refuse_with(400, "refresh_token required") }
+    let found: Option<Member> = if site.login is .Some(login) && login.renew(refresh) is .Some(s) { .Some(basic_member(s)) } else {
+        match (try desk.renew_member(site, who, refresh, hermes.core.text_or(body, "provider", ""))) { .Ok(m) => m.clone(), .Err(f) => return unreachable_reply(f.message) }
+    }
+    if found is .Some(m) {
+        desk.audit(site, who, "refresh_success", [("provider", m.provider.clone()), ("user_id", m.user.clone())])
+        return app_tokens(m)
+    }
+    desk.audit(site, who, "refresh_failure", [("reason", "all_providers_rejected_rt")])
+    let o = hermes.core.Obj.new()
+    o.text("error", "session_expired")
+    o.text("detail", "Refresh token expired or invalid; start a new sign-in.")
+    json_reply(401, o.done())
+}
+
+priv fn basic_member(s: Signed) -> Member needs { std.sys.Clock } {
+    Member { provider: "basic", user: s.user.clone(), name: s.user.clone(), until: unix_seconds() + s.ttl, access: s.access.clone(), refresh: s.refresh.clone() }
+}

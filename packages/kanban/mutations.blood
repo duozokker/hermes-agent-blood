@@ -33,7 +33,7 @@ pub fn patch_task(mut db: bsqlite.Database,id: str,body: std.json.Value) -> std.
             let profile=std.text.ascii_lower_str(name.trim())
             if target=="review" { params.text("reviewer",profile) } else {
                 if field(t,"status")=="running" && !field(t,"claim_lock").is_empty() {
-                    fail Refused { message:"cannot reassign $id: currently running (claimed). Wait for completion or reclaim the stale lock first." }
+                    fail Refused { status:409,message:"cannot reassign $id: currently running (claimed). Wait for completion or reclaim the stale lock first." }
                 }
                 if profile!=field(t,"assignee") {
                     let _ = tx.exec_params("UPDATE tasks SET assignee=?,consecutive_failures=0,last_failure_error=NULL WHERE id=?",[nullable(profile),sql(id)])?
@@ -46,8 +46,11 @@ pub fn patch_task(mut db: bsqlite.Database,id: str,body: std.json.Value) -> std.
         }
         if !target.is_empty() && target!=field(t,"status") {
             if target=="blocked" { params.text_opt("reason",hermes.core.text_at(body,"block_reason")) }
-            if target=="ready" && !satisfied(mut tx,id)? { fail Refused { message:"parents not done" } }
-            let _ = move_task(mut tx,id,target,hermes.core.Obj.done(move params),.None)?
+            allow_move(mut tx,id,field(t,"status"),target)?
+            // A person's move closes the run of a live worker.
+            let holder=if field(t,"status")=="running" { Option<Lease>.Some(lease(t)) } else { Option<Lease>.None }
+            let after=move_task(mut tx,id,target,hermes.core.Obj.done(move params),holder)?
+            if is_finished(field(t,"status")) && !is_finished(after) { retract(mut tx,id)? }
         }
         if (hermes.core.flag_at(body,"clear_model_override") ?? false) || hermes.core.text_at(body,"model_override").is_some() || hermes.core.text_at(body,"provider_override").is_some() {
             let clear=hermes.core.flag_at(body,"clear_model_override") ?? false
@@ -60,35 +63,138 @@ pub fn patch_task(mut db: bsqlite.Database,id: str,body: std.json.Value) -> std.
             let level=if hermes.core.flag_at(body,"clear_reasoning_effort") ?? false { "" } else { effort(field(body,"reasoning_effort"))? }
             let _ = tx.exec_params("UPDATE tasks SET reasoning_effort=? WHERE id=?",[nullable(level),sql(id)])?
         }
-        for key in ["priority","body","title"] {
-            if value(body,key).is_null() { continue }
-            if key=="title" { let _ = required(body,key)? }
-            let _ = tx.exec_params("UPDATE tasks SET $key=? WHERE id=?",[value(body,key),sql(id)])?
-            event(mut tx,id,if key=="priority" { "reprioritized" } else { "edited" },hermes.core.Obj.done(select_fields(body,[key.clone()])))?
+        if !value(body,"priority").is_null() {
+            let _ = tx.exec_params("UPDATE tasks SET priority=? WHERE id=?",[value(body,"priority"),sql(id)])?
+            event(mut tx,id,"reprioritized",hermes.core.Obj.done(select_fields(body,["priority"])))?
         }
+        let edited=false
+        if hermes.core.text_at(body,"title") is .Some(title) {
+            if title.trim().is_empty() { fail Refused { message:"title cannot be empty" } }
+            let _ = tx.exec_params("UPDATE tasks SET title=? WHERE id=?",[sql(title.trim()),sql(id)])?
+            edited=true
+        }
+        if hermes.core.text_at(body,"body") is .Some(text) {
+            let _ = tx.exec_params("UPDATE tasks SET body=? WHERE id=?",[sql(text),sql(id)])?
+            edited=true
+        }
+        if edited { event(mut tx,id,"edited",.Null)? }
         let updated=task(mut tx,id)?
         envelope("task",card(mut tx,updated,false,false)?)
     })?
 }
 
+priv fn is_finished(status: str) -> bool { status=="done" || status=="archived" }
+
+/// Every card built on `id`, directly or further down, that stands in one of `states`, by its id.
+priv fn below(mut db: bsqlite.Database,id: str,states: Vec<str>) -> Vec<std.json.Value> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids: Vec<str> = [id.clone()]
+    let at: u64 = 0
+    while at<ids.len() {
+        for l in rows(mut db,"SELECT child_id FROM task_links WHERE parent_id=?",[sql(ids[at])])? {
+            let child=field(l,"child_id")
+            if !ids.contains(child) { ids.push(child) }
+        }
+        at+=1
+    }
+    let found: Vec<std.json.Value> = []
+    let keys=ids[1..ids.len()].to_vec()
+    keys.sort()
+    for key in keys {
+        for t in rows(mut db,"SELECT * FROM tasks WHERE id=?",[sql(key)])? { if states.contains(field(t,"status")) { found.push(t.clone()) } }
+    }
+    move found
+}
+
+/// A finished card was opened again: whatever was built on it waits until it is finished once more.
+priv fn retract(mut tx: bsqlite.Database,id: str) needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
+    for t in below(mut tx,id,["ready","review","running","done"])? {
+        let child=field(t,"id")
+        let was=field(t,"status")
+        let c=lease(t)
+        let resume=if was=="review" || was=="running" && field(previous(mut tx,child,"claimed",c.run)?,"source_status")=="review" { "review" } else { "ready" }
+        if was=="running" { end_run(mut tx,c,"todo","reclaimed","ancestor $id reopened",.Null)? }
+        let _ = tx.exec_params("""
+            UPDATE tasks SET status='todo',completed_at=NULL,claim_lock=NULL,claim_expires=NULL,worker_pid=NULL,worker_started_at=NULL,
+            current_run_id=NULL,consecutive_failures=0 WHERE id=?
+            """,[sql(child)])?
+        let seen=hermes.core.Obj.new()
+        for (key,text) in [("ancestor",id.clone()),("prior_status",was.clone()),("new_status","todo"),("resume_status",resume.clone())] { seen.text(key,text) }
+        event(mut tx,child,"descendant_invalidated",hermes.core.Obj.done(move seen),if was=="running" { c.run } else { 0 })?
+        let moved=hermes.core.Obj.new()
+        for (key,text) in [("status","todo"),("reason","ancestor_reopened"),("parent",id.clone()),("previous_status",was.clone()),("resume_status",resume.clone())] { moved.text(key,text) }
+        moved.flag("automatic",true)
+        event(mut tx,child,"status",hermes.core.Obj.done(move moved),if was=="running" { c.run } else { 0 })?
+        let _ = insert_comment(mut tx,child,"dashboard","Invalidated: ancestor $id was reopened; retracted from '$was' to 'todo' (will resume via '$resume').")?
+    }
+}
+
+/// Says why a card cannot go to `target`, by the names of the cards it waits for where that is the reason.
+priv fn allow_move(mut db: bsqlite.Database,id: str,source: str,target: str) needs { std.sys.Fs } fails { bsqlite.Error,Refused } {
+    if target=="running" { fail Refused { message:"Cannot set status to 'running' directly; use the dispatcher/claim path" } }
+    if !STATUSES.any({ s => s==target }) { fail Refused { message:"unknown status: $target" } }
+    if target=="ready" && !satisfied(mut db,id)? {
+        let names: Vec<str> = []
+        for p in rows(mut db,"SELECT t.id,t.title,t.status FROM tasks t JOIN task_links l ON l.parent_id=t.id WHERE l.child_id=? AND t.status!='done'",[sql(id)])? {
+            names.push("'${field(p,"title")}' (${field(p,"id")}, status=${field(p,"status")})")
+        }
+        fail Refused { status:409,message:"Cannot move to 'ready': blocked by parent(s) not done — ${std.text.join(names,", ")}" }
+    }
+    if target=="done" || target=="review" {
+        let open=open_parents(mut db,id,true)?
+        if !open.is_empty() { fail Refused { status:409,message:"cannot move $id to '$target': unsatisfied parent dependencies: $open; complete the parents first (done or archived)" } }
+    }
+    if !manual(source,target) { fail Refused { status:409,message:"status transition to '$target' not valid from current state" } }
+}
+
+/// `patch_task` for a card a worker may be running: dragged back into the queue, its worker is stopped first.
+pub fn change_task(mut db: bsqlite.Database,id: str,body: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs,std.sys.Clock,Workers } fails { bsqlite.Error,Refused } {
+    let target=field(body,"status")
+    let source=field(task(mut db,id)?,"status")
+    if source!="running" || !["ready","todo","triage"].any({ s => s==target }) {
+        let at_work=if is_finished(source) { below(mut db,id,["running"])? } else { Vec.new<std.json.Value>() }
+        let done=patch_task(mut db,id,body)?
+        // Their runs are closed. A worker that cannot be stopped now is stopped by the next round of the dispatcher.
+        for t in at_work { if status_of(mut db,field(t,"id"))?=="todo" { let _ = stop_verified(number(t,"current_run_id"),number(t,"worker_pid"),field(t,"worker_started_at")) } }
+        return done
+    }
+    let _ = recover(mut db,id,"status changed to $target (dashboard/direct)")?
+    if target!="ready" { return patch_task(mut db,id,body)? }
+    // A review that was stopped goes back to the reviewers, not to the one who did the work.
+    let rest=copy_fields(body)
+    rest.null("status")
+    patch_task(mut db,id,hermes.core.Obj.done(move rest))?
+}
+
+priv fn change_one(mut db: bsqlite.Database,id: str,body: std.json.Value) needs { std.sys.Fs,std.sys.Clock,Workers } fails { bsqlite.Error,Refused } {
+    let now_at=status_of(mut db,id)?
+    if now_at.is_empty() { fail Refused { message:"not found" } }
+    let target=field(body,"status")
+    if ["triage","todo","ready"].any({ s => s==target }) && !["running","done","archived"].any({ s => s==now_at }) && loop_held(mut db,id)? { fail Refused { message:HELD } }
+    let rest=copy_fields(body)
+    if (hermes.core.flag_at(body,"reclaim_first") ?? false) && hermes.core.text_at(body,"assignee") is .Some(name) {
+        let _ = recover(mut db,id,"",.Some(name.clone()),true)?
+        rest.null("assignee")
+    }
+    let _ = change_task(mut db,id,hermes.core.Obj.done(move rest))?
+}
+
+/// The same patch for many cards. One that refuses does not stop the others.
 pub fn bulk(mut db: bsqlite.Database,body: std.json.Value) -> std.json.Value
-    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
+    needs { std.sys.Fs,std.sys.Clock,Workers } fails { bsqlite.Error,Refused } {
     let results: Vec<std.json.Value> = []
     for key in hermes.core.items_at(body,"ids") {
         let id=key.as_str() ?? ""
         if id.is_empty() { continue }
         let entry=hermes.core.Obj.new()
         entry.text("id",id)
-        let error=if db.query_params("SELECT id FROM tasks WHERE id=?",[sql(id)])?.is_empty() { "not found" }
-            else {
-                let failure=""
-                let _ = patch_task(mut db,id,body) catch {
-                    Refused { message,.. } => { failure=message.clone()
-                        std.json.Value.Null },
-                    e => fail e,
-                }
-                move failure
-            }
+        let error=""
+        change_one(mut db,id,body) catch {
+            Refused { message,.. } => error=message.clone(),
+            e => error=bsqlite.error_text(e),
+        }
+        if error.starts_with("status transition to ") { error="transition to '${field(body,"status")}' refused" }
+        if error.starts_with("unknown status: ") { error="unknown status '${field(body,"status")}'" }
         entry.flag("ok",error.is_empty())
         if !error.is_empty() { entry.text("error",error) }
         results.push(hermes.core.Obj.done(move entry))
@@ -100,7 +206,7 @@ pub fn bulk(mut db: bsqlite.Database,body: std.json.Value) -> std.json.Value
 pub fn delete_task(mut db: bsqlite.Database,id: str) -> std.json.Value
     needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
     write_txn(mut db,|mut tx: bsqlite.Database| {
-        if tx.exec_params("DELETE FROM tasks WHERE id=?",[sql(id)])?!=1 { fail Refused { message:"task $id not found" } }
+        if tx.exec_params("DELETE FROM tasks WHERE id=?",[sql(id)])?!=1 { fail Refused { status:404,message:"task $id not found" } }
         let _ = tx.exec_params("DELETE FROM task_links WHERE parent_id=? OR child_id=?",[sql(id),sql(id)])?
         for table in ["task_comments","task_events","task_runs","kanban_notify_subs"] {
             let _ = tx.exec_params("DELETE FROM $table WHERE task_id=?",[sql(id)])?

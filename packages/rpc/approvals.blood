@@ -1,0 +1,184 @@
+/// Approvals beyond the canonical answer: the older form that polling clients send, what stood behind a no, and a rule
+/// for next time out of a question that ran out. Nothing here revives the command that was asked about.
+namespace hermes.rpc
+
+/// How long a missed question may still become a rule, and how many are kept.
+priv const LATE_SECONDS: f64 = 1800.0
+priv const LATE_PER_SESSION: u64 = 8
+priv const LATE_SESSIONS: u64 = 256
+/// How long a second save of the same question waits for the first.
+priv const SAVE_WAIT_SECONDS: f64 = 10.0
+priv const NOS_KEPT: u64 = 32
+
+@derive(Eq)
+pub enum LateState { Open, Saving, Saved }
+
+/// A question that ran out, with the rules its "always" would have saved.
+pub struct LateRule {
+    pub id: str
+    pub session: str
+    pub keys: Vec<str>
+    pub at: f64
+    pub state: LateState = .Open
+}
+
+/// The older `approval.respond` names no prompt and no turn.
+priv fn is_older_answer(method: str, params: std.json.Value) -> bool {
+    method == "approval.respond" && hermes.core.at(params, "prompt_id") is .None && hermes.core.at(params, "execution_generation") is .None
+}
+
+priv fn older_shape() -> MethodShape { MethodShape { params: "ApprovalRespondParams", result: "ApprovalRespondResult", shared: true } }
+
+/// Answers one open approval, the oldest unless `request_id` names another, or with `all` every one. A session id from
+/// before a reconnect still finds the question by its own id.
+priv fn respond_older(h: Host, params: std.json.Value) -> std.json.Value fails { Refusal } {
+    let wanted = hermes.core.text_or(params, "request_id", "")
+    let id = session_id_of(params)
+    let every = hermes.core.flag_at(params, "all") ?? false
+    let said = std.text.lower(hermes.core.text_or(params, "choice", "deny").trim())
+    let choice = match said { "approve" | "approved" | "allow" => "once", _ => said.clone() }
+    let reason = hermes.core.text_or(params, "reason", "").trim().clone()
+    let jobs: Option<Vec<std.json.Value>> = match hermes.core.at(params, "include") {
+        .None | .Some(.Null) => .None,
+        .Some(.List(items)) => .Some(items.view_of().to_vec()),
+        .Some(_) => fail Refusal { code: 5004, message: "include must be a list of 1-based job numbers" },
+    }
+    let answer: Result<std.json.Value, Refusal> = change(h) { mut s =>
+        let i = s.session(id) ?? match s.question(wanted) {
+            .Some((at, _)) => at,
+            .None => return .Err(Refusal { code: 4001, message: "session not found" }),
+        }
+        let found: Vec<u64> = []
+        for q in 0..s.sessions[i].questions.len() {
+            let open = s.sessions[i].questions[q]
+            if open.settled || open.kind != .Approval || (!wanted.is_empty() && open.id != wanted) { continue }
+            found.push(q)
+            if !every || !wanted.is_empty() { break }
+        }
+        if found.is_empty() { return .Ok(one("resolved", std.json.Value.from_u64(0))) }
+        if jobs is .Some(picked) && choice != "deny" {
+            let listed = hermes.core.items_at(s.sessions[i].questions[found[0]].prompt, "jobs").len()
+            let wrong = every && wanted.is_empty()
+            let numbers: Vec<i64> = []
+            for entry in picked {
+                let n = entry.as_i64() ?? 0
+                numbers.push(n)
+                if n < 1 || n > listed.to_i64() { wrong = true }
+            }
+            numbers.sort()
+            if wrong { return .Err(Refusal { code: 5004, message: "a job selection names jobs of the one card answered, not [${std.text.join(numbers.map({ n => "$n" }), ", ")}]" }) }
+        }
+        for q in found {
+            let offered = s.sessions[i].questions[q].choices.clone()
+            // More than the card offered counts as the most it did.
+            let given = if choice != "always" || offered.contains("always") { choice.clone() } else if offered.contains("session") { "session" } else { "once" }
+            s.sessions[i].questions[q].reason = reason.clone()
+            s.settle(i, q, .Some(given), "resolved")
+        }
+        .Ok(one("resolved", std.json.Value.from_u64(found.len())))
+    }
+    answer?
+}
+
+/// What stood behind an approval that got no yes; `.None` for a yes.
+priv fn denial_of(done: Option<Question>) -> Option<hermes.core.Denial> {
+    let .Some(q) = done else { return .Some(.NotSent) }
+    match q.answer {
+        .Some(said) => match said {
+            "once" | "session" | "always" => .None,
+            "deny" => .Some(.Said { reason: q.reason.clone() }),
+            _ => .Some(.Unclear),
+        },
+        .None => if q.end == .TimedOut { .Some(.TimedOut) } else { .Some(.Withdrawn { why: "turn interrupted" }) },
+    }
+}
+
+/// Keeps the no for `Stage.denial`, and the rules of a question that ran out for `approval.save_rule`.
+fn State.note_no(mut s: State, turn_id: str, command: str, how: hermes.core.Denial, asked: Option<Question>, keys: Vec<str>, at: f64) {
+    s.nos.retain { n => !(n.0 == turn_id && n.1 == command) }
+    if s.nos.len() >= NOS_KEPT { let _ = try s.nos.remove(0) }
+    s.nos.push((turn_id.clone(), command.clone(), how.clone()))
+    if !(how is .TimedOut) || keys.is_empty() { return }
+    let .Some(q) = asked else { return }
+    let .Some(i) = s.running_turn(turn_id) else { return }
+    let session = s.sessions[i].card.id.clone()
+    s.add_late(LateRule { id: q.id.clone(), session, keys: keys.clone(), at })
+}
+
+fn State.add_late(mut s: State, move rule: LateRule) {
+    let (at, session) = (rule.at, rule.session.clone())
+    s.late.retain { r => at - r.at <= LATE_SECONDS }
+    s.late.push(move rule)
+    let mine: u64 = 0
+    let others = Set.new<str>()
+    for r in s.late { if r.session == session { mine += 1 }; let _ = others.insert(r.session.clone()) }
+    if mine > LATE_PER_SESSION {
+        for k in 0..s.late.len() { if s.late[k].session == session { let _ = try s.late.remove(k); break } }
+    }
+    if others.len() > LATE_SESSIONS {
+        let first = s.late[0].session.clone()
+        s.late.retain { r => r.session != first }
+    }
+}
+
+/// Answers `approval.save_rule`. Provide it where the gate of the turns is, so that a saved rule counts for the next command.
+pub layer SavedRules(h: Host, home: str): hermes.core.HostMethods
+    needs { hermes.core.HostMethods, hermes.safety.Approvals, std.sys.Clock, std.sys.Fs }
+{
+    fn call(method: str, params: std.json.Value) -> hermes.core.MethodReply {
+        if method != "approval.save_rule" { return hermes.core.HostMethods.call(method, params) }
+        let id = hermes.core.text_or(params, "request_id", "")
+        let session = session_id_of(params)
+        if h.card(session) is .None { return refused_call(4001, "session not found") }
+        if id.is_empty() { return refused_call(4006, "request_id required") }
+        let (status, keys) = save_late_rule(h, home, session, id)
+        let o = hermes.core.Obj.new()
+        o.text("status", status)
+        if !keys.is_empty() { o.list("pattern_keys", [.Str(k.clone()) for k in keys]) }
+        .Done { result: hermes.core.Obj.done(move o) }
+    }
+}
+
+enum Claim { Mine { keys: Vec<str>, saved: bool }, Told(str), Busy }
+
+fn State.claim_late(mut s: State, session: str, id: str, at: f64) -> Claim {
+    if s.question(id) is .Some((i, q)) && s.sessions[i].card.id == session && !s.sessions[i].questions[q].settled { return .Told("pending") }
+    s.late.retain { r => at - r.at <= LATE_SECONDS }
+    for k in 0..s.late.len() {
+        if s.late[k].id != id || s.late[k].session != session { continue }
+        let saved = s.late[k].state == .Saved
+        if s.late[k].state == .Saving { return .Busy }
+        s.late[k].state = .Saving
+        return .Mine { keys: s.late[k].keys.clone(), saved }
+    }
+    .Told("unknown")
+}
+
+/// The status, and the rules when they hold now. A write that failed can be tried again.
+priv fn save_late_rule(h: Host, home: str, session: str, id: str) -> (str, Vec<str>)
+    needs { hermes.safety.Approvals, std.sys.Clock, std.sys.Fs }
+{
+    let until = unix_now() + SAVE_WAIT_SECONDS
+    loop {
+        let now = unix_now()
+        match change(h, { mut s => s.claim_late(session, id, now) }) {
+            .Told(status) => return (status.clone(), []),
+            .Busy => {
+                if now >= until { return ("not_saved", []) }
+                std.sys.Clock.sleep(std.time.millis(20))
+            },
+            .Mine { keys, saved } => {
+                let status = if hermes.config.is_deleted_profile(home) { "profile_gone" } else {
+                    match hermes.safety.Approvals.save_late(keys) {
+                        .Saved => "saved", .Covered => if saved { "already_saved" } else { "already_covered" }
+                        .NotAllowed => "not_allowed", .NotSaved => "not_saved"
+                    }
+                }
+                let holds = status == "saved" || status == "already_saved" || status == "already_covered"
+                change(h) { mut s => for k in 0..s.late.len() { if s.late[k].id == id { s.late[k].state = if holds { .Saved } else { .Open } } } }
+                let told: Vec<str> = if holds && status != "already_saved" { keys.clone() } else { [] }
+                return (status, told)
+            },
+        }
+    }
+}

@@ -71,7 +71,8 @@ fn gateway_channels(mut p: hermes.gateway.Profile) -> Vec<str> needs { hermes.co
         names.push("msgraph_webhook")
         p.env.insert("MSGRAPH_WEBHOOK_ALLOWED_USERS", "msgraph")
     }
-    if hermes.platforms.kit.flag_option("webhook", "enabled", "WEBHOOK_ENABLED", false) {
+    // What the settings say about it stands. The variable only turns on what they do not mention.
+    if hermes.platforms.kit.flag_option("webhook", "enabled", "", hermes.gateway.truthy(std.sys.Env.var("WEBHOOK_ENABLED") ?? "")) {
         names.push("webhook")
         p.env.insert("WEBHOOK_ALLOW_ALL_USERS", "true")
     }
@@ -105,16 +106,21 @@ priv fn plugin_menu(rt: hermes.plugins.Runtime) -> Vec<(str, str)> {
 }
 
 /// A plugin's own command, typed in a chat. It cannot ask back there yet: a choice it offers counts as not made.
-layer PluginCommands(rt: hermes.plugins.Runtime, env: std.sys.EnvMap): hermes.core.HostMethods needs {
-    hermes.core.HostMethods, hermes.plugins.Processes, std.sys.Fs,
+layer PluginCommands(start: Startup, state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, p: hermes.gateway.Profile): hermes.core.HostMethods needs {
+    hermes.core.HostMethods, hermes.plugins.Processes, hermes.gateway.Adapter, hermes.core.SideModel, hermes.core.Settings, hermes.core.CommandGuard,
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Log, std.tasks.Tasks,
 } {
     fn call(method: str, params: std.json.Value) -> hermes.core.MethodReply {
+        let rt = start.plugins
         let name = hermes.core.text_or(params, "name", "")
         if method != "command.dispatch" || hermes.cli.resolve(hermes.cli.registry(), name).is_some() || rt.command(name).is_none() {
             return hermes.core.HostMethods.call(method, params)
         }
-        provide { hermes.core.Front.Silent, std.sys.Env.Fixed(env.clone()) } {
-            let reply = rt.run_command(name, hermes.core.text_or(params, "arg", "")) catch { hermes.plugins.PluginError { message } => .Str(message) }
+        let from = hermes.gateway.Source { profile: p.name.clone(), platform: hermes.core.text_or(params, "platform", ""), chat_id: hermes.core.text_or(params, "chat_id", "")
+            user_id: hermes.core.text_or(params, "user_id", ""), thread_id: hermes.core.text_or(params, "thread_id", ""), chat_type: hermes.core.text_or(params, "chat_type", "dm") }
+        let seat = hermes.plugins.Seat { session_id: p.peek_session_id(from) ?? p.session_key(from), cwd: p.workdir(), surface: from.platform.clone(), source: from.platform.clone() }
+        provide { hermes.core.Front.Silent, std.sys.Env.Fixed(start.env.clone()), ChatHost(state, p, .Some(from)) } {
+            let reply = plugin_command(rt, start.env, seat, name, hermes.core.text_or(params, "arg", "")) catch { hermes.plugins.PluginError { message } => .Str(message) }
             command_reply(if reply is .Null { "" } else { reply.as_str() ?? reply.encode() })
         }
     }
@@ -133,6 +139,12 @@ fn gateway_private_urls() -> bool needs { hermes.core.Settings, std.sys.Env, std
     hermes.net.allow_private()
 }
 
+/// After `/restart` without a service this process starts the next one, as its last act.
+priv fn comes_back(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, args: Vec<str>, home: str, env: std.sys.EnvMap)
+    needs { std.sys.Fs, std.sys.Process, std.Log } {
+    if std.sync.Shared.with_mutex(state, { mut g => g.successor() }) is .Some(program) { let _ = hermes.gateway.relaunch(program, args, home, env) }
+}
+
 /// The exit code of a gateway whose loop is over, which its helpers may still outlast.
 priv fn left_with(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>) -> Option<u8> {
     let code = std.sync.Shared.with_mutex(state) { mut g => g.leaves }
@@ -140,25 +152,51 @@ priv fn left_with(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>
     if code.is_some() && unplanned { .Some(1) } else { code }
 }
 
-pub fn gateway_command(g: hermes.cli.Invocation, args: Vec<str>) -> u8 needs {
+/// `exe` is this program, for a restart that nobody else takes care of. Without it `/restart` is refused then.
+pub fn gateway_command(g: hermes.cli.Invocation, args: Vec<str>, exe: str = "") -> u8 needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env,
     std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.TlsRoots, std.os.Libc, pty.PtySys, std.sys.Threads, tls.awslc.Sys,
     hermes.core.Front, hermes.cli.View, std.sys.Signals, hermes.plugins.Processes,
 } fails { bsqlite.Error, hermes.store.Error } {
+    let beats = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move beats)
+    let hold = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move hold)
+    // The setup waits for a person.
+    let limit: Option<f64> = if g.path == "gateway setup" { .None } else { hermes.gateway.start_limit() }
+    let home = hermes.config.home_dir()
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let guard = fork { if limit is .Some(seconds) { hermes.gateway.guard_start(home, seconds, { => hermes.gateway.has_begun(beats) }, { => hermes.gateway.held_until(hold) }, { => hermes.gateway.cpu_seconds() }, { code => std.sys.Process.exit(code) }) } }
+            defer std.tasks.Task.cancel(move guard)
+            gateway_runs(g, args, exe, beats, hold)?
+        }
+    }
+}
+
+/// `beats` counts the rounds of the loop; `hold` is what the start may take without being thought dead.
+priv fn gateway_runs(g: hermes.cli.Invocation, args: Vec<str>, exe: str, beats: std.sync.Shared<std.sync.Atomic<u64>>, hold: std.sync.Shared<std.sync.Atomic<u64>>) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env,
+    std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.TlsRoots, std.os.Libc, pty.PtySys, std.sys.Threads, tls.awslc.Sys,
+    hermes.core.Front, hermes.cli.View, std.sys.Signals, hermes.plugins.Processes,
+} fails { bsqlite.Error, hermes.store.Error } {
+    let outer = std.sys.Env.snapshot()
     let start = startup(g) catch { e => { std.sys.Stdio.eprintln(e.message); return 1 } }
     start.plugins.profile.interactive = false
-    start.env = hermes.gateway.marked_env(start.env)
-    start.settings = hermes.gateway.with_layers(start.plugins.profile.home, start.settings, start.own)
+    start.env = after_predecessor(start.env, start.plugins.profile.home)
+    start.env = hermes.gateway.bridged_env(hermes.gateway.marked_env(start.env), start.own)
+    let pinned = provide { std.sys.Env.Fixed(start.env.clone()) } { hermes.config.pinned_keys() }
+    start.settings = hermes.gateway.with_layers(start.plugins.profile.home, start.settings, start.own, pinned)
     if g.path == "gateway setup" { return configure_gateway(start) }
     let profile = start.plugins.profile.clone()
-    if !gateway_may_start(g, profile.home) { return 1 }
+    let replaces = gateway_may_start(g, profile.home, exe) ?? return 1
     gateway_prints(BANNER)
     start_notices(start, g, true)
     let watch = std.sys.Signals.open([.Int, .Term, .Usr1]) ?? return 1
     defer { std.sys.Signals.close(move watch) ?? () }
     provide {
-        std.sys.Env.Fixed(start.env.clone()), hermes.config.LoadedSettings(start.settings),
-        std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Live,
+        std.sys.Env.Fixed(start.env.clone()), std.tasks.PoolTasks,
+        LocalServer(hermes.local.Written { values: start.settings.clone(), root: hermes.config.layout_root(profile.home) }), http.DnsLookup, tls.awslc.Live,
         http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), LocalProvider, hermes.llm.LiveWindows,
         hermes.socket.Sockets.Live, GatewayStreams,
     } {
@@ -172,12 +210,12 @@ pub fn gateway_command(g: hermes.cli.Invocation, args: Vec<str>) -> u8 needs {
         let flags = g.values.keys_view().to_vec()
         let verbosity = if g.has("quiet") { 0u64 } else { (g.values.get("verbose") ?? []).len() }
         let facts = hermes.core.Obj.new()
-        facts.flag("replace", g.has("replace"))
+        facts.flag("replace", replaces)
         facts.list("argv", args.map({ a => std.json.Value.Str(a.clone()) }))
         facts.flag("stdin_is_tty", std.sys.Stdio.is_tty(0))
         run_note(profile.home, "gateway.start", move facts)
-        if !outlast_storm(watch, p) { return 0 }
-        if g.has("replace") && !replace_gateway(profile.home) {
+        if !outlast_storm(watch, p, hold) { return 0 }
+        if replaces && !replace_gateway(profile.home) {
             std.sys.Stdio.eprintln("Refusing --replace: could not confirm the existing gateway stopped for this profile.")
             return 1
         }
@@ -188,7 +226,12 @@ pub fn gateway_command(g: hermes.cli.Invocation, args: Vec<str>) -> u8 needs {
         let options = hermes.store.Options { profile: profile.name.clone(), source: "gateway", holder: holder.clone() }
         let folding = compact_memory()
         defer std.sync.Shared.release_mutex(move folding)
-        let state = std.sync.Shared.new_mutex(hermes.gateway.Gateway { profile: p.clone(), argv: args.clone(), plugin_commands: [c.name.clone() for c in start.plugins.commands], sessions_only: is_alone })
+        let terminal = hermes.terminal.State.new()
+        defer hermes.terminal.State.close(move terminal)
+        let comeback: hermes.gateway.Comeback = if hermes.gateway.is_supervised(p.env, args) || hermes.gateway.in_container() { .ByOthers } else { .Alone(exe.clone()) }
+        let overlays: std.sync.Shared<std.sync.Mutex<Map<str, str>>> = std.sync.Shared.new_mutex(Map.new<str, str>())
+        defer std.sync.Shared.release_mutex(move overlays)
+        let state = std.sync.Shared.new_mutex(hermes.gateway.Gateway { profile: p.clone(), argv: args.clone(), comeback, plugin_commands: [c.name.clone() for c in start.plugins.commands], sessions_only: is_alone })
         let retires = g.has("idle_exit") && names.is_empty() && !has_api && std.sync.Shared.with_mutex(state) { mut s => s.supervisor() == "manual" }
         defer std.sync.Shared.release_mutex(move state)
         let bus = std.sync.Shared.new_mutex(GatewayBus {})
@@ -201,10 +244,11 @@ pub fn gateway_command(g: hermes.cli.Invocation, args: Vec<str>) -> u8 needs {
         let (local, remote) = mcp_options(profile.cwd, profile.safe_worker)
         let allow = gateway_private_urls()
         let _ = sweep_archives(profile.home, path, hermes.tools.archive_days(hermes.core.Settings.value("sessions") ?? .Null))
-        let (jobs, secrets) = (cron_place(start), guard_policy(model_keys(routes)))
+        let via = model_proxy() ?? { std.sys.Stdio.eprintln(BAD_PROXY); return 1 }
+        let (jobs, secrets) = (cron_place(start), turn_policy(start, model_keys(routes)))
         let media = hermes.platforms.kit.MediaPolicy.load()
-        let (picked, direct) = provide { std.sys.Env.Fixed(start.env.clone()) } { (try hermes.net.system_proxy(), hermes.net.no_proxy()) }
-        let .Ok(proxy) = picked else { std.sys.Stdio.eprintln(UNREADABLE_PROXY); return 1 }
+        let ledger = ledger_place(path, model_keys(routes))
+        ledger.limits = hermes.store.subagent_limits(hermes.core.Settings.value("delegation") ?? .Null)
         let redactor = safety_redactor(start, model_keys(routes)) ?? { std.sys.Stdio.eprintln("Cannot load the redaction rules"); return 1 }
         provide {
             hermes.gateway.Whisper(flags), std.Log.Null, HiddenKeys(redactor.clone()), hermes.config.LogFiles(log_files(start, .Gateway)),
@@ -213,26 +257,28 @@ pub fn gateway_command(g: hermes.cli.Invocation, args: Vec<str>) -> u8 needs {
             hermes.net.GuardedLookup(false), hermes.net.PolicyFiles(profile.home),
             http.Client.Reactor(http.ClientReactorConfig {}),
             hermes.platforms.mattermost.Downloads.Public, GatewayCredentials(profile.home, account), SocketPeer,
-            PluginSlackActions(start.plugins), GatewayHub(p, names, bus, plugin_menu(start.plugins)), hermes.gateway.StaysUp(has_api),
+            PluginSlackActions(start.plugins), GatewayHub(p, names, bus, plugin_menu(start.plugins)), hermes.gateway.StaysUp(has_api), hermes.gateway.Pulse(beats), hermes.gateway.Sending(beats),
         } { provide {
             http.DnsLookup, hermes.net.GuardedLookup(allow), hermes.net.PolicyFiles(profile.home),
+            hermes.net.Tunnel(via), hermes.net.ThroughLookup, hermes.net.ThroughNet,
             http.Client.Reactor(http.ClientReactorConfig { allow_private_ips: allow }),
             hermes.core.CommandGuard.AskUnlessReadOnly, hermes.prompt.Guard(secrets), hermes.plugins.Live(start.plugins),
-            ModelWire, hermes.llm.CloudWire(cloud), hermes.llm.Auxiliary(side), hermes.gateway.ChatStage(state), hermes.server.HubStage(api), hermes.cron.Unattended(jobs), Mcp.Empty, hermes.core.Tools.None, hermes.connectors.Servers.Off,
+            ModelWire, hermes.llm.CloudWire(cloud), LoggedWire, hermes.llm.Auxiliary(side), hermes.gateway.ChatStage(state), hermes.server.HubStage(api), hermes.cron.Unattended(jobs), Mcp.Empty, hermes.core.Tools.None, hermes.connectors.Servers.Off,
         } {
             // The servers the person named for web search. In one list with McpOrigins it would get the restricted client.
-            provide { http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), hermes.web.Relay.Direct, hermes.browser.LiveBrowser.Direct } { provide {
-                http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
+            provide { http.DnsLookup, hermes.net.NotedLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), hermes.web.Relay.Direct, hermes.browser.LiveBrowser.Direct } { provide {
+                http.DnsLookup, hermes.net.NotedLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
                 McpOrigins(local.servers), hermes.mcp.Pool(local), McpPool(true),
             } {
                 provide {
-                    hermes.net.GuardedLookup(allow), hermes.net.NamesByProxy(proxy.is_some()), hermes.net.PolicyFiles(profile.home),
-                    hermes.net.ThroughLookup(proxy.clone(), hermes.web.service_hosts(), direct), hermes.net.ThroughNet(proxy.clone()),
+                    hermes.net.GuardedLookup(allow), hermes.net.NamesByProxy(via.proxy.is_some()), hermes.net.PolicyFiles(profile.home),
+                    // A network of its own: over the one above, this proxy would be reached through itself.
+                    std.sys.Net.Live, hermes.net.Tunnel(hermes.net.Passage { named: hermes.web.service_hosts(), ..via.clone() }), hermes.net.ThroughLookup, hermes.net.ThroughNet,
                     http.Client.Reactor(http.ClientReactorConfig { allow_private_ips: allow }),
                     hermes.browser.Rooms.Live, hermes.mcp.Pool(remote), McpPool(false), StoreRecall(path),
-                    hermes.skills.Runtime.Offline, ReviewTools(start, routes), GatewayReviews,
+                    hermes.skills.Runtime.Offline, ReviewTools(start, routes), GatewayReviews(state),
                     hermes.safety.Approvals.Live(safety_host(start), redactor, approval_options(start)), ChatYolo(state),
-                    Logins.AsStarted, hermes.agent.Subagents.None, GatewayMail(p, names), CronDesk.Chats(state), Agent(start, path, folding), hermes.plugins.TurnHooks(start.plugins), HolderCheck, hermes.store.TurnLeased(path, holder, hermes.store.LeaseTiming {}), TurnsLog("gateway.run"), Controls(start, true), BoardCommand(start), PluginCommands(start.plugins, start.env.clone()), GraphTurns(state, path), hermes.gateway.WebSpeech, hermes.gateway.Models.Live,
+                    Logins.Saved, hermes.agent.Subagents.Live, Ledger(ledger), ChatWork(state), GatewayMail(p, names), CronDesk.Chats(state), ChatHost(state, p, .None), TerminalJobs(terminal), Agent(start, path, folding, terminal), hermes.plugins.TurnHooks(start.plugins), HolderCheck, hermes.store.TurnLeased(path, holder, hermes.store.LeaseTiming {}), TurnsLog("gateway.run"), Governed(start, overlays), Controls(start, true, overlays), BoardCommand(start), RoomCommands(start), PluginCommands(start, state, p), GraphTurns(state, path), hermes.gateway.WebSpeech, hermes.gateway.Models.Live,
                 } {
                     std.Log.log(.Info, "gateway.run", "Starting Hermes Gateway...")
                     std.Log.log(.Info, "gateway.run", "Session storage: $path")
@@ -244,12 +290,17 @@ pub fn gateway_command(g: hermes.cli.Invocation, args: Vec<str>) -> u8 needs {
                         std.Log.log(.Info, "gateway.run", "Gateway will continue running for cron job execution.")
                     } else { std.Log.log(.Info, "gateway.run", "Channels: ${std.text.join(names, ", ")}") }
                     defer std.Log.log(.Info, "gateway.run", "Gateway stopped")
-                    hermes.store.with_authority(profile.home, |mut _db: bsqlite.Database, epoch: i64| -> u8 {
+                    log_ignored_settings(start.settings)
+                    // A large store may take its time to move to a new version.
+                    hermes.gateway.hold_start(hold, 900.0)
+                    let ended = hermes.store.with_authority(profile.home, |mut _db: bsqlite.Database, epoch: i64| -> u8 {
                         scope {
                             // Jobs at work have their own time to end; ten seconds more are for all the rest.
                             let grace = hermes.core.setting_uint("agent.cron_drain_timeout", 30) * 1000 + 10_000
-                            let backstop = fork { hermes.gateway.leave_in_time(grace, { => left_with(state, bus) }, { code => std.sys.Process.exit(code) }) }
+                            let backstop = fork { hermes.gateway.leave_in_time(grace, { => left_with(state, bus) }, { code => comes_back(state, args, profile.home, outer); std.sys.Process.exit(code) }) }
                             defer std.tasks.Task.cancel(move backstop)
+                            let watchdog = fork { if p.loop_watch() is .Some(rules) { hermes.gateway.watch_loop(profile.home, rules, { => hermes.gateway.beats_so_far(beats) }, { code => std.sys.Process.exit(code) }) } }
+                            defer std.tasks.Task.cancel(move watchdog)
                             // A scope of its own, because the tasks here are ended by cancelling all of them.
                             scope {
                                 let local_mcp = fork { Mcp.run(true) }
@@ -259,14 +310,17 @@ pub fn gateway_command(g: hermes.cli.Invocation, args: Vec<str>) -> u8 needs {
                                 let background = fork { Background.run() }
                                 defer background.join_ok()
                                 defer Background.stop()
-                                let schedule = fork { hermes.browser.tidied(|| { gateway_watchers(jobs, p, names, secrets, start.env.clone(), bus, redactor, media, state, retires) }) }
+                                let schedule = fork { hermes.browser.tidied(|| { hermes.plugins.with_workers(|| { gateway_watchers(jobs, p, names, secrets, start.env.clone(), bus, redactor, media, state, retires) }) }) }
                                 defer schedule.join_ok()
+                                let chores = fork { gateway_idle_tasks(start.plugins, start.env, bus) }
+                                defer std.tasks.Task.cancel(move chores)
                                 let api_server = fork { serve_gateway_api(api, bus) }
                                 defer api_server.join_ok()
-                                let eyes = fork { answer_looks(bus) }
+                                let eyes = fork { answer_looks(bus, p) }
                                 defer eyes.join_ok()
                                 let gateway = fork {
                                     let status = hermes.gateway.run_locked(state, p, epoch)
+                                    hermes.gateway.beat(beats, true)
                                     std.sync.Shared.with_mutex(bus) { mut b => b.stopped = true }
                                     status
                                 }
@@ -283,6 +337,8 @@ pub fn gateway_command(g: hermes.cli.Invocation, args: Vec<str>) -> u8 needs {
                         std.sys.Stdio.eprintln("Cannot acquire gateway lock or open the session store.")
                         1u8
                     }
+                    comes_back(state, args, profile.home, outer)
+                    ended
                 }
             } }
         } }

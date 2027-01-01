@@ -1,0 +1,260 @@
+/// The question about `sessions.auto_prune`: deleting old conversations is off until the user says so, and who
+/// never decided is asked when the disk with `state.db` runs low.
+namespace hermes.cli
+
+priv const GIB: u64 = 1 << 30
+priv const PRUNE_SNOOZE: f64 = 604800.0
+
+/// The conversations and the disk they are on, in bytes.
+@derive(Copy)
+priv struct Disk {
+    db: u64
+    free: u64
+    total: u64
+}
+
+/// Under 2 GiB free, or under a tenth while also under 20 GiB: a tenth of a 4 TB disk is plenty.
+priv fn Disk.is_low(d: Disk) -> bool {
+    d.total > 0 && (d.free < 2 * GIB || (d.free.to_f64() * 10.0 < d.total.to_f64() && d.free < 20 * GIB))
+}
+
+/// What deleting old conversations would do.
+@derive(Copy)
+priv struct PruneGain {
+    /// What was measured can be read; otherwise the counts are unknown.
+    ok: bool = true
+    prunable: u64 = 0
+    sessions: u64 = 0
+    bytes: u64 = 0
+}
+
+/// Frees at least 1 GiB, or enough that the disk is not low any more.
+priv fn PruneGain.helps(g: PruneGain, d: Disk) -> bool {
+    let after = Disk { db: d.db - std.num.min(g.bytes, d.db), free: d.free + g.bytes, total: d.total }
+    g.prunable > 0 && (g.bytes >= GIB || !after.is_low())
+}
+
+priv fn disk_of(home: str) -> Option<Disk> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let db = match (try std.sys.Fs.stat(hermes.store.choose_path(home))) { .Ok(s) => s.len, .Err(_) => return .None }
+    let cmd = std.sys.command("df")
+    cmd.args = ["-P", "-k", "--", home.clone()]
+    cmd.timeout_ns = 2_000_000_000
+    let got: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let rows = (got ?? return .None).stdout.trim().split("\n")
+    if rows.len() < 2 { return .None }
+    // The name of the file system may hold spaces, so count from the percent column.
+    let cells = std.text.split_whitespace(rows[rows.len() - 1])
+    for i in 4..cells.len() {
+        if cells[i].ends_with("%") {
+            return .Some(Disk { db, free: (whole_number(cells[i - 1]) ?? return .None) * 1024, total: (whole_number(cells[i - 3]) ?? return .None) * 1024 })
+        }
+    }
+    .None
+}
+
+priv fn snooze_file(home: str) -> str { std.path.join(home, ".auto_prune_prompt.json") }
+
+priv fn is_snoozed(home: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text(snooze_file(home)) ?? "") ?? return false
+    ((hermes.core.at(v, "snoozed_until") ?? return false).as_f64() ?? 0.0) > seconds()
+}
+
+/// Leaves the question alone for a week.
+pub fn snooze_prune(home: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let o = hermes.core.Obj.new()
+    o.float("snoozed_until", seconds() + PRUNE_SNOOZE)
+    hermes.config.write_json(snooze_file(home), o.done()) ?? ()
+}
+
+/// The disk when it is low and the user has neither decided nor put the question off.
+priv fn prune_due(home: str, disk: Option<Disk>) -> Option<Disk> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let d = disk ?? return .None
+    if !d.is_low() || is_snoozed(home) { return .None }
+    let c = hermes.config.load_config(home, .None, false)
+    if c.broken.is_some() || hermes.config.value_at(c.own, "sessions.auto_prune").is_some() { return .None }
+    .Some(d)
+}
+
+/// Weighed by stored bytes: old messages are far smaller than recent ones.
+priv fn measure_prune(home: str, d: Disk, days: i64) -> PruneGain needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let bytes = "coalesce(length(CAST(m.content AS BLOB)),0)+coalesce(length(CAST(m.tool_calls AS BLOB)),0)+coalesce(length(CAST(m.reasoning_content AS BLOB)),0)"
+    let gain: Option<PruneGain> = try {
+        let db = hermes.store.open(hermes.store.choose_path(home), .Reader)?
+        defer db.close()
+        let rows = db.query_params("""
+            WITH talk AS (SELECT s.id, s.pinned=0 AND s.ended_at IS NOT NULL
+                AND max(s.started_at, coalesce(s.last_activity_at,0), coalesce(s.ended_at,0), coalesce((SELECT max(timestamp) FROM messages WHERE session_id=s.id),0)) < ? AS old,
+                (SELECT sum($bytes) FROM messages m WHERE m.session_id=s.id) AS size FROM sessions s)
+            SELECT coalesce(sum(old),0), count(*), coalesce(sum(CASE WHEN old THEN size END),0), coalesce(sum(size),0) FROM talk
+            """, [.Real(seconds() - days.to_f64() * 86400.0)])?
+        let v = rows.rows[0].vals
+        let share = (v[2].as_i64() ?? 0).to_f64() / std.f64.max((v[3].as_i64() ?? 0).to_f64(), 1.0)
+        PruneGain { prunable: (v[0].as_i64() ?? 0).to_u64(), sessions: (v[1].as_i64() ?? 0).to_u64(), bytes: (d.db.to_f64() * share).to_u64() }
+    }
+    gain ?? PruneGain { ok: false }
+}
+
+priv fn talks(n: u64) -> str { "$n session${if n == 1 { "" } else { "s" }}" }
+
+/// The question with its reasons, one line each.
+priv fn prune_advice(d: Disk, g: PruneGain, days: i64) -> Vec<str> {
+    let out: Vec<str> = [
+        "Low disk space: ${shown_size(d.free)} free of ${shown_size(d.total)}. Your session history (state.db) uses ${shown_size(d.db)}."
+        "Auto-prune is off. Turning it on deletes ended sessions inactive for more than $days days, once a day (pinned and open sessions are kept)."
+    ]
+    if !g.ok {
+        out.push("Could not read state.db to estimate how much pruning would free.")
+    } else if g.prunable == 0 {
+        let held = if g.sessions > 0 { "none of your ${talks(g.sessions)} is older than $days days" } else { "there is no session history to delete" }
+        out.push("Pruning will not help right now: $held. Something else is filling this disk.")
+    } else if !g.helps(d) {
+        out.push("Pruning would remove only about ${shown_size(g.bytes)} of history (${talks(g.prunable)}), which will not fix this disk on its own.")
+    } else {
+        out.push("Pruning would remove about ${shown_size(g.bytes)} of history (${g.prunable} of ${talks(g.sessions)}).")
+    }
+    if g.ok && g.prunable > 0 {
+        out.push("Deleted history frees space inside state.db; to give it back to the disk, run `hermes sessions optimize` with other Hermes windows closed.")
+    }
+    out
+}
+
+/// The question as a message for a chat, `.None` while it is not due: whoever runs Hermes on a server may never open a
+/// terminal. Call `snooze_prune` once it has arrived.
+pub fn prune_question(home: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+    if is_snoozed(home) { return .None }
+    prune_message(home, disk_of(home))
+}
+
+priv fn prune_message(home: str, disk: Option<Disk>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let d = prune_due(home, disk) ?? return .None
+    let days = prune_days(home)
+    let lines = prune_advice(d, measure_prune(home, d, days), days)
+    lines.push("/autoprune on to enable, /autoprune off to keep everything (never asked again), /autoprune later to be reminded in a week.")
+    .Some("⚠ ${std.text.join(lines, "\n")}")
+}
+
+priv fn prune_days(home: str) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let days = hermes.store.retention_settings(hermes.config.load_config(home, .None, false).value("sessions") ?? .Null).retention_days
+    if days < 0 { 90 } else { days }
+}
+
+/// Saves the answer, which ends the question for good.
+priv fn decide_prune(home: str, on: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    if (try hermes.config.change_settings(home, [("sessions.auto_prune", .Some(.Bool(on)))])) is .Err(_) { return false }
+    std.sys.Fs.remove(snooze_file(home)) ?? ()
+    true
+}
+
+/// `/autoprune [on|off|later|status]`.
+pub fn prune_line(home: str, arg: str) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let word = std.text.ascii_lower_str(arg)
+    let is_pinned = hermes.config.pinned_refusal("sessions.auto_prune", "set").is_some()
+    if is_pinned && ["on", "off", "enable", "disable", "yes", "no", "later", "snooze"].to_vec().contains(word) {
+        let on = hermes.config.load_config(home, .None, false).value("sessions.auto_prune") == .Some(.Bool(true))
+        return say("Auto-prune is ${if on { "on" } else { "off" }}, set by your administrator; it cannot be changed here.")
+    }
+    match word {
+        "on" | "enable" | "yes" => return say(if decide_prune(home, true) { "Auto-prune is on: ended sessions inactive past retention_days are deleted once a day." } else { UNSAVED_PRUNE }),
+        "off" | "disable" | "no" => return say(if decide_prune(home, false) { "Auto-prune is off and you will not be asked again. `hermes sessions prune` still works any time." } else { UNSAVED_PRUNE }),
+        "later" | "snooze" => {
+            snooze_prune(home)
+            return say("OK, I'll ask again in a week if the disk is still low.")
+        }
+        _ => ()
+    }
+    let c = hermes.config.load_config(home, .None, false)
+    let kept = hermes.store.retention_settings(c.value("sessions") ?? .Null)
+    let own = hermes.config.value_at(c.own, "sessions.auto_prune").is_some()
+    let disk = match disk_of(home) {
+        .Some(d) => " state.db ${shown_size(d.db)}; ${shown_size(d.free)} free of ${shown_size(d.total)}${if d.is_low() { " (low)" } else { "" }}."
+        .None => ""
+    }
+    say("Auto-prune is ${if kept.auto_prune { "on" } else { "off" }} (${if is_pinned { "set by your administrator" } else if own { "your setting" } else { "default" }}), retention ${kept.retention_days} days.$disk Usage: /autoprune on | off | later")
+}
+
+priv const UNSAVED_PRUNE: str = "Could not save sessions.auto_prune; check disk space and config.yaml permissions."
+
+/// Asks before the chat begins, when it is time to. `ask` shows a question and gives the line that answers it, `.None`
+/// when the user turned away.
+fn offer_prune(home: str, disk: Option<Disk>, ask: |str| -> Option<str> from { ask })
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let d = prune_due(home, disk) ?? return
+    let days = prune_days(home)
+    let lines = prune_advice(d, measure_prune(home, d, days), days)
+    write("\n☤ ${lines[0]}\n")
+    for i in 1..lines.len() { write("  ${lines[i]}\n") }
+    let answer = ask("  Enable auto-prune? [y = enable / n = never prune, don't ask again / Enter = remind me later]: ") ?? return
+    match std.text.ascii_lower_str(answer.trim()) {
+        "y" | "yes" => write(if decide_prune(home, true) { "  ✓ sessions.auto_prune: true\n" } else { "  $UNSAVED_PRUNE\n" }),
+        "n" | "no" => write(if decide_prune(home, false) { "  ✓ sessions.auto_prune: false. You won't be asked again.\n" } else { "  $UNSAVED_PRUNE\n" }),
+        _ => {
+            snooze_prune(home)
+            write("  Later. /autoprune on|off decides it any time.\n")
+        }
+    }
+}
+
+priv fn shown_size(bytes: u64) -> str {
+    if bytes >= GIB { "${std.text.fmt_f64_fixed(bytes.to_f64() / GIB.to_f64(), 1)} GB" } else { "${std.text.fmt_f64_fixed(bytes.to_f64() / 1048576.0, 0)} MB" }
+}
+
+test "who never decided about old conversations is asked while the disk is low, once a week at most" {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("low-disk")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        assert !Disk { db: 0, free: 400 * GIB, total: 4000 * GIB }.is_low() && !Disk { db: 0, free: 30 * GIB, total: 400 * GIB }.is_low()
+        assert Disk { db: 0, free: 15 * GIB, total: 400 * GIB }.is_low() && Disk { db: 0, free: GIB, total: 4 * GIB }.is_low() && !Disk { db: 0, free: 0, total: 0 }.is_low()
+        {
+            let db = hermes.store.open(hermes.store.choose_path(home))?
+            defer db.close()
+            let _ = db.exec("INSERT INTO sessions(id,source,started_at,ended_at,profile_name,pinned) VALUES('old','cli',1,2,'default',0),('kept','cli',1,2,'default',1),('open','cli',1,NULL,'default',0)")?
+            let _ = db.exec("INSERT INTO messages(session_id,role,content,timestamp) VALUES('old','user','${"x".repeat(300)}',2),('kept','user','${"x".repeat(100)}',2)")?
+        }
+        let low = Disk { db: 4 * GIB, free: GIB, total: 100 * GIB }
+        let gain = measure_prune(home, low, 90)
+        assert gain.ok && gain.prunable == 1 && gain.sessions == 3 && gain.bytes == 3 * GIB && gain.helps(low)
+        assert prune_advice(low, gain, 90)[2] == "Pruning would remove about 3.0 GB of history (1 of 3 sessions)."
+        assert prune_advice(low, PruneGain { sessions: 1 }, 90)[2] == "Pruning will not help right now: none of your 1 session is older than 90 days. Something else is filling this disk."
+        assert prune_advice(low, PruneGain { sessions: 9, prunable: 2, bytes: 1048576 }, 90)[2] == "Pruning would remove only about 1 MB of history (2 sessions), which will not fix this disk on its own."
+        assert prune_advice(low, PruneGain { ok: false }, 90).len() == 3
+
+        let message = prune_message(home, .Some(low)) ?? ""
+        assert message.starts_with("⚠ Low disk space: 1.0 GB free of 100.0 GB.") && message.contains("\nPruning would remove about 3.0 GB of history (1 of 3 sessions).\n")
+        assert message.ends_with("\n/autoprune on to enable, /autoprune off to keep everything (never asked again), /autoprune later to be reminded in a week.")
+        assert prune_message(home, .Some(Disk { db: 1, free: 50 * GIB, total: 100 * GIB })) is .None
+
+        let asked: u64 = 0
+        offer_prune(home, .Some(Disk { db: 1, free: 50 * GIB, total: 100 * GIB }), |_q: str| -> Option<str> { asked = asked + 1
+            .Some("") })
+        assert asked == 0
+        offer_prune(home, .Some(low), |_q: str| -> Option<str> { asked = asked + 1
+            .Some("") })
+        assert asked == 1
+        let shown = std.sys.Stdio.Capture.stdout_text()?
+        assert shown.contains("☤ Low disk space: 1.0 GB free of 100.0 GB. Your session history (state.db) uses 4.0 GB.") && shown.contains("Later. /autoprune on|off decides it any time.")
+        // Put off for a week, then asked again.
+        assert prune_message(home, .Some(low)) is .None
+        offer_prune(home, .Some(low), |_q: str| -> Option<str> { asked = asked + 1
+            .Some("") })
+        assert asked == 1
+        std.sys.Fs.remove(snooze_file(home))?
+        offer_prune(home, .Some(low), |_q: str| -> Option<str> { asked = asked + 1
+            .Some("n") })
+        assert asked == 2 && hermes.config.load_config(home).value("sessions.auto_prune") is .Some(.Bool(false))
+        offer_prune(home, .Some(low), |_q: str| -> Option<str> { asked = asked + 1
+            .Some("") })
+        assert asked == 2
+        assert prune_line(home, "later").text == "OK, I'll ask again in a week if the disk is still low." && is_snoozed(home)
+        let state = prune_line(home, "").text
+        assert state.starts_with("Auto-prune is off (your setting), retention 90 days. state.db ") && state.contains(" free of ") && state.ends_with(" Usage: /autoprune on | off | later")
+        // What an administrator wrote down is told, not changed.
+        std.sys.Fs.make_dir_all("$home/managed")?
+        std.sys.write_text("$home/managed/config.yaml", "sessions: {auto_prune: true}\n")?
+        let env = std.sys.EnvMap.from([("HOME", home.clone()), ("HERMES_HOME", home.clone()), ("HERMES_MANAGED_DIR", "$home/managed")])?
+        provide { std.sys.Env.Fixed(env) } {
+            for word in ["off", "later"] { assert prune_line(home, word).text == "Auto-prune is on, set by your administrator; it cannot be changed here." }
+            assert prune_line(home, "").text.starts_with("Auto-prune is on (set by your administrator), retention ")
+        }
+    } }
+}

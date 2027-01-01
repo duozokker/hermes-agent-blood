@@ -5,10 +5,27 @@ pub shareable service Processes {
     fn watch() -> Option<Watch>
     fn wake(watch: Watch, message: std.json.Value)
     fn take_wake(session: str) -> Option<std.json.Value>
+    /// Whether `take_wake` has something for this session.
+    fn has_wake(_session: str) -> bool { false }
     fn reset_wakes(session: str)
     fn enqueue(job: Delivery) -> bool
     fn delivery() -> Option<Delivery>
     fn request(p: Profile, m: Manifest, method: str, params: std.json.Value, seconds: u64) -> std.json.Value fails { PluginError }
+    /// `request`, and answers what the plugin asks on the way: `on` gets the method without its `ctx.` and the
+    /// params. What Hermes needs for an answer does not count against `seconds`.
+    fn serve(p: Profile, m: Manifest, method: str, params: std.json.Value, seconds: u64, _on: (str, std.json.Value) -> Result<std.json.Value, str>)
+        -> std.json.Value fails { PluginError } { Processes.request(p, m, method, params, seconds)? }
+    /// `request` for work that may take long: once `stopped` says so, the plugin's process ends and this fails.
+    fn request_until(p: Profile, m: Manifest, method: str, params: std.json.Value, seconds: u64, stopped: || -> bool) -> std.json.Value fails { PluginError } {
+        Processes.serve_until(p, m, method, params, seconds, { asked, _ => .Err("ctx.$asked is not available here") }, stopped)?
+    }
+    fn serve_until(p: Profile, m: Manifest, method: str, params: std.json.Value, seconds: u64, on: (str, std.json.Value) -> Result<std.json.Value, str>, _stopped: || -> bool)
+        -> std.json.Value fails { PluginError } { Processes.serve(p, m, method, params, seconds, on)? }
+    /// Whether the plugin waits for something it asked Hermes for. It hears nothing meanwhile.
+    fn away(_p: Profile, _m: Manifest) -> bool { false }
+    /// Puts an event of the plugins' own bus in line. False when 64 wait already.
+    fn publish(_event: PluginEvent) -> bool { false }
+    fn published() -> Option<PluginEvent> { .None }
 }
 
 priv struct Worker {
@@ -17,11 +34,16 @@ priv struct Worker {
     id: u64 = 0
     starts: u64 = 0
     suppressed: Map<str,u64> = Map.new()
+    /// Secrets it read or saved since it registered.
+    given: Vec<str> = []
+    /// For the plugin `disk-cleanup`, which is part of this program.
+    looks: CleanupLooks = CleanupLooks {}
 }
 
 priv struct Slot {
     path: str
     worker: std.sync.Shared<std.sync.Mutex<Worker>>
+    away: u64 = 0
 }
 
 priv fn release(move handle: std.sync.Shared<std.sync.Mutex<Worker>>) needs { std.sys.Process } {
@@ -36,12 +58,20 @@ priv fn release(move handle: std.sync.Shared<std.sync.Mutex<Worker>>) needs { st
     }
 }
 
+/// How often a session edited a file, and which call did it last: several hooks on one call share the number.
+priv struct Edit { file: str, revision: u64, call: str }
+
+priv const MAX_EDITS: u64 = 4096
+
 priv struct Pool {
     slots: Vec<Slot>
     deliveries: Vec<Delivery> = []
     waiting: Vec<Watch> = []
     wakes: Vec<std.json.Value> = []
     streaks: Map<str, u64> = Map.new<str, u64>()
+    /// The files that fired hooks edited, the latest edit last.
+    edits: Vec<Edit> = []
+    events: Vec<PluginEvent> = []
 }
 
 priv fn shutdown(move pool: std.sync.Mutex<Pool>) needs { std.sys.Process } {
@@ -52,18 +82,49 @@ priv fn shutdown(move pool: std.sync.Mutex<Pool>) needs { std.sys.Process } {
     }
 }
 
+priv fn slot_of(p: Profile, m: Manifest) -> str { "${p.home}\0${m.dir}" }
+
+/// Notes that a plugin starts (`1`) or stops (`-1`) waiting for an answer of Hermes.
+priv fn leave_for(pool: std.sync.Mutex<Pool>, identity: str, step: i64) {
+    pool.with { mut state =>
+        for i in 0..state.slots.len() {
+            if state.slots[i].path == identity { state.slots[i].away = (state.slots[i].away.to_i64() + step).to_u64() }
+        }
+    }
+}
+
+/// The number of this edit, counted once for each call.
+priv fn Pool.edit(mut p: Pool, file: str, call: str) -> u64 {
+    let revision: u64 = 1
+    for i in 0..p.edits.len() {
+        if p.edits[i].file != file { continue }
+        revision = if !call.is_empty() && p.edits[i].call == call { p.edits[i].revision } else { p.edits[i].revision + 1 }
+        let _ = p.edits.try_remove(i)
+        break
+    }
+    p.edits.push(Edit { file: file.clone(), revision, call: call.clone() })
+    if p.edits.len() > MAX_EDITS { let _ = p.edits.try_remove(0) }
+    revision
+}
+
 priv fn streak(w: Watch) -> str { "${w.session}\0${w.hook.event}\0${w.hook.command}" }
 
-pub layer Session: Processes needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub layer Session: Processes needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     let pool: std.sync.Mutex<Pool> = std.sync.Mutex.new(Pool { slots: Vec.new_linear<Slot>() })
     defer shutdown(move pool)
 
     fn schedule(watch: Watch) -> bool {
         pool.with { mut state =>
+            let run = watch.clone()
+            run.path = edited_path(watch)
+            // Counted for a hook that may not start too: an edit is an edit.
+            if !run.path.is_empty() { run.revision = state.edit("${run.session}\0${run.path}", hermes.core.text_or(run.data, "tool_call_id", "")) }
             let n = state.streaks.get(streak(watch)) ?? 0
             let limit = watch.hook.max_consecutive_wakes
-            if (limit > 0 && n >= limit) || state.waiting.len() >= 64 { return false }
-            state.waiting.push(watch.clone())
+            if limit > 0 && n >= limit { return false }
+            state.waiting.retain { w => w.key() != run.key() }
+            if state.waiting.len() >= MAX_LIVE_RUNS { return false }
+            state.waiting.push(run)
             true
         }
     }
@@ -83,12 +144,20 @@ pub layer Session: Processes needs { std.sys.Process, std.sys.Clock, std.sys.Std
     fn take_wake(session: str) -> Option<std.json.Value> {
         pool.with { mut state =>
             for i in 0..state.wakes.len() {
-                if hermes.core.text_or(state.wakes[i], "parent_session_id", "") == session {
-                    return state.wakes.try_remove(i)
-                }
+                if hermes.core.text_or(state.wakes[i], "parent_session_id", "") != session { continue }
+                let .Some(msg) = state.wakes.try_remove(i) else { return .None }
+                // Judged now: the turn may have edited the file again since the hook looked at it.
+                let file = "$session\0${hermes.core.text_or(msg, "edit_path", "")}"
+                let mine = hermes.core.uint_at(msg, "edit_revision") ?? 0
+                for e in state.edits { if mine > 0 && e.file == file && e.revision > mine { return .Some(hermes.config.with_field(msg, "superseded_by", std.json.Value.from_u64(e.revision))) } }
+                return .Some(msg)
             }
             .None
         }
+    }
+
+    fn has_wake(session: str) -> bool {
+        pool.with { mut state => state.wakes.any({ w => hermes.core.text_or(w, "parent_session_id", "") == session }) }
     }
 
     fn reset_wakes(session: str) {
@@ -109,28 +178,69 @@ pub layer Session: Processes needs { std.sys.Process, std.sys.Clock, std.sys.Std
 
     fn delivery() -> Option<Delivery> { pool.with { mut state => state.deliveries.try_remove(0) } }
 
-    fn request(p: Profile, m: Manifest, method: str, params: std.json.Value, seconds: u64) -> std.json.Value fails { PluginError } {
-        let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
-        let identity = "${p.home}\0${m.dir}"
-        let handle = pool.with { mut state =>
-            for slot in state.slots {
-                if slot.path == identity { return slot.worker.share() }
-            }
-            let worker = std.sync.Shared.new_mutex<Worker>(Worker {})
-            state.slots.push(Slot { path: identity.clone(), worker: worker.share() })
-            move worker
+    fn publish(event: PluginEvent) -> bool {
+        pool.with { mut state =>
+            if state.events.len() >= 64 { return false }
+            state.events.push(event.clone())
+            true
         }
-        defer release(move handle)
-        loop {
-            let result = handle.try_with_mutex { mut w => try w.request(p, m, method, params, deadline) }
-            match result {
-                .Some(.Ok(value)) => return value.clone(),
-                .Some(.Err(err)) => fail err,
-                .None => {
-                    if std.sys.Clock.now() >= deadline { fail timeout() }
-                    std.sys.Clock.sleep(std.time.millis(1))
-                },
-            }
+    }
+
+    fn published() -> Option<PluginEvent> { pool.with { mut state => state.events.try_remove(0) } }
+
+    fn away(p: Profile, m: Manifest) -> bool {
+        let identity = slot_of(p, m)
+        pool.with { mut state =>
+            for slot in state.slots { if slot.path == identity { return slot.away > 0 } }
+            false
+        }
+    }
+
+    fn request(p: Profile, m: Manifest, method: str, params: std.json.Value, seconds: u64) -> std.json.Value fails { PluginError } {
+        work(pool, p, m, method, params, seconds, { asked, _ => .Err("ctx.$asked is not available here") }, || -> bool { false })?
+    }
+
+    fn serve(p: Profile, m: Manifest, method: str, params: std.json.Value, seconds: u64, on: (str, std.json.Value) -> Result<std.json.Value, str>)
+        -> std.json.Value fails { PluginError } {
+        work(pool, p, m, method, params, seconds, on, || -> bool { false })?
+    }
+
+    fn serve_until(p: Profile, m: Manifest, method: str, params: std.json.Value, seconds: u64, on: (str, std.json.Value) -> Result<std.json.Value, str>, stopped: || -> bool)
+        -> std.json.Value fails { PluginError } {
+        work(pool, p, m, method, params, seconds, on, stopped)?
+    }
+}
+
+priv fn work(pool: std.sync.Mutex<Pool>, p: Profile, m: Manifest, method: str, params: std.json.Value, seconds: u64,
+    on: (str, std.json.Value) -> Result<std.json.Value, str>, stopped: || -> bool) -> std.json.Value
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { PluginError } {
+    let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
+    let identity = slot_of(p, m)
+    let handle = pool.with { mut state =>
+        for slot in state.slots {
+            if slot.path == identity { return slot.worker.share() }
+        }
+        let worker = std.sync.Shared.new_mutex<Worker>(Worker {})
+        state.slots.push(Slot { path: identity.clone(), worker: worker.share() })
+        move worker
+    }
+    defer release(move handle)
+    loop {
+        let result = handle.try_with_mutex { mut w =>
+            if m.native { return Result.Ok(w.looks.answer(p, method, params)) }
+            try w.request(p, m, method, params, deadline, { asked, args =>
+                leave_for(pool, identity, 1)
+                defer leave_for(pool, identity, -1)
+                on(asked, args)
+            }, stopped)
+        }
+        match result {
+            .Some(.Ok(value)) => return value.clone(),
+            .Some(.Err(err)) => fail err,
+            .None => {
+                if std.sys.Clock.now() >= deadline { fail timeout() }
+                std.sys.Clock.sleep(std.time.millis(1))
+            },
         }
     }
 }
@@ -142,7 +252,8 @@ priv fn Worker.attach(mut w: Worker, move child: std.sys.IoChild) needs { std.sy
     if move previous is .Some(old) { old.abort() }
 }
 
-priv fn Worker.request(mut w: Worker, p: Profile, m: Manifest, method: str, params: std.json.Value, deadline: u64) -> std.json.Value
+priv fn Worker.request(mut w: Worker, p: Profile, m: Manifest, method: str, params: std.json.Value, deadline: u64,
+    on: (str, std.json.Value) -> Result<std.json.Value, str>, stopped: || -> bool) -> std.json.Value
     needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { PluginError } {
     let hook = if method == "hook" { hermes.core.text_or(params, "name", "") } else { "" }
     if !hook.is_empty() && (w.suppressed.get(hook) ?? 0) > std.sys.Clock.now() { fail timeout() }
@@ -158,7 +269,7 @@ priv fn Worker.request(mut w: Worker, p: Profile, m: Manifest, method: str, para
         }
         if method != "register" && object(w.init) {
             let init = w.init.clone()
-            let reply = w.exchange("register", init, deadline, loud(p, m, init)) ?? .Null
+            let reply = w.exchange("register", init, deadline, w.loud(p, m, init), { asked, _ => .Err("ctx.$asked is not available here") }, stopped) ?? .Null
             if !object(reply) {
                 let idle = w.child.take()
                 if move idle is .Some(c) { c.abort() }
@@ -167,20 +278,27 @@ priv fn Worker.request(mut w: Worker, p: Profile, m: Manifest, method: str, para
         }
     }
     if method == "register" { w.init = params.clone() }
-    let secrets = handed_secrets(m.data, w.init)
-    let reply = w.exchange(method, params, deadline, loud(p, m, w.init)) catch { e => {
+    let reply = w.exchange(method, params, deadline, w.loud(p, m, w.init), on, stopped) catch { e => {
         if !hook.is_empty() && e.message == timeout().message {
             let _ = w.suppressed.insert(hook.clone(), std.sys.Clock.now() + 60_000_000_000)
         }
-        fail PluginError { message: mask_text(e.message, secrets) }
+        fail PluginError { message: mask_text(e.message, w.known(m)) }
     } }
-    mask_values(reply, secrets, 0)
+    mask_values(reply, w.known(m), 0)
+}
+
+/// The secrets the plugin was given, which must not come back in what it says.
+priv fn Worker.known(w: Worker, m: Manifest) -> Vec<str> {
+    let out = handed_secrets(m.data, w.init)
+    for secret in w.given { if !out.contains(secret) { out.push(secret.clone()) } }
+    out
 }
 
 /// What must not show in the plugin's own error output.
-priv fn loud(p: Profile, m: Manifest, init: std.json.Value) -> Vec<str> {
+priv fn Worker.loud(w: Worker, p: Profile, m: Manifest, init: std.json.Value) -> Vec<str> {
     let out = p.redactions.clone()
     for secret in handed_secrets(m.data, init) { out.push(secret.clone()) }
+    for secret in w.given { out.push(secret.clone()) }
     out
 }
 
@@ -206,7 +324,8 @@ priv fn show_stderr(err: std.bytes.Bytes, secrets: Vec<str>) needs { std.sys.Std
     std.sys.Stdio.eprintln(scrubbed(secrets, std.text.strip_suffix(text, "\n") ?? text.clone()))
 }
 
-priv fn Worker.exchange(mut w: Worker, method: str, params: std.json.Value, deadline: u64, secrets: Vec<str>) -> std.json.Value
+priv fn Worker.exchange(mut w: Worker, method: str, params: std.json.Value, deadline: u64, secrets: Vec<str>,
+    on: (str, std.json.Value) -> Result<std.json.Value, str>, stopped: || -> bool) -> std.json.Value
     needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { PluginError } {
     let .Some(child) = move w.child.take() else { fail PluginError { message: "plugin is offline" } }
     w.id += 1
@@ -217,9 +336,12 @@ priv fn Worker.exchange(mut w: Worker, method: str, params: std.json.Value, dead
     req.put("params", params.clone())
     let input = hermes.core.Obj.encode(move req)
     let err_out = std.bytes.Bytes.new()
-    let answered = try transact(mut child, "$input\n", method, deadline, mut err_out)
+    let given: Vec<str> = []
+    let answered = try transact(mut child, "$input\n", method, deadline, mut err_out, mut given, on, stopped)
     drain(mut child, mut err_out)
-    show_stderr(err_out, secrets)
+    for secret in given { if !w.given.contains(secret) { w.given.push(secret.clone()) } }
+    for secret in secrets { given.push(secret.clone()) }
+    show_stderr(err_out, given)
     let reply = match answered {
         .Ok(v) => v,
         .Err(err) => { child.abort(); fail err },
@@ -236,8 +358,8 @@ priv fn Worker.exchange(mut w: Worker, method: str, params: std.json.Value, dead
     value.clone()
 }
 
-priv fn transact(mut child: std.sys.IoChild, input: [u8], method: str, deadline: u64, mut err_out: std.bytes.Bytes) -> std.json.Value
-    needs { std.sys.Clock } fails { PluginError } {
+/// Writes one line to the plugin.
+priv fn tell(mut child: std.sys.IoChild, input: [u8], method: str, deadline: u64) needs { std.sys.Clock } fails { PluginError } {
     let sent: u64 = 0
     while sent < input.len {
         if std.sys.Clock.now() >= deadline { fail timeout() }
@@ -247,14 +369,44 @@ priv fn transact(mut child: std.sys.IoChild, input: [u8], method: str, deadline:
             .Err(_) => fail PluginError { message: "exited during $method" },
         }
     }
+}
+
+/// Sends a request and reads until its reply. A line with a `method` is the plugin's own question: it is answered
+/// and the reading goes on.
+priv fn transact(mut child: std.sys.IoChild, input: [u8], method: str, given_until: u64, mut err_out: std.bytes.Bytes, mut given: Vec<str>,
+    on: (str, std.json.Value) -> Result<std.json.Value, str>, stopped: || -> bool) -> std.json.Value
+    needs { std.sys.Clock } fails { PluginError } {
+    let deadline = given_until
+    tell(mut child, input, method, deadline)?
     let output = std.bytes.Bytes.new()
     // The waits are added up too: the limit holds however the clock behaves.
     let budget = deadline - std.num.min(deadline, std.sys.Clock.now())
     let waited: u64 = 0
+    let searched: u64 = 0
     loop {
+        let end: Option<u64> = .None
+        for i in searched..output.len() { if output.view_of()[i] == 10u8 { end = .Some(i); break } }
+        searched = output.len()
+        if end is .Some(i) {
+            let line = std.bytes.Bytes.new()
+            line.push_bytes(output.view_of()[0..i])
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(output.view_of()[i + 1..output.len()])
+            let message = std.json.Value.parse(line.to_str() ?? "") ?? .Null
+            let asked = hermes.core.text_at(message, "method") ?? ""
+            if asked.is_empty() { return if rest.len() == 0 { message } else { .Null } }
+            output = move rest
+            searched = 0
+            let before = std.sys.Clock.now()
+            let reply = answered(message, asked, mut given, on)
+            deadline += std.sys.Clock.now() - before
+            drain(mut child, mut err_out)
+            if !reply.is_empty() { tell(mut child, "$reply\n", method, deadline)? }
+            continue
+        }
         let now = std.sys.Clock.now()
         if now >= deadline { fail timeout() }
-        let start = output.len()
+        if stopped() { fail PluginError { message: "stopped" } }
         // Short waits, so that what the plugin prints meanwhile does not pile up.
         let slice = std.num.min(deadline - now, 50_000_000)
         let read = try child.read_stdout_within(mut output, slice)
@@ -270,9 +422,31 @@ priv fn transact(mut child: std.sys.IoChild, input: [u8], method: str, deadline:
             .Err(err) => fail PluginError { message: "exited during $method (${err.kind.message()})" },
         }
         if output.len() > 8388608 { fail PluginError { message: "response exceeds 8 MiB" } }
-        for i in start..output.len() {
-            if output.view_of()[i] != 10u8 { continue }
-            return std.json.Value.parse(output.to_str() ?? "") ?? .Null
-        }
     }
+}
+
+/// The line that answers the plugin's question; empty for a note, which has no `id`. Secrets that change hands go
+/// into `given`.
+priv fn answered(message: std.json.Value, asked: str, mut given: Vec<str>, on: (str, std.json.Value) -> Result<std.json.Value, str>) -> str {
+    let args = field(message, "params")
+    let name = std.text.strip_prefix(asked, "ctx.") ?? ""
+    let result: Result<std.json.Value, str> = if name.is_empty() { .Err("Method not found: $asked") } else { on(name, args) }
+    if result is .Ok(value) {
+        let secret = if name == "secret" { value.as_str() ?? "" } else if name == "set_secret" { hermes.core.text_or(args, "value", "") } else { "" }
+        if secret.len() >= 4 { given.push(secret.clone()) }
+    }
+    if hermes.core.at(message, "id") is .None { return "" }
+    let o = hermes.core.Obj.new()
+    o.text("jsonrpc", "2.0")
+    o.put("id", field(message, "id"))
+    match result {
+        .Ok(value) => o.put("result", value.clone()),
+        .Err(text) => {
+            let e = hermes.core.Obj.new()
+            e.uint("code", 0)
+            e.text("message", text)
+            o.put("error", e.done())
+        },
+    }
+    o.done().encode()
 }
