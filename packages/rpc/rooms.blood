@@ -1,0 +1,373 @@
+/// Group chats of a profile. The program that serves its sessions drives them in the background: a client writes a message
+/// down and may leave; the members' turns run as hidden sessions, each in the host of its own profile, and every client
+/// hears that the room moved. Rooms of a program that only one person sits at are shown there and driven by nobody.
+namespace hermes.rpc
+
+/// The host's own questions to `RoomMethods`: which rooms have something to do, and do it in one.
+priv const ROOMS: str = "host.rooms"
+priv const DRIVE_ROOM: str = "host.drive_room"
+/// Where a member's turn belongs.
+priv const ROOM_SOURCE: str = "bot_room"
+/// Put into `params` by the host, never by a client: whether the caller may use the other profiles of the gateway.
+priv const HOST_WIDE: str = "_host_wide"
+/// How often rooms are looked at while one of them has something to do and while none has.
+priv const ROOM_SECONDS: f64 = 1.0
+priv const NO_ROOM_SECONDS: f64 = 5.0
+/// How many rooms have a turn at the same time.
+priv const MOST_ROOMS: u64 = 4
+priv const LEASE_SECONDS: f64 = 30.0
+priv const MEMBER_LOOK_MS: i64 = 50
+/// Calls that somebody has to act on, who is not there when nobody drives the rooms.
+priv const ROOM_WORK: [str; 6] = ["groups.send", "groups.stop", "groups.continue", "groups.retry", "groups.discard", "groups.approve"]
+
+/// What the host remembers of the rooms of its profile.
+pub struct RoomWatch {
+    busy: bool = false
+    /// Somebody looked already.
+    has_begun: bool = false
+    /// Nothing here drives rooms.
+    off: bool = false
+    next_at: f64 = 0.0
+    /// Something was written while somebody looked.
+    again_soon: bool = false
+    /// The marks a room had when it was last driven to the end.
+    seen: Map<str, str> = Map.new()
+    /// Those somebody is at.
+    driven: Vec<str> = []
+    /// Those whose preparation is to be tried again.
+    again: Vec<str> = []
+}
+
+/// Queues the next look when one is due, and says how long the host may sleep.
+fn State.watch_rooms(mut s: State, now: f64) -> std.time.Duration {
+    if s.rooms.off || s.rooms.busy || s.draining || s.closing { return SWEEP }
+    if now >= s.rooms.next_at {
+        s.rooms.busy = true
+        s.jobs.push(.Rooms)
+        return SWEEP
+    }
+    std.time.millis(((s.rooms.next_at - now) * 1000.0).to_i64() + 1)
+}
+
+/// Something was written into a room: look at once.
+priv fn wake_rooms(h: Host, again: str) {
+    change(h) { mut s =>
+        s.rooms.next_at = 0.0
+        s.rooms.again_soon = s.rooms.busy
+        if !again.is_empty() && !s.rooms.again.contains(again) { s.rooms.again.push(again.clone()) }
+        s.ring.push(WORK_BELL)
+    }
+}
+
+priv fn look_at_rooms(h: Host) needs { hermes.core.HostMethods, std.sys.Clock } {
+    let answer = hermes.core.HostMethods.call(ROOMS, empty())
+    let now = unix_now()
+    change(h) { mut s =>
+        s.rooms.busy = false
+        s.ring.push(WORK_BELL)
+        let .Done { result } = answer else { s.rooms.off = answer is .NotMine; s.rooms.next_at = now + NO_ROOM_SECONDS; return }
+        let rows = hermes.core.items_at(result, "rooms")
+        // What this program writes wakes the look itself; this is for what others write.
+        if !s.rooms.again_soon { s.rooms.next_at = now + if rows.is_empty() { NO_ROOM_SECONDS } else { ROOM_SECONDS } }
+        s.rooms.again_soon = false
+        for row in rows {
+            let id = hermes.core.text_or(row, "room_id", "")
+            if s.rooms.driven.contains(id) || s.rooms.driven.len() >= MOST_ROOMS || s.draining || s.closing { continue }
+            let again = s.rooms.again.contains(id)
+            s.rooms.again.retain { x => x != id }
+            s.rooms.driven.push(id.clone())
+            s.jobs.push(.Room { id, mark: hermes.core.text_or(row, "mark", ""), again })
+        }
+    }
+}
+
+priv fn drive_one(h: Host, id: str, mark: str, again: bool) needs { hermes.core.HostMethods, std.sys.Clock } {
+    let o = hermes.core.Obj.new()
+    o.text("room_id", id)
+    o.flag("again", again)
+    let went = hermes.core.HostMethods.call(DRIVE_ROOM, hermes.core.Obj.done(move o)) is .Done { .. }
+    let now = unix_now()
+    change(h) { mut s =>
+        s.rooms.driven.retain { x => x != id }
+        // Its own events moved it, so it is looked at once more; then nothing is new.
+        if went { let _ = s.rooms.seen.insert(id.clone(), mark.clone()); s.rooms.next_at = std.num.min(s.rooms.next_at, now + 0.1) }
+        s.ring.push(WORK_BELL)
+    }
+}
+
+// ---- members
+
+/// The hidden session in which a member takes its turns. It stays the same one for as long as the room does.
+priv fn member_session(room: str, member: str, profile: str) -> str {
+    let o = hermes.core.list([.Str(room.clone()), .Str(member.clone()), .Str(profile.clone())])
+    "room-${std.enc.hex_str(std.crypto.sha256(o.encode()))[0..32]}"
+}
+
+/// The name of one attempt as a message of that session.
+priv fn attempt_name(task: str, generation: i64) -> str { "hosted:$task:$generation" }
+
+/// The turn a member takes, and what became of it. `.None` when the session does not know it.
+priv enum MemberTurn { Waits, Works, Ended(hermes.core.TurnReport) }
+
+fn State.member_turn(s: State, t: hermes.rooms.MemberTask) -> Option<MemberTurn> {
+    let i = s.session(member_session(t.room, t.member, t.profile))?
+    let a = s.sessions[i].input(attempt_name(t.task, t.generation))?
+    .Some(match a.status {
+        .Queued => .Waits,
+        .Started => .Works,
+        .Terminal => .Ended(hermes.core.TurnReport {
+            ending: match a.outcome { "completed" => .Answered, "interrupted" | "cancelled" => .Interrupted, _ => .Failed }
+            text: a.answer.clone(), reason: a.reason.clone()
+            error: if a.outcome == "completed" { "" } else if !a.error.is_empty() { a.error.clone() } else { "The turn was stopped before it was done." }
+        }),
+    })
+}
+
+/// Gives a member its turn.
+priv fn seat_member(h: Host, turn: hermes.core.TurnRequest, hold: hermes.rooms.Hold) -> bool needs { std.sys.Clock, std.sys.Random } {
+    let id = member_session(hold.room, hold.member, hold.profile)
+    let name = attempt_name(hold.task, hold.generation)
+    let .Ok(epoch) = try fresh_id() else { return false }
+    let now = unix_now()
+    change(h) { mut s =>
+        if s.closing { return false }
+        let i = s.session(id) ?? {
+            let card = hermes.core.SessionCard { id: id.clone(), title: "Group: ${hold.room}", source: ROOM_SOURCE.clone(), cwd: turn.workdir.clone(), hidden: true, started_at: now, last_active_at: now }
+            s.sessions.push(Session { epoch: epoch.clone(), card })
+            s.look_up_facts(s.sessions.len() - 1)
+            s.sessions.len() - 1
+        }
+        s.sessions[i].card.cwd = turn.workdir.clone()
+        let _ = s.admit(i, Admission { id: name.clone(), input_id: name.clone(), sequence: 0, text: turn.text.clone(), attachments: turn.attachments.clone() }, now)
+        true
+    }
+}
+
+/// Takes the turns of a room's members in the hosts of their profiles and waits for them.
+priv layer MemberTurns(h: Host, lodge: Lodge, home: str, path: str, homes: Map<str, str>, minutes: f64): hermes.core.Turns needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        let hold = hermes.rooms.Hold.of(turn.facts) ?? return hermes.core.TurnReport { ending: .Failed, error: "invalid room turn" }
+        let .Some(to) = member_host(h, lodge, home, homes, hold.profile, true) else {
+            return hermes.core.TurnReport { ending: .Failed, error: "The profile '${hold.profile}' is not served here, so its member cannot answer." }
+        }
+        defer to.release()
+        if !seat_member(to, turn, hold) { return hermes.core.TurnReport { ending: .Interrupted, reason: hermes.rooms.LEFT } }
+        let since = std.time.Timer.start()
+        let (kept_at, is_late) = (0u64, false)
+        loop {
+            let (seen, is_closing) = change(to) { mut s => (s.member_turn(hold.attempt()), s.closing) }
+            match seen {
+                .Some(.Ended(report)) => {
+                    if is_late { return overdue() }
+                    // A program that ends cuts its turns off.
+                    return if is_closing && report.ending != .Answered { hermes.core.TurnReport { reason: hermes.rooms.LEFT, ..report } } else { report }
+                },
+                .Some(_) => (),
+                .None => return hermes.core.TurnReport { ending: .Interrupted, reason: hermes.rooms.LEFT },
+            }
+            let ms = since.elapsed_ms()
+            if ms - kept_at > (hold.seconds * 1000.0 / 4.0).to_u64() { kept_at = ms; let _ = hold.renew(path) }
+            if !is_late && ms.to_f64() > minutes * 60_000.0 { is_late = true; let _ = stop_member(to, hold.attempt()) }
+            if is_late && ms.to_f64() > (minutes + 0.5) * 60_000.0 { return overdue() }
+            std.sys.Clock.sleep(std.time.millis(MEMBER_LOOK_MS))
+        }
+    }
+}
+
+priv fn overdue() -> hermes.core.TurnReport {
+    hermes.core.TurnReport { ending: .Failed, reason: hermes.rooms.OVERDUE, error: "This Group Chat turn exceeded its configured time limit and was stopped." }
+}
+
+/// A handle on the host of a profile, which the caller releases. Without `starts` only one that is there already.
+priv fn member_host(h: Host, lodge: Lodge, home: str, homes: Map<str, str>, profile: str, starts: bool) -> Option<Host> needs { std.sys.Fs, std.sys.Clock } {
+    let at = homes.get_cloned(profile) ?? return .None
+    if at == home { return .Some(h.share()) }
+    // Nobody would ever start that one.
+    if !lodge.homes(home).any({ x => x.1 == at }) { return .None }
+    if starts { lodge.reach(at) } else { lodge.host(at) }
+}
+
+/// Stops the member's turn, or takes it back before it began. `false` when it is not there.
+priv fn stop_member(to: Host, t: hermes.rooms.MemberTask) -> bool {
+    change(to) { mut s =>
+        let i = s.session(member_session(t.room, t.member, t.profile)) ?? return false
+        let name = attempt_name(t.task, t.generation)
+        match s.member_turn(t) {
+            .Some(.Waits) => s.cancel_queued(i, name, "cancelled").is_some(),
+            .Some(.Works) => { let _ = s.stop(i, false); true },
+            .Some(.Ended(_)) => true,
+            .None => false,
+        }
+    }
+}
+
+priv fn member_state(h: Host, lodge: Lodge, home: str, homes: Map<str, str>, t: hermes.rooms.MemberTask) -> hermes.rooms.Inspection needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(to) = member_host(h, lodge, home, homes, t.profile, false) else { return .Unknown }
+    defer to.release()
+    match change(to, { mut s => s.member_turn(t) }) {
+        .Some(.Ended(report)) => .Terminal(report),
+        .Some(_) => .Active,
+        .None => .Unknown,
+    }
+}
+
+/// What a room may ask about a member that works, or about one whose program ended.
+priv layer MemberSeats(h: Host, lodge: Lodge, home: str, homes: Map<str, str>): hermes.rooms.MemberControl needs { std.sys.Fs, std.sys.Clock } {
+    fn inspect(t: hermes.rooms.MemberTask) -> hermes.rooms.Inspection { member_state(h, lodge, home, homes, t) }
+
+    fn approve(t: hermes.rooms.MemberTask, request: str, choice: str) -> Option<std.json.Value> {
+        let .Some(to) = member_host(h, lodge, home, homes, t.profile, false) else { return .None }
+        defer to.release()
+        change(to) { mut s =>
+            let i = s.session(member_session(t.room, t.member, t.profile)) ?? return .None
+            if !(s.member_turn(t) is .Some(.Works)) { return .None }
+            for q in 0..s.sessions[i].questions.len() {
+                let open = s.sessions[i].questions[q].clone()
+                if open.id != request || open.kind != .Approval || open.settled || !open.choices.contains(choice) { continue }
+                s.settle(i, q, .Some(choice.clone()), "resolved")
+                let o = hermes.core.Obj.new()
+                o.text("status", "resolved")
+                o.text("prompt_id", request)
+                return .Some(hermes.core.Obj.done(move o))
+            }
+            .None
+        }
+    }
+
+    fn discard(t: hermes.rooms.MemberTask) -> bool { !(member_state(h, lodge, home, homes, t) is .Active) }
+
+    /// A host that forgot a turn cannot prove that it never ran.
+    fn retryable(_t: hermes.rooms.MemberTask) -> bool { false }
+
+    fn interrupt(t: hermes.rooms.MemberTask) -> bool {
+        let .Some(to) = member_host(h, lodge, home, homes, t.profile, false) else { return false }
+        defer to.release()
+        stop_member(to, t)
+    }
+
+    fn activity(t: hermes.rooms.MemberTask) -> std.json.Value {
+        let .Some(to) = member_host(h, lodge, home, homes, t.profile, false) else { return .Null }
+        defer to.release()
+        change(to) { mut s => s.member_activity(t) }
+    }
+}
+
+fn State.member_activity(s: State, t: hermes.rooms.MemberTask) -> std.json.Value {
+    let i = s.session(member_session(t.room, t.member, t.profile)) ?? return .Null
+    if !(s.member_turn(t) is .Some(.Works)) { return .Null }
+    let x = s.sessions[i]
+    let o = hermes.core.Obj.new()
+    if !x.tool.is_empty() { o.text("tool", x.tool) }
+    if x.moved_at > 0.0 { o.float("progress_at", x.moved_at) }
+    for q in x.questions {
+        if q.settled || q.kind != .Approval { continue }
+        let card = hermes.core.Obj.new()
+        hermes.core.each_field(q.prompt) { k, v => if k != "choices" { card.put(k, v.clone()) } }
+        card.text("request_id", q.id)
+        card.list("choices", [.Str(c.clone()) for c in q.choices if c == "once" || c == "deny"])
+        let asks = hermes.core.Obj.new()
+        asks.null("run_id")
+        asks.text("session_id", x.card.id)
+        asks.text("request_id", q.id)
+        asks.put("approval", hermes.core.Obj.done(move card))
+        o.put("approval", hermes.core.Obj.done(move asks))
+        break
+    }
+    hermes.core.Obj.done(move o)
+}
+
+/// What a member is at, for the line of the room that shows it.
+fn Session.note_act(mut x: Session, event: hermes.core.Event, now: f64) {
+    x.moved_at = now
+    match event {
+        .ToolStarted { name, .. } => { x.tool = hermes.core.clip(name, 128) },
+        .ToolFinished { .. } | .TurnFinished { .. } => { x.tool = "" },
+        _ => (),
+    }
+}
+
+// ---- calls
+
+/// Answers `groups.*`, `bot_delivery.list` and `bot_relay.*`. With `drives` this program also drives the rooms; `lodge`
+/// has the hosts of the other profiles.
+pub layer RoomMethods(h: Host, lodge: Lodge, home: str, env: std.sys.EnvMap, drives: bool): hermes.core.HostMethods
+    needs { hermes.core.HostMethods, hermes.core.Settings, hermes.core.SideModel, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    fn call(method: str, params: std.json.Value) -> hermes.core.MethodReply {
+        if method != ROOMS && method != DRIVE_ROOM && !is_room_call(method) { return hermes.core.HostMethods.call(method, params) }
+        if method == ROOMS && !drives { return .NotMine }
+        if method == ROOMS && !(std.sys.Fs.exists(hermes.store.choose_path(home)) ?? false) { return .Done { result: empty() } }
+        let config = room_config(home) ?? return hermes.rooms.refused(method, "runtime_coordination_required")
+        config.kept = drives
+        config.lease_seconds = LEASE_SECONDS
+        if method == MAIL_OVER { mail_over(h, home, params); return .Done { result: empty() } }
+        let served = lodge.homes(home)
+        // The driver seats whoever is served. What a client may seat depends on how far its ticket goes.
+        let wide = method == DRIVE_ROOM || (hermes.core.flag_at(params, HOST_WIDE) ?? false)
+        let homes = config.seats(served, wide)
+        let asked = without(params, [HOST_WIDE])
+        if is_listed(MAIL_METHODS, method) {
+            // A turn for another bot needs a program that stays.
+            if !drives { return refusal(refused("runtime_coordination_required")) }
+            return match (try mail_call(h, home, env, wide, method, asked)) { .Ok(result) => .Done { result }, .Err(why) => refusal(why) }
+        }
+        if method == ROOMS {
+            if change(h, { mut s => !std.mem.replace(mut s.rooms.has_begun, true) }) { go_on_with_mail(h, home) }
+            return match config.moved(change(h, { mut s => s.rooms.seen.clone() })) {
+                .Some(rooms) => .Done { result: rooms_due(rooms) },
+                .None => hermes.rooms.refused(method, "storage_unavailable"),
+            }
+        }
+        if !drives && is_listed(ROOM_WORK, method) { return hermes.rooms.refused(method, "runtime_coordination_required") }
+        let minutes = turn_minutes(env)
+        let reply: hermes.core.MethodReply = provide { MemberTurns(h, lodge, home, config.path, homes, minutes), MemberSeats(h, lodge, home, homes) } {
+            if method == DRIVE_ROOM {
+                let went: Option<bool> = try config.drive_room(hermes.core.text_or(params, "room_id", ""), hermes.core.flag_at(params, "again") ?? false)
+                if went.is_some() { .Done { result: empty() } } else { hermes.rooms.refused(method, "session_busy") }
+            } else { config.controlled(method, asked) }
+        }
+        if drives && method != DRIVE_ROOM && reply is .Done { .. } && !is_listed(["groups.state", "groups.log", "groups.list", "groups.list_all", "groups.capabilities"], method) {
+            let again = if method == "groups.retry" && hermes.core.text_or(params, "task_id", "").starts_with("prepare:") { hermes.core.text_or(params, "room_id", "") } else { "" }
+            wake_rooms(h, again)
+        }
+        reply
+    }
+}
+
+priv fn is_room_call(method: str) -> bool { is_claimed(ROOM_METHODS, ROOM_FAMILIES, method) }
+
+priv fn rooms_due(rooms: Vec<(str, str)>) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for (id, mark) in rooms {
+        let o = hermes.core.Obj.new()
+        o.text("room_id", id)
+        o.text("mark", mark)
+        rows.push(hermes.core.Obj.done(move o))
+    }
+    let o = hermes.core.Obj.new()
+    o.list("rooms", rows)
+    hermes.core.Obj.done(move o)
+}
+
+/// `.None` when this installation has no name of its own and cannot get one.
+priv fn room_config(home: str) -> Option<hermes.rooms.Config> needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, hermes.core.Settings } {
+    let root = hermes.config.layout_root(home)
+    let id = hermes.dashboard.install_id(root)?
+    .Some(hermes.rooms.Config {
+        path: hermes.store.choose_path(home), gateway: "install:$id", root: root.clone(), profiles: []
+        profile: if root == home { "default" } else { std.path.file_name(home) ?? "default" }
+        max_rounds: room_limit("max_rounds", 3), max_messages: room_limit("max_messages", 10)
+    })
+}
+
+/// A limit no person meant counts as the usual one.
+priv fn room_limit(key: str, usual: u64) -> u64 needs { hermes.core.Settings } {
+    let n = hermes.core.setting_uint("hosted_rooms.discussion.$key", usual)
+    if n < 1 || n > 1000 { usual } else { n }
+}
+
+/// How long a turn in a room may take: `HERMES_AGENT_TIMEOUT` seconds and half a minute.
+priv fn turn_minutes(env: std.sys.EnvMap) -> f64 {
+    let seconds = std.num.parse_f64((env.get("HERMES_AGENT_TIMEOUT") ?? "").trim()) ?? 1800.0
+    (if seconds > 0.0 && seconds < 1.0e9 { seconds } else { 1800.0 }) / 60.0 + 0.5
+}

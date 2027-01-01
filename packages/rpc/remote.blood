@@ -1,0 +1,903 @@
+/// The session host of a gateway, for a front in a program of its own. It dials the door of the gateway (`door.blood`), dials
+/// again when the connection ends, and gives the front the same calls and events as a host in its own process.
+namespace hermes.rpc
+
+/// Where to dial. A ticket is good for one dial.
+pub struct WayIn {
+    pub url: str
+    pub ticket: str = ""
+    pub profile: str = ""
+    pub instance: str = ""
+}
+
+/// How hard to look: at the start of the program, for a new connection, and when the gateway may have to be started again.
+@derive(Copy, Eq, Show)
+pub enum Search { First, Again, Recover }
+
+/// `is_final`: no later attempt can mend it.
+pub struct NoWay { pub message: str, pub is_final: bool = false }
+
+pub shareable service WayFinder { fn find(how: Search) -> WayIn fails { NoWay }; }
+
+/// An address the user names is the only one that is tried.
+pub layer WayFinder.Named(url: str): WayFinder { fn find(_how: Search) -> WayIn fails { NoWay } { WayIn { url: url.clone() } } }
+
+pub struct Patience {
+    /// Until the host has answered who it is.
+    pub ready_ms: u64 = 15_000
+    pub call_ms: u64 = 120_000
+    pub approval_ms: u64 = 300_000
+    pub ping_ms: u64 = 15_000
+    /// Without anything from the host this long, the connection is dead.
+    pub dead_ms: u64 = 45_000
+    pub first_wait_ms: u64 = 1_000
+    pub longest_wait_ms: u64 = 30_000
+}
+
+/// The times as the environment sets them.
+pub fn Patience.of(env: std.sys.EnvMap) -> Patience {
+    Patience { ready_ms: waiting_time(env, "HERMES_TUI_STARTUP_TIMEOUT_MS", 5_000, 15_000), call_ms: waiting_time(env, "HERMES_TUI_RPC_TIMEOUT_MS", 30_000, 120_000) }
+}
+
+priv fn waiting_time(env: std.sys.EnvMap, name: str, least: u64, usual: u64) -> u64 {
+    let given: Option<u64> = (try std.text.parse_u64((env.get(name) ?? "").trim())).ok()
+    let n = given ?? usual
+    std.num.clamp(if n == 0 { usual } else { n }, least, 86_400_000)
+}
+
+priv const LOG_LINES: u64 = 200
+priv const LOG_LINE_BYTES: u64 = 4096
+priv const NOISE_BYTES: u64 = 240
+priv const DIAL_MS: u64 = 15_000
+priv const MOST_PINGS: u64 = 8
+/// A gateway that is not ready is started again this often in `RECOVERY_MS`; one that always crashes is not.
+priv const RECOVERIES: u64 = 3
+priv const RECOVERY_MS: u64 = 60_000
+/// A front hears what came while it read a session a moment after it has the answer.
+priv const SETTLE_MS: u64 = 100
+priv const LOOK_MS: u64 = 15
+/// Answered by the line itself: what it noted about the connection.
+pub const LINE_LOG: str = "gateway.client_log"
+
+priv enum Echo { Value(std.json.Value), No { code: i64, message: str, reason: str }, Lost { message: str } }
+
+priv struct Errand { id: str, method: str, frame: str, is_sent: bool = false, echo: Option<Echo> = .None }
+
+/// A session the front watches.
+priv struct Followed {
+    id: str
+    generation: u64 = 0
+    /// The admission of the running turn.
+    turn: str = ""
+    is_busy: bool = false
+    /// Frames wait here while the front reads the session: `until` is when they go on, the largest number for not yet.
+    until: u64 = 0
+    /// What the answer already has.
+    seen: u64 = 0
+    frames: Vec<std.json.Value> = []
+}
+
+/// A question that is open at the front.
+priv struct Posed { id: str, session: str, kind: str, generation: u64 = 0, is_request: bool = false }
+
+priv struct LineState {
+    count: u64 = 0
+    errands: Vec<Errand> = []
+    /// Frames that nobody answers.
+    out: Vec<str> = []
+    watched: Vec<Followed> = []
+    posed: Vec<Posed> = []
+    log: Vec<str> = []
+    sources: Vec<str> = []
+    parameters: Vec<str> = []
+    takes_forms: bool = false
+    /// A new session whose answer got lost: what was asked for, and under which id.
+    in_doubt: Option<(str, str)> = .None
+    /// The last message whose answer got lost: session, text and id. The same words once more keep the id, so the host takes
+    /// them once.
+    unsure: Option<(str, str, str)> = .None
+    is_ready: bool = false
+    /// Why there is no connection, while the next attempt is not due yet.
+    trouble: Option<str> = .None
+    /// Counts the connections, for the mirror.
+    round: u64 = 0
+    mirror: Option<Vec<str>> = .None
+    is_over: bool = false
+}
+
+/// The line to a gateway. Ends in `Line.release`.
+pub struct Line {
+    priv state: std.sync.Shared<std.sync.Mutex<LineState>>
+    priv news: std.sync.Channel<hermes.core.HostEvent>
+    priv patience: Patience
+}
+
+pub fn Line.new(patience: Patience) -> Line { Line { state: std.sync.Shared.new_mutex(LineState {}), news: std.sync.Channel.unbounded<hermes.core.HostEvent>(), patience: patience.clone() } }
+
+pub fn Line.release(move l: Line) {
+    let Line { state, news, .. } = move l
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Channel.release(move news)
+}
+
+/// Ends the line: nobody waits for an answer or an event any more. The gateway and its turns go on.
+pub fn Line.close(l: Line) {
+    std.sync.Shared.with_mutex(l.state) { mut s => s.is_over = true }
+    std.sync.Channel.close(l.news)
+}
+
+priv fn Line.is_over(l: Line) -> bool { std.sync.Shared.with_mutex(l.state) { mut s => s.is_over } }
+
+priv fn Line.takes_forms(l: Line) -> bool { std.sync.Shared.with_mutex(l.state) { mut s => s.takes_forms } }
+
+priv fn line_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn doze(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+// ---- what it notes
+
+/// Addresses may carry a password or a token.
+pub fn without_keys(url: str) -> str {
+    let out = url.clone()
+    if (try out.split_once("://")) is .Ok(p) {
+        let end = p.after.len()
+        for mark in ["/", "?", "#"] { if (try p.after.split_once(mark)) is .Ok(q) { end = std.num.min(end, q.before.len()) } }
+        let (host, rest) = (p.after[0..end].clone(), p.after[end..].clone())
+        if (try host.rsplit_once("@")) is .Ok(q) { host = "***@${q.after}" }
+        out = "${p.before}://$host$rest"
+    }
+    if (try out.split_once("?")) is .Ok(p) { "${p.before}?***" } else { out }
+}
+
+pub fn Line.note(l: Line, line: str) {
+    let kept = if line.len() > LOG_LINE_BYTES { "${hermes.core.clip(line, LOG_LINE_BYTES)}… [truncated ${line.len()} bytes]" } else { line.clone() }
+    std.sync.Shared.with_mutex(l.state) { mut s =>
+        if s.log.len() >= LOG_LINES { let _ = try s.log.remove(0) }
+        s.log.push(kept.clone())
+    }
+}
+
+/// The newest `n` lines.
+pub fn Line.noted(l: Line, n: u64) -> Vec<str> {
+    std.sync.Shared.with_mutex(l.state) { mut s =>
+        let out: Vec<str> = []
+        let from = if s.log.len() > n { s.log.len() - n } else { 0 }
+        for i in from..s.log.len() { out.push(s.log[i].clone()) }
+        out
+    }
+}
+
+/// An event of the line itself.
+priv fn Line.tell(l: Line, kind: str, move data: std.json.Value, session: str = "") {
+    let _ = l.news.send(.Turn { session_id: session.clone(), event: .Extra { kind: kind.clone(), data: move data } })
+}
+
+priv fn Line.tell_start_trouble(l: Line, what: str, cwd: str, tail: str) {
+    let o = hermes.core.Obj.new()
+    o.text("python", what)
+    o.text("cwd", cwd)
+    o.text("stderr_tail", tail)
+    l.tell("gateway.start_timeout", hermes.core.Obj.done(move o))
+}
+
+// ---- the connection
+
+/// Connects, carries, and connects again, until `close`.
+pub fn Line.keep(l: Line) needs { WayFinder, hermes.socket.Sockets, std.sys.Clock } {
+    defer l.hang_up()
+    let (how, attempt, recoveries): (Search, u64, Vec<u64>) = (.First, 0, [])
+    while !l.is_over() {
+        std.sync.Shared.with_mutex(l.state) { mut s => s.trouble = .None }
+        let end = l.connection(how)
+        if l.is_over() { return }
+        l.note("[lifecycle] transport exit reason=${end.why}")
+        l.lose(end.why, !end.was_open)
+        if end.is_final {
+            l.note("[lifecycle] gateway bootstrap cannot start; not retrying: ${end.why}")
+            return while !l.is_over() { doze(50) }
+        }
+        if end.was_ready { attempt = 0 }
+        let wait = std.num.min(l.patience.first_wait_ms << std.num.min(attempt, 10), l.patience.longest_wait_ms)
+        attempt += 1
+        l.note("[lifecycle] scheduling gateway reconnect in ${wait}ms (attempt $attempt)")
+        let o = hermes.core.Obj.new()
+        o.uint("attempt", attempt)
+        o.uint("delay_ms", wait)
+        l.tell("gateway.reconnecting", hermes.core.Obj.done(move o))
+        if end.was_open { l.tell("gateway.exit", one("reason", .Str(end.why.clone()))) }
+        let since = line_ms()
+        // Who asks for something meanwhile does not wait for the time to pass.
+        while line_ms() - since < wait && !l.is_over() && !l.is_wanted() { doze(LOOK_MS) }
+        let now = line_ms()
+        recoveries.retain({ at => now - at < RECOVERY_MS })
+        how = .Again
+        if recoveries.len() < RECOVERIES { recoveries.push(now); how = .Recover }
+    }
+}
+
+priv fn Line.is_wanted(l: Line) -> bool { std.sync.Shared.with_mutex(l.state) { mut s => s.trouble is .None && s.errands.any({ e => !e.is_sent && e.echo is .None }) } }
+
+/// Everybody who waits hears why. `is_trouble`: whoever asks before the next attempt hears it too.
+priv fn Line.lose(l: Line, why: str, is_trouble: bool) {
+    std.sync.Shared.with_mutex(l.state) { mut s =>
+        s.is_ready = false
+        s.trouble = if is_trouble { .Some(why.clone()) } else { .None }
+        s.posed.clear()
+        s.out.clear()
+        for i in 0..s.errands.len() { if s.errands[i].echo is .None { s.errands[i].echo = .Some(.Lost { message: why.clone() }) } }
+        for i in 0..s.watched.len() {
+            s.watched[i].is_busy = false
+            s.watched[i].frames.clear()
+        }
+    }
+}
+
+priv fn Line.hang_up(l: Line) {
+    l.lose("gateway closed", true)
+    l.close()
+}
+
+priv struct Ending { why: str, was_open: bool = false, was_ready: bool = false, is_final: bool = false }
+
+priv fn Line.connection(l: Line, how: Search) -> Ending needs { WayFinder, hermes.socket.Sockets, std.sys.Clock } {
+    let began = line_ms()
+    let way = match (try WayFinder.find(how)) {
+        .Ok(w) => w,
+        .Err(no) => {
+            for line in no.message.split("\n") { if !line.trim().is_empty() { l.note(line) } }
+            l.tell_start_trouble("gateway ensure", "", no.message)
+            return Ending { why: no.message, is_final: no.is_final }
+        },
+    }
+    let place = without_keys(way.url)
+    let has_ticket = !way.ticket.is_empty()
+    if has_ticket {
+        let word = match how { .First => "start", .Again => "discover", .Recover => "recover" }
+        l.note("[lifecycle] attached shared gateway $word url=$place profile=${way.profile} instance=${way.instance}")
+    }
+    let dial = hermes.socket.Dial { url: way.url.clone(), local: way.url.starts_with("ws://"), connect_ms: DIAL_MS, max_bytes: 67_108_864 }
+    if has_ticket {
+        dial.protocol = .Some(PROTOCOL)
+        dial.also = ["hermes-gateway-ticket.${way.ticket}"]
+    }
+    match move (try hermes.socket.Sockets.open(dial)) {
+        .Err(e) => {
+            l.note("[startup] gateway websocket connect error: ${e.message}")
+            let why = "gateway websocket connection failed"
+            l.tell_start_trouble("websocket", place, std.text.join(l.noted(20), "\n"))
+            Ending { why }
+        },
+        .Ok(c) => {
+            let end = l.carry(mut c, began, place, has_ticket)
+            hermes.socket.Sockets.close(move c, 1000)
+            end
+        },
+    }
+}
+
+/// What one connection has heard.
+priv struct Hearing { heard: u64, pinged: u64, pings: u64 = 0, described: bool = false, refusal: str = "", says_ready: bool = false }
+
+/// Carries frames until the connection ends.
+priv fn Line.carry(l: Line, mut c: hermes.socket.Connection, began: u64, place: str, has_ticket: bool) -> Ending needs { hermes.socket.Sockets, std.sys.Clock } {
+    let now = line_ms()
+    let ears = Hearing { heard: now, pinged: now }
+    let (asked, is_late, was_ready) = (false, false, false)
+    loop {
+        // A gateway with a ticket is asked at once. Any other says first whether it has sessions.
+        if !asked && (has_ticket || ears.says_ready) {
+            asked = true
+            l.post(CAPABLE)
+            l.post(r#"{"jsonrpc":"2.0","id":"about","method":"runtime.describe","params":{}}"#)
+        }
+        if !ears.refusal.is_empty() {
+            l.tell_start_trouble("runtime.describe", "", ears.refusal)
+            return Ending { why: ears.refusal.clone(), was_open: true }
+        }
+        if ears.described && !was_ready {
+            was_ready = true
+            let again = std.sync.Shared.with_mutex(l.state) { mut s =>
+                s.is_ready = true
+                s.round += 1
+                s.watched.map({ w => w.id.clone() })
+            }
+            l.tell("gateway.ready", hermes.core.Obj.done(hermes.core.Obj.new()))
+            // What was said meanwhile is not known here: the front opens them again and has all of it.
+            for id in again { l.tell("session.replay_gap", hermes.core.Obj.done(hermes.core.Obj.new()), id) }
+        }
+        now = line_ms()
+        if !was_ready && !is_late && now - began >= l.patience.ready_ms {
+            is_late = true
+            l.note("[startup] timed out waiting for gateway.ready (python=websocket, cwd=$place)")
+            l.tell_start_trouble("websocket", place, std.text.join(l.noted(20), "\n"))
+        }
+        let .Some(frames) = l.outgoing(was_ready) else { return Ending { why: "gateway closed", was_open: true, was_ready } }
+        for f in frames { if (try hermes.socket.Sockets.send(mut c, f)) is .Err(_) { return l.broken(was_ready) } }
+        l.settle_down(now)
+        match (try hermes.socket.Sockets.next(mut c, LOOK_MS)) {
+            .Ok(.Text(text)) => {
+                ears.heard = line_ms()
+                ears.pings = 0
+                l.receive(text, mut ears)
+            },
+            .Ok(.Binary { data }) => {
+                ears.heard = line_ms()
+                ears.pings = 0
+                l.receive(std.text.from_utf8_lossy(data.view_of()), mut ears)
+            },
+            .Ok(.Quiet) => {},
+            .Ok(.Closed { code, .. }) => {
+                l.note("[lifecycle] websocket close code=$code")
+                return Ending { why: "gateway websocket closed ($code)", was_open: true, was_ready }
+            },
+            .Err(_) => return l.broken(was_ready),
+        }
+        now = line_ms()
+        if now - ears.pinged < l.patience.ping_ms { continue }
+        ears.heard = heard_at(ears, now, l.patience.ping_ms)
+        ears.pinged = now
+        if now - ears.heard >= l.patience.dead_ms {
+            l.note("[lifecycle] websocket silent drop detected (heartbeat ack timeout); forcing reconnect")
+            return Ending { why: "gateway websocket closed", was_open: true, was_ready }
+        }
+        if ears.pings < MOST_PINGS {
+            ears.pings += 1
+            l.post(r#"{"jsonrpc":"2.0","id":"ping","method":"gateway.ping","params":{}}"#)
+        }
+    }
+}
+
+/// When the host was last heard. This program may have been held up itself, like a laptop that slept: the silence says
+/// nothing about the other side then, which gets one more chance.
+priv fn heard_at(ears: Hearing, now: u64, ping_ms: u64) -> u64 { if now - ears.pinged > ping_ms * 3 / 2 { now } else { ears.heard } }
+
+priv fn Line.broken(l: Line, was_ready: bool) -> Ending {
+    let line = "[gateway] websocket transport error"
+    l.note(line)
+    l.tell("gateway.stderr", one("line", .Str(line.clone())))
+    Ending { why: "gateway websocket closed", was_open: true, was_ready }
+}
+
+priv const CAPABLE: str = r#"{"jsonrpc":"2.0","id":"hello","method":"client.capabilities","params":{"server_requests":true,"client":{"name":"hermes-tui","kind":"tui"}}}"#
+
+priv fn Line.post(l: Line, frame: str) { std.sync.Shared.with_mutex(l.state) { mut s => s.out.push(frame.clone()) } }
+
+/// What has to go out now; `.None` when the line is over. Calls wait until the host has said who it is.
+priv fn Line.outgoing(l: Line, is_ready: bool) -> Option<Vec<str>> {
+    std.sync.Shared.with_mutex(l.state) { mut s =>
+        if s.is_over { return .None }
+        let out = std.mem.take(mut s.out)
+        if is_ready {
+            for i in 0..s.errands.len() {
+                if s.errands[i].is_sent || s.errands[i].echo is .Some(_) { continue }
+                s.errands[i].is_sent = true
+                out.push(s.errands[i].frame.clone())
+            }
+        }
+        .Some(out)
+    }
+}
+
+/// One frame from the host.
+priv fn Line.receive(l: Line, text: str, mut ears: Hearing) needs { std.sys.Clock } {
+    let parsed = try std.json.Value.parse(text)
+    let frame = match parsed { .Ok(v) => v.clone(), .Err(_) => std.json.Value.Null }
+    if !frame.is_object() {
+        let preview = hermes.core.clip(text.trim(), NOISE_BYTES)
+        if preview.is_empty() { preview = "(empty frame)" }
+        l.note("[protocol] malformed websocket frame: $preview")
+        l.tell("gateway.protocol_error", one("preview", .Str(preview)))
+        return
+    }
+    let method = hermes.core.text_or(frame, "method", "")
+    if method.is_empty() { return l.answered(frame, mut ears) }
+    if method != "event" { return l.requested(frame, method) }
+    std.sync.Shared.with_mutex(l.state) { mut s => if s.mirror is .Some(all) { if all.len() < 2_000 { let next = all.clone(); next.push(text.clone()); s.mirror = .Some(next) } } }
+    let params = hermes.core.at(frame, "params") ?? .Null
+    if hermes.core.text_or(params, "type", "") == "gateway.ready" { ears.says_ready = true; return }
+    l.happened(frame, params)
+}
+
+priv fn Line.answered(l: Line, frame: std.json.Value, mut ears: Hearing) {
+    let id = hermes.core.text_or(frame, "id", "")
+    let trouble = hermes.core.at(frame, "error")
+    let result = hermes.core.at(frame, "result") ?? .Null
+    let (code, message): (i64, str) = match trouble {
+        .Some(e) => (match hermes.core.at(e, "code") { .Some(c) => c.as_i64() ?? -32603, .None => -32603 }, hermes.core.text_or(e, "message", "Hermes RPC failed")),
+        .None => (0, ""),
+    }
+    match id {
+        "ping" => return,
+        "hello" => {
+            let forms = hermes.core.flag_at(result, "canonical_clarify_batch") ?? false
+            return std.sync.Shared.with_mutex(l.state) { mut s => s.takes_forms = forms }
+        },
+        "about" => {
+            if trouble is .Some(_) { ears.refusal = message; return }
+            let about = hermes.core.at(result, "session_create") ?? .Null
+            let (sources, parameters) = (names_at(about, "sources"), names_at(about, "parameters"))
+            std.sync.Shared.with_mutex(l.state) { mut s =>
+                s.sources = sources.clone()
+                s.parameters = parameters.clone()
+            }
+            ears.described = true
+            return
+        },
+        "" => {
+            if trouble is .Some(_) { l.note("[protocol] error frame with no request id: $code $message") }
+            return
+        },
+        _ => {},
+    }
+    let echo: Echo = match trouble {
+        .Some(e) => .No { code, message, reason: hermes.core.text_or(hermes.core.at(e, "data") ?? .Null, "reason", "") },
+        .None => .Value(result),
+    }
+    std.sync.Shared.with_mutex(l.state) { mut s => for i in 0..s.errands.len() { if s.errands[i].id == id { s.errands[i].echo = .Some(echo.clone()) } } }
+}
+
+/// The host asks for something only a front has: an answer to a form, or a value typed unseen.
+priv fn Line.requested(l: Line, frame: std.json.Value, method: str) {
+    let id = hermes.core.text_or(frame, "id", "")
+    if id.is_empty() { return }
+    let params = hermes.core.at(frame, "params") ?? .Null
+    let ask: Option<hermes.core.Ask> = if method == "clarify" { hermes.core.Ask.form(params) } else { hermes.core.Ask.hidden(method, params) }
+    if ask is .None {
+        l.note("[protocol] unhandled server request: $method")
+        // Another front may have a window for it.
+        return l.post(error_frame(.Str(id), Refusal { code: -32601, message: "no handler for server request: $method" }))
+    }
+    l.pose(Posed { id, session: hermes.core.text_or(params, "session_id", ""), kind: method.clone(), is_request: true })
+    l.hand_over(frame, hermes.core.text_or(params, "session_id", ""))
+}
+
+priv fn Line.pose(l: Line, p: Posed) {
+    std.sync.Shared.with_mutex(l.state) { mut s =>
+        s.posed.retain({ x => x.id != p.id })
+        s.posed.push(p.clone())
+    }
+}
+
+/// An event of a session, or of the whole program.
+priv fn Line.happened(l: Line, frame: std.json.Value, params: std.json.Value) {
+    let session = hermes.core.text_or(params, "session_id", "")
+    let kind = hermes.core.text_or(params, "type", "")
+    let p = hermes.core.at(params, "payload") ?? .Null
+    let prompt = hermes.core.text_or(p, "prompt_id", hermes.core.text_or(p, "id", ""))
+    let generation = match hermes.core.uint_at(params, "execution_generation") { .Some(n) => Option<u64>.Some(n), .None => hermes.core.uint_at(p, "execution_generation") }
+    match kind {
+        "approval.request" | "clarify.request" => l.pose(Posed { id: prompt, session: session.clone(), kind: if kind == "approval.request" { "approval" } else { "clarify" }, generation: generation ?? 0 }),
+        "approval.settled" | "clarify.settled" | "request.cancel" => std.sync.Shared.with_mutex(l.state) { mut s => s.posed.retain({ x => x.id != prompt }) },
+        _ => std.sync.Shared.with_mutex(l.state) { mut s =>
+            for i in 0..s.watched.len() {
+                if s.watched[i].id != session { continue }
+                if generation is .Some(g) { s.watched[i].generation = g }
+                match kind {
+                    "message.start" => {
+                        s.watched[i].is_busy = true
+                        s.watched[i].turn = hermes.core.text_or(params, "admission_id", "")
+                    },
+                    "message.complete" => if generation is .Some(_) { s.watched[i].is_busy = false },
+                    "session.info" => if hermes.core.flag_at(p, "running") is .Some(runs) { s.watched[i].is_busy = runs },
+                    _ => {},
+                }
+            }
+        },
+    }
+    l.hand_over(frame, session)
+}
+
+/// To the front, or to the frames that wait until it has read the session.
+priv fn Line.hand_over(l: Line, frame: std.json.Value, session: str) {
+    let waits = std.sync.Shared.with_mutex(l.state) { mut s =>
+        for i in 0..s.watched.len() {
+            if s.watched[i].id != session || s.watched[i].until == 0 { continue }
+            s.watched[i].frames.push(frame.clone())
+            return true
+        }
+        false
+    }
+    if !waits { l.give(frame) }
+}
+
+priv fn Line.give(l: Line, frame: std.json.Value) {
+    let p = hermes.core.at(hermes.core.at(frame, "params") ?? .Null, "payload") ?? .Null
+    let timeouts: Vec<str> = []
+    if hermes.core.text_or(p, "reason", "") is "timeout" | "timed_out" { timeouts.push(hermes.core.text_or(p, "prompt_id", hermes.core.text_or(p, "id", ""))) }
+    let news: Vec<hermes.core.HostEvent> = []
+    read_event(frame, timeouts, mut news)
+    for e in news { let _ = l.news.send(e.clone()) }
+}
+
+/// Gives the front what came while it read a session, apart from what the answer had already.
+priv fn Line.settle_down(l: Line, now: u64) {
+    let ready: Vec<std.json.Value> = std.sync.Shared.with_mutex(l.state) { mut s =>
+        let out: Vec<std.json.Value> = []
+        for i in 0..s.watched.len() {
+            if s.watched[i].until == 0 || s.watched[i].until > now { continue }
+            s.watched[i].until = 0
+            for f in std.mem.take(mut s.watched[i].frames) {
+                let seq = hermes.core.uint_at(hermes.core.at(f, "params") ?? .Null, "seq")
+                if seq is .Some(n) && n <= s.watched[i].seen { continue }
+                out.push(f.clone())
+            }
+        }
+        out
+    }
+    for f in ready { l.give(f) }
+}
+
+/// Sends every event frame on to a second socket, as long as there is a connection. A mirror that fails costs nothing else.
+pub fn Line.mirror_to(l: Line, url: str) needs { hermes.socket.Sockets, std.sys.Clock } {
+    let seen: u64 = 0
+    while !l.is_over() {
+        let round = l.ready_round()
+        if round == 0 || round == seen { doze(50); continue }
+        seen = round
+        match move (try hermes.socket.Sockets.open(hermes.socket.Dial { url: url.clone(), local: url.starts_with("ws://"), connect_ms: DIAL_MS })) {
+            .Err(_) => l.note("[sidecar] mirror connection error"),
+            .Ok(c) => {
+                std.sync.Shared.with_mutex(l.state) { mut s => s.mirror = .Some([]) }
+                l.reflect(mut c, round)
+                std.sync.Shared.with_mutex(l.state) { mut s => s.mirror = .None }
+                hermes.socket.Sockets.close(move c, 1000)
+            },
+        }
+    }
+}
+
+/// The number of the connection, 0 while there is none.
+priv fn Line.ready_round(l: Line) -> u64 { std.sync.Shared.with_mutex(l.state) { mut s => if s.is_ready && !s.is_over { s.round } else { 0 } } }
+
+priv fn Line.reflect(l: Line, mut c: hermes.socket.Connection, round: u64) needs { hermes.socket.Sockets } {
+    while l.ready_round() == round {
+        let frames: Vec<str> = std.sync.Shared.with_mutex(l.state) { mut s =>
+            let all = s.mirror.clone() ?? []
+            s.mirror = .Some([])
+            all
+        }
+        for f in frames { if (try hermes.socket.Sockets.send(mut c, f)) is .Err(_) { return } }
+        match (try hermes.socket.Sockets.next(mut c, 20)) { .Ok(.Closed { .. }) | .Err(_) => return, .Ok(_) => {} }
+    }
+}
+
+// ---- calls
+
+/// Asks the host and waits for the answer. A failure without a code is one of the connection: what was asked may have been
+/// done all the same.
+priv fn Line.ask(l: Line, method: str, params: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { hermes.core.HostError } {
+    let most = if method == "approval.respond" { l.patience.approval_ms } else { l.patience.call_ms }
+    let id = std.sync.Shared.with_mutex(l.state) { mut s =>
+        if s.is_over { return Result<str, str>.Err("gateway closed") }
+        if s.trouble is .Some(why) { return .Err(why.clone()) }
+        s.count += 1
+        let id = "r${s.count}"
+        let o = hermes.core.Obj.new()
+        o.text("jsonrpc", "2.0")
+        o.text("id", id)
+        o.text("method", method)
+        o.put("params", if params.is_object() { params.clone() } else { hermes.core.Obj.done(hermes.core.Obj.new()) })
+        s.errands.push(Errand { id: id.clone(), method: method.clone(), frame: encode_frame(hermes.core.Obj.done(move o)) })
+        .Ok(id)
+    }
+    let .Ok(own) = id else { fail hermes.core.HostError { message: match id { .Err(why) => why.clone(), .Ok(_) => "" } } }
+    let sent: Option<u64> = .None
+    loop {
+        let (is_sent, echo, is_over) = std.sync.Shared.with_mutex(l.state) { mut s =>
+            for i in 0..s.errands.len() {
+                if s.errands[i].id != own { continue }
+                let found = (s.errands[i].is_sent, s.errands[i].echo.clone(), s.is_over)
+                if found.1 is .Some(_) { let _ = try s.errands.remove(i) }
+                return found
+            }
+            (true, Option<Echo>.None, true)
+        }
+        match echo {
+            .Some(.Value(v)) => return v.clone(),
+            .Some(.No { code, message, reason }) => fail hermes.core.HostError { code: if code == 0 { -32603 } else { code }, message: if message.is_empty() { reason.clone() } else { message.clone() } },
+            .Some(.Lost { message }) => fail hermes.core.HostError { message: message.clone() },
+            .None => {},
+        }
+        let now = line_ms()
+        if is_sent && sent is .None { sent = .Some(now) }
+        let is_late = sent is .Some(at) && now - at >= most
+        if is_late || is_over || std.tasks.scope_cancelled() {
+            std.sync.Shared.with_mutex(l.state) { mut s => s.errands.retain({ e => e.id != own }) }
+            let why = if is_late { "request timed out after ${most / 1000}s: $method" } else { "gateway closed" }
+            l.note("[rpc] $why")
+            fail hermes.core.HostError { message: why }
+        }
+        doze(4)
+    }
+}
+
+/// A new session. When the answer to one got lost, the same wish names the same request, and the host answers with the
+/// session it has made already.
+priv fn Line.ask_new(l: Line, params: std.json.Value) -> std.json.Value needs { std.sys.Clock, std.sys.Random } fails { hermes.core.HostError } {
+    // The host has told what it takes as soon as it answers anything.
+    let _ = l.ask("gateway.ping", .Null)?
+    let (sources, parameters, doubt) = std.sync.Shared.with_mutex(l.state) { mut s => (s.sources.clone(), s.parameters.clone(), s.in_doubt.clone()) }
+    if !sources.contains("tui") { fail hermes.core.HostError { message: "gateway does not support tui session policy; update/restart the gateway" } }
+    let o = hermes.core.Obj.new()
+    let refused: Vec<str> = []
+    hermes.core.each_field(params) { k, v => match k {
+        "cols" | "source" | "request_id" => {},
+        "client_env" | "client" if !parameters.contains(k) => {},
+        _ => if parameters.contains(k) { o.put(k, v.clone()) } else { refused.push(k.clone()) },
+    } }
+    if !refused.is_empty() { fail hermes.core.HostError { message: "gateway does not support TUI launch options: ${std.text.join(refused, ", ")}" } }
+    o.text("source", "tui")
+    let asked = hermes.core.Obj.done(move o)
+    let wish = asked.encode()
+    let request = match doubt { .Some(d) if d.0 == wish => d.1.clone(), _ => fresh_id() ?? fail hermes.core.HostError { message: "no randomness" } }
+    std.sync.Shared.with_mutex(l.state) { mut s => s.in_doubt = .None }
+    match (try l.ask("session.create", hermes.config.with_field(asked, "request_id", .Str(request.clone())))) {
+        .Ok(made) => made,
+        .Err(e) => {
+            if e.code == 0 { std.sync.Shared.with_mutex(l.state) { mut s => s.in_doubt = .Some((wish.clone(), request.clone())) } }
+            fail e
+        },
+    }
+}
+
+/// From now on frames of this session wait until the front has read it.
+priv fn Line.hold(l: Line, id: str) {
+    std.sync.Shared.with_mutex(l.state) { mut s =>
+        for i in 0..s.watched.len() { if s.watched[i].id == id { s.watched[i].until = std.u64.MAX; return } }
+        s.watched.push(Followed { id: id.clone(), until: std.u64.MAX })
+    }
+}
+
+/// The front has the session as `found` shows it: what came meanwhile follows. Its open questions reach it like new ones.
+priv fn Line.release_hold(l: Line, asked: str, found: std.json.Value) -> hermes.core.SessionView needs { std.sys.Clock } {
+    let id = hermes.core.text_or(found, "session_id", asked)
+    let generation = hermes.core.uint_at(found, "execution_generation") ?? 0
+    let busy = hermes.core.flag_at(found, "running") ?? false
+    let questions: Vec<std.json.Value> = []
+    for q in hermes.core.items_at(found, "prompts") {
+        let kind = hermes.core.text_or(q, "kind", "")
+        l.pose(Posed { id: hermes.core.text_or(q, "prompt_id", ""), session: id.clone(), kind: kind.clone(), generation: hermes.core.uint_at(q, "execution_generation") ?? generation })
+        let e = hermes.core.Obj.new()
+        e.text("type", "$kind.request")
+        e.text("session_id", id)
+        e.put("payload", q.clone())
+        let f = hermes.core.Obj.new()
+        f.text("method", "event")
+        f.put("params", hermes.core.Obj.done(move e))
+        questions.push(hermes.core.Obj.done(move f))
+    }
+    for r in hermes.core.items_at(found, "open_requests") {
+        l.pose(Posed { id: hermes.core.text_or(r, "id", ""), session: id.clone(), kind: hermes.core.text_or(r, "method", ""), is_request: true })
+        questions.push(r.clone())
+    }
+    let now = line_ms()
+    std.sync.Shared.with_mutex(l.state) { mut s =>
+        let held: Vec<std.json.Value> = []
+        for w in s.watched { if w.id == asked || w.id == id { for f in w.frames { held.push(f.clone()) } } }
+        s.watched.retain({ w => w.id != asked && w.id != id })
+        // A question that came both ways is asked once.
+        held.retain({ f => !questions.any({ q => question_of(q) == question_of(f) && !question_of(f).is_empty() }) })
+        for f in held { questions.push(f.clone()) }
+        s.watched.push(Followed {
+            id: id.clone(), generation, is_busy: busy, until: now + SETTLE_MS, seen: hermes.core.uint_at(found, "last_sequence") ?? 0, frames: questions.clone()
+            turn: running_admission(found)
+        })
+    }
+    let info = hermes.core.Obj.new()
+    hermes.core.each_field(hermes.core.at(found, "info") ?? .Null) { k, v => info.put(k, v.clone()) }
+    for key in ["stored_session_id", "execution_generation", "queue_held", "running"] { if hermes.core.at(found, key) is .Some(v) { info.put(key, v) } }
+    if hermes.core.uint_at(found, "authority_epoch") is .Some(n) { info.text("execution_epoch", "$n") }
+    if hermes.core.at(found, "pending") is .Some(v) { info.put("pending", v) }
+    let told = hermes.core.Obj.done(move info)
+    let history: Vec<hermes.core.Message> = []
+    for m in hermes.core.items_at(found, "messages") { if hermes.core.Message.from_json(m) is .Some(x) { history.push(x) } }
+    hermes.core.SessionView { id, title: hermes.core.text_or(told, "title", ""), busy, history, info: told }
+}
+
+/// The id of a question in a frame, or nothing.
+priv fn question_of(frame: std.json.Value) -> str {
+    let id = hermes.core.text_or(frame, "id", "")
+    if !id.is_empty() { return id }
+    let params = hermes.core.at(frame, "params") ?? .Null
+    if !hermes.core.text_or(params, "type", "").ends_with(".request") { return "" }
+    hermes.core.text_or(hermes.core.at(params, "payload") ?? .Null, "prompt_id", "")
+}
+
+/// The input that runs now, when the host says which.
+priv fn running_admission(found: std.json.Value) -> str {
+    for p in hermes.core.items_at(found, "pending") {
+        if hermes.core.text_or(p, "state", hermes.core.text_or(p, "status", "")) is "running" | "started" | "active" { return hermes.core.text_or(p, "admission_id", "") }
+    }
+    ""
+}
+
+/// The state of a session as the front last heard it: whether a turn runs, which, and the turns before it.
+priv fn Line.runs(l: Line, id: str) -> Option<(str, u64)> {
+    std.sync.Shared.with_mutex(l.state) { mut s =>
+        for w in s.watched { if w.id == id && w.is_busy { return .Some((w.turn.clone(), w.generation)) } }
+        .None
+    }
+}
+
+priv fn Line.running_turn(l: Line, id: str) -> Option<hermes.core.Obj> {
+    let .Some((_, generation)) = l.runs(id) else { return .None }
+    let o = hermes.core.Obj.new()
+    o.text("session_id", id)
+    o.uint("execution_generation", generation)
+    .Some(o)
+}
+
+/// The host had no turn that could take the words, so they may go to the next one. After any other failure nobody knows
+/// whether they arrived, and they are never sent twice.
+priv fn is_undelivered(e: hermes.core.HostError) -> bool { e.code != 0 && ["execution_not_ready", "stale_generation", "unsupported_control"].any({ r => r == e.message }) }
+
+/// The sessions of a gateway over a line that somebody keeps with `Line.keep`. Exactly one task may call `next`.
+pub layer RemoteSessions(l: Line): hermes.core.SessionHost needs { std.sys.Clock, std.sys.Random } {
+    fn next() -> Option<hermes.core.HostEvent> { (try l.news.recv()).ok() }
+
+    fn news() -> Vec<hermes.core.HostEvent> {
+        let out: Vec<hermes.core.HostEvent> = []
+        while l.news.recv_timeout(0) is .Ok(e) { out.push(e.clone()) }
+        out
+    }
+
+    fn create(title: str) -> hermes.core.SessionView fails { hermes.core.HostError } {
+        let made = l.ask_new(if title.is_empty() { .Null } else { one("title", .Str(title.clone())) })?
+        l.release_hold(hermes.core.text_or(made, "session_id", ""), made)
+    }
+
+    fn open(session_id: str) -> hermes.core.SessionView fails { hermes.core.HostError } {
+        l.hold(session_id)
+        match (try l.ask("session.resume", one("session_id", .Str(session_id.clone())))) {
+            .Ok(found) => l.release_hold(session_id, found),
+            .Err(e) => {
+                let now = line_ms()
+                std.sync.Shared.with_mutex(l.state) { mut s => for i in 0..s.watched.len() { if s.watched[i].id == session_id { s.watched[i].until = now } } }
+                fail e
+            },
+        }
+    }
+
+    fn sessions(limit: u64) -> Vec<hermes.core.SessionRow> fails { hermes.core.HostError } {
+        let o = hermes.core.Obj.new()
+        o.text("scope", "stored")
+        o.uint("limit", std.num.max(limit, 1))
+        let stored = l.ask("session.list", hermes.core.Obj.done(move o))?
+        let rows: Vec<hermes.core.SessionRow> = []
+        for x in hermes.core.items_at(l.ask("session.active_list", .Null)?, "sessions") { rows.push(session_row_of(x, "last_active", hermes.core.text_or(x, "status", "idle"))) }
+        rows.sort_by_key({ r => 0 - r.updated_at.to_i64() })
+        for x in hermes.core.items_at(stored, "sessions") {
+            let row = session_row_of(x, "last_active_at", "")
+            if !rows.any({ r => r.id == row.id }) { rows.push(row) }
+        }
+        while rows.len() > limit { let _ = try rows.pop() }
+        rows
+    }
+
+    fn submit(session_id: str, text: str, when_busy: hermes.core.WhenBusy) fails { hermes.core.HostError } {
+        let before = std.sync.Shared.with_mutex(l.state) { mut s => let u = s.unsure.clone(); s.unsure = .None; u }
+        let input = match before {
+            .Some(u) if u.0 == session_id && u.1 == text => u.2.clone(),
+            _ => fresh_id() ?? fail hermes.core.HostError { message: "no randomness" },
+        }
+        let o = hermes.core.Obj.new()
+        o.text("session_id", session_id)
+        o.text("text", text)
+        if l.runs(session_id) is .Some((turn, generation)) {
+            if when_busy == .Steer {
+                let words = hermes.core.Obj.new()
+                words.text("session_id", session_id)
+                words.text("text", text)
+                words.uint("execution_generation", generation)
+                match (try l.ask("session.steer", hermes.core.Obj.done(move words))) { .Ok(_) => return, .Err(e) => if !is_undelivered(e) { fail e } }
+            }
+            if when_busy == .Interrupt && !turn.is_empty() { o.text("interrupt_admission_id", turn) }
+        }
+        o.text("input_id", input)
+        if l.takes_forms() { o.flag("clarify_batch", true) }
+        if (try l.ask("prompt.submit", hermes.core.Obj.done(move o))) is .Err(e) {
+            if e.code == 0 { std.sync.Shared.with_mutex(l.state) { mut s => s.unsure = .Some((session_id.clone(), text.clone(), input.clone())) } }
+            fail e
+        }
+    }
+
+    fn steer(session_id: str, text: str) -> bool fails { hermes.core.HostError } { correct(l, session_id, "session.steer", text)? }
+    fn redirect(session_id: str, text: str) -> bool fails { hermes.core.HostError } { correct(l, session_id, "session.redirect", text)? }
+
+    fn interrupt(session_id: str) fails { hermes.core.HostError } {
+        let .Some(o) = l.running_turn(session_id) else { return }
+        if (try l.ask("session.interrupt", hermes.core.Obj.done(move o))) is .Err(e) { if e.message != "stale_generation" { fail e } }
+    }
+
+    fn answer(request_id: str, answer: str) fails { hermes.core.HostError } {
+        // Answered elsewhere or out of time: the front hears that as `AskClosed`.
+        let .Some(q) = std.sync.Shared.with_mutex(l.state) { mut s =>
+            for x in s.posed { if x.id == request_id { return Option.Some(x.clone()) } }
+            .None
+        } else { return }
+        if q.is_request { return l.post(answer_frame(q, answer)) }
+        let o = hermes.core.Obj.new()
+        o.text("session_id", q.session)
+        o.text("prompt_id", q.id)
+        o.uint("execution_generation", q.generation)
+        if q.kind == "approval" {
+            // `once 1,3` is the choice and the jobs to keep of a card that lists several.
+            let (choice, jobs): (str, str) = match (try answer.split_once(" ")) { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => (answer.clone(), "") }
+            o.text("choice", choice)
+            let include: Vec<std.json.Value> = []
+            for part in jobs.split(",") { let n: Option<u64> = (try std.text.parse_u64(part.trim())).ok(); if n is .Some(v) { include.push(std.json.Value.from_u64(v)) } }
+            if !include.is_empty() { o.list("include", include) }
+        } else { o.text("answer", answer) }
+        let _ = l.ask("${q.kind}.respond", hermes.core.Obj.done(move o))?
+    }
+
+    fn slash(session_id: str, command: str) -> std.json.Value fails { hermes.core.HostError } {
+        let (name, arg): (str, str) = match (try command.split_once(" ")) { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => (command.clone(), "") }
+        let o = hermes.core.Obj.new()
+        o.text("session_id", session_id)
+        o.text("name", name)
+        o.text("arg", arg)
+        l.ask("command.dispatch", hermes.core.Obj.done(move o))?
+    }
+
+    fn call(method: str, params: std.json.Value) -> std.json.Value fails { hermes.core.HostError } {
+        match method {
+            _ if method == LINE_LOG => { let n = hermes.core.uint_at(params, "limit") ?? LOG_LINES; one("text", .Str(std.text.join(l.noted(n), "\n"))) },
+            "session.create" => l.ask_new(params)?,
+            "session.activate" => l.ask("session.resume", without(params, ["cols"]))?,
+            "session.resume" => l.ask(method, without(params, ["cols"]))?,
+            "session.detach" => {
+                let gone = l.ask(method, params)?
+                let id = hermes.core.text_or(params, "session_id", "")
+                std.sync.Shared.with_mutex(l.state) { mut s => s.watched.retain({ w => w.id != id }) }
+                gone
+            },
+            "prompt.submit" | "session.steer" | "session.redirect" => {
+                let drop: Vec<str> = ["submission_id"]
+                if !l.takes_forms() { drop.push("clarify_batch") }
+                let o = hermes.core.Obj.new()
+                hermes.core.each_field(without(params, drop)) { k, v => o.put(k, v.clone()) }
+                if hermes.core.text_at(params, "submission_id") is .Some(id) { o.text("input_id", id) }
+                l.ask(method, hermes.core.Obj.done(move o))?
+            },
+            _ => l.ask(method, params)?,
+        }
+    }
+
+    fn close() { l.close() }
+}
+
+priv fn without(params: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(params) { k, v => if !keys.contains(k) { o.put(k, v.clone()) } }
+    hermes.core.Obj.done(move o)
+}
+
+priv fn session_row_of(x: std.json.Value, when: str, status: str) -> hermes.core.SessionRow {
+    let at = match hermes.core.at(x, when) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+    hermes.core.SessionRow {
+        id: hermes.core.text_or(x, "id", hermes.core.text_or(x, "session_id", "")), title: hermes.core.text_or(x, "title", ""), source: hermes.core.text_or(x, "source", "")
+        model: hermes.core.text_or(x, "model", ""), messages: hermes.core.uint_at(x, "message_count") ?? 0, updated_at: if at > 0.0 && at < 1.0e12 { at.to_u64() } else { 0 }, status: status.clone()
+    }
+}
+
+/// `session.steer` or `session.redirect` for the turn that runs now. `false` means that it took nothing.
+priv fn correct(l: Line, session_id: str, method: str, text: str) -> bool needs { std.sys.Clock } fails { hermes.core.HostError } {
+    let .Some(o) = l.running_turn(session_id) else { return false }
+    o.text("text", text)
+    match (try l.ask(method, hermes.core.Obj.done(move o))) {
+        .Ok(reply) => hermes.core.text_or(reply, "status", "") != "rejected",
+        .Err(e) if is_undelivered(e) => false,
+        .Err(e) => fail e,
+    }
+}
+
+/// The answer to a question the host put as a request. Nothing typed means that the user declined.
+priv fn answer_frame(q: Posed, answer: str) -> str {
+    let o = hermes.core.Obj.new()
+    if !answer.is_empty() {
+        // The answers of a form go one by one with `clarify.lock`; a plain text is for the first question.
+        if q.kind == "clarify" { o.put("answers", one("q0", .Str(answer.clone()))) } else { o.text("value", answer) }
+    }
+    result_frame(.Str(q.id.clone()), hermes.core.Obj.done(move o))
+}

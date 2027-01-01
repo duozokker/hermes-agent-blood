@@ -1,0 +1,252 @@
+/// Middleware around a request to the model and around a tool: the request as plugins see it, and the two calls a
+/// plugin gets around the work itself, `phase` "call" before it and "result" after it.
+namespace hermes.plugins
+
+fn Runtime.has_middleware(rt: Runtime, kind: str) -> bool { rt.middleware.any({ m => m.0 == kind }) }
+
+fn is_middleware(event: str) -> bool { event != "tool_request" && middleware_kinds().contains(event) }
+
+priv fn Runtime.around(rt: Runtime, i: u64, kind: str, data: std.json.Value) -> std.json.Value needs { Processes, std.sys.Stdio } {
+    let params = hermes.core.Obj.new()
+    params.text("name", kind)
+    params.put("payload", data.clone())
+    // A plugin that fails is passed over, as upstream does: the work goes on without it.
+    Processes.request(rt.profile, rt.plugins[i], "middleware", params.done(), rt.hook_timeout) catch { e => {
+        std.sys.Stdio.eprintln("Plugin '${rt.plugins[i].key}' middleware $kind: ${scrubbed(rt.profile.redactions, e.message)}")
+        std.json.Value.Null
+    } }
+}
+
+/// What a plugin of this kind answers instead of the work, with its place in `by`, or what the plugins make of the
+/// result. Like an onion: the first one in is the last one to see the result, and who stands behind the one that
+/// answered never hears of the call.
+fn Runtime.execution(rt: Runtime, kind: str, input: std.json.Value) -> std.json.Value needs { Processes, std.sys.Stdio } {
+    let key = if kind == "llm_execution" { "response" } else { "result" }
+    let data = hermes.config.with_field(payload(kind, input), "middleware_schema_version", .Str("hermes.middleware.v1"))
+    if hermes.core.text_or(data, "phase", "") == "call" {
+        for n in 0..rt.middleware.len() {
+            let (name, i) = rt.middleware[n]
+            if name != kind || rt.asks_itself(i, kind, data) { continue }
+            let reply = rt.around(i, kind, data)
+            if field(reply, key) is .Null { continue }
+            return hermes.config.with_field(reply, "by", std.json.Value.from_u64(n))
+        }
+        return .Null
+    }
+    let end = hermes.core.uint_at(data, "by") ?? rt.middleware.len()
+    data = hermes.config.without_field(data, "by")
+    let changed = false
+    let n = std.num.min(end, rt.middleware.len())
+    while n > 0 {
+        n -= 1
+        let (name, i) = rt.middleware[n]
+        if name != kind || rt.asks_itself(i, kind, data) { continue }
+        let next = field(rt.around(i, kind, data), key)
+        if next is .Null { continue }
+        data = hermes.config.with_field(data, key, next)
+        changed = true
+    }
+    if changed { data } else { .Null }
+}
+
+/// The request in the format of OpenAI's chat, whatever the provider speaks.
+fn request_json(req: hermes.core.ModelRequest) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("model", req.model)
+    o.put("messages", messages_json(req.messages))
+    let tools: Vec<std.json.Value> = []
+    for t in req.tools {
+        let f = hermes.core.Obj.new()
+        f.text("name", t.name)
+        f.text("description", t.description)
+        f.put("parameters", t.parameters.clone())
+        let row = hermes.core.Obj.new()
+        row.text("type", "function")
+        row.put("function", f.done())
+        tools.push(row.done())
+    }
+    if !tools.is_empty() { o.list("tools", tools) }
+    if req.temperature is .Some(t) { o.float("temperature", t) }
+    if req.max_tokens is .Some(n) { o.uint("max_tokens", n) }
+    if req.effort is .Some(e) { o.text("reasoning_effort", e) }
+    for (k, v) in req.extra { o.put(k, v.clone()) }
+    o.done()
+}
+
+/// `req` as a plugin left it, or nothing when that is no request. Fields nobody here knows go into the body as they
+/// are. The model stays the one of the route.
+fn request_from(req: hermes.core.ModelRequest, before: std.json.Value, after: std.json.Value) -> Option<hermes.core.ModelRequest> {
+    let out = req.clone()
+    if field(after, "messages").encode() != field(before, "messages").encode() {
+        let rows: Vec<hermes.core.Message> = []
+        for v in hermes.core.items_at(after, "messages") { rows.push(hermes.core.Message.from_json(v) ?? return .None) }
+        if rows.is_empty() { return .None }
+        out.messages = rows
+    }
+    if field(after, "tools").encode() != field(before, "tools").encode() {
+        let tools: Vec<hermes.core.ToolSpec> = []
+        for v in hermes.core.items_at(after, "tools") {
+            let f = field(v, "function")
+            let name = hermes.core.text_or(f, "name", "")
+            let parameters = field(f, "parameters")
+            if name.is_empty() || !object(parameters) { return .None }
+            let spec = hermes.core.ToolSpec { name: name.clone(), description: "", parameters: .Null }
+            for t in req.tools { if t.name == name { spec = t.clone() } }
+            spec.description = hermes.core.text_or(f, "description", "")
+            spec.parameters = parameters
+            tools.push(spec)
+        }
+        out.tools = tools
+    }
+    out.temperature = field(after, "temperature").as_f64()
+    out.max_tokens = hermes.core.uint_at(after, "max_tokens")
+    out.effort = hermes.core.text_at(after, "reasoning_effort")
+    let extra: Vec<(str, std.json.Value)> = []
+    let known: Vec<str> = ["model", "messages", "tools", "temperature", "max_tokens", "reasoning_effort"]
+    hermes.core.each_field(after) { k, v => if !known.contains(k) { extra.push((k.clone(), v.clone())) } }
+    out.extra = extra
+    .Some(out)
+}
+
+/// The request after the `llm_request` plugins, and what they say they did.
+fn mediated_request(req: hermes.core.ModelRequest, shared: std.json.Value) -> (hermes.core.ModelRequest, std.json.Value) needs { hermes.core.Hooks, std.Log } {
+    if !hermes.core.Hooks.has("llm_request") { return (req.clone(), hermes.core.list([])) }
+    let before = request_json(req)
+    let reply = hermes.core.Hooks.invoke("llm_request", hermes.config.with_field(shared, "request", before))
+    let after = field(reply, "request")
+    if !object(after) { return (req.clone(), hermes.core.list([])) }
+    let .Some(changed) = request_from(req, before, after) else {
+        std.Log.log(.Warn, "hermes.plugins", "LLM request middleware answered no valid request; sending the request unmodified")
+        return (req.clone(), hermes.core.list([]))
+    }
+    (changed, field(reply, "middleware_trace"))
+}
+
+priv fn reply_json(r: hermes.core.ModelReply) -> std.json.Value {
+    hermes.config.with_field(r.message.to_json(), "finish_reason", .Str(finish_name(r.finish)))
+}
+
+/// A plugin's answer as the model's. Only an assistant speaks here.
+priv fn reply_from(v: std.json.Value) -> Option<hermes.core.ModelReply> {
+    let plain = if v.as_str() is .Some(text) { hermes.config.with_field(hermes.core.Obj.new().done(), "content", .Str(text.clone())) } else { v.clone() }
+    if !object(plain) { return .None }
+    let .Some(message) = hermes.core.Message.from_json(hermes.config.without_field(hermes.config.with_field(plain, "role", .Str("assistant")), "finish_reason")) else { return .None }
+    if message.plain().is_empty() && message.tool_calls.is_empty() { return .None }
+    let finish: hermes.core.Finish = if !message.tool_calls.is_empty() { .ToolCalls } else if hermes.core.text_or(plain, "finish_reason", "") == "length" { .Length } else { .Stop }
+    .Some(hermes.core.ModelReply { message, finish })
+}
+
+/// The request through the `llm_execution` plugins: one of them may answer in the model's place, and each it passed
+/// may change the answer. What was already streamed stays on the screen.
+fn mediated_send(req: hermes.core.ModelRequest, shared: std.json.Value, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply
+    needs { hermes.core.Model, hermes.core.Hooks } fails { hermes.core.ModelError } {
+    if !hermes.core.Hooks.has("llm_execution") { return hermes.core.Model.send(req, on)? }
+    let data = hermes.config.with_field(shared, "request", request_json(req))
+    let first = hermes.core.Hooks.invoke("llm_execution", hermes.config.with_field(data, "phase", .Str("call")))
+    let reply = match reply_from(field(first, "response")) {
+        .Some(given) => {
+            let text = given.message.plain()
+            if !text.is_empty() && !on(.Text { value: text }) { fail hermes.core.ModelError { kind: .Cancelled, message: "Stopped by the user" } }
+            data = hermes.config.with_field(data, "by", field(first, "by"))
+            given.clone()
+        },
+        .None => hermes.core.Model.send(req, on)?,
+    }
+    data = hermes.config.with_field(hermes.config.with_field(data, "phase", .Str("result")), "response", reply_json(reply))
+    if reply_from(field(hermes.core.Hooks.invoke("llm_execution", data), "response")) is .Some(changed) {
+        reply.message = changed.message.clone()
+        reply.finish = changed.finish
+    }
+    reply
+}
+
+priv fn result_from(v: std.json.Value) -> Option<(str, bool)> {
+    let value = field(v, "result")
+    if value is .Null { return .None }
+    .Some((value.as_str() ?? value.encode(), hermes.core.flag_at(v, "is_error") ?? false))
+}
+
+/// The call through the `tool_execution` plugins. Its arguments were checked before and stay as they are.
+fn mediated_call(name: str, args: std.json.Value, ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput
+    needs { hermes.core.Tools, hermes.core.Hooks, hermes.core.CommandGuard } {
+    if !hermes.core.Hooks.has("tool_execution") { return hermes.core.Tools.call(name, args, ctx) }
+    let data = hermes.config.with_field(call_payload(name, args, ctx).done(), "original_args", args)
+    let first = hermes.core.Hooks.invoke("tool_execution", hermes.config.with_field(data, "phase", .Str("call")))
+    let out = match result_from(first) {
+        .Some((text, failed)) => {
+            data = hermes.config.with_field(data, "by", field(first, "by"))
+            hermes.core.ToolOutput { text: hermes.core.CommandGuard.redact(text), is_error: failed }
+        },
+        .None => hermes.core.Tools.call(name, args, ctx),
+    }
+    if std.tasks.scope_cancelled() { return out }
+    data = hermes.config.with_field(hermes.config.with_field(data, "phase", .Str("result")), "result", .Str(hermes.core.CommandGuard.redact(out.text)))
+    data = hermes.config.with_field(data, "is_error", .Bool(out.is_error))
+    let last = hermes.core.Hooks.invoke("tool_execution", data)
+    if result_from(last) is .Some((text, failed)) {
+        out.text = hermes.core.CommandGuard.redact(text)
+        out.is_error = failed
+    }
+    out
+}
+
+priv fn kind_of_reason(reason: str) -> hermes.core.ModelErrorKind {
+    match reason {
+        "auth" | "auth_permanent" | "model_entitlement" | "region_blocked" | "upstream_blocked" => .Auth,
+        "billing" => .Billing,
+        "rate_limit" | "upstream_rate_limit" | "long_context_tier" => .RateLimit,
+        "overloaded" => .Overloaded,
+        "server_error" => .ServerError,
+        "timeout" => .Timeout,
+        "context_overflow" => .ContextOverflow,
+        "payload_too_large" => .PayloadTooLarge,
+        "model_not_found" => .ModelNotFound,
+        "provider_policy_blocked" | "data_policy_denied" | "content_policy_blocked" | "guardrail_blocked" => .ContentPolicy,
+        "incomplete_response" => .Malformed,
+        _ => .BadRequest,
+    }
+}
+
+/// Asks `transform_api_error_classification` what a failed request means before Hermes judges it by itself. Lay it over
+/// the wire of a turn, under the model that retries.
+pub layer JudgedErrors: hermes.llm.Wire needs { hermes.llm.Wire, hermes.core.Hooks, std.Log } {
+    fn send(target: hermes.llm.ResolvedRoute, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        hermes.llm.Wire.send(target, req, on) catch { raw => {
+            let e = raw.clone()
+            if e.kind == .Cancelled || !hermes.core.Hooks.has("transform_api_error_classification") { fail e }
+            // The body goes on with the error, so the key is taken out of both.
+            if !target.route.api_key.is_empty() { e.body = e.body.replace(target.route.api_key, "***") }
+            let said = if target.route.api_key.is_empty() { e.message.clone() } else { e.message.replace(target.route.api_key, "***") }
+            let body = hermes.llm.error_body(e)
+            let inner = field(body, "error")
+            let o = hermes.core.Obj.new()
+            o.text("provider", target.provider)
+            o.text("model", req.model)
+            if e.status == 0 { o.null("status_code") } else { o.uint("status_code", e.status.to_u64()) }
+            o.text("error_type", hermes.core.case_name("${e.kind}"))
+            o.text("error_code", hermes.core.text_or(inner, "code", hermes.core.text_or(body, "code", "")))
+            o.text("error_message", hermes.core.text_or(inner, "message", said))
+            o.put("error_body", if object(body) { body } else { hermes.core.Obj.new().done() })
+            o.uint("approx_tokens", messages_json(req.messages).encode().len() / 4)
+            o.uint("context_length", target.route.context_length)
+            o.uint("num_messages", req.messages.len())
+            let verdict = hermes.core.Hooks.invoke("transform_api_error_classification", o.done())
+            let .Some(reason) = hermes.core.text_at(verdict, "reason") else { fail e }
+            std.Log.log(.Info, "hermes.plugins", "API error classified by plugin hook: $reason (provider=${target.provider}, status=${e.status})")
+            e.kind = if (hermes.core.flag_at(verdict, "should_compress") ?? false) { .ContextOverflow } else { kind_of_reason(reason) }
+            e.reason = reason
+            let fallback = hermes.core.flag_at(verdict, "should_fallback")
+            // Who asks for the next route and says nothing about another try wants none, except where waiting or a shorter request is the cure.
+            let waits = ["rate_limit", "upstream_rate_limit", "overloaded", "thinking_signature", "long_context_tier", "context_overflow", "payload_too_large"].to_vec().contains(e.reason)
+            let retry = hermes.core.flag_at(verdict, "retryable")
+            if retry.is_none() && fallback == .Some(true) && !waits { retry = .Some(false) }
+            if retry == .Some(false) && waits && fallback != .Some(false) { retry = .None }
+            e.ruling = .Some(hermes.core.Ruling { retry, rotate: hermes.core.flag_at(verdict, "should_rotate_credential"), fallback })
+            if hermes.core.text_at(verdict, "message") is .Some(text) { e.message = text }
+            fail e
+        } }
+    }
+    fn reachable(target: hermes.llm.ResolvedRoute) -> Option<bool> { hermes.llm.Wire.reachable(target) }
+    fn return_delay_ms(hop: str) -> u64 { hermes.llm.Wire.return_delay_ms(hop) }
+    fn renewed_key(target: hermes.llm.ResolvedRoute) -> Option<str> { hermes.llm.Wire.renewed_key(target) }
+}

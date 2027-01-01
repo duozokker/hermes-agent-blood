@@ -46,11 +46,14 @@ priv fn run_review(move item: StartReview, cfg: hermes.learn.Config, state: std.
     needs { hermes.core.Model, hermes.core.Tools, hermes.core.Hooks, hermes.core.Front, std.sys.Fs, std.sys.Clock, std.sys.Process, hermes.skills.Runtime } {
     let StartReview { id, session, profile } = move item
     defer release_review(move session)
-    provide { ToChat(state, id) } { std.sync.Shared.with(session, { s => s.worker(profile, cfg) }) }
+    provide { ToChat(state, id) } { std.sync.Shared.with(session, { s => while s.step(profile, cfg) {} }) }
 }
 
 priv fn new_updates() -> std.sync.Channel<ReviewUpdate> { std.sync.Channel.unbounded<ReviewUpdate>() }
 priv fn close_updates(move q: std.sync.Channel<ReviewUpdate>) { std.sync.Channel.release(move q) }
+
+/// So many chats are reviewed at the same time; the others wait. Each of the crew keeps its thread.
+priv const REVIEWERS: u64 = 3
 
 /// Only another turn in the same conversation may supersede an in-flight review.
 layer GatewayReviews(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>): Background needs {
@@ -80,22 +83,21 @@ priv fn review_chats(updates: std.sync.Channel<ReviewUpdate>, pending: std.sync.
     hermes.skills.Runtime, std.tasks.Tasks,
 } {
     scope {
-        let crew = fork { hire(pending, cfg, state) }
+        let crew = fork { hire(pending, cfg, state, REVIEWERS) }
         supervise(updates, pending, cfg)
         pending.close()
         crew.join_ok()
     }
 }
 
-/// One of the crew. Its first chat makes it hire the next, so one is always free and there are never more than were once
-/// needed. Not a `fork` in a loop: with the layers of the gateway the build of the program refuses that one.
-priv fn hire(pending: std.sync.Channel<StartReview>, cfg: hermes.learn.Config, state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>) needs {
+/// One of the crew. Its first chat makes it hire the next, up to `places` in all. Not a `fork` in a loop: with the layers of the gateway the build of the program refuses that one.
+priv fn hire(pending: std.sync.Channel<StartReview>, cfg: hermes.learn.Config, state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, places: u64) needs {
     hermes.core.Model, hermes.core.Tools, hermes.core.Hooks, hermes.core.Front, std.sys.Fs, std.sys.Clock, std.sys.Process,
     hermes.skills.Runtime, std.tasks.Tasks,
 } {
     let first = pending.recv() ?? return
     scope {
-        let next = fork { hire(pending, cfg, state) }
+        let next = fork { if places > 1 { hire(pending, cfg, state, places - 1) } }
         run_review(move first, cfg, state)
         loop {
             let item = pending.recv() ?? break
@@ -105,7 +107,8 @@ priv fn hire(pending: std.sync.Channel<StartReview>, cfg: hermes.learn.Config, s
     }
 }
 
-/// Every chat has a session of its own until it is too old. Its work waits in `pending` for one of the crew.
+/// Every chat has a session of its own until it is too old. Each answered turn puts it in line for one of the crew, who finds
+/// out whether a review is due; a chat whose review is at work is looked at again by whoever does that.
 priv fn supervise(updates: std.sync.Channel<ReviewUpdate>, pending: std.sync.Channel<StartReview>, cfg: hermes.learn.Config)
     needs { std.sys.Clock } {
     let active: Vec<Reviewing> = []
@@ -128,28 +131,44 @@ priv fn supervise(updates: std.sync.Channel<ReviewUpdate>, pending: std.sync.Cha
             }
             i += 1
         }
-        if found { continue }
         let .Some((job, profile)) = update.finished else { continue }
+        if found {
+            for k in 0..active.len() { if active[k].id == update.id { line_up(pending, StartReview { id: update.id.clone(), session: active[k].session.share(), profile: profile.clone() }) } }
+            continue
+        }
         if !job.due.memory && !job.due.skills { continue }
         let session = std.sync.Shared.new(hermes.learn.Session.new())
         std.sync.Shared.with(session, { s => s.submit(job) })
         let start = StartReview { id: update.id.clone(), session: session.share(), profile: profile.clone() }
         active.push(Reviewing { id: update.id.clone(), session: move session, last: now })
-        match move pending.try_send(move start) {
-            .Ok(_) => {},
-            .Err(.Full(item)) => discard_start(move item),
-            .Err(.Closed(item)) => discard_start(move item),
-        }
+        line_up(pending, move start)
     }
     Vec.drain_with(move active) { move item => retire(move item) }
+}
+
+priv fn line_up(pending: std.sync.Channel<StartReview>, move start: StartReview) {
+    match move pending.try_send(move start) {
+        .Ok(_) => {},
+        .Err(.Full(item)) => discard_start(move item),
+        .Err(.Closed(item)) => discard_start(move item),
+    }
 }
 
 priv layer SlowReviews(started: std.sync.Channel<str>, ready: std.sync.Channel<bool>): hermes.core.SideModel {
     fn ask(_task: str, messages: Vec<hermes.core.Message>) -> str fails { hermes.core.ModelError } {
         let _ = started.send(messages[0].plain())
-        let _ = ready.recv_timeout(3000000000)
+        let _ = ready.recv_timeout(20000000000)
         "done"
     }
+}
+
+priv fn asks_review(name: str, profile: hermes.skills.Profile) needs { Background } {
+    Background.begin(name)
+    Background.review(hermes.learn.Job {
+        request: hermes.core.ModelRequest { model: "test", messages: [hermes.core.Message.text(.User, name)] }
+        ctx: hermes.core.ToolContext { session_id: name.clone(), call_id: "", workdir: "." }
+        due: hermes.learn.Scope { memory: true }
+    }, profile)
 }
 
 test "a pending review in one chat cannot cancel another chat's review" {
@@ -171,14 +190,19 @@ test "a pending review in one chat cannot cancel another chat's review" {
             defer ready.close()
             let profile = hermes.skills.Profile { home: "" }
             for name in ["alice", "bob"] {
-                Background.begin(name)
-                Background.review(hermes.learn.Job {
-                    request: hermes.core.ModelRequest { model: "test", messages: [hermes.core.Message.text(.User, name)] }
-                    ctx: hermes.core.ToolContext { session_id: name.clone(), call_id: "", workdir: "." }
-                    due: hermes.learn.Scope { memory: true }
-                }, profile)
-                assert started.recv_timeout(1500000000) is .Ok(id) && id == name
+                asks_review(name, profile)
+                assert started.recv_timeout(20000000000) is .Ok(id) && id == name
             }
+            // The crew is full with the third one. The rest waits for the first of them to end, and a chat comes round again.
+            for name in ["jürgen", "dora", "emil"] { asks_review(name, profile) }
+            assert started.recv_timeout(20000000000) is .Ok(id) && id == "jürgen" && started.recv_timeout(300000000) is .Err(_)
+            for name in ["dora", "emil"] {
+                let _ = ready.send(true)
+                assert started.recv_timeout(20000000000) is .Ok(next) && next == name
+            }
+            for _ in 0..3 { let _ = ready.send(true) }
+            asks_review("alice", profile)
+            assert started.recv_timeout(20000000000) is .Ok(again) && again == "alice"
         }
     }
 }

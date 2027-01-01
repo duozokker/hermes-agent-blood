@@ -41,6 +41,8 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
   it with `Sockets.Live` over AWS-LC, tests with `Sockets.Live` over `tls.Unaudited`. Set `local: true` only for a server the user configured.
 - Keep to three `fork`s in one function. With a fourth, `bl check` and the package's tests pass and the build of the program
   stops with "UseUninit: reading from an uninitialized or already-moved slot". Give one task two jobs, or split the function.
+  The same message comes from a second call of a function that takes a closure and asks it in a loop (`gateway_last_rounds` in
+  app/gateway_rounds.blood): give each such call a function of its own, or take no closure and let the caller loop.
   The same message comes from a `fork` in a loop that uses a closure parameter or a layer provided in that function. Put the loop in
   a function that takes the services with `needs`.
   Two `hermes.core.beside` in one function are refused the same way; give each a function of its own. `bl check` and the tests of the
@@ -86,6 +88,9 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
   the one that decides what to run. Only a run shows it: `blood crash: SIGSEGV … (possible stack overflow)`.
 - Open `std.sys.Signals` before the first `fork` of the program, guards and timers included. A thread that is there already takes the signal
   with its default action, and the program is gone without closing anything.
+- In a cancelled scope `IoChild.wait_within` and `std.tasks.sleep` answer at once. So "close its line, wait, then `abort`" kills a child that
+  was to clean up first, and a program ends in just such a scope. Give the work to the child and `detach` it when the wait brought no exit. Or wait
+  inside a `defer`: there Blood ignores the cancellation, and a wait lasts its full time.
 - `Dep.caps` must cover everything the dependency declares, its own dependencies included.
 - A package folder without a `.blood` source makes the whole workspace refuse. Add the manifest and a source together.
 - `bsqlite` has FTS5 and WAL, but no recursive CTE, `json_group_*`, right/full join or `ATTACH`.

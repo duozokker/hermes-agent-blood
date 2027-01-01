@@ -1,0 +1,559 @@
+/// The server on a machine behind `ssh`: finds Hermes there, starts `hermes serve` for this gateway alone, and ends what it
+/// started. What runs there is `sh`, as nothing else is sure to be there. Files, names and the format of the record are
+/// upstream's, whose programs may use the same machine.
+///
+/// A process there is ours only when its own arguments carry the word of our start; only then it is ever ended. A record
+/// somebody else wrote is left alone, and so is an install that is being updated.
+namespace hermes.gateways
+
+priv const FAR_DIR: str = "~/.hermes/desktop-ssh"
+/// A machine under load can take two minutes until its server answers.
+priv const READY_MS: u64 = 120_000
+priv const HEALTH_MS: u64 = 30_000
+priv const LOOK_MS: i64 = 750
+priv const PROBE_MS: u64 = 5_000
+/// A marker without the start of its process says nothing any more after this time.
+priv const MARKER_SECONDS: i64 = 1200
+
+/// `up`: whether a process runs, one that is only not yet collected does not. `born`: when it started, which tells it from
+/// a later one with the same number.
+priv const PROCESSES: str = r#"
+up() { kill -0 "$1" 2>/dev/null || return 1
+  if [ -r "/proc/$1/stat" ]; then z=$(cat "/proc/$1/stat" 2>/dev/null); z=${z##*") "}; else z=$(ps -o stat= -p "$1" 2>/dev/null); fi
+  case "$z" in Z*|"") return 1;; esac; }
+born() { if [ -r "/proc/$1/stat" ]; then b=$(cat "/proc/$1/stat" 2>/dev/null); b=${b##*") "}; set -- $b; echo "linux:${20}"
+  else echo "darwin:$(LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null)"; fi; }
+"#
+
+/// A machine whose Hermes was found.
+priv struct Far {
+    link: Link
+    /// Where it keeps its things, and the home of the user.
+    home: str
+    user_home: str
+    hermes: str = ""
+    version: str = ""
+    profile: str
+    owner: str
+}
+
+/// What the record on the machine says about the server there.
+priv enum Record {
+    Nothing,
+    /// Somebody else's, or broken, and what is wrong with it.
+    Foreign { why: str },
+    Ours { doc: std.json.Value },
+}
+
+/// A server that answers through its tunnel.
+priv struct Served { here: u16, there: u64, pid: u64, token: str, word: str, reused: bool }
+
+priv fn sh_word(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// A path of the machine as one word of `sh`; `~/` is the home there.
+priv fn far_path(path: str) -> str fails { Error } {
+    if path.is_empty() { fail ssh_failed("unknown", "Remote path must not be empty.") }
+    if path.contains("\n") || path.contains("\r") || path.contains("\0") { fail ssh_failed("unknown", "Unsafe remote path: contains NUL or newline.") }
+    if path == "~" { return "\"$$HOME\"" }
+    if path.starts_with("~/") { return "\"$$HOME\"${sh_word(path[1..])}" }
+    if !path.starts_with("/") { fail ssh_failed("unknown", "Remote path must be absolute or start with ~/: \"$path\"") }
+    sh_word(path)
+}
+
+priv fn owner_dir(owner: str) -> str { "$FAR_DIR/$owner" }
+priv fn record_path(owner: str) -> str { "$FAR_DIR/$owner/backend.lock.json" }
+priv fn log_path(owner: str, word: str) -> str { "$FAR_DIR/$owner/$word.log" }
+priv fn token_path(owner: str, word: str) -> str { "$FAR_DIR/$owner/$word.token" }
+/// The machine never keeps the token itself.
+priv fn token_mark(token: str) -> str { let all = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(token).view_of())); all[..32].clone() }
+
+priv fn is_hex_of(text: str, n: u64) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) && !(text.byte(i) >= 'a' && text.byte(i) <= 'f') { return false } }
+    text.len() == n
+}
+
+/// Runs one program of the machine that may hang, and ends it there: ending `ssh` here would leave it behind.
+priv fn watched(command: str) -> str {
+    "set -m 2>/dev/null; ($command) </dev/null & w=$$!; set +m 2>/dev/null; (sleep 15 </dev/null >/dev/null 2>&1; kill -9 -- -$$w 2>/dev/null; kill -9 $$w 2>/dev/null) & g=$$!; wait $$w; r=$$?; kill $$g 2>/dev/null; wait $$g 2>/dev/null; exit $$r"
+}
+
+/// Finds the home and the program there. `asked` is the path the user gave, which is then the only one that counts.
+priv fn look_around(link: Link, owner: str, asked: str, profile: str) -> Far needs { std.sys.Process, std.sys.Env } fails { Error } {
+    link.system()?
+    let homes = link.exec(r#"printf '%s\n' "${HERMES_HOME:-$HOME/.hermes}" "$HOME""#) catch { _ => fail ssh_failed("transient-transport-error", "Could not resolve the remote Hermes home.") }
+    let lines = homes.trim().split("\n")
+    let home = (lines.get(0) ?? "").trim().clone()
+    while home.ends_with("/") && home.len() > 1 { home = home[..home.len() - 1].clone() }
+    if !home.starts_with("/") || home.contains("..") || !all_of(home, "._/+-") { fail ssh_failed("unknown", "Unsafe remote Hermes home.") }
+    let far = Far { link: link.clone(), home, user_home: (lines.get(1) ?? "").trim().clone(), profile: clean_profile(profile), owner: owner.clone() }
+    let _ = wait_for_update(far)?
+    if !asked.is_empty() {
+        let word = far_path(asked)?
+        if link.exec("[ -f $word ] && [ -x $word ] && echo OK || true")?.trim() != "OK" {
+            fail ssh_failed("hermes-not-found", "The Hermes path set for this connection is not an executable on the remote host: \"$asked\". It must be the full path to the remote `hermes` binary, or blank to auto-detect.")
+        }
+        far.hermes = asked.clone()
+    } else {
+        let found = link.exec(r#"c=$(bash -lc 'command -v hermes' </dev/null 2>/dev/null | tail -n 1)
+for p in "$c" "$HOME/.local/bin/hermes" /usr/local/bin/hermes "$HOME/.hermes/hermes-agent/venv/bin/hermes"; do
+  case "$p" in /*) if [ -f "$p" ] && [ -x "$p" ]; then printf '%s\n' "$p"; break; fi;; esac
+done"#)?
+        far.hermes = found.trim().clone()
+        if far.hermes.is_empty() { fail ssh_failed("hermes-not-found", "Hermes is not installed on the remote host (no `hermes` executable found). Install it there, or set the Hermes path explicitly on the connection.") }
+    }
+    far.version = first_of(((link.exec(watched("${far_path(far.hermes)?} --version 2>&1")) ?? "").trim().split("\n").get(0) ?? "").trim(), 200)
+    far
+}
+
+/// The profile as the command line there takes it; a name that is none is left out.
+priv fn clean_profile(name: str) -> str {
+    let out = std.text.ascii_lower_str(name.trim())
+    if hermes.config.is_profile_id(out) { out } else { "" }
+}
+
+/// Says whether Hermes runs on the machine at all: some are only there for tools.
+priv fn has_hermes(link: Link) -> Option<bool> needs { std.sys.Process, std.sys.Env } {
+    let said = link.exec(r#"h="${HERMES_HOME:-$HOME/.hermes}"; if bash -lc "command -v hermes" >/dev/null 2>&1 || [ -x "$HOME/.local/bin/hermes" ] || [ -x /usr/local/bin/hermes ] || [ -d "$h/hermes-agent" ] || [ -e "$h/config.yaml" ]; then echo HERMES_PRESENT; else echo HERMES_ABSENT; fi"#) ?? ""
+    match last_line(said) { "HERMES_PRESENT" => .Some(true), "HERMES_ABSENT" => .Some(false), _ => .None }
+}
+
+// An update of the install there.
+
+priv fn updating(message: str) -> Error { ssh_failed("update-in-progress", message) }
+
+priv fn marker_of(home: str) -> str {
+    let parts = home.split("/")
+    let root = if parts.len() > 2 && parts[parts.len() - 2] == "profiles" { home[..home.len() - "/profiles/".len() - parts[parts.len() - 1].len()].clone() } else { home.clone() }
+    "$root/.hermes-update-in-progress"
+}
+
+/// The processes a marker names and when it was made: one or two, each with its start when it says it. `.None` for a text
+/// that is no marker.
+priv fn marker_owners(text: str) -> Option<(i64, Vec<(u64, Option<i64>)>)> {
+    let lines: Vec<str> = []
+    for line in text.replace("\u{FEFF}", "").split("\n") { lines.push(line.trim().clone()) }
+    if lines.len() < 2 || !all_digits(lines[0]) || !all_digits(lines[1]) { return .None }
+    let pid = std.text.parse_u64(lines[0]) ?? return .None
+    let since = std.text.parse_i64(lines[1]) ?? return .None
+    if pid > 4294967295 { return .None }
+    let out = [(pid, start_in(lines.get(2) ?? ""))].to_vec()
+    for i in 3..lines.len() {
+        if !lines[i].starts_with("delegate:") { continue }
+        let rest = lines[i]["delegate:".len()..].clone()
+        let parts = rest.split(" ")
+        let other: Option<u64> = try std.text.parse_u64(parts[0])
+        if parts.len() == 2 && other is .Some(n) && n <= 4294967295 { if start_in(parts[1]) is .Some(at) { out.push((n, .Some(at))); break } }
+    }
+    .Some((since, out))
+}
+
+priv fn all_digits(text: str) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    !text.is_empty()
+}
+
+/// The whole seconds of `ct:<seconds>`.
+priv fn start_in(text: str) -> Option<i64> {
+    if !text.starts_with("ct:") { return .None }
+    let number = text["ct:".len()..].clone()
+    let whole = number.split(".")[0].clone()
+    let out: Option<i64> = try std.text.parse_i64(whole)
+    out
+}
+
+/// `Fri Jan  1 10:00:00 2027` in seconds.
+priv fn seconds_of(start: str) -> Option<i64> {
+    let parts: Vec<str> = []
+    for p in start.split_whitespace() { parts.push(p.clone()) }
+    if parts.len() != 5 || parts[1].len() != 3 { return .None }
+    let month = ("JanFebMarAprMayJunJulAugSepOctNovDec".find(parts[1]) ?? return .None) / 3 + 1
+    let day = std.time.parse_date("${parts[4]}-${if month < 10 { "0" } else { "" }}$month-${if parts[2].len() == 1 { "0" } else { "" }}${parts[2]}") ?? return .None
+    let clock: Vec<i64> = []
+    for n in parts[3].split(":") { clock.push(std.text.parse_i64(n) ?? return .None) }
+    if clock.len() != 3 { return .None }
+    .Some(std.time.days_from_civil(day) * 86400 + clock[0] * 3600 + clock[1] * 60 + clock[2])
+}
+
+/// Goes on only when nobody changes the install on the machine. Answers the text of a marker whose processes are gone: it
+/// is left there, and the start accepts this very text.
+priv fn wait_for_update(far: Far) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let cannot = updating("Could not prove that the remote Hermes install is clear for SSH startup.")
+    let marker = far_path(marker_of(far.home))?
+    let got = far.link.exec("m=$marker\n[ -e \"$$m\" ] || [ -L \"$$m\" ] || { echo ABSENT; exit 0; }\n[ -r \"$$m\" ] || exit 3\ndate +%s; head -c 4097 \"$$m\"") catch { _ => fail cannot.clone() }
+    if got.trim() == "ABSENT" { return "" }
+    let unreadable = updating("The remote Hermes update marker is unreadable, malformed, or locked; refusing SSH startup.")
+    let cut = got.find("\n") ?? fail unreadable.clone()
+    let now = std.text.parse_i64(got[..cut].trim()) ?? fail unreadable.clone()
+    let text = got[cut + 1..].clone()
+    if text.len() > 4096 { fail unreadable.clone() }
+    let (since, owners) = marker_owners(text) ?? fail unreadable.clone()
+    for (pid, started) in owners {
+        // 0 means every process of a group to `kill`, never one.
+        if pid == 0 { continue }
+        let script = "p=$pid\n$PROCESSES\nif up \"$$p\"; then :; elif ps -p \"$$p\" >/dev/null 2>&1; then case \"$$(ps -o stat= -p \"$$p\")\" in Z*) echo GONE; exit 0;; esac; else echo GONE; exit 0; fi\necho \"HERE $$(LC_ALL=C TZ=UTC0 ps -o lstart= -p \"$$p\" 2>/dev/null)\""
+        let said = (far.link.exec(script) catch { _ => fail cannot.clone() }).trim().clone()
+        if said == "GONE" { continue }
+        let actual: Option<i64> = if said.starts_with("HERE") { seconds_of(said["HERE".len()..]) } else { .None }
+        let is_it = match (started, actual) { (.Some(a), .Some(b)) => (a - b).abs() <= 2, _ => now - since <= MARKER_SECONDS }
+        if is_it { fail updating("Remote Hermes update process $pid is still running; SSH startup is paused.") }
+    }
+    if is_checkout_held(far, marker) catch { _ => fail cannot.clone() } { fail updating("A process the remote Hermes update started still holds the install; SSH startup is paused.") }
+    text
+}
+
+/// Whether a process still holds the lock updates take on the program's own folder. Where nothing can tell, it is held.
+priv fn is_checkout_held(far: Far, marker: str) -> bool needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let program = if far.hermes.is_empty() { "''" } else { far_path(far.hermes)? }
+    far.link.exec("m=$marker; e=$program\n${r#"
+lock_of() { d="$1/.git"
+  if [ -f "$d" ]; then g=$(sed -n 's/^gitdir: *//p' "$d" | head -n 1); case "$g" in "") echo "$1/.hermes-update.lock"; return;; /*) d=$g;; *) d="$1/$g";; esac
+  elif [ ! -d "$d" ]; then echo "$1/.hermes-update.lock"; return; fi
+  if [ -f "$d/commondir" ]; then c=$(head -n 1 "$d/commondir"); case "$c" in /*) d=$c;; *) d="$d/$c";; esac; fi
+  echo "$d/hermes-update.lock"; }
+r=""; if [ -n "$e" ]; then while [ -L "$e" ]; do t=$(readlink "$e"); case "$t" in /*) e=$t;; *) e="$(dirname "$e")/$t";; esac; done; r=$(dirname "$(dirname "$(dirname "$e")")"); fi
+for root in "$(dirname "$m")/hermes-agent" "$r"; do
+  [ -n "$root" ] || continue; l=$(lock_of "$root"); [ -e "$l" ] || continue
+  if command -v flock >/dev/null 2>&1; then flock -n "$l" true || { echo HELD; exit 0; }
+  elif command -v lockf >/dev/null 2>&1; then lockf -k -s -t 0 "$l" true || { echo HELD; exit 0; }
+  else echo HELD; exit 0; fi
+done
+echo FREE"#}")?.trim() != "FREE"
+}
+
+// The record of the server there.
+
+priv fn parse_record(raw: str, owner: str) -> Record {
+    if raw.trim().is_empty() { return .Nothing }
+    let doc = std.json.Value.parse(raw.trim()) ?? return .Foreign { why: "unparseable-json" }
+    if !doc.is_object() { return .Foreign { why: "non-object" } }
+    if hermes.core.uint_at(doc, "schemaVersion") != .Some(2) { return .Foreign { why: "schema-version ${field(doc, "schemaVersion").encode()}" } }
+    let pid = hermes.core.uint_at(doc, "pid") ?? 0
+    if pid < 1 || pid > 4194304 { return .Foreign { why: "malformed-pid" } }
+    // Port 0 is a server that is still starting.
+    if (hermes.core.uint_at(doc, "port") ?? 65536) > 65535 { return .Foreign { why: "malformed-port" } }
+    let word = hermes.core.text_or(doc, "spawnNonce", "")
+    if hermes.core.text_or(doc, "ownershipId", "") != owner || !is_hex_of(word, 16) { return .Foreign { why: "ownership-mismatch" } }
+    if !is_hex_of(hermes.core.text_or(doc, "tokenFingerprint", ""), 32) { return .Foreign { why: "malformed-token-fingerprint" } }
+    // Our own, of a version that spoke differently.
+    if hermes.core.uint_at(doc, "protocolVersion") != .Some(1) { return .Nothing }
+    if hermes.core.text_or(doc, "logPath", "") != log_path(owner, word) { return .Foreign { why: "log-path-mismatch" } }
+    for key in ["profile", "hermesPath", "hermesHome", "logPath", "startedAt"] {
+        if !(hermes.core.text_at(doc, key) is .Some(t) && t.len() <= 4096) { return .Foreign { why: "malformed-field $key" } }
+    }
+    if hermes.core.text_at(doc, "creationTime") is .Some(t) && !t.is_empty() && !t.starts_with("linux:") && !t.starts_with("darwin:") { return .Nothing }
+    .Ours { doc }
+}
+
+priv fn read_record(far: Far) -> Record needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let path = far_path(record_path(far.owner))?
+    let raw = far.link.exec("if [ ! -e $path ]; then exit 0; fi; cat $path") catch { _ => fail ssh_failed("transient-transport-error", "Could not read the SSH backend ownership record.") }
+    parse_record(raw, far.owner)
+}
+
+/// Over the line, not in the arguments, which everybody on the machine can read.
+priv fn write_record(far: Far, doc: std.json.Value) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let (dir, path) = (far_path(owner_dir(far.owner))?, far_path(record_path(far.owner))?)
+    let _ = far.link.exec("umask 077; d=$dir; t=\"$$d/.$$$$.lock.tmp\"; mkdir -p \"$$d\" && cat > \"$$t\" && mv -f \"$$t\" $path", .Some(doc.encode()))?
+}
+
+priv fn drop_file(far: Far, path: str) needs { std.sys.Process, std.sys.Env } { let _ = try far.link.exec("rm -f ${far_path(path) ?? return}") }
+
+/// When the process `pid` of the machine started, and its arguments; `.None` when it does not run.
+priv fn far_process(far: Far, pid: u64) -> Option<(str, Vec<str>)> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    if pid < 2 { return .None }
+    let script = "p=$pid\n$PROCESSES\n${r#"up "$p" || { echo GONE; exit 0; }
+born "$p"
+if [ -r "/proc/$p/cmdline" ]; then tr '\000' '\n' < "/proc/$p/cmdline"; else echo LINE; ps -ww -o command= -p "$p"; fi; echo END"#}"
+    for round in 0..3 {
+        if round > 0 { std.sys.Clock.sleep(std.time.millis(500)) }
+        let said = far.link.exec(script) catch { _ => fail ssh_failed("transient-transport-error", "Could not verify the SSH backend process.") }
+        let lines: Vec<str> = []
+        for line in said.split("\n") { lines.push(line.clone()) }
+        while !lines.is_empty() && lines[lines.len() - 1].is_empty() { let _ = try lines.pop() }
+        if lines.len() == 1 && lines[0] == "GONE" { return .None }
+        // An answer that broke off is none.
+        if lines.len() < 2 || lines[lines.len() - 1] != "END" { continue }
+        return .Some((lines[0].clone(), [lines[i].clone() for i in 1..lines.len() - 1]))
+    }
+    fail ssh_failed("transient-transport-error", "Could not verify the SSH backend process.")
+}
+
+/// Whether `args` are those of the server `doc` records: started by this gateway, with the word of that very start.
+priv fn is_ours(args: Vec<str>, doc: std.json.Value, far: Far) -> bool {
+    let word = hermes.core.text_or(doc, "spawnNonce", "")
+    let token = token_path(far.owner, word).replace("~/", "${far.user_home}/")
+    let words = args.clone()
+    // `ps` joins the arguments with spaces, so the one path that may have some is taken together first.
+    if args.len() == 2 && args[0] == "LINE" {
+        words = []
+        for w in args[1].replace(token, "TOKEN-FILE").split_whitespace() { words.push(if w == "TOKEN-FILE" { token.clone() } else { w.clone() }) }
+    }
+    let profile = hermes.core.text_or(doc, "profile", "")
+    let (serves, isolated, owners, tokens, profiles): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    for i in 0..words.len() {
+        let (next, is_value) = (words.get(i + 1) ?? "", i > 0 && words[i - 1] == "--profile")
+        match words[i] {
+            // A profile may be called like the command.
+            "serve" => if !is_value { serves += 1 },
+            "--isolated" => if serves == 1 { isolated += 1 } else { return false },
+            "--ssh-owner-nonce" => if serves == 1 && next == word { owners += 1 } else { return false },
+            "--ssh-session-token-file" => if serves == 1 && next == token { tokens += 1 } else { return false },
+            "--profile" => if serves == 0 && next == profile { profiles += 1 } else { return false },
+            _ => (),
+        }
+    }
+    is_hex_of(word, 16) && serves == 1 && isolated == 1 && owners == 1 && tokens == 1 && profiles == (if profile.is_empty() { 0 } else { 1 })
+}
+
+/// Ends the process `pid` of the machine when it is still the one that started at `born`: kindly first, then for good.
+priv fn end_far_process(far: Far, pid: u64, born: str) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    // 0 and 1 stand for a whole group and for the first process of the machine.
+    if pid < 2 || !(born.starts_with("linux:") || born.starts_with("darwin:")) { return }
+    let script = "p=$pid; b=${sh_word(born)}\n$PROCESSES\n${r#"is_it() { up "$p" && [ "$(born "$p")" = "$b" ]; }
+is_it || exit 0
+kill "$p" 2>/dev/null; i=0
+while is_it; do i=$((i+1)); [ "$i" -ge 50 ] && break; sleep 0.1; done
+is_it || exit 0
+kill -9 "$p" 2>/dev/null; i=0
+while is_it; do i=$((i+1)); [ "$i" -ge 20 ] && exit 1; sleep 0.1; done"#}"
+    let _ = far.link.exec(script) catch { _ => fail ssh_failed("transient-transport-error", "Could not terminate the stale SSH backend.") }
+}
+
+/// Ends the server of a record when it is provably ours, and forgets the record.
+priv fn clear_record(far: Far, doc: std.json.Value) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let pid = hermes.core.uint_at(doc, "pid") ?? 0
+    if far_process(far, pid)? is .Some((born, args)) { if is_ours(args, doc, far) { end_far_process(far, pid, born)? } }
+    let word = hermes.core.text_or(doc, "spawnNonce", "")
+    drop_file(far, log_path(far.owner, word))
+    drop_file(far, token_path(far.owner, word))
+    drop_file(far, record_path(far.owner))
+}
+
+/// Ends the server this gateway has on the machine. A tunnel that closes does not end it: it was started to stay.
+priv fn end_far_serve(far: Far) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    if read_record(far)? is .Ours { doc } { clear_record(far, doc)? }
+}
+
+// Starting one.
+
+/// The start as one command, so that a second client never sees a machine without a record and starts another one beside
+/// this. It holds the lock updates take, where the machine has `flock`; without it, a marker that came in between ends the
+/// new server again. Prints the process, or `EXISTING` when one of ours runs.
+priv const START: str = r#"umask 077
+still() { if [ -e "$marker" ] || [ -L "$marker" ]; then [ -n "$dead" ] && [ "$(cat "$marker" 2>/dev/null)" = "$dead" ]; else return 0; fi; }
+mkdir -p "$(dirname "$marker")" "$dir"
+if command -v flock >/dev/null 2>&1; then
+  ( umask 022; : >>"$marker.lock" ) 2>/dev/null
+  if [ -w "$marker.lock" ]; then exec 9>>"$marker.lock"; else exec 9<"$marker.lock"; fi
+  i=0; while ! flock -n 9; do i=$((i+1)); [ "$i" -ge 100 ] && { echo BUSY; exit 0; }; sleep 0.1; done
+fi
+still || { echo BUSY; exit 0; }
+room="$dir/.connect.lock"; lock="$dir/backend.lock.json"
+i=0; while ! mkdir "$room" 2>/dev/null; do
+  o=$(cat "$room/owner" 2>/dev/null); o=${o%%:*}
+  case "$o" in ""|0|1|*[!0-9]*) ;; *) kill -0 "$o" 2>/dev/null || { rm -rf "$room"; continue; };; esac
+  i=$((i+1)); [ "$i" -ge 100 ] && { echo BUSY; exit 0; }; sleep 0.05
+done
+printf '%s:%s' "$$" "$word" > "$room/owner"
+trap 'rm -rf "$room"' EXIT
+if [ -f "$lock" ]; then
+  old=$(sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' "$lock" | head -n 1)
+  case "$old" in ""|0|1|*[!0-9]*) ;; *) if up "$old"; then rm -f "$token"; echo EXISTING; exit 0; fi;; esac
+  rm -f "$lock"
+fi
+set -- "$program"; [ -n "$profile" ] && set -- "$@" --profile "$profile"
+child=$("$(command -v setsid || echo nohup)" sh -c 'exec 9>&-; ulimit -n 65536 2>/dev/null || true; unset HERMES_DESKTOP_DEV_SERVER; l=$1; shift
+exec env HERMES_DESKTOP=1 "$@" </dev/null >>"$l" 2>&1 & echo $!' hermes-serve "$log" "$@" serve --isolated --host 127.0.0.1 --port 0 --ssh-session-token-file "$token" --ssh-owner-nonce "$word")
+case "$child" in ""|0|1|*[!0-9]*) echo FAILED; exit 0;; esac
+still || { kill "$child" 2>/dev/null; echo BUSY; exit 0; }
+b=$(born "$child")
+printf '%s' "$record" | sed "s/\"__PID__\"/$child/; s/__BORN__/$b/" > "$lock.$word.tmp" && mv -f "$lock.$word.tmp" "$lock" || { kill "$child" 2>/dev/null; echo FAILED; exit 0; }
+echo "$child""#
+
+/// The token goes over the line into a file only the user there can read, which the server deletes once it has it.
+priv const KEEP_TOKEN: str = r#"umask 077; mkdir -p "$dir" || exit 1
+[ ! -L "$dir" ] && [ -O "$dir" ] && chmod 700 "$dir" || { echo "unsafe token directory" >&2; exit 1; }
+find "$dir" -name '????????????????.token' -type f -mmin +60 -exec rm -f {} + 2>/dev/null
+set -C; cat > "$token""#
+
+priv fn new_record(far: Far, word: str, token: str) -> std.json.Value needs { std.sys.Clock } {
+    let o = hermes.core.Obj.new()
+    o.uint("schemaVersion", 2)
+    for (key, value) in [
+        ("ownershipId", far.owner.clone()), ("spawnNonce", word.clone()), ("profile", far.profile.clone()), ("hermesPath", far.hermes.clone()), ("hermesHome", far.home.clone())
+        ("logPath", log_path(far.owner, word)), ("tokenFingerprint", token_mark(token)), ("devServer", ""), ("startedAt", std.time.format_rfc3339(std.sys.Clock.wall())), ("creationTime", "__BORN__"), ("pid", "__PID__")
+    ] { o.text(key, value) }
+    o.uint("port", 0)
+    o.uint("protocolVersion", 1)
+    o.done()
+}
+
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { Error } { std.enc.hex_str(std.sys.Random.bytes(n) catch { _ => fail ssh_failed("unknown", "This machine gives no random numbers.") }) }
+
+/// Starts a server there. Answers its record, or nothing when one of ours is there already.
+priv fn start_far(far: Far, token: str) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Error } {
+    let program = far_path(far.hermes)?
+    let knows = far.link.exec("h=\"$$( (${watched("$program serve --help 2>&1")}) )\"; case \"$$h\" in *ssh-session-token-file*) ;; *) echo NO; exit 0;; esac; case \"$$h\" in *ssh-owner-nonce*) echo YES;; *) echo NO;; esac")?
+    if !knows.trim().ends_with("YES") { fail ssh_failed("update-required", "The remote Hermes install does not support --ssh-session-token-file and --ssh-owner-nonce. Update Hermes on the remote host.") }
+    let word = random_hex(8)?
+    let places = "dir=${far_path(owner_dir(far.owner))?}; token=${far_path(token_path(far.owner, word))?}; log=${far_path(log_path(far.owner, word))?}\n"
+    let _ = far.link.exec("$places$KEEP_TOKEN", .Some(token.clone()))?
+    let started = try begin_far(far, token, word, places)
+    if started is .Err(e) { drop_file(far, token_path(far.owner, word)); fail e.clone() }
+    started.ok() ?? .None
+}
+
+priv fn begin_far(far: Far, token: str, word: str, places: str) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let dead = wait_for_update(far)?
+    // `$(…)` of the shell drops the ends of lines, too.
+    while dead.ends_with("\n") { dead = dead[..dead.len() - 1].clone() }
+    let record = new_record(far, word, token)
+    let names = "marker=${far_path(marker_of(far.home))?}; dead=${sh_word(dead)}; program=${far_path(far.hermes)?}; word=$word; profile=${sh_word(far.profile)}; record=${sh_word(record.encode())}\n"
+    let said = last_line(far.link.exec("$places$names$PROCESSES$START")?)
+    if said == "BUSY" { fail updating("The remote Hermes install is being changed; SSH startup is paused.") }
+    if said == "EXISTING" { return .None }
+    let pid = std.text.parse_u64(said) ?? fail ssh_failed("spawn-failed", "Failed to launch the remote Hermes serve (no pid returned).")
+    .Some(hermes.config.with_field(hermes.config.with_field(record, "pid", std.json.Value.from_u64(pid)), "creationTime", .Str("")))
+}
+
+/// The port in what the server printed: `HERMES_BACKEND_READY port=4100`.
+priv fn ready_port(text: str) -> Option<u64> {
+    for mark in ["HERMES_BACKEND_READY port=", "HERMES_DASHBOARD_READY port="] {
+        let at = text.find(mark) ?? continue
+        if at > 0 && (std.text.is_ascii_alnum(text.byte(at - 1)) || text.byte(at - 1) == '_') { continue }
+        let (from, n) = (at + mark.len(), at + mark.len())
+        while n < text.len() && std.text.is_ascii_digit(text.byte(n)) { n += 1 }
+        let port: Option<u64> = try std.text.parse_u64(text[from..n])
+        if port is .Some(p) && p > 0 && p <= 65535 { return .Some(p) }
+    }
+    .None
+}
+
+/// A profile that is not there is the one reason the user can do something about.
+priv fn why_it_ended(text: str) -> Error {
+    let lower = std.text.ascii_lower_str(text)
+    if (try lower.find("error: profile '")) is .Ok(at) {
+        let rest = text[at + "error: profile '".len()..].clone()
+        let end: Option<u64> = try rest.find("' does not exist")
+        if end is .Some(n) {
+            let name = first_of(rest[..n].clone(), 64)
+            let how = (rest.split("Create it with: ").get(1) ?? "").split("\n")[0].trim().clone()
+            let hint = if how.is_empty() { "." } else { " or create it with: ${first_of(how, 200)}" }
+            return ssh_failed("spawn-failed", "The remote Hermes profile '$name' does not exist. Select an existing remote profile$hint")
+        }
+    }
+    ssh_failed("spawn-failed", "Remote Hermes serve exited before announcing its port.")
+}
+
+priv fn wait_for_port(far: Far, doc: std.json.Value) -> u64 needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let log = far_path(hermes.core.text_or(doc, "logPath", ""))?
+    let script = "p=${hermes.core.uint_at(doc, "pid") ?? 0}\n$PROCESSES\ngrep -aE 'HERMES_(BACKEND|DASHBOARD)_READY port=[0-9]+' $log 2>/dev/null | head -n 1; tail -c 4000 $log 2>/dev/null; echo; if up \"$$p\"; then echo UP; else echo GONE; fi"
+    let timer = std.time.Timer.start()
+    let silent: u64 = 0
+    while timer.elapsed_ms() < READY_MS {
+        match (try far.link.exec(script)) {
+            .Ok(said) => {
+                silent = 0
+                if said.trim().ends_with("GONE") { fail why_it_ended(said) }
+                if ready_port(said) is .Some(port) { return port }
+            },
+            .Err(e) => { silent += 1; if silent > 3 { fail e.clone() } },
+        }
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+    fail ssh_failed("ready-timeout", "Timed out waiting for the remote Hermes serve to announce its port (${READY_MS / 1000}s).")
+}
+
+priv fn far_address(here: u16) -> str { "http://127.0.0.1:$here" }
+
+priv fn is_healthy(here: u16) -> bool needs { http.Client } {
+    match send(Call { url: "${far_address(here)}/api/health", wait_ms: PROBE_MS }) { .Ok(a) => a.status == 200 && field(json_of(a), "ok") == .Bool(true), .Err(_) => false }
+}
+
+/// Whether the server behind the tunnel is the one of this start and its program is whole. `.None` when it cannot be told.
+priv fn proves_itself(here: u16, token: str, word: str) -> Option<bool> needs { http.Client } {
+    let a = match send(Call { url: "${far_address(here)}/api/ssh/ownership", headers: [(SESSION_HEADER, token.clone())], wait_ms: PROBE_MS }) { .Ok(a) => a.clone(), .Err(_) => return .None }
+    if a.status == 401 || a.status == 403 || a.status == 404 { return .Some(false) }
+    if a.status >= 400 { return .None }
+    let doc = json_of(a)
+    .Some(field(doc, "ok") == .Bool(true) && hermes.core.text_or(doc, "sshOwnerNonce", "") == word && hermes.core.uint_at(doc, "protocolVersion") == .Some(1) && field(doc, "runtimeIntact") != .Bool(false))
+}
+
+/// Takes the server of `doc` again when it is ours, was started the same way and knows `token`; else ends it.
+priv fn take_again(far: Far, doc: std.json.Value, token: str) -> Option<Served> needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net } fails { Error } {
+    let (pid, port, word) = (hermes.core.uint_at(doc, "pid") ?? 0, hermes.core.uint_at(doc, "port") ?? 0, hermes.core.text_or(doc, "spawnNonce", ""))
+    let is_same = port > 0 && !token.is_empty() && hermes.core.text_or(doc, "tokenFingerprint", "") == token_mark(token)
+        && hermes.core.text_or(doc, "profile", "") == far.profile && hermes.core.text_or(doc, "hermesPath", "") == far.hermes
+        && hermes.core.text_or(doc, "hermesHome", "") == far.home && hermes.core.text_or(doc, "devServer", "").is_empty()
+    let _ = wait_for_update(far)?
+    if is_same && far_process(far, pid)? is .Some((_, args)) && is_ours(args, doc, far) {
+        let here = far.link.forward(port)?
+        match proves_itself(here, token, word) {
+            .Some(true) => return .Some(Served { here, there: port, pid, token: token.clone(), word, reused: true }),
+            .Some(false) => far.link.drop_forward(here, port),
+            .None => { far.link.drop_forward(here, port); fail ssh_failed("transient-transport-error", "Could not verify the existing SSH backend.") },
+        }
+    }
+    clear_record(far, doc)?
+    .None
+}
+
+/// Starts a server, opens the tunnel to it and lets it prove itself. `.None` when another connection started one meanwhile.
+priv fn start_new(far: Far, had: str) -> Option<Served> needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } fails { Error } {
+    let token = random_hex(32)?
+    let Some(doc) = start_far(far, token)? else {
+        if had.is_empty() { fail ssh_failed("remote-ownership-contended", "Another SSH connection owns this remote serve; a session token is required to reuse it.") }
+        wait_for_other(far)?
+        return .None
+    }
+    let way: (u16, u64) = (0, 0)
+    let done = try {
+        let there = wait_for_port(far, doc)?
+        let here = far.link.forward(there)?
+        way = (here, there)
+        let timer = std.time.Timer.start()
+        while !is_healthy(here) {
+            if timer.elapsed_ms() > HEALTH_MS { fail ssh_failed("ready-timeout", "The forwarded remote serve never answered /api/health (${HEALTH_MS / 1000}s).") }
+            std.sys.Clock.sleep(std.time.millis(250))
+        }
+        let word = hermes.core.text_or(doc, "spawnNonce", "")
+        if proves_itself(here, token, word) != .Some(true) { fail ssh_failed("spawn-failed", "The remote serve on the announced port did not prove it is ours.") }
+        // The record there has the start of the process already; only the port is new.
+        match read_record(far)? {
+            .Ours { doc: now } if hermes.core.text_or(now, "spawnNonce", "") == word => write_record(far, hermes.config.with_field(now, "port", std.json.Value.from_u64(there)))?,
+            _ => fail ssh_failed("remote-ownership-contended", "The remote serve kept changing owners while connecting."),
+        }
+        Served { here, there, pid: hermes.core.uint_at(doc, "pid") ?? 0, token: token.clone(), word, reused: false }
+    }
+    match done {
+        .Ok(s) => .Some(s.clone()),
+        .Err(e) => {
+            if way.0 > 0 { far.link.drop_forward(way.0, way.1) }
+            // What cannot be proven to be ours now keeps its record, and the next attempt sees to it.
+            clear_record(far, doc) ?? ()
+            fail e.clone()
+        },
+    }
+}
+
+priv fn wait_for_other(far: Far) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < READY_MS {
+        match read_record(far)? { .Ours { doc } => if (hermes.core.uint_at(doc, "port") ?? 0) > 0 { return }, _ => return }
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+    fail ssh_failed("spawn-failed", "Timed out waiting for a concurrent SSH connection to publish its backend.")
+}
+
+/// A server on the machine that is this gateway's own, with a tunnel to it. `token` is the one of an earlier connection.
+priv fn serve_there(far: Far, token: str) -> Served needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } fails { Error } {
+    for _ in 0..3 {
+        match read_record(far)? {
+            .Foreign { why } => fail ssh_failed("remote-lockfile-skew", "The remote ownership record ${record_path(far.owner)} does not match this Hermes build ($why). It was probably written by a different build sharing this remote, or the file is corrupt. Refusing to reap or overwrite it. If nothing else uses this remote, delete that file there and reconnect."),
+            .Ours { doc } => if take_again(far, doc, token)? is .Some(s) { return s.clone() },
+            .Nothing => (),
+        }
+        if start_new(far, token)? is .Some(s) { return s.clone() }
+    }
+    fail ssh_failed("remote-ownership-contended", "The remote serve kept changing owners while connecting.")
+}

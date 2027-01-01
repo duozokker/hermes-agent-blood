@@ -1,0 +1,311 @@
+/// Machines behind SSH: an `ssh` of the test's own stands first in PATH. It runs what it is given in another home on this
+/// machine, and a server beside it answers at the near end of each tunnel.
+namespace hermes.gateways
+
+/// Writes down each call; `refuse`, `system` and `forward` beside it change or tell what it does.
+priv const FAKE_SSH: str = r#"#!/bin/sh
+w=$(dirname "$(dirname "$0")"); echo "$*" >> "$w/calls"; op=""
+stop() { printf 'GET /stop HTTP/1.1\r\n\r\n' > /dev/null; bash -c "exec 3<>/dev/tcp/127.0.0.1/$1; printf 'GET /stop HTTP/1.1\r\n\r\n' >&3; cat <&3" >/dev/null 2>&1; }
+while [ $# -gt 0 ]; do case "$1" in
+  -O) op=$2; shift 2;; -L) spec=$2; shift 2;; -M) op=master; shift;;
+  -o) case "$2" in ControlPath=*) sock=${2#ControlPath=};; esac; shift 2;;
+  -p|-i) shift 2;; --) shift; break;; *) shift;;
+esac; done
+case "$op" in
+  check) [ -e "$sock" ]; exit;;
+  master) [ -f "$w/refuse" ] && { cat "$w/refuse" >&2; exit 255; }; : > "$sock"; exit 0;;
+  forward) p=${spec#127.0.0.1:}; echo "${p%%:*}" > "$w/forward"; i=0
+    while [ "$(cat "$w/listens" 2>/dev/null)" != "${p%%:*}" ] && [ $i -lt 500 ]; do i=$((i+1)); sleep 0.02; done; exit 0;;
+  cancel) p=${spec#127.0.0.1:}; stop "${p%%:*}"; exit 0;;
+  exit) rm -f "$sock"; exit 0;;
+esac
+printf 'Welcome to the build box'
+[ "$2" = "uname -s" ] && [ -f "$w/system" ] && { cat "$w/system"; exit 0; }
+exec env -u HERMES_HOME HOME="$w/far" sh -c "$2""#
+
+/// Takes its token as `hermes serve` does, tells a port and stays.
+priv const FAKE_HERMES: str = r#"#!/bin/sh
+case "$*" in --version) echo "Hermes 9.9"; exit;; *--help*) echo "--ssh-session-token-file PATH --ssh-owner-nonce NONCE"; exit;; esac
+[ -f "$HOME/broken" ] && { cat "$HOME/broken"; exit 1; }
+echo "$*" > "$HOME/started"
+while [ $# -gt 0 ]; do case "$1" in --ssh-session-token-file) mv "$2" "$HOME/token";; --ssh-owner-nonce) printf %s "$2" > "$HOME/nonce";; esac; shift; done
+echo "noise HERMES_BACKEND_READY port=43210"
+while :; do sleep 0.2; done"#
+
+priv fn write_program(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+    let cmd = std.sys.command("chmod")
+    cmd.args = ["+x", path.clone()]
+    let _ = std.sys.Process.run_status(cmd)?
+}
+
+/// The near ends of the tunnels, one after the other, until the file `over` is there.
+priv fn near_ends(w: str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    while !(std.sys.Fs.exists("$w/over") ?? true) {
+        let want: Option<u64> = try std.text.parse_u64((std.sys.Fs.read_text("$w/forward") ?? "").trim())
+        let Some(port) = want else { std.sys.Clock.sleep(std.time.millis(20)); continue }
+        std.sys.Fs.remove("$w/forward") ?? ()
+        let .Ok(listener) = try std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 16 }) else { continue }
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.write_text("$w/listens", "$port") ?? ()
+        loop {
+            let .Ok(fd) = try std.sys.Net.accept(listener) else { break }
+            defer std.sys.Net.close_quiet(move fd)
+            let text = heard_from(fd)
+            let target = (text.split(" ").get(1) ?? "").clone()
+            let key = header_of(text, "x-hermes-session-token")
+            let is_in = !key.is_empty() && key == (std.sys.Fs.read_text("$w/far/token") ?? "")
+            let answer = if target == "/api/health" { sent("200 OK", r#"{"ok":true}"#) }
+                else if !is_in { sent("401 Unauthorized", "{}") }
+                else if target == "/api/ssh/ownership" { sent("200 OK", "{\"ok\":true,\"protocolVersion\":1,\"sshOwnerNonce\":\"${std.sys.Fs.read_text("$w/far/nonce") ?? ""}\"}") }
+                else { sent("200 OK", r#"{"version":"9.9"}"#) }
+            std.sys.Net.send(fd, std.bytes.of_str(answer).view_of()) ?? ()
+            if target == "/stop" { break }
+        }
+    }
+}
+
+priv fn new_held() -> std.sync.Mutex<Held> { std.sync.Mutex.new<Held>(Held.new()) }
+priv fn forget_held(move held: std.sync.Mutex<Held>) { let _ = std.sync.Mutex.into_inner(move held) }
+
+/// The machine as a test sees it, past the fake `ssh`.
+priv fn far_here(w: str, owner: str) -> Far {
+    Far { link: Link { exe: "$w/bin/ssh", host: "box", socket: "$w/s.sock" }, home: "$w/far/.hermes", user_home: "$w/far", hermes: "$w/far/.local/bin/hermes", profile: "", owner: owner.clone() }
+}
+
+priv fn why_of<T>(r: Result<T, Error>) -> str { match r { .Ok(_) => "ok", .Err(e) => "${e.why}|${e.message}" } }
+
+/// Runs the steps called `name`, with the fake programs in place.
+priv fn on_far(w: str, name: str) -> Vec<str>
+    needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net } fails { Error, std.sys.IoError, std.Malformed } {
+    write_program("$w/bin/ssh", FAKE_SSH)?
+    write_program("$w/far/.local/bin/hermes", FAKE_HERMES)?
+    std.sys.Fs.make_dir_all("$w/here")?
+    let env = std.sys.EnvMap.from([("PATH", "$w/bin:/usr/bin:/bin"), ("HOME", "$w/here")])?
+    scope {
+        let ends = fork { near_ends(w) }
+        let steps = provide { std.sys.Env.Fixed(env) } { if name == "tunnel" { try tunnel_steps(w) } else { try refused_steps(w) } }
+        let _ = try std.sys.write_text("$w/over", "")
+        ends.join_ok()
+        match steps { .Ok(s) => s.clone(), .Err(e) => fail Error { kind: e.kind, message: e.message.clone(), why: e.why.clone() } }
+    }
+}
+
+priv const BOX_ROW: str = r#"{"kind":"ssh","label":"Box","host":"box.example","user":"me","port":2222,"keyPath":"/k/id","remoteProfile":"work"}"#
+
+priv fn tunnel_steps(w: str) -> Vec<str>
+    needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net } fails { Error } {
+    let root = "$w/here"
+    let out: Vec<str> = []
+    let _ = save(root, obj(BOX_ROW))?
+    let held = new_held()
+    defer forget_held(move held)
+    let owner = owner_of(root, "box")?
+    let far = far_here(w, owner)
+    let record = "$w/far/.hermes/desktop-ssh/$owner/backend.lock.json"
+    out.push(tunnel_state(held, root, "box")?.encode())
+    let first = open_tunnel(held, root, "box")?
+    let pid = hermes.core.uint_at(first, "pid") ?? 0
+    let port = hermes.core.uint_at(first, "localPort") ?? 0
+    out.push(first.encode().replace("$pid", "<pid>").replace("$port", "<port>"))
+    out.push(probe(held, root, "box", "")?.encode().replace("$port", "<port>"))
+    // 3: what lies there, and what was seen on the way.
+    let token = std.sys.Fs.read_text("$w/far/token") ?? ""
+    let doc = std.json.Value.parse(std.sys.Fs.read_text(record) ?? "") ?? .Null
+    out.push("${hermes.core.uint_at(doc, "port") ?? 0} ${hermes.core.uint_at(doc, "pid") == .Some(pid)} ${hermes.core.text_or(doc, "profile", "")} ${hermes.core.text_or(doc, "creationTime", "").starts_with("linux:")} ${hermes.core.text_or(doc, "tokenFingerprint", "") == token_mark(token)} ${parse_record(doc.encode(), owner) is .Ours}")
+    let calls = std.sys.Fs.read_text("$w/calls") ?? ""
+    out.push("${is_hex_of(token, 64)} ${calls.contains(token)} ${doc.encode().contains(token)} ${(std.sys.Fs.exists("$w/far/${token_path(owner, hermes.core.text_or(doc, "spawnNonce", ""))[2..]}") ?? true)}")
+    out.push((std.sys.Fs.read_text("$w/far/started") ?? "").trim().replace("$w/far", "<far>").replace(owner, "<owner>").replace(hermes.core.text_or(doc, "spawnNonce", "?"), "<word>"))
+    // 6: the connection is lost. The server there knows its token, so it is used again.
+    std.sys.Fs.remove(link_of(root, find(root, "box")?, owner)?.socket) ?? ()
+    let again = open_tunnel(held, root, "box")?
+    out.push("${hermes.core.uint_at(again, "pid") == .Some(pid)} ${field(again, "reused").encode()} ${hermes.core.uint_at(again, "localPort") == .Some(port)}")
+    // 7: another process of ours does not know it, so it ends that server and starts its own.
+    hang_up("http://127.0.0.1:${hermes.core.uint_at(again, "localPort") ?? 0}")
+    let later = new_held()
+    defer forget_held(move later)
+    let other = open_tunnel(later, root, "box")?
+    let new = hermes.core.uint_at(other, "pid") ?? 0
+    out.push("${new != pid} ${field(other, "reused").encode()} ${far_process(far, pid)? is .None} ${far_process(far, new)? is .Some(_)}")
+    // 8: a request of the page gets the address and the token.
+    out.push("${target(later, root, "box")?.token.len()}")
+    out.push("${close_tunnel(later, "box")?} ${close_tunnel(later, "box")?} ${far_process(far, new)? is .None} ${std.sys.Fs.exists(record) ?? true} ${tunnel_state(later, root, "box")?.encode()}")
+    // 10: a server that is not ours any more is not missed.
+    close_tunnels(held)
+    out.push(tunnel_state(held, root, "box")?.encode())
+    out
+}
+
+test "a gateway behind SSH gets a server of its own, is used again with its token, and leaves nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.Unaudited } { provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        let tmp = std.r#test.TempDir.with_prefix("ssh")?
+        defer tmp.close_quiet()
+        let s = on_far(tmp.path(), "tunnel")?
+        assert s[0] == r#"{"connected":false}"#
+        assert s[1] == r#"{"connected":true,"localPort":<port>,"remotePort":43210,"pid":<pid>,"reused":false,"hermesVersion":"Hermes 9.9","host":"box.example"}"#
+        assert s[2] == r#"{"ok":true,"baseUrl":"http://127.0.0.1:<port>","version":"9.9"}"#
+        assert s[3] == "43210 true work true true true" && s[4] == "true false false false"
+        assert s[5] == "--profile work serve --isolated --host 127.0.0.1 --port 0 --ssh-session-token-file <far>/.hermes/desktop-ssh/<owner>/<word>.token --ssh-owner-nonce <word>"
+        assert s[6] == "true true false" && s[7] == "true false true true" && s[8] == "64"
+        assert s[9] == r#"true false true false {"connected":false}"# && s[10] == r#"{"connected":false}"#
+        let first = (std.sys.Fs.read_text("${tmp.path()}/calls")?).lines()[0].clone()
+        assert first.starts_with("-O check -o ControlPath=") && first.ends_with(" -p 2222 -o IdentitiesOnly=yes -i /k/id -- me@box.example")
+        assert first.contains(" -o ControlMaster=auto -o ControlPersist=300 -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ExitOnForwardFailure=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes")
+    } }
+}
+
+/// What keeps a tunnel from opening. Every step leaves the machine as it was.
+priv fn refused_steps(w: str) -> Vec<str>
+    needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net } fails { Error } {
+    let root = "$w/here"
+    let out: Vec<str> = []
+    let _ = save(root, obj(r#"{"kind":"ssh","label":"Box","host":"box","agentExec":true}"#))?
+    let _ = save(root, obj(r#"{"kind":"remote","label":"Far","url":"http://h:1","token":"t"}"#))?
+    let held = new_held()
+    defer forget_held(move held)
+    let owner = owner_of(root, "box")?
+    out.push("${why_of(try open_tunnel(held, root, "far"))} ${why_of(try tunnel_state(held, root, "nobody"))} ${close_tunnel(held, "box")?}")
+    for text in ["@@@ REMOTE HOST IDENTIFICATION HAS CHANGED! @@@ Permission denied", "me@box: Permission denied (publickey).", "# Tailscale SSH requires an additional check.\n# To authenticate, visit: https://login.tailscale.com/a/secret1", "ssh: connect to host box port 22: Connection refused", ""] {
+        std.sys.write_text("$w/refuse", text) ?? ()
+        out.push(why_of(try open_tunnel(held, root, "box")))
+    }
+    std.sys.Fs.remove("$w/refuse") ?? ()
+    std.sys.write_text("$w/system", "MINGW64_NT\n") ?? ()
+    out.push(why_of(try open_tunnel(held, root, "box")))
+    std.sys.Fs.remove("$w/system") ?? ()
+    // 7: an update of the install there, by a process that runs, by one that is gone, and a text that says neither.
+    let marker = "$w/far/.hermes/.hermes-update-in-progress"
+    std.sys.Fs.make_dir_all("$w/far/.hermes") ?? ()
+    for text in ["${std.sys.Process.pid()}\n${seconds()}\n", "half a marker", "4194303\n${seconds()}\nct:12.5\ndelegate:${std.sys.Process.pid()} ct:${seconds()}.5\n"] {
+        std.sys.write_text(marker, text) ?? ()
+        out.push(why_of(try open_tunnel(held, root, "box")).replace("${std.sys.Process.pid()}", "<pid>"))
+    }
+    out.push("${std.sys.Fs.exists("$w/far/started") ?? true}")
+    // 11: somebody else's record stays as it is.
+    std.sys.Fs.remove(marker) ?? ()
+    let record = "$w/far/.hermes/desktop-ssh/$owner/backend.lock.json"
+    std.sys.Fs.make_dir_all("$w/far/.hermes/desktop-ssh/$owner") ?? ()
+    std.sys.write_text(record, r#"{"schemaVersion":3,"pid":1}"#) ?? ()
+    out.push(why_of(try open_tunnel(held, root, "box")).replace(owner, "<owner>"))
+    out.push(std.sys.Fs.read_text(record) ?? "")
+    std.sys.Fs.remove(record) ?? ()
+    // 13: a server that ends at once, beside a marker whose process is gone; both leave no record.
+    std.sys.write_text(marker, "4194303\n${seconds()}\n") ?? ()
+    std.sys.write_text("$w/far/broken", "Error: Profile 'wörk' does not exist. Create it with: hermes profile create wörk\n") ?? ()
+    out.push(why_of(try open_tunnel(held, root, "box")))
+    out.push("${std.sys.Fs.exists(record) ?? true} ${std.sys.Fs.exists(marker) ?? false} ${(std.sys.Fs.list("$w/far/.hermes/desktop-ssh/$owner") ?? []).len()}")
+    // 15: no Hermes at all, and then a path that is none.
+    std.sys.Fs.remove("$w/far/.local/bin/hermes") ?? ()
+    out.push("${why_of(try open_tunnel(held, root, "box"))} ${field(find(root, "box")?, "agentToolsOnly").encode()}")
+    let _ = save(root, obj(r#"{"id":"box","kind":"ssh","label":"Box","host":"box","remoteHermesPath":"~/nowhere/hermes"}"#))?
+    out.push(why_of(try open_tunnel(held, root, "box")))
+    out
+}
+
+test "a changed host key, a wanted password, an update and somebody else's record each end the attempt with a reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.Unaudited } { provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        let tmp = std.r#test.TempDir.with_prefix("ssh")?
+        defer tmp.close_quiet()
+        let s = on_far(tmp.path(), "refused")?
+        assert s[0] == "|\"Far\" is not an SSH connection. |No connection with id \"nobody\". false"
+        assert s[1].starts_with("host-key-changed|The host key for box has CHANGED") && s[2].starts_with("auth-failed|SSH authentication to box failed.")
+        assert s[3].starts_with("interactive-auth|") && !s[3].contains("secret1") && s[4].starts_with("unreachable|Could not reach box over SSH.") && s[5].starts_with("unreachable|")
+        assert s[6] == "unsupported-platform|Unsupported remote platform \"Welcome to the build boxMINGW64_NT\". Gateway SSH connections support Linux and macOS remote hosts."
+        assert s[7] == "update-in-progress|Remote Hermes update process <pid> is still running; SSH startup is paused."
+        assert s[8] == "update-in-progress|The remote Hermes update marker is unreadable, malformed, or locked; refusing SSH startup."
+        assert s[9].starts_with("update-in-progress|") && s[10] == "false"
+        assert s[11].starts_with("remote-lockfile-skew|The remote ownership record ~/.hermes/desktop-ssh/<owner>/backend.lock.json does not match this Hermes build (schema-version 3).") && s[12] == r#"{"schemaVersion":3,"pid":1}"#
+        assert s[13] == "spawn-failed|The remote Hermes profile 'wörk' does not exist. Select an existing remote profile or create it with: hermes profile create wörk"
+        assert s[14] == "false true 0"
+        assert s[15].starts_with("hermes-not-found|Hermes is not installed on the remote host") && s[15].ends_with(" true")
+        assert s[16].starts_with("hermes-not-found|The Hermes path set for this connection is not an executable on the remote host: \"~/nowhere/hermes\".")
+    } }
+}
+
+test "an SSH target never turns into an option, and a password behind the host is not repeated" {
+    for (host, user, port) in [("-oProxyCommand=x", "", 22u64), ("ssh box", "", 22), ("10,0,0,1", "", 22), ("box\u{7}", "", 22), ("box", "-l", 22), ("box", "a@b", 22), ("box", "a b", 22), ("box", "", 0), ("box", "", 70000), ("", "", 22), ("ho$$t", "", 22), ("bäx", "", 22)] {
+        assert (try check_link(Link { exe: "ssh", host: host.clone(), user: user.clone(), port, socket: "/c" })) is .Err(_)
+    }
+    for host in ["box.example", "10.0.0.1", "fe80::1%eth0", "::1", "my_host-1"] { check_link(Link { exe: "ssh", host: host.clone(), socket: "/c" })? }
+    assert !why_of(try check_link(Link { exe: "ssh", host: "box:hunter2", socket: "/c" })).contains("hunter2")
+    assert (try check_link(Link { exe: "ssh", host: "box", key: "-oFoo", socket: "/c" })) is .Err(_) && (try check_link(Link { exe: "ssh", host: "box", key: "/k\n", socket: "/c" })) is .Err(_)
+    assert socket_dir("/srv/h") == "/srv/h/gateway-ssh" && socket_dir("/srv/${"d".repeat(120)}").starts_with(SHORT_DIR) && socket_dir("/srv/${"d".repeat(120)}").len() + SOCKET_TAIL <= SOCKET_MAX
+    let a = socket_of("/c", "o", "me", "box", 22, "/k")
+    assert a == socket_of("/c", "o", "me", "box", 22, "/k") && a != socket_of("/c", "o", "me", "box", 22, "/k2") && a != socket_of("/c", "p", "me", "box", 22, "/k") && a.len() == "/c/0123456789abcdef.sock".len()
+}
+
+priv const WORD: str = "fedcba9876543210"
+
+priv fn sample(more: str = "", value: std.json.Value = .Null) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.uint("schemaVersion", 2)
+    for (key, text) in [("ownershipId", "0123456789abcdef0123456789abcdef"), ("spawnNonce", WORD), ("profile", ""), ("hermesPath", "~/bin/hermes"), ("hermesHome", "/h/.hermes"), ("logPath", log_path("0123456789abcdef0123456789abcdef", WORD)), ("tokenFingerprint", token_mark("t")), ("devServer", ""), ("startedAt", "2026-01-01T00:00:00Z")] { o.text(key, text) }
+    for (key, n) in [("pid", 4242u64), ("port", 5555), ("protocolVersion", 1)] { o.uint(key, n) }
+    if more.is_empty() { o.done() } else { hermes.config.with_field(o.done(), more, value) }
+}
+
+priv fn record_kind(text: str) -> str { match parse_record(text, "0123456789abcdef0123456789abcdef") { .Nothing => "nothing", .Foreign { .. } => "foreign", .Ours { .. } => "ours" } }
+
+test "a broken or foreign record is never taken for none, and only the very arguments of a start prove that it is ours" {
+    assert record_kind(sample().encode()) == "ours"
+    for text in ["{trunc", "[]", sample("schemaVersion", std.json.Value.from_u64(3)).encode(), sample("pid", .Str("4242")).encode(), sample("pid", std.json.Value.from_u64(0)).encode(), sample("port", std.json.Value.from_u64(70000)).encode(), sample("ownershipId", .Str("f")).encode(), sample("spawnNonce", .Str("xyz")).encode(), sample("tokenFingerprint", .Str("raw")).encode(), sample("logPath", .Str("~/else.log")).encode(), sample("startedAt", .Null).encode()] { assert record_kind(text) == "foreign" }
+    for text in ["", "  \n", sample("protocolVersion", std.json.Value.from_u64(0)).encode(), sample("creationTime", .Str("windows:1")).encode()] { assert record_kind(text) == "nothing" }
+    let far = far_here("/w", "0123456789abcdef0123456789abcdef")
+    let token = "/w/far/.hermes/desktop-ssh/${far.owner}/$WORD.token"
+    let line = "/w/it's bin/hermes serve --isolated --host 127.0.0.1 --port 0 --ssh-session-token-file $token --ssh-owner-nonce $WORD"
+    assert is_ours(["LINE", line.clone()].to_vec(), sample(), far)
+    let named = line.replace("hermes serve", "hermes --profile serve serve")
+    assert is_ours(["LINE", named.clone()].to_vec(), sample("profile", .Str("serve")), far) && !is_ours(["LINE", named].to_vec(), sample(), far)
+    for other in [line.replace(WORD, "0011223344556677"), line.replace(" --isolated", ""), line.replace(token, "/else"), line.replace(" serve", ""), "$line --ssh-owner-nonce $WORD", "tail -f $token"] { assert !is_ours(["LINE", other.clone()].to_vec(), sample(), far) }
+}
+
+test "no process is ended for an id that stands for a group or the first process, or without its start" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ssh")?
+        defer tmp.close_quiet()
+        write_program("${tmp.path()}/bin/ssh", FAKE_SSH)?
+        let far = far_here(tmp.path(), "o")
+        for (pid, born) in [(0u64, "linux:1"), (1, "linux:1"), (4242, "")] { end_far_process(far, pid, born)? }
+        assert far_process(far, 0)? is .None && far_process(far, 1)? is .None
+        assert !std.sys.Fs.exists("${tmp.path()}/calls")?
+        // The same number, started at another time, is somebody else.
+        let child = std.sys.command("sleep")
+        child.args = ["600"]
+        let other = std.sys.spawn_io(child, std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move other)
+        let pid = other.pid().to_u64()
+        end_far_process(far, pid, "linux:1")?
+        let found = far_process(far, pid)?
+        end_far_process(far, pid, match found { .Some((born, _)) => born.clone(), .None => "" })?
+        let after = far_process(far, pid)?
+        assert found is .Some((_, args)) && args.len() == 2 && args[1] == "600" && after is .None
+    }
+}
+
+priv fn printed_by(text: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", text.clone()]
+    (std.sys.Process.run_status(cmd) catch { _ => return "nothing" }).stdout.clone()
+}
+
+test "what a far server prints and what an update leaves are read letter by letter" {
+    assert ready_port("boot\nHERMES_DASHBOARD_READY port=4100\n") == .Some(4100) && ready_port("partial line HERMES_BACKEND_READY port=4200") == .Some(4200)
+    assert ready_port("XHERMES_DASHBOARD_READY port=4300") is .None && ready_port("HERMES_DASHBOARD_READY port=") is .None && ready_port("grüße 🙂") is .None
+    assert seconds_of("Fri Jan  1 10:00:00 2027") == .Some(1798797600) && seconds_of("Fr 1 Jän 10:00 2027") is .None
+    assert marker_owners("12\n34\nct:5.25\ndelegate:77 ct:8.5\n") is .Some((34, owners)) && owners.len() == 2 && owners[0].0 == 12 && owners[0].1 == .Some(5) && owners[1].0 == 77 && owners[1].1 == .Some(8)
+    assert marker_owners("12") is .None && marker_owners("-1\n3") is .None && marker_owners("99999999999\n3") is .None && marker_owners("ä\n3") is .None
+    assert marker_of("/h/.hermes/profiles/work") == "/h/.hermes/.hermes-update-in-progress" && marker_of("/h/.hermes") == "/h/.hermes/.hermes-update-in-progress"
+    assert clean_profile(" Work ") == "work" && clean_profile("a b") == "" && clean_profile("-x") == ""
+    assert far_path("~/a b/$$c")? == "\"$$HOME\"'/a b/$$c'"
+    for path in ["", "relative/hermes", "~user/x", "/a\nb"] { assert (try far_path(path)) is .Err(_) }
+    assert unframed("Linux\n") == "Linux\n" && unframed("hi\n$OUT_BEGIN\nx\ny\n\n$OUT_END\n") == "x\ny\n" && unframed("hi\r\n$OUT_BEGIN\r\nx\r\n$OUT_END\r\n") == "x"
+    provide { std.sys.Host } {
+        // Any text comes through the quotes of both shells as it was.
+        let script = "printf '<%s>' 'a\\n\\\\b%z ä🙂!' \\\n  \"$$(echo q)\" \"it's\""
+        assert unframed(printed_by("printf banner; ${framed(script)}")) == printed_by(script)
+        assert !framed(script).contains("\n")
+        // A program that hangs is ended there.
+        assert printed_by("(${watched("echo hi")})").trim() == "hi"
+    }
+}

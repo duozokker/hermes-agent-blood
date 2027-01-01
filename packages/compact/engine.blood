@@ -28,24 +28,94 @@ fn engine_rows(before: Vec<hermes.core.Message>, after: Vec<hermes.core.Message>
     .Ok(out)
 }
 
+/// How large the request is that goes out next, which an engine hears: what the provider counted for an earlier one and the
+/// rows since, or the estimate of all of it. Never 0, or an engine would leave a resumed conversation as long as it is.
+fn State.sized(mut s: State, req: hermes.core.ShrinkRequest) -> u64 {
+    let rows = req.messages
+    if req.used > 0 {
+        // The count covers everything in front of the reply it came with.
+        let at = rows.len()
+        while at > 0 && rows[at - 1].role != .Assistant { at -= 1 }
+        s.reading = if at > 0 { req.used } else { 0 }
+        s.covers = at.saturating_sub(1)
+    }
+    if s.reading == 0 || s.covers > rows.len() { return request_tokens(rows, req.tools) }
+    s.reading + messages_tokens(rows.slice(s.covers, rows.len()))
+}
+
+/// The request as the engine hears of it.
+priv fn measured(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>, req: hermes.core.ShrinkRequest) -> hermes.core.ShrinkRequest needs { Guards } {
+    let state = resume(memory, req)
+    state.follow(req.model)
+    let size = state.sized(req)
+    remember(memory, req.session_id, state)
+    hermes.core.ShrinkRequest { used: size, ..req.clone() }
+}
+
+/// After a fold the old count says nothing about what is left. `rows` are what the next rest has to outgrow.
+priv fn count_fold(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>, session_id: str, rows: Vec<hermes.core.Message>) -> u64 {
+    let state = recall(memory, session_id)
+    state.compactions += 1
+    if !rows.is_empty() { state.left = messages_tokens(rows) }
+    state.reading = 0
+    state.covers = 0
+    remember(memory, session_id, state)
+    state.compactions
+}
+
+/// Notes that another program made its own copy of the conversation shorter. The rows here stay as they are.
+pub fn folded_elsewhere(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>, session_id: str) { let _ = count_fold(memory, session_id, []) }
+
+/// What a turn says that begins after `compression.idle_compact_after_seconds` without a word, when there is enough to fold.
+priv fn opened_after_rest(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>, req: hermes.core.ShrinkRequest) -> Option<str> needs { hermes.core.Settings, Guards, std.sys.Clock } {
+    let rows = req.messages
+    if req.used > 0 || rows.is_empty() || rows[rows.len() - 1].role != .User { return .None }
+    let policy = Policy.load(req.model, req.provider, req.window, .None)
+    policy.idle_floor = 0
+    let state = resume(memory, req)
+    state.idle_due(req, policy).map({ move due => resumed_line(due) })
+}
+
 /// Lets the chosen engine decide and fold. Without one, and for a fold it fails at, the compactor below does the work.
 /// Put it over `Folding.In` with the same `memory`.
 pub layer EngineFolding(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>): hermes.core.Compactor
-    needs { hermes.core.Compactor, hermes.core.ContextEngine, hermes.core.Insights, hermes.core.Settings, hermes.core.Front, hermes.core.CommandGuard, History, Guards }
+    needs { hermes.core.Compactor, hermes.core.ContextEngine, hermes.core.Insights, hermes.core.Settings, hermes.core.Front, hermes.core.CommandGuard, History, Guards, std.sys.Clock }
 {
     /// It gave back nothing shorter: this turn does not ask it again between requests.
     let spent: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    /// The user has heard in this turn that its choice could not be sent.
+    let told: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn selects() -> bool { hermes.core.ContextEngine.selects() }
+
+    fn select(req: hermes.core.ShrinkRequest) -> Vec<hermes.core.Message> {
+        let trouble = ""
+        match (try hermes.core.ContextEngine.select(measured(memory, req))) {
+            .Ok(.None) => return req.messages.clone(),
+            .Ok(.Some(chosen)) => match engine_rows(req.messages, chosen) { .Ok(rows) => return rows.clone(), .Err(why) => trouble = why.clone() },
+            .Err(e) => trouble = e.message.clone(),
+        }
+        let is_news = told.with { mut t => { let first = !t; t = true; first } }
+        if is_news && !hermes.core.Front.stopped() {
+            hermes.core.Front.emit(.Notice("⚠ Context engine '${hermes.core.ContextEngine.chosen()}' could not choose the messages to send: ${hermes.core.CommandGuard.redact(hermes.core.clip(trouble, 300))}. The whole conversation is sent."))
+        }
+        req.messages.clone()
+    }
 
     fn shrink(req: hermes.core.ShrinkRequest) -> hermes.core.Shrunk {
         let name = hermes.core.ContextEngine.chosen()
         if name.is_empty() { return hermes.core.Compactor.shrink(req) }
         if !hermes.core.setting_flag("compression.enabled", true) { return .Off }
         let trouble = ""
+        let heard = measured(memory, req)
         if req.cause == .Routine {
             if (spent.with { mut s => s }) { return .NotNeeded }
-            match (try hermes.core.ContextEngine.is_due(req)) {
-                .Ok(due) => if !due { return .NotNeeded },
-                .Err(e) => trouble = e.message.clone(),
+            // After a long pause the user's setting decides, not the engine.
+            if opened_after_rest(memory, req) is .Some(line) { hermes.core.Front.emit(.Status(line.clone())) } else {
+                match (try hermes.core.ContextEngine.is_due(heard)) {
+                    .Ok(due) => if !due { return .NotNeeded },
+                    .Err(e) => trouble = e.message.clone(),
+                }
             }
         }
         if trouble.is_empty() {
@@ -53,7 +123,7 @@ pub layer EngineFolding(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>
             defer Guards.unlock(req.session_id)
             hermes.core.Front.emit(.Status(COMPACTING.clone()))
             let kept = hermes.core.Insights.before_fold(req.session_id, req.messages).trim().clone()
-            let folded = try hermes.core.ContextEngine.fold(req, kept)
+            let folded = try hermes.core.ContextEngine.fold(heard, kept)
             if hermes.core.Front.stopped() { return if req.cause == .Routine { .NotNeeded } else { .Unable("Stopped by the user") } }
             let rows: Result<Vec<hermes.core.Message>, str> = match folded { .Ok(all) => engine_rows(req.messages, all), .Err(e) => .Err(e.message.clone()) }
             match rows {
@@ -69,17 +139,109 @@ pub layer EngineFolding(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>
                         spent.with { mut s => s = true }
                         return if req.cause == .Routine { .NotNeeded } else { .Unable(NOT_STORED.clone()) }
                     }
-                    let state = recall(memory, req.session_id)
-                    state.compactions += 1
-                    remember(memory, req.session_id, state)
+                    let times = count_fold(memory, req.session_id, shorter)
                     hermes.core.Front.emit(.Status(COMPACTED.clone()))
                     hermes.core.Insights.folded(req.session_id)
-                    announce(req.session_id, state.compactions, if req.cause == .Routine { "pre_api" } else { "overflow" }, size_of(req.messages, req), size_of(shorter, req))
+                    announce(req.session_id, times, if req.cause == .Routine { "pre_api" } else { "overflow" }, size_of(req.messages, req), size_of(shorter, req))
                     return .Shorter(shorter)
                 },
             }
         }
         hermes.core.Front.emit(.Notice("⚠ Context engine '$name' failed: ${hermes.core.CommandGuard.redact(hermes.core.clip(trouble, 300))}. The built-in compressor takes over."))
         hermes.core.Compactor.shrink(req)
+    }
+}
+
+/// `/compress` with the engine the user chose: `compress_now` with the engine in the place of the summary. Without one, and
+/// where it fails, the built-in compressor does the work.
+pub fn compress_by_engine(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>, req: hermes.core.ShrinkRequest, args: str, setup: Setup = Setup {}) -> Report
+    needs { hermes.core.ContextEngine, hermes.core.Settings, hermes.core.SideModel, hermes.core.Insights, hermes.core.Front, hermes.core.CommandGuard, History, Guards, std.sys.Fs, std.sys.Clock }
+{
+    let name = hermes.core.ContextEngine.chosen()
+    let command = parse_command(args)
+    let before = talk(req.messages)
+    if name.is_empty() || command.aggressive || command.preview || before < MIN_MESSAGES { return compress_now(memory, req, args, setup) }
+    match engine_now(memory, req, command, name) {
+        .Ok(report) => report.clone(),
+        .Err(why) => {
+            let report = compress_now(memory, req, args, setup)
+            report.lines.push("Context engine '$name' failed: ${hermes.core.CommandGuard.redact(hermes.core.clip(why, 300))}. The built-in compressor did this one.")
+            report
+        },
+    }
+}
+
+/// What came of one fold that nobody's turn asked for.
+priv enum Folded { Done { rows: Vec<hermes.core.Message>, times: u64 }, Same, Lost, Busy, Failed(str) }
+
+/// Folds the rows before `start` with the engine and stores the whole conversation.
+priv fn fold_stored(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>, req: hermes.core.ShrinkRequest, start: u64) -> Folded
+    needs { hermes.core.ContextEngine, hermes.core.Insights, History, Guards }
+{
+    if !Guards.lock(req.session_id, ENGINE_LAPSE) { return .Busy }
+    defer Guards.unlock(req.session_id)
+    let all = req.messages
+    let head = all.slice(0, start)
+    let kept = hermes.core.Insights.before_fold(req.session_id, head).trim().clone()
+    let asked = hermes.core.ShrinkRequest { messages: head.clone(), used: measured(memory, req).used, ..req.clone() }
+    let folded = match (try hermes.core.ContextEngine.fold(asked, kept)) { .Ok(rows) => rows.clone(), .Err(e) => return .Failed(e.message.clone()) }
+    let shorter = match engine_rows(head, folded) { .Ok(rows) => rows.clone(), .Err(why) => return .Failed(why.clone()) }
+    if messages_tokens(shorter) >= messages_tokens(head) { return .Same }
+    let whole = rejoin(shorter, all.slice(start, all.len()))
+    if !store(req.session_id, whole) { return .Lost }
+    let times = count_fold(memory, req.session_id, whole)
+    hermes.core.Insights.folded(req.session_id)
+    .Done { rows: whole, times }
+}
+
+/// Folds with the engine, or says why it could not.
+priv fn engine_now(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>, req: hermes.core.ShrinkRequest, command: Command, name: str) -> Result<Report, str>
+    needs { hermes.core.ContextEngine, hermes.core.Insights, hermes.core.Front, History, Guards }
+{
+    let all = req.messages
+    let start: Option<u64> = if command.partial { exchange_start(all, command.keep) } else { .None }
+    let (before, tokens) = size_of(all, req)
+    let unchanged = "Approx request size: ~${thousands(tokens)} tokens (unchanged)"
+    match fold_stored(memory, hermes.core.ShrinkRequest { cause: .ContextOverflow, focus: (command.focus ?? "").clone(), ..req.clone() }, start ?? all.len()) {
+        .Busy => .Ok(Report { lines: [RUNNING.clone()] }),
+        .Failed(why) => .Err(why.clone()),
+        .Same => .Ok(Report { lines: ["No changes from compression: $before messages", unchanged] }),
+        .Lost => .Ok(Report { lines: ["Compression failed: no messages were removed", unchanged, "The compressed history could not be saved."] }),
+        .Done { rows, times } => {
+            let (after, now) = size_of(rows, req)
+            announce(req.session_id, times, "manual", (before, tokens), (after, now))
+            .Ok(Report { lines: result_lines(before, tokens, after, now, "", 0), history: .Some(rows) })
+        },
+    }
+}
+
+/// `hygiene` with the engine the user chose in the place of the summary. When it is due stays the gateway's business, as
+/// upstream has it: the engine is not asked. Where it fails, the built-in compressor does the work.
+pub fn hygiene_by_engine(memory: std.sync.Shared<std.sync.Mutex<Map<str, State>>>, req: hermes.core.ShrinkRequest, setup: Setup = Setup {}) -> Vec<str>
+    needs { hermes.core.ContextEngine, hermes.core.Settings, hermes.core.SideModel, hermes.core.Front, hermes.core.CommandGuard, History, Guards, std.sys.Fs, std.sys.Clock }
+{
+    let name = hermes.core.ContextEngine.chosen()
+    if name.is_empty() { return hygiene(memory, req, setup) }
+    if !hygiene_due(req) { return [] }
+    let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
+    let state = resume(memory, req)
+    if state.cooldown_until > now { return [] }
+    match (provide { hermes.core.Insights.None } { fold_stored(memory, hermes.core.ShrinkRequest { cause: .Routine, ..req.clone() }, req.messages.len()) }) {
+        .Busy | .Same => [],
+        .Lost => {
+            let before = state.clone()
+            state.cooldown_until = now + hermes.core.setting_uint("compression.hygiene_failure_cooldown_seconds", HYGIENE_COOLDOWN)
+            settle_state(memory, req.session_id, before, state)
+            [HYGIENE_FAILED.clone()]
+        },
+        .Failed(why) => {
+            let notes: Vec<str> = ["⚠ Context engine '$name' failed: ${hermes.core.CommandGuard.redact(hermes.core.clip(why, 300))}. The built-in compressor takes over."]
+            for note in hygiene(memory, req, setup) { notes.push(note.clone()) }
+            notes
+        },
+        .Done { rows, times } => {
+            announce(req.session_id, times, "gateway_hygiene", size_of(req.messages, req), size_of(rows, req))
+            []
+        },
     }
 }

@@ -27,19 +27,30 @@ priv fn with_ledger<T>(p: LedgerPlace, move fallback: T, work: |mut bsqlite.Data
     work(mut db)
 }
 
+/// Whether so many results are owed already that `more` find no place. A result that could not be owed would be lost.
+priv fn reports_wait(p: LedgerPlace, more: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    more > 0 && with_ledger(p, false) { mut db => !(hermes.store.takes_delegations(mut db, more) ?? true) }
+}
+
 /// Place over `Subagents.Live`.
 layer Ledger(p: LedgerPlace): hermes.agent.Subagents needs { hermes.agent.Subagents, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn start(units: Vec<hermes.agent.Unit>, limit: u64) -> bool {
         let rows: Vec<hermes.store.Delegation> = []
         let ids: Vec<str> = []
         for u in units {
-            let chat = hermes.core.at(u.request.facts, CHAT_FACT)
+            // One that goes on by itself belongs to whoever asked for it in the first place.
+            let chat = if u.resumes.is_empty() { hermes.core.at(u.request.facts, CHAT_FACT) } else { chat_of(p, u.resumes) }
             if chat.is_none() && !["cli", "tui", "gui", "tool", "oneshot"].to_vec().contains(u.request.platform) { continue }
             let task = std.json.Value.parse(hide_keys(u.record().encode(), p.keys)) ?? .Null
-            if chat is .Some(source) { task = hermes.config.with_field(task, CHAT_FACT, source) }
+            if chat is .Some(source) {
+                task = hermes.config.with_field(task, CHAT_FACT, source)
+                task = hermes.config.with_field(task, "request", std.json.Value.parse(hide_keys(hermes.agent.request_record(u.request).encode(), p.keys)) ?? .Null)
+                task = hermes.config.with_field(task, "subagent_ids", hermes.core.list(u.subagents().map({ id => std.json.Value.Str(id.clone()) })))
+            }
             rows.push(hermes.store.Delegation { id: u.id.clone(), origin: if chat.is_some() { "gateway" } else { u.request.platform.clone() }, session_id: u.session_id.clone(), parent: .Some(u.session_id.clone()), pid: p.pid.to_i64(), started: p.started.to_i64(), task })
             ids.push(u.id.clone())
         }
+        if reports_wait(p, rows.len()) { return false }
         if !rows.is_empty() { with_ledger(p, ()) { mut db =>
             let _: Option<()> = try hermes.store.dispatch(mut db, rows)
             let _: Option<()> = try hermes.store.prune_delegations(mut db)
@@ -48,16 +59,24 @@ layer Ledger(p: LedgerPlace): hermes.agent.Subagents needs { hermes.agent.Subage
         if !ids.is_empty() { with_ledger(p, ()) { mut db => let _: Option<()> = try hermes.store.withdraw_delegations(mut db, ids) } }
         false
     }
+    fn reports_full(units: u64) -> bool { reports_wait(p, units) }
     fn record(unit: str, entry: std.json.Value) {
         let kept = std.json.Value.parse(hide_keys(entry.encode(), p.keys)) ?? return
         with_ledger(p, ()) { mut db => let _: Option<()> = try hermes.store.record_delegated(mut db, unit, kept) }
     }
     fn finish(unit: str, report: hermes.agent.Report) {
-        hermes.agent.Subagents.finish(unit, report)
-        if !(report.event is .Object { .. }) { return }
-        let event = std.json.Value.parse(hide_keys(report.event.encode(), p.keys)) ?? return
+        let is_resumed = hermes.agent.Subagents.unit(unit) is .Some(u) && !u.resumes.is_empty()
+        if !is_resumed { hermes.agent.Subagents.finish(unit, report) }
+        let .Object { .. } = report.event else { if is_resumed { hermes.agent.Subagents.finish(unit, report) }; return }
+        let event = std.json.Value.parse(hide_keys(report.event.encode(), p.keys)) ?? .Null
         let state = hermes.core.text_or(event, "status", "completed")
-        let _ = with_ledger(p, false) { mut db => hermes.store.complete_delegation(mut db, unit, state, event, event) ?? false }
+        let kept = with_ledger(p, false) { mut db => hermes.store.complete_delegation(mut db, unit, state, event, event) ?? false }
+        if kept && report.silent { settle_unit(p, unit) }
+        if !is_resumed { return }
+        // Nobody may have written in the chat since the restart, so the program does not know it yet; its row does.
+        let rest = report.clone()
+        if kept && !report.silent && with_ledger(p, false, { mut db => hermes.store.leave_to_chats(mut db, unit) ?? false }) { rest.silent = true }
+        hermes.agent.Subagents.finish(unit, rest)
     }
     fn enlist(members: Vec<hermes.agent.Member>) -> bool {
         if !hermes.agent.Subagents.enlist(members) { return false }
@@ -83,13 +102,28 @@ layer Ledger(p: LedgerPlace): hermes.agent.Subagents needs { hermes.agent.Subage
         }
     }
     fn past(id: str) -> Option<hermes.agent.Past> {
-        if hermes.agent.Subagents.past(id) is .Some(own) { return .Some(own) }
-        let row = with_ledger(p, Option<hermes.store.SubagentRecord>.None) { mut db => hermes.store.apply_subagent_limits(mut db, p.limits, .Some(id.clone())) ?? .None } ?? return .None
+        let own = hermes.agent.Subagents.past(id)
+        let row = with_ledger(p, Option<hermes.store.SubagentRecord>.None) { mut db => hermes.store.apply_subagent_limits(mut db, p.limits, .Some(id.clone())) ?? .None } ?? return own
+        if own is .Some(known) {
+            // How often it was taken up stands in the store alone.
+            let now = known.clone()
+            if hermes.agent.Past.from_record(id, row.document) is .Some(kept) { now.again = kept.again.clone() }
+            return .Some(now)
+        }
         if row.state == .Expired { return .None }
         let past = hermes.agent.Past.from_record(id, row.document) ?? return .None
         past.busy = is_at_work(p, row)
         .Some(past)
     }
+    fn stop_session(session: str) -> u64 {
+        for (row, past) in promised(p, session) { let _ = take_back(p, row, past, .Superseded) }
+        hermes.agent.Subagents.stop_session(session)
+    }
+    fn resumes(unit: str) -> bool { chat_of(p, unit).is_some() }
+    fn due(deadline: Option<f64>, free: u64) -> Vec<hermes.core.TurnRequest> { due_resumes(p, deadline, free) }
+    fn refused(id: str, why: str, later: bool) { refuse_resume(p, id, why, later) }
+    fn waiting(session: str) -> Vec<hermes.agent.Past> { promised(p, session).map({ x => x.1.clone() }) }
+    fn dismiss(session: str, id: str) -> str { dismiss_resume(p, session, id) }
     ..
 }
 
@@ -118,13 +152,15 @@ priv fn keep_child(p: LedgerPlace, past: hermes.agent.Past, state: hermes.store.
     let document = std.json.Value.parse(hide_keys(past.record().encode(), p.keys)) ?? .Null
     let running = state == .Running
     let ends = std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0 + p.limits.ttl_hours * 3600.0
+    // What waits for the next program belongs to none: the gateway of a profile can start again within this one.
+    let (pid, started) = if !running && past.again.promised && past.again.mode == hermes.agent.ON_BOOT { (0i64, 0i64) } else { (p.pid.to_i64(), p.started.to_i64()) }
     with_ledger(p, true) { mut db =>
         for _ in 0..3 {
             let before: Option<Option<hermes.store.SubagentRecord>> = try hermes.store.get_subagent(mut db, past.id)
             let .Some(old) = before else { return true }
             if old is .Some(row) && is_at_work(p, row) { return false }
             let next = hermes.store.SubagentWrite {
-                state, pinned: false, document: document.clone(), owner_pid: .Some(p.pid.to_i64()), owner_started_at: .Some(p.started.to_i64())
+                state, pinned: false, document: document.clone(), owner_pid: .Some(pid), owner_started_at: .Some(started)
                 expires_at: if running { .None } else { .Some(ends) }
             }
             let done: Option<bool> = try hermes.store.put_subagent(mut db, past.id, next, old, .Some(p.limits))
@@ -178,8 +214,9 @@ fn leave_earlier_units(p: LedgerPlace) needs { std.sys.Fs, std.sys.Clock, std.sy
     with_ledger(p, ()) { mut db => let _: Option<()> = try hermes.store.disown_delegations(mut db, p.pid.to_i64(), p.started.to_i64()) }
 }
 
-/// Writes down what became of the units of programs that are gone.
-fn recover_units(p: LedgerPlace) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+/// Writes down what became of the units of programs that are gone. A chat hears nothing yet of subagents that go on by
+/// themselves (`delegation.auto_resume`).
+fn recover_units(p: LedgerPlace) needs { hermes.core.Settings, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     if !(std.sys.Fs.exists(p.path) ?? false) { return }
     let open = with_ledger(p, Vec<hermes.store.Inflight>.new()) { mut db => hermes.store.inflight(mut db) ?? [] }
     for unit in open {
@@ -191,7 +228,15 @@ fn recover_units(p: LedgerPlace) needs { std.sys.Fs, std.sys.Clock, std.sys.Rand
         }
         let git = hermes.prompt.tree_state(hermes.core.text_or(unit.task, "owner_cwd", ""))
         let event = hermes.agent.abandoned(unit.id, unit.session_id, unit.task, unit.done, tails, git)
-        let _ = with_ledger(p, false) { mut db => hermes.store.recover_delegation(mut db, unit, event) ?? false }
+        let silent = false
+        if hermes.agent.resume_deadline() is .Some(deadline) {
+            let waiting = promise_resumes(p, unit)
+            if !waiting.is_empty() {
+                match hermes.agent.with_waiting(event, waiting, unix_now(), deadline) { .Some(rest) => { event = rest }, .None => { silent = true } }
+            }
+        }
+        let told = with_ledger(p, false) { mut db => hermes.store.recover_delegation(mut db, unit, event) ?? false }
+        if told && silent { settle_unit(p, unit.id) }
     }
 }
 
@@ -226,7 +271,7 @@ fn end_claim(p: LedgerPlace, unit: str, delivered: bool) needs { std.sys.Fs, std
 }
 
 test "a unit cut off with its program comes back to its session with what is known, once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, hermes.core.Settings.None } {
         let tmp = std.r#test.TempDir.with_prefix("ledger")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let log = std.path.join(tmp.path(), "task-1.log")

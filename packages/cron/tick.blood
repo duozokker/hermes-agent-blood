@@ -3,7 +3,7 @@
 namespace hermes.cron
 
 /// A due job that has its row in the ledger.
-priv struct Start { job: Record, run_id: str }
+priv struct Start { job: Record, run_id: str, is_claimed: bool = false }
 
 /// `hermes pause` stops new work for this profile, or for all when it was given at the root.
 pub fn is_paused(place: Place) -> bool needs { std.sys.Fs } {
@@ -20,8 +20,9 @@ priv fn parallel_limit(place: Place) -> Option<u64> needs { hermes.core.Settings
     if n == 0 { .None } else { .Some(n) }
 }
 
-/// The jobs due now, their next slot already on file. Empty when another process is scanning.
-priv fn take_due(place: Place, health: StoreHealth = StoreHealth {}) -> Vec<Start>
+/// The jobs due now, their next slot already on file, without the ones `in_line`, which an earlier scan found and which did
+/// not start yet. Empty when another process is scanning.
+priv fn take_due(place: Place, health: StoreHealth = StoreHealth {}, in_line: Vec<str> = []) -> Vec<Start>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings } fails { Refused } {
     let out: Vec<Start> = []
     if is_paused(place) { return out }
@@ -31,6 +32,7 @@ priv fn take_due(place: Place, health: StoreHealth = StoreHealth {}) -> Vec<Star
     defer std.sys.Fs.Lock.release(move lock)
     let _ = recover_runs(place)?
     for job in due_jobs(place, health)? {
+        if in_line.contains(job.text_or("id", "")) { continue }
         let run_id = open_run(place, job.text_or("id", ""), "builtin", job.filled("_scheduled_instant"))?
         out.push(Start { job: job.clone(), run_id })
     }
@@ -44,7 +46,8 @@ priv fn start_one(place: Place, s: Start)
         hermes.core.Turns, hermes.core.Courier, http.Client, hermes.net.Targets,
     }
 {
-    let failure = match (try claim_fire(place, s.job.text_or("id", ""), false, false)) {
+    let claimed: Result<Option<Record>, Refused> = if s.is_claimed { .Ok(.Some(s.job.clone())) } else { try claim_fire(place, s.job.text_or("id", ""), false, false) }
+    let failure = match claimed {
         .Err(e) => "Fire claim failed: ${e.why}",
         .Ok(.None) => "Fire claim lost; execution was not started.",
         .Ok(.Some(job)) => match (try run_job(place, job, s.run_id, s.job.filled("_scheduled_instant"))) { .Ok(_) => return, .Err(e) => e.why.clone() },
@@ -71,15 +74,33 @@ pub fn tick(place: Place) -> u64
     batch.len()
 }
 
+/// Whether this process has a task to spare for one more job. Every job takes some, from its start to its end.
+pub shareable service Room default Room.Free {
+    fn take() -> bool { true }
+    fn give_back() {}
+}
+pub layer Room.Free: Room {}
+
+/// A job that somebody wants to run now. `wakes` takes one that is paused as well.
+pub struct Wanted { pub id: u64, pub job: str, pub wakes: bool = false }
+
+/// Who asks a ticking process for such runs. `told` says whether the job is its own now; `.None`: that could not be settled.
+pub shareable service ByHand default ByHand.Nobody {
+    fn is_asked() -> bool { false }
+    fn next() -> Option<Wanted> { .None }
+    fn told(_id: u64, _is_claimed: Option<bool>) {}
+}
+pub layer ByHand.Nobody: ByHand {}
+
 /// The due jobs of a ticking process: those that wait for room, those a task may take, and the run
 /// ids of all that left the wait.
 priv struct Line { waiting: Vec<Start> = [], ready: Vec<Start> = [], at_work: Vec<str> = [] }
 
 /// Lets in as many waiting jobs as there is room for and says how many tasks that needs.
-priv fn admit(line: std.sync.Shared<std.sync.Mutex<Line>>, limit: Option<u64>) -> u64 {
+priv fn admit(line: std.sync.Shared<std.sync.Mutex<Line>>, limit: Option<u64>) -> u64 needs { Room } {
     std.sync.Shared.with_mutex(line) { mut l =>
         let n: u64 = 0
-        while !l.waiting.is_empty() && l.at_work.len() < (limit ?? std.u64.MAX) {
+        while !l.waiting.is_empty() && l.at_work.len() < (limit ?? std.u64.MAX) && Room.take() {
             let s = l.waiting.remove(0) ?? break
             l.at_work.push(s.run_id.clone())
             l.ready.push(s)
@@ -87,6 +108,32 @@ priv fn admit(line: std.sync.Shared<std.sync.Mutex<Line>>, limit: Option<u64>) -
         }
         n
     }
+}
+
+/// Claims the jobs that somebody asks for, before the answer, and says how many tasks they need. Without room a request waits,
+/// and whoever asks gives up after a while.
+priv fn admit_by_hand(place: Place, line: std.sync.Shared<std.sync.Mutex<Line>>) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings, Room, ByHand } {
+    let n: u64 = 0
+    while ByHand.is_asked() && Room.take() {
+        let .Some(w) = ByHand.next() else { Room.give_back(); break }
+        let started: Result<Option<Start>, Refused> = try {
+            match claim_fire(place, w.job, true, w.wakes)? {
+                .Some(job) => .Some(Start { run_id: open_run(place, w.job, "builtin", .None)?, job: job.clone(), is_claimed: true }),
+                .None => Option<Start>.None,
+            }
+        }
+        match started {
+            .Ok(.Some(s)) => {
+                std.sync.Shared.with_mutex(line) { mut l => l.at_work.push(s.run_id.clone()); l.ready.push(s.clone()) }
+                n += 1
+                ByHand.told(w.id, .Some(true))
+            },
+            .Ok(.None) => { Room.give_back(); ByHand.told(w.id, .Some(false)) },
+            .Err(_) => { Room.give_back(); ByHand.told(w.id, .None) },
+        }
+    }
+    n
 }
 
 /// Waits for the finished ones and gives back the others.
@@ -104,11 +151,14 @@ priv fn reap(move all: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.ta
 pub struct Halt { pub ends: bool = false, pub returns: bool = false }
 
 /// Ticks once a minute until `stop` says so: the gateway's scheduler. A long job does not hold up the
-/// next tick. At the end running jobs have `grace_ms` to finish before they are interrupted.
-pub fn keep_ticking(place: Place, stop: std.sync.Shared<std.sync.Mutex<Halt>>, every_ms: u64 = 60_000, grace_ms: u64 = 0)
+/// next tick. At the end running jobs have `grace_ms` to finish before they are interrupted. Without `scans` only the jobs
+/// that somebody asks for run.
+/// One that `yields` leaves the jobs to any other process that ticks for this home, and takes them up again when that is
+/// gone: a server the window started, which has no channels to send over.
+pub fn keep_ticking(place: Place, stop: std.sync.Shared<std.sync.Mutex<Halt>>, every_ms: u64 = 60_000, grace_ms: u64 = 0, scans: bool = true, yields: bool = false)
     needs {
         std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, hermes.core.Settings, hermes.core.CommandGuard,
-        hermes.core.Turns, hermes.core.Courier, http.Client, hermes.net.Targets,
+        hermes.core.Turns, hermes.core.Courier, http.Client, hermes.net.Targets, Room, ByHand,
     }
 {
     let line: std.sync.Shared<std.sync.Mutex<Line>> = std.sync.Shared.new_mutex(Line {})
@@ -119,13 +169,17 @@ pub fn keep_ticking(place: Place, stop: std.sync.Shared<std.sync.Mutex<Halt>>, e
         let notices = Notices {}
         let timer = std.time.Timer.start()
         let next: u64 = 0
+        let is_away = false
         while !std.sync.Shared.with_mutex(stop, { mut s => s.ends }) {
-            if timer.elapsed_ms() >= next {
+            if scans && timer.elapsed_ms() >= next {
                 next = timer.elapsed_ms() + every_ms
-                scan_once(place, line, mut health)
-                notices.follow(place, health, timer.elapsed_ms())
+                is_away = yields && ticker_pid(place) is .Some(pid) && pid != place.pid
+                if !is_away {
+                    scan_once(place, line, mut health)
+                    notices.follow(place, health, timer.elapsed_ms())
+                }
             }
-            for _ in 0..admit(line, parallel_limit(place)) { running.push_linear(fork { work_off(place, line) }) }
+            for _ in 0..admit_by_hand(place, line) + admit(line, parallel_limit(place)) { running.push_linear(fork { work_off(place, line) }) }
             running = reap(move running)
             std.tasks.sleep(std.time.millis(std.num.min(every_ms, 250).to_i64())) ?? ()
         }
@@ -134,9 +188,9 @@ pub fn keep_ticking(place: Place, stop: std.sync.Shared<std.sync.Mutex<Halt>>, e
         // Draining: a one-shot due while nothing is dispatched keeps its grace for the next start.
         let stopping = std.time.Timer.start()
         let stamped: u64 = 0
-        let _ = try note_held(place)
+        if scans && !is_away { let _ = try note_held(place) }
         while !running.is_empty_linear() {
-            if stopping.elapsed_ms() >= stamped + every_ms {
+            if scans && stopping.elapsed_ms() >= stamped + every_ms {
                 stamped = stopping.elapsed_ms()
                 let _ = try note_held(place)
             }
@@ -156,9 +210,10 @@ pub fn keep_ticking(place: Place, stop: std.sync.Shared<std.sync.Mutex<Halt>>, e
 priv fn work_off(place: Place, line: std.sync.Shared<std.sync.Mutex<Line>>)
     needs {
         std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, hermes.core.Settings, hermes.core.CommandGuard,
-        hermes.core.Turns, hermes.core.Courier, http.Client, hermes.net.Targets,
+        hermes.core.Turns, hermes.core.Courier, http.Client, hermes.net.Targets, Room,
     }
 {
+    defer Room.give_back()
     let next: Option<Start> = std.sync.Shared.with_mutex(line) { mut l => try l.ready.remove(0) }
     let .Some(s) = next else { return }
     start_one(place, s)
@@ -171,7 +226,13 @@ priv fn scan_once(place: Place, line: std.sync.Shared<std.sync.Mutex<Line>>, mut
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings, hermes.core.Courier } {
     note_time(place, "ticker_heartbeat", " ${place.pid}")
     if !health.dispatch_blocked(place, []) {
-        match (try take_due(place, health.clone())) {
+        let in_line = std.sync.Shared.with_mutex(line) { mut l =>
+            let ids: Vec<str> = []
+            for s in l.waiting { ids.push(s.job.text_or("id", "")) }
+            for s in l.ready { ids.push(s.job.text_or("id", "")) }
+            ids
+        }
+        match (try take_due(place, health.clone(), in_line)) {
             .Ok(batch) => {
                 std.sync.Shared.with_mutex(line) { mut l => for s in batch { l.waiting.push(s.clone()) } }
                 // A scan has been saved, so the normal grace applies again.

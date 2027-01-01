@@ -1,0 +1,186 @@
+/// The durable side of open approvals and questions, in `state_meta` under `gateway.prompts.v1.<session>`. Consent given to
+/// a process that died counts for nothing. A question it asked can still be answered by whoever has the session open: while
+/// the turn that asked is lost and nobody went on without it, until the time the question always had, and once. The answer
+/// is then that person's next message. Whoever keeps the turns knows which one is lost: packages/rpc for the sessions of its
+/// clients. In a chat there is no such case: its interrupted turn is over when the next process starts.
+namespace hermes.gateway
+
+priv const KEPT_PROMPTS: str = "gateway.prompts.v1."
+/// Finished records stay for a while, so that a late press is known for what it is.
+priv const KEPT_FINISHED: u64 = 16
+
+/// Where a prompt was asked: its turn, and a number of the process that ran it.
+pub struct PromptTurn { pub session: str, pub generation: i64, pub epoch: i64 }
+
+pub fn Active.prompt_turn(a: Active) -> Option<PromptTurn> {
+    let c = a.claim ?? return .None
+    .Some(PromptTurn { session: a.session_id.clone(), generation: c.generation, epoch: c.epoch })
+}
+
+/// A record with some fields set anew; `.Null` takes one away.
+priv fn edited(record: std.json.Value, fields: [(str, std.json.Value)]) -> std.json.Value {
+    let out = hermes.core.Obj.new()
+    hermes.core.each_field(record) { k, v => if !fields.any({ f => f.0 == k }) { out.put(k, v.clone()) } }
+    for (k, v) in fields { if !v.is_null() { out.put(k, v.clone()) } }
+    hermes.core.Obj.done(move out)
+}
+
+priv fn is_prompt(record: std.json.Value, id: str) -> bool { hermes.core.text_or(record, "prompt_id", "") == id }
+
+priv fn state_of(record: std.json.Value) -> str { hermes.core.text_or(record, "state", "") }
+
+priv fn is_overdue(record: std.json.Value, at: f64) -> bool { (hermes.core.at(record, "deadline_at") ?? .Null).as_f64() is .Some(end) && at >= end }
+
+priv fn prompt_rows(mut db: bsqlite.Database, session: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let held = hermes.store.meta_value(mut db, "$KEPT_PROMPTS$session")?
+    let rows: Vec<std.json.Value> = []
+    if held is .List { items } { for i in 0..items.len() { if hermes.core.text_at(items[i], "prompt_id").is_some() { rows.push(items[i].clone()) } } }
+    rows
+}
+
+priv fn save_prompt_rows(mut db: bsqlite.Database, session: str, rows: Vec<std.json.Value>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let extra = rows.filter({ r => state_of(r) != "open" }).len()
+    let kept: Vec<std.json.Value> = []
+    for r in rows {
+        if state_of(r) != "open" && extra > KEPT_FINISHED { extra -= 1; continue }
+        kept.push(r.clone())
+    }
+    hermes.store.save_meta(mut db, "$KEPT_PROMPTS$session", hermes.core.list(move kept))?
+}
+
+/// Notes what is asked now, or the new end of a question that someone is filling in. A record that cannot be written costs
+/// only the answer after a crash.
+pub fn Profile.keep_prompt(p: Profile, at: PromptTurn, record: std.json.Value) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = hermes.store.open(p.database()) ?? return
+    defer bsqlite.Database.close(move db)
+    let full = edited(record, [
+        ("session_id", .Str(at.session.clone())), ("execution_generation", std.json.Value.from_i64(at.generation)),
+        ("owner_epoch", std.json.Value.from_i64(at.epoch)), ("state", .Str("open")),
+    ])
+    let _ = db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let rows = prompt_rows(mut tx, at.session)?
+        let at_row: Option<u64> = .None
+        for i in 0..rows.len() { if is_prompt(rows[i], hermes.core.text_or(full, "prompt_id", "")) { at_row = .Some(i) } }
+        if at_row is .Some(i) {
+            let end = hermes.core.at(full, "deadline_at") ?? .Null
+            if state_of(rows[i]) != "open" || (hermes.core.at(rows[i], "deadline_at") ?? .Null) == end { return false }
+            rows[i] = edited(rows[i], [("deadline_at", end.clone())])
+        } else { rows.push(full.clone()) }
+        save_prompt_rows(mut tx, at.session, rows)?
+        true
+    }) catch { _ => false }
+}
+
+/// The wait for it is over: `answered`, `expired` or `settled` for one nobody answered.
+pub fn Profile.end_prompt(p: Profile, at: PromptTurn, id: str, state: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = hermes.store.open(p.database()) ?? return
+    defer bsqlite.Database.close(move db)
+    let time = now()
+    let _ = db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let rows = prompt_rows(mut tx, at.session)?
+        for i in 0..rows.len() {
+            if !is_prompt(rows[i], id) || state_of(rows[i]) != "open" { continue }
+            rows[i] = edited(rows[i], [("state", .Str(state.clone())), ("settled_at", std.json.Value.from_f64(time)), ("delivery", if state == "answered" { .Str("live") } else { .Null })])
+            save_prompt_rows(mut tx, at.session, rows)?
+            return true
+        }
+        false
+    }) catch { _ => false }
+}
+
+/// At the start: what the last process wanted approved is void, and a question whose time is up is over.
+pub fn Profile.void_old_prompts(p: Profile, at: f64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = hermes.store.open(p.database()) ?? return
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let found = tx.query_params("SELECT key FROM state_meta WHERE substr(key,1,?)=?", [bsqlite.OwnedVal.Int(KEPT_PROMPTS.len().to_i64()), bsqlite.OwnedVal.text(KEPT_PROMPTS)])?
+        for row in found.rows {
+            let key = row.vals[0].as_str() ?? continue
+            let session = key[KEPT_PROMPTS.len()..key.len()].clone()
+            let rows = prompt_rows(mut tx, session)?
+            let changed = false
+            for i in 0..rows.len() {
+                if state_of(rows[i]) != "open" { continue }
+                let next = if hermes.core.text_or(rows[i], "kind", "") == "approval" { "invalidated" } else if is_overdue(rows[i], at) { "expired" } else { continue }
+                rows[i] = edited(rows[i], [("state", .Str(next)), ("settled_at", std.json.Value.from_f64(at))])
+                changed = true
+            }
+            if changed { save_prompt_rows(mut tx, session, rows)? }
+        }
+    }) catch { _ => () }
+}
+
+/// The request id of the message such an answer becomes, so that it is admitted once.
+pub fn restored_request(id: str) -> str { "clarify-restored:$id" }
+
+/// What became of an answer to a question of an earlier process.
+pub enum KeptAnswer {
+    /// It is that person's next message, to be admitted under `restored_request`.
+    Taken { text: str },
+    /// It is skipped with this, which adds nothing.
+    Skipped,
+    /// It was answered or skipped before.
+    Resolved,
+    /// Its time is up, or it was asked in another turn.
+    Gone,
+    Unknown,
+}
+
+priv fn stored_number(record: std.json.Value, name: str) -> i64 { (hermes.core.at(record, name) ?? .Null).as_i64() ?? -1 }
+
+priv fn PromptTurn.asked(t: PromptTurn, record: std.json.Value) -> bool { stored_number(record, "owner_epoch") == t.epoch && stored_number(record, "execution_generation") == t.generation }
+
+/// The questions the lost turn left open, as they were asked and with the end they always had.
+pub fn Profile.restored_questions(p: Profile, lost: PromptTurn) -> Vec<std.json.Value>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, hermes.store.Error } {
+    let db = hermes.store.open(p.database())?
+    defer bsqlite.Database.close(move db)
+    let time = now()
+    prompt_rows(mut db, lost.session)?.filter({ r => lost.asked(r) && state_of(r) == "open" && hermes.core.text_or(r, "kind", "") == "clarify" && !is_overdue(r, time) })
+}
+
+/// Takes the one answer of `principal` to a question of the lost turn. Blank words skip it. Their own answer counts again
+/// while the turn is still lost: the process died before the answer became a message.
+pub fn Profile.answer_kept(p: Profile, lost: PromptTurn, id: str, principal: str, words: str) -> KeptAnswer
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, hermes.store.Error } {
+    let db = hermes.store.open(p.database())?
+    defer bsqlite.Database.close(move db)
+    let time = now()
+    let is_skip = words.trim().is_empty()
+    // Two who answer at once are told apart inside one write.
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let held = prompt_rows(mut tx, lost.session)?
+        for i in 0..held.len() {
+            let r = held[i].clone()
+            if !is_prompt(r, id) { continue }
+            let asked = hermes.core.text_or(r, "question", "").trim()
+            let text = if asked.is_empty() { words.clone() } else { "(Reply to your question: $asked)\n$words" }
+            if !lost.asked(r) { return KeptAnswer.Gone }
+            if state_of(r) == "answered" {
+                let is_theirs = hermes.core.text_or(r, "delivery", "") == "restored" && hermes.core.text_or(r, "principal_id", "") == principal
+                return if is_theirs && !is_skip && !(hermes.core.flag_at(r, "skipped") ?? false) { .Taken(text) } else { .Resolved }
+            }
+            if state_of(r) != "open" || hermes.core.text_or(r, "kind", "") != "clarify" || is_overdue(r, time) { return .Gone }
+            held[i] = edited(r, [
+                ("state", .Str("answered")), ("settled_at", std.json.Value.from_f64(time)), ("delivery", .Str("restored")),
+                ("principal_id", .Str(principal.clone())), ("skipped", if is_skip { .Bool(true) } else { .Null }),
+            ])
+            save_prompt_rows(mut tx, lost.session, held)?
+            return if is_skip { .Skipped } else { .Taken(text) }
+        }
+        .Unknown
+    })?
+}
+
+/// What the record of a question says beside its turn.
+fn kept_question(q: Question, id: str, text: str, created: f64, seconds: u64) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("kind", "clarify")
+    o.text("prompt_id", id)
+    o.list("choices", [std.json.Value.Str(c.clone()) for c in q.choices])
+    o.float("created_at", created)
+    if seconds > 0 { o.float("deadline_at", created + seconds.to_f64()) } else { o.null("deadline_at") }
+    o.text("question", text)
+    o.flag("multi_select", q.many)
+    hermes.core.Obj.done(move o)
+}

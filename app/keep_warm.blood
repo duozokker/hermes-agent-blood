@@ -1,0 +1,243 @@
+/// Keeps a chat's prompt in the provider's cache over a pause (`hermes.compact.WarmChat`): while a tool works, and up to
+/// three times while a person thinks. The layer stands around `hermes.llm.Wire`, so it sends again exactly what went out.
+/// A request that could cost more than the rewrite it saves, or whose price nobody knows, is never sent.
+namespace hermes
+
+pub shareable service Warmth {
+    /// A turn of this session begins. `person` when somebody types into it.
+    fn begin(session: str, person: bool);
+    fn finish(session: str, stopped: bool);
+    /// Keeps the prompt of one chat whose entry ends soon and says whether there was one. `is_open` tells whether anybody can
+    /// still write into a chat that rests.
+    fn look(bounds: WarmBounds, is_open: str -> bool) -> bool;
+    /// Nothing that is known now is kept any longer.
+    fn let_go();
+}
+
+/// Which resting chats are worth it at all. 0 means all of them.
+pub struct WarmBounds {
+    /// Seconds since the last turn.
+    idle: f64 = 0.0
+    /// The ones that rest for the shortest time.
+    most: u64 = 0
+}
+
+/// How long a request that keeps a prompt may take, so that one silent provider does not hold up the other chats.
+const WARM_PATIENCE_MS: u64 = 30_000
+
+/// What went out last for a chat, to go out again.
+priv struct LastSent {
+    target: hermes.llm.ResolvedRoute
+    req: hermes.core.ModelRequest
+    /// Tokens the provider keeps, and those behind the last marker, which cost their full price each time.
+    cached: u64
+    tail: u64
+    is_marked: bool
+}
+
+priv struct WarmSeat {
+    chat: hermes.compact.WarmChat
+    sent: Option<LastSent> = .None
+    /// When its last turn ended; nothing while one runs.
+    rested: Option<f64> = .None
+}
+
+/// The session whose prompt this request writes into the cache; empty for requests nobody repeats.
+priv fn warm_session(target: hermes.llm.ResolvedRoute, req: hermes.core.ModelRequest) -> str {
+    let knows = target.mode == .AnthropicMessages || target.mode == .ChatCompletions
+    if !knows || req.aside || req.is_replay || req.platform == "subagent" || target.route.is_adviser || target.route.is_side || target.home.is_empty() || target.provider == "moa" { return "" }
+    target.route.session.clone()
+}
+
+priv fn warm_entry(target: hermes.llm.ResolvedRoute, model: str) -> Option<hermes.compact.WarmEntry> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let v = cache_view(hermes.store.choose_path(target.home), target.route.session, model)
+    if v.is_ended { return .None }
+    v.state.warm_entry(hermes.compact.RouteBook.load(target.home, now_seconds()), v.generation, model)
+}
+
+/// What keeping an entry costs, and what writing it again costs on top of reading it, in dollars.
+priv fn warm_prices(known: std.sync.Mutex<Map<str, std.json.Value>>, s: LastSent, cap: u64) -> (Option<f64>, Option<f64>)
+    needs { std.sys.Fs, std.sys.Clock, http.Client, hermes.core.Settings }
+{
+    let home = s.target.home
+    let keep = price(known, home, s.target, hermes.core.Usage { input: s.cached + s.tail, cache_read: s.cached, output: cap })
+    let read = price(known, home, s.target, hermes.core.Usage { input: s.cached, cache_read: s.cached })
+    let write = price(known, home, s.target, hermes.core.Usage { input: s.cached, cache_write: if s.is_marked { s.cached } else { 0 } })
+    let saved: Option<f64> = if read.usd is .Some(r) && write.usd is .Some(w) { .Some(w - r) } else { .None }
+    (keep.usd, saved)
+}
+
+pub layer KeepWarm: hermes.llm.Wire, Warmth needs { hermes.llm.Wire, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.Client, hermes.core.Settings } {
+    let seats: std.sync.Mutex<Map<str, WarmSeat>> = std.sync.Mutex.new(Map.new<str, WarmSeat>())
+    let known: std.sync.Mutex<Map<str, std.json.Value>> = std.sync.Mutex.new(Map.new<str, std.json.Value>())
+
+    fn send(target: hermes.llm.ResolvedRoute, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        let session = warm_session(target, req)
+        // This request uses the entry itself.
+        let is_kept = !session.is_empty() && change_seat(seats, session, { mut s => s.chat.asks(); s.sent = .None })
+        let reply = hermes.llm.Wire.send(target, req, on)?
+        if !is_kept { return reply }
+        let cached = reply.usage.cache_read + reply.usage.cache_write
+        if cached < hermes.compact.LEAST_CACHED || hermes.llm.wire.replay_cap(target.model, req.effort) is .None { return reply }
+        if warm_entry(target, target.model) is .Some(entry) {
+            let sent = LastSent {
+                target: target.clone(), req: req.clone(), cached, tail: reply.usage.input.saturating_sub(cached)
+                is_marked: target.mode == .AnthropicMessages || reply.usage.cache_write > 0
+            }
+            let now = now_seconds()
+            let _ = change_seat(seats, session, { mut s =>
+                s.chat.answered(entry, now)
+                if s.chat.is_armed() { s.sent = .Some(sent.clone()) }
+            })
+        }
+        reply
+    }
+
+    fn begin(session: str, person: bool) {
+        seats.with { mut all =>
+            let s = all.remove(session) ?? WarmSeat { chat: hermes.compact.WarmChat.new() }
+            s.chat.begin(person)
+            s.sent = .None
+            s.rested = .None
+            let _ = all.insert(session.clone(), s)
+        }
+    }
+
+    fn finish(session: str, stopped: bool) {
+        let now = now_seconds()
+        let _ = change_seat(seats, session, { mut s => s.chat.finish(stopped); s.rested = .Some(now) })
+    }
+
+    fn let_go() { seats.with { mut all => all = Map.new<str, WarmSeat>() } }
+
+    fn look(bounds: WarmBounds, is_open: str -> bool) -> bool {
+        let now = now_seconds()
+        let due: Vec<(str, u64, hermes.compact.WarmEntry, LastSent)> = []
+        seats.with { mut all =>
+            put_aside(mut all, bounds, now)
+            for name in all.keys() {
+                // One at a time: the chat of the next one may have been left meanwhile.
+                if !due.is_empty() { break }
+                let s = all.remove(name) ?? continue
+                if s.chat.due(now) is .Some((id, entry)) { if s.sent is .Some(sent) { due.push((name.clone(), id, entry, sent.clone())) } else { s.chat.drop(id) } }
+                if !s.chat.is_armed() { s.sent = .None }
+                if !s.chat.is_idle() { let _ = all.insert(name.clone(), s) }
+            }
+        }
+        let (session, id, entry, sent) = (try due.remove(0)).ok() ?? return false
+        // A compaction or another program may have changed the conversation meanwhile.
+        let is_left = is_resting(seats, session) && !is_open(session)
+        let stands = !is_left && warm_entry(sent.target, "") is .Some(e) && e.generation == entry.generation && e.route == entry.route && e.end >= entry.end
+        let cap = hermes.llm.wire.replay_cap(sent.target.model, sent.req.effort) ?? 1
+        let (keep, saved) = if stands { warm_prices(known, sent, cap) } else { (Option<f64>.None, Option<f64>.None) }
+        let goes = false
+        let _ = change_seat(seats, session, { mut s => goes = s.chat.admit(id, keep, saved) })
+        if !goes { return true }
+        let again = sent.req.clone()
+        again.is_replay = true
+        again.max_tokens = .Some(cap)
+        again.run_left_ms = WARM_PATIENCE_MS
+        again.extra.retain({ x => !["max_tokens", "max_completion_tokens", "max_output_tokens"].to_vec().contains(x.0) })
+        let answer = hermes.compact.WarmAnswer {}
+        if (try hermes.llm.Wire.send(sent.target, again, { _ => true })) is .Ok(reply) {
+            let u = reply.usage
+            let cost = price(known, sent.target.home, sent.target, u)
+            book(hermes.store.choose_path(sent.target.home), session, hermes.store.Delta {
+                tokens: u, calls: 1, task: "cache_warm", model: .Some(sent.target.model.clone()), provider: .Some(sent.target.provider.clone()), base_url: .Some(sent.target.route.base_url.clone())
+                estimated: cost.usd ?? 0.0, cost_status: .Some(cost.status.clone())
+            })
+            answer = hermes.compact.WarmAnswer { read: u.cache_read, write: u.cache_write, cost: cost.usd, entry: warm_entry(sent.target, ""), is_partial: u.cache_read >= hermes.compact.LEAST_CACHED }
+        }
+        let now = now_seconds()
+        let _ = change_seat(seats, session, { mut s => s.chat.heard(id, answer, now) })
+        true
+    }
+
+    fn reachable(target: hermes.llm.ResolvedRoute) -> Option<bool> { hermes.llm.Wire.reachable(target) }
+    fn return_delay_ms(hop: str) -> u64 { hermes.llm.Wire.return_delay_ms(hop) }
+    fn renewed_key(target: hermes.llm.ResolvedRoute) -> Option<str> { hermes.llm.Wire.renewed_key(target) }
+}
+
+priv fn is_resting(seats: std.sync.Mutex<Map<str, WarmSeat>>, session: str) -> bool {
+    seats.with { mut all => (all.get(session) ?? return false).rested.is_some() }
+}
+
+/// Forgets the chats that rest for too long, and the ones that do so the longest when there are too many.
+priv fn put_aside(mut all: Map<str, WarmSeat>, bounds: WarmBounds, now: f64) {
+    let resting: Vec<(f64, str)> = []
+    for (name, s) in all.entries() { if s.rested is .Some(at) { resting.push((at, name.clone())) } }
+    resting.sort_by({ a, b => b.0.cmp(a.0) })
+    for i in 0..resting.len() {
+        let is_old = bounds.idle > 0.0 && now - resting[i].0 > bounds.idle
+        if is_old || (bounds.most > 0 && i >= bounds.most) { let _ = all.remove(resting[i].1) }
+    }
+}
+
+/// Changes the seat of a session, when it has one.
+priv fn change_seat(seats: std.sync.Mutex<Map<str, WarmSeat>>, session: str, change: (mut WarmSeat) -> ()) -> bool {
+    seats.with { mut all =>
+        let s = all.remove(session) ?? return false
+        change(mut s)
+        let _ = all.insert(session.clone(), s)
+        true
+    }
+}
+
+/// Tells the keeper when a conversation's turns begin and end.
+pub layer WarmTurns: hermes.core.Turns needs { hermes.core.Turns, Warmth } {
+    fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        // Reviews, subagents and side questions have no pause of their own.
+        if !turn.background.is_empty() { return hermes.core.Turns.run(turn) }
+        Warmth.begin(turn.session_id, hermes.compact.is_typed(turn.platform))
+        let report = hermes.core.Turns.run(turn)
+        Warmth.finish(turn.session_id, report.ending == .Interrupted)
+        report
+    }
+}
+
+// Only `std.tasks.sleep` hears that the task is over; with the clock's own the program would never end.
+priv fn watch_prompts(h: hermes.rpc.Host) needs { Warmth, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        if !Warmth.look(WarmBounds {}, { id => h.idle_sessions().contains(id) }) { std.tasks.sleep(std.time.millis(1_000)) ?? return }
+    }
+}
+
+/// Runs `body` while the prompts of this host's sessions are kept. A session that was closed is left alone.
+fn warmed(h: hermes.rpc.Host, body: ||) needs { Warmth, std.tasks.Tasks } {
+    scope {
+        let watch = fork { watch_prompts(h) }
+        defer std.tasks.Task.cancel(move watch)
+        body()
+    }
+}
+
+/// The same for the chats of a gateway, beside its other background work. They share the bounds upstream sets for the agents
+/// it holds between turns (`agent.agent_cache`), and all of them end when the gateway takes no more messages.
+pub layer GatewayWarmth(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>): Background needs {
+    Background, Warmth, std.tasks.Tasks, hermes.core.Settings,
+} {
+    fn run() {
+        let bounds = warm_bounds()
+        scope {
+            let watch = fork { watch_chats(state, bounds) }
+            defer std.tasks.Task.cancel(move watch)
+            Background.run()
+        }
+    }
+    ..
+}
+
+priv fn warm_bounds() -> WarmBounds needs { hermes.core.Settings } {
+    let idle = (hermes.core.Settings.value("agent.agent_cache.idle_ttl_secs") ?? .Null).as_f64() ?? 0.0
+    let most = (hermes.core.Settings.value("agent.agent_cache.max_size") ?? .Null).as_i64() ?? 0
+    WarmBounds { idle: if idle > 0.0 { idle } else { 3_600.0 }, most: if most > 0 { most.to_u64() } else { 128 } }
+}
+
+priv fn watch_chats(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, bounds: WarmBounds) needs { Warmth, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        if std.sync.Shared.with_mutex(state, { mut g => g.draining || g.restart || g.closing }) { Warmth.let_go() }
+        // The store knows whether a chat went on to another conversation.
+        else if Warmth.look(bounds, { _ => true }) { continue }
+        std.tasks.sleep(std.time.millis(1_000)) ?? return
+    }
+}

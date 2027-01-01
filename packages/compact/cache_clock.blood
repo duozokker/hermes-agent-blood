@@ -1,0 +1,467 @@
+/// How long the provider still keeps the conversation's prompt, and why a request did not find it. Both are worked out
+/// from what a request asked for and what its answer reported, and are stored with the session in upstream's form.
+/// Nothing here holds any text of the conversation, only short fingerprints of its pieces.
+namespace hermes.compact
+
+/// An answer that read less than this share of what the one before had cached missed the cache.
+const MISS_SHARE: f64 = 0.5
+/// Fingerprints kept for the next comparison; a longer request keeps none, so its next miss names no piece.
+const MAX_PIECES: u64 = 2_000
+const OPENAI_TIER: str = "30m"
+
+/// What a request asked of the cache.
+pub struct CacheAsk {
+    pub provider: str = ""
+    pub base_url: str = ""
+    pub model: str = ""
+    /// The time its markers asked for; none without markers.
+    pub ttl: Option<str> = .None
+    /// The longest time this route keeps an entry, when the settings name one.
+    pub ceiling: Option<str> = .None
+    /// It asked for `prompt_cache_retention: 24h`.
+    pub all_day: bool = false
+    /// A server of the user's own forgets when it needs the room, not by the clock.
+    pub is_local: bool = false
+    pub effort: str = ""
+    pub pieces: Vec<str> = []
+    /// Unix seconds.
+    pub at: f64 = 0.0
+    /// How many rows of the session were put away by compactions when it was sent.
+    pub generation: i64 = 0
+    /// The request before once more (`ModelRequest.is_replay`).
+    pub is_replay: bool = false
+}
+
+/// What the answer said about it.
+pub struct CacheAnswer {
+    pub read: u64 = 0
+    pub write: u64 = 0
+    pub prompt: u64 = 0
+    pub told: hermes.core.CacheTold = hermes.core.CacheTold {}
+}
+
+struct CacheWindow {
+    route: str = ""
+    model: str = ""
+    provider: str = ""
+    base_url: str = ""
+    spec: str = ""
+    asked: Option<str> = .None
+    at: f64 = 0.0
+    read: u64 = 0
+    write: u64 = 0
+    tier: Option<str> = .None
+    confidence: str = "unknown"
+    reason: str = ""
+    /// Each tier the prompt is kept under, with its end.
+    coverage: Vec<(str, f64)> = []
+    guaranteed: Option<f64> = .None
+    estimated: Option<f64> = .None
+    generation: i64 = 0
+}
+
+struct CacheMiss {
+    at: f64 = 0.0
+    kind: str = ""
+    cause: str = ""
+    confidence: str = ""
+    read: u64 = 0
+    write: Option<u64> = .None
+    prompt: u64 = 0
+    point: str = ""
+}
+
+/// Everything known about the prompt cache of one session.
+pub struct CacheState {
+    window: Option<CacheWindow> = .None
+    /// `hit`, `miss`, `first` or `unreported`; empty before the first answer.
+    observed: str = ""
+    requests: u64 = 0
+    expected: u64 = 0
+    surprises: u64 = 0
+    recached: u64 = 0
+    written: u64 = 0
+    writes_unknown: u64 = 0
+    last: Option<CacheMiss> = .None
+    /// The last answered request, for the comparison with the next.
+    cached: u64 = 0
+    route: str = ""
+    key: str = ""
+    effort: str = ""
+    generation: i64 = 0
+    pieces: Vec<str> = []
+}
+
+pub fn CacheState.new() -> CacheState { CacheState {} }
+
+fn tier_seconds(tier: str) -> f64 {
+    match tier { "5m" => 300.0, "30m" => 1_800.0, "1h" => 3_600.0, "12h" => 43_200.0, _ => 0.0 }
+}
+
+priv fn print_of(text: str) -> str {
+    let hex = std.enc.hex_32(std.crypto.sha256(text))
+    hex[0..10].clone()
+}
+
+/// The pieces of a request in the order the provider reads them: a letter for the kind and a fingerprint. Markers do
+/// not count, because moving one leaves the prompt as it was.
+pub fn cache_pieces(req: hermes.core.ModelRequest) -> Vec<str> {
+    if req.messages.len() >= MAX_PIECES { return [] }
+    let out: Vec<str> = []
+    if !req.tools.is_empty() {
+        let all = ""
+        for t in req.tools { all.push("${t.name}\u{1}${t.description}\u{1}${t.parameters.encode()}\u{2}") }
+        out.push("t${print_of(all)}")
+    }
+    for m in req.messages {
+        let kind = match m.role { .System | .Developer => "s", .User => "u", .Assistant => "a", .Tool => "r" }
+        let text = match m.content { .Empty => "", .Text(x) => x.clone(), .Parts(parts) => unmarked(parts) }
+        for c in m.tool_calls { text.push("\u{1}${c.id}\u{1}${c.name}\u{1}${c.arguments}") }
+        text.push("\u{1}${m.tool_call_id ?? ""}")
+        out.push("$kind${print_of(text)}")
+    }
+    out
+}
+
+/// Parts without their markers; a single text part reads like plain text.
+priv fn unmarked(parts: Vec<std.json.Value>) -> str {
+    let all: Vec<str> = []
+    for p in parts {
+        if hermes.core.text_at(p, "text") is .Some(text) { all.push(text.clone()); continue }
+        let o = hermes.core.Obj.new()
+        hermes.core.each_field(p) { k, v => if k != MARKER_KEY { o.put(k, v.clone()) } }
+        all.push(hermes.core.Obj.encode(move o))
+    }
+    std.text.join(all, "\u{2}")
+}
+
+/// The kind of the first piece the new request no longer carries; `none` while it goes on where the last one ended.
+fn first_change(before: [str], now: [str]) -> str {
+    if before.is_empty() || now.is_empty() { return "unknown" }
+    for i in 0..before.len() {
+        if i >= now.len() { return "truncated" }
+        if before[i] != now[i] {
+            let k = before[i]
+            return if k.starts_with("t") { "tools" } else if k.starts_with("s") { "system" } else if k.starts_with("u") { "user" }
+                else if k.starts_with("a") { "assistant" } else { "tool" }
+        }
+    }
+    "none"
+}
+
+priv fn route_of(ask: CacheAsk) -> str { print_of("${ask.provider}\u{1}${ask.base_url}\u{1}${ask.model}") }
+
+/// Takes an answered request in.
+pub fn CacheState.fold(mut s: CacheState, ask: CacheAsk, answer: CacheAnswer) {
+    let is_expired = s.window is .Some(w) && w.generation == ask.generation && w.estimated is .Some(end) && ask.at >= end
+    s.judge(ask, answer, is_expired)
+    if answer.read + answer.write > 0 { s.window = .Some(next_window(s.window, ask, answer)) }
+}
+
+/// Whether the request found what the one before had cached, and if not, why.
+priv fn CacheState.judge(mut s: CacheState, ask: CacheAsk, answer: CacheAnswer, is_expired: bool) {
+    let route = route_of(ask)
+    let key = ask.ttl.clone() ?? ""
+    let had = if answer.prompt > 0 { std.num.min(s.cached, answer.prompt) } else { s.cached }
+    let is_first = s.route.is_empty() || had == 0
+    s.requests += 1
+    if !answer.told.reads && answer.read == 0 { s.observed = "unreported"; return }
+    let writes = answer.told.writes || answer.write > 0
+    if !is_first && answer.read.to_f64() < had.to_f64() * MISS_SHARE {
+        let point = first_change(s.pieces, ask.pieces)
+        let (cause, confidence) = if ask.generation != s.generation { ("compaction", "expected") }
+            else if route != s.route { ("route_change", "expected") }
+            else if key != s.key { ("scope_changed", "likely") }
+            else if point == "tools" { ("tools_changed", "likely") }
+            else if point == "system" { ("system_changed", "likely") }
+            else if point != "none" && point != "unknown" { ("history_changed", "likely") }
+            else if ask.effort != s.effort { ("effort_changed", "likely") }
+            else if is_expired { ("expired", "possible") }
+            else { ("unexplained", "unknown") }
+        let is_expected = confidence == "expected"
+        s.observed = "miss"
+        if is_expected { s.expected += 1 } else {
+            s.surprises += 1
+            s.recached += answer.prompt.saturating_sub(answer.read)
+            s.written += answer.write
+            if !writes { s.writes_unknown += 1 }
+        }
+        s.last = .Some(CacheMiss {
+            at: ask.at, kind: if is_expected { "expected" } else { "surprise" }, cause, confidence, read: answer.read
+            write: if writes { .Some(answer.write) } else { .None }, prompt: answer.prompt, point
+        })
+    } else { s.observed = if is_first { "first" } else { "hit" } }
+    // An answer that read and wrote nothing proves no smaller entry.
+    let next = if writes { answer.read + answer.write } else { std.num.max(answer.read, had) }
+    s.cached = if next > 0 { next } else { had }
+    s.route = route
+    s.key = key
+    s.effort = ask.effort.clone()
+    s.generation = ask.generation
+    s.pieces = ask.pieces.clone()
+}
+
+/// The tiers an answer vouches for, how sure that is and why.
+priv fn vouched(ask: CacheAsk, answer: CacheAnswer) -> (Vec<str>, str, str) {
+    let proven: Vec<str> = []
+    for tier in ["5m", "30m", "1h", "12h"] { if answer.told.tiers.any({ t => t.0 == tier && t.1 > 0 }) { proven.push(tier.clone()) } }
+    let Some(asked) = ask.ttl else {
+        return if proven.is_empty() { ([OPENAI_TIER.clone()], "declared", "openai_spec_30m") } else { (proven, "proven", "openai_write_tier") }
+    }
+    let is_proven = !proven.is_empty()
+    let tiers = if is_proven { proven } else { [asked.clone()].to_vec() }
+    if ask.ceiling is .Some(most) && tiers.any({ t => tier_seconds(t) > tier_seconds(most) }) {
+        return ([most.clone()], "declared", "route_ceiling_$most")
+    }
+    (tiers, if is_proven { "proven" } else { "declared" }, if is_proven { "anthropic_usage_split" } else { "anthropic_requested" })
+}
+
+priv fn rank(confidence: str) -> u64 { match confidence { "proven" => 3, "declared" => 2, "assumed" => 1, _ => 0 } }
+
+priv fn next_window(before: Option<CacheWindow>, ask: CacheAsk, answer: CacheAnswer) -> CacheWindow {
+    let route = route_of(ask)
+    let spec = if ask.ttl.is_some() { "anthropic_spec" } else { "openai_spec" }
+    let prior: Option<CacheWindow> = match before {
+        .Some(w) => if w.route == route && w.spec == spec && w.generation == ask.generation { .Some(w.clone()) } else { .None },
+        .None => .None,
+    }
+    let (tiers, confidence, reason) = vouched(ask, answer)
+    let coverage: Vec<(str, f64)> = []
+    // A read starts the time of every tier again that had not run out.
+    if answer.read > 0 && prior is .Some(w) {
+        for c in w.coverage {
+            if c.1 <= ask.at { continue }
+            coverage.push((c.0.clone(), if spec == "anthropic_spec" { ask.at + tier_seconds(c.0) } else { std.num.max(c.1, ask.at + tier_seconds(OPENAI_TIER)) }))
+        }
+    }
+    let carried = !coverage.is_empty()
+    if answer.write > 0 || !carried {
+        for tier in tiers {
+            let end = ask.at + tier_seconds(tier)
+            let known = false
+            for i in 0..coverage.len() { if coverage[i].0 == tier { known = true; coverage[i].1 = std.num.min(coverage[i].1, end) } }
+            if !known { coverage.push((tier.clone(), end)) }
+        }
+    }
+    let (first, last) = (coverage[0].1, coverage[0].1)
+    let tier = coverage[0].0.clone()
+    for c in coverage {
+        if c.1 < first { first = c.1; tier = c.0.clone() }
+        if c.1 > last { last = c.1 }
+    }
+    if ask.all_day { last = std.num.max(last, ask.at + 86_400.0) }
+    if carried && prior is .Some(w) {
+        if w.estimated is .Some(end) { last = std.num.max(last, end) }
+        if answer.write == 0 { confidence = w.confidence.clone(); reason = w.reason.clone() }
+        else if rank(w.confidence) < rank(confidence) { confidence = w.confidence.clone() }
+    }
+    CacheWindow {
+        route, model: ask.model.clone(), provider: ask.provider.clone(), base_url: ask.base_url.clone(), spec, asked: ask.ttl.clone()
+        at: ask.at, read: answer.read, write: answer.write, tier: .Some(tier), confidence, reason, coverage
+        guaranteed: .Some(first), estimated: if ask.is_local { .None } else { .Some(last) }, generation: ask.generation
+    }
+}
+
+/// The window as it stands for a session with this many rows put away and, when it is known, this model.
+fn CacheState.standing(s: CacheState, generation: i64, model: str) -> Option<CacheWindow> {
+    let w = match s.window { .Some(x) => x.clone(), .None => return .None }
+    let moved = if w.generation != generation { "compacted" } else if !model.is_empty() && !w.model.is_empty() && w.model != model { "route_changed" } else { return .Some(w) }
+    .Some(CacheWindow { confidence: "unknown", reason: moved, at: w.at })
+}
+
+/// Until when the cache is warm in Unix seconds: 0 when it is certainly cold, none when nobody can tell.
+pub fn CacheState.warm_until(s: CacheState, generation: i64, model: str = "") -> Option<f64> {
+    let w = s.standing(generation, model) ?? return .None
+    if w.confidence == "unknown" { return if w.reason == "compacted" || w.reason == "route_changed" { .Some(0.0) } else { .None } }
+    w.estimated
+}
+
+/// The line of `/usage`: live and for how long, or cold; none when nobody can tell.
+pub fn cache_usage_line(until: f64, now: f64) -> str needs { std.sys.Clock } {
+    if until <= now { "cold (the next message re-processes the full prompt)" } else { "live, ${lasting(until - now)} left (until ${hour(until)})" }
+}
+
+fn lasting(seconds: f64) -> str {
+    let s = std.num.max(seconds, 0.0).to_u64()
+    if s < 60 { return "${s}s" }
+    let (m, rest) = (s / 60, s % 60)
+    if m < 60 { return if rest > 0 { "${m}m ${rest}s" } else { "${m}m" } }
+    if m % 60 > 0 { "${m / 60}h ${m % 60}m" } else { "${m / 60}h" }
+}
+
+priv fn hour(at: f64) -> str needs { std.sys.Clock } {
+    let when = std.time.Timestamp { ns: at.to_i64() * 1_000_000_000 }
+    std.time.format_civil((try std.time.local(when)).ok() ?? std.time.utc(when), "%H:%M")
+}
+
+/// The lines of `/context`: how long the cache lasts, and what the last miss was about.
+/// `learned` is the word for what this route taught (`CacheState.learned`).
+pub fn CacheState.lines(s: CacheState, generation: i64, model: str, now: f64, learned: str = "") -> Vec<str> needs { std.sys.Clock } {
+    let out: Vec<str> = []
+    if s.standing(generation, model) is .Some(w) { out.push("${window_line(w, now)}${if learned.is_empty() { "" } else { " Learned: $learned." }}") }
+    if !s.observed.is_empty() { out.push(s.miss_line()) }
+    out
+}
+
+priv fn window_line(w: CacheWindow, now: f64) -> str needs { std.sys.Clock } {
+    let how = "${w.tier ?? ""}, ${w.confidence}"
+    if w.confidence == "unknown" { return "Prompt cache: unknown (the route, session or context changed since the last cached request)." }
+    if w.guaranteed is .Some(end) && now < end { return "Prompt cache: warm until ${hour(end)} (${lasting(end - now)} left; $how)." }
+    let end = w.estimated ?? return "Prompt cache: unknown (this provider does not publish its cache retention)."
+    if now < end { return "Prompt cache: may still be warm until ${hour(end)} (at most ${lasting(end - now)} more; $how)." }
+    "Prompt cache: expired ${lasting(now - end)} ago ($how); the next message re-processes the full prompt."
+}
+
+priv fn cause_words(cause: str) -> str {
+    match cause {
+        "compaction" => "compaction", "route_change" => "model or route switch", "tools_changed" => "tool list changed"
+        "system_changed" => "system prompt changed", "history_changed" => "earlier messages changed"
+        "effort_changed" => "reasoning effort changed", "expired" => "cache had expired", "scope_changed" => "cache scope changed"
+        _ => "no change found on Hermes' side",
+    }
+}
+
+priv fn CacheState.miss_line(s: CacheState) -> str needs { std.sys.Clock } {
+    let unreported = s.observed == "unreported"
+    if unreported && s.expected + s.surprises == 0 { return "Cache misses: unknown (this provider does not report cache reads)." }
+    let again = "~${thousands(s.recached)} estimated re-cached"
+    let wrote = "${thousands(s.written)} tokens written, as reported"
+    let inside = if s.writes_unknown == 0 { "$wrote; $again" } else if s.writes_unknown >= s.surprises { "writes not reported; $again" }
+        else { "$wrote; ${s.writes_unknown} of them did not report writes; $again" }
+    let counts = "Misses: ${s.expected} expected, ${s.surprises} unexpected ($inside)."
+    if unreported { counts.push(" The latest reply did not report cache reads.") }
+    let Some(last) = s.last else { return "No cache miss yet. $counts" }
+    let sure = if last.confidence == "unknown" { "cause unknown" } else { last.confidence.clone() }
+    "Last cache miss at ${hour(last.at)}: ${cause_words(last.cause)} ($sure). $counts"
+}
+
+/// The `PromptCacheWindow` of the host's protocol.
+pub fn CacheState.window_json(s: CacheState, generation: i64, model: str, learned: str = "") -> std.json.Value {
+    let w = s.standing(generation, model) ?? return .Null
+    let o = hermes.core.Obj.new()
+    o.put("guaranteed_until", seconds_or_null(w.guaranteed))
+    o.put("estimated_until", seconds_or_null(w.estimated))
+    match w.tier { .Some(t) => o.text("tier", t), .None => o.null("tier") }
+    o.text("confidence", w.confidence)
+    o.text("reason", w.reason)
+    o.float("refreshed_at", w.at)
+    o.put("coverage", coverage_json(w))
+    if learned.is_empty() { o.null("learned") } else { o.text("learned", learned) }
+    hermes.core.Obj.done(move o)
+}
+
+priv fn seconds_or_null(x: Option<f64>) -> std.json.Value { match x { .Some(n) => std.json.Value.from_f64(n), .None => .Null } }
+
+priv fn coverage_json(w: CacheWindow) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    for c in w.coverage { o.float(c.0, c.1) }
+    hermes.core.Obj.done(move o)
+}
+
+/// The `PromptCacheMiss` of the host's protocol; null before the first answer.
+pub fn CacheState.miss_json(s: CacheState) -> std.json.Value {
+    if s.observed.is_empty() { return .Null }
+    let o = hermes.core.Obj.new()
+    o.text("scope", "main")
+    o.text("observed", s.observed)
+    o.uint("requests", s.requests)
+    o.uint("expected", s.expected)
+    o.uint("surprises", s.surprises)
+    o.uint("recached_tokens", s.recached)
+    o.uint("written_tokens", s.written)
+    o.uint("writes_unknown", s.writes_unknown)
+    match s.last { .Some(x) => o.put("last", report_json(x)), .None => o.null("last") }
+    hermes.core.Obj.done(move o)
+}
+
+priv fn report_json(x: CacheMiss) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.float("at", x.at)
+    o.text("kind", x.kind)
+    o.text("cause", x.cause)
+    o.text("confidence", x.confidence)
+    o.uint("read_tokens", x.read)
+    match x.write { .Some(n) => o.uint("write_tokens", n), .None => o.null("write_tokens") }
+    o.uint("prompt_tokens", x.prompt)
+    o.text("diverged_at", x.point)
+    hermes.core.Obj.done(move o)
+}
+
+/// What the session stores: upstream's record of the window, with the misses beside it.
+pub fn CacheState.encode(s: CacheState, session: str) -> str {
+    let o = hermes.core.Obj.new()
+    if s.window is .Some(w) {
+        let route = hermes.core.list([.Str(w.provider.clone()), .Str(w.base_url.clone()), .Str(w.model.clone())])
+        o.put("route", route.clone())
+        o.put("destination", route)
+        o.text("route_class", w.spec)
+        match w.asked { .Some(t) => o.text("requested_ttl", t), .None => o.null("requested_ttl") }
+        o.float("sent_at", w.at)
+        o.uint("read_tokens", w.read)
+        o.uint("write_tokens", w.write)
+        match w.tier { .Some(t) => o.text("tier", t), .None => o.null("tier") }
+        o.text("confidence", w.confidence)
+        o.text("reason", w.reason)
+        o.put("coverage", coverage_json(w))
+        o.put("guaranteed_until", seconds_or_null(w.guaranteed))
+        o.put("estimated_until", seconds_or_null(w.estimated))
+        o.text("session_id", session)
+        o.put("generation", std.json.Value.from_i64(w.generation))
+    }
+    let m = hermes.core.Obj.new()
+    m.put("ledger", s.miss_json())
+    m.uint("cached", s.cached)
+    m.text("route", s.route)
+    m.text("key", s.key)
+    m.text("effort", s.effort)
+    m.put("generation", std.json.Value.from_i64(s.generation))
+    m.text("pieces", std.text.join(s.pieces, " "))
+    o.put("misses", hermes.core.Obj.done(move m))
+    hermes.core.Obj.encode(move o)
+}
+
+priv fn whole_at(v: std.json.Value, key: str) -> i64 { (hermes.core.at(v, key) ?? .Null).as_i64() ?? 0 }
+
+priv fn real_at(v: std.json.Value, key: str) -> Option<f64> { (hermes.core.at(v, key) ?? .Null).as_f64() }
+
+/// Reads it back. A record of another build that this one does not understand counts as none.
+pub fn CacheState.parse(text: str) -> CacheState {
+    let .Ok(v) = try std.json.Value.parse(text) else { return CacheState {} }
+    let s = CacheState {}
+    let to = hermes.core.items_at(v, "destination")
+    if to.len() == 3 && real_at(v, "sent_at") is .Some(at) {
+        let ask = CacheAsk { provider: to[0].as_str() ?? "", base_url: to[1].as_str() ?? "", model: to[2].as_str() ?? "" }
+        let coverage: Vec<(str, f64)> = []
+        hermes.core.each_field(hermes.core.at(v, "coverage") ?? .Null) { tier, end => if tier_seconds(tier) > 0.0 && end.as_f64() is .Some(x) { coverage.push((tier.clone(), x)) } }
+        s.window = .Some(CacheWindow {
+            route: route_of(ask), model: ask.model.clone(), provider: ask.provider.clone(), base_url: ask.base_url.clone()
+            spec: hermes.core.text_or(v, "route_class", ""), asked: hermes.core.text_at(v, "requested_ttl"), at
+            read: hermes.core.uint_at(v, "read_tokens") ?? 0, write: hermes.core.uint_at(v, "write_tokens") ?? 0
+            tier: hermes.core.text_at(v, "tier"), confidence: hermes.core.text_or(v, "confidence", "unknown"), reason: hermes.core.text_or(v, "reason", "")
+            coverage, guaranteed: real_at(v, "guaranteed_until"), estimated: real_at(v, "estimated_until"), generation: whole_at(v, "generation")
+        })
+    }
+    let m = hermes.core.at(v, "misses") ?? return s
+    s.cached = hermes.core.uint_at(m, "cached") ?? 0
+    s.route = hermes.core.text_or(m, "route", "")
+    s.key = hermes.core.text_or(m, "key", "")
+    s.effort = hermes.core.text_or(m, "effort", "")
+    s.generation = whole_at(m, "generation")
+    for p in hermes.core.text_or(m, "pieces", "").split(" ") { if !p.is_empty() { s.pieces.push(p.clone()) } }
+    let l = hermes.core.at(m, "ledger") ?? return s
+    s.observed = hermes.core.text_or(l, "observed", "")
+    s.requests = hermes.core.uint_at(l, "requests") ?? 0
+    s.expected = hermes.core.uint_at(l, "expected") ?? 0
+    s.surprises = hermes.core.uint_at(l, "surprises") ?? 0
+    s.recached = hermes.core.uint_at(l, "recached_tokens") ?? 0
+    s.written = hermes.core.uint_at(l, "written_tokens") ?? 0
+    s.writes_unknown = hermes.core.uint_at(l, "writes_unknown") ?? 0
+    if hermes.core.at(l, "last") is .Some(x) && x.is_object() {
+        s.last = .Some(CacheMiss {
+            at: real_at(x, "at") ?? 0.0, kind: hermes.core.text_or(x, "kind", ""), cause: hermes.core.text_or(x, "cause", "")
+            confidence: hermes.core.text_or(x, "confidence", ""), read: hermes.core.uint_at(x, "read_tokens") ?? 0
+            write: hermes.core.uint_at(x, "write_tokens"), prompt: hermes.core.uint_at(x, "prompt_tokens") ?? 0, point: hermes.core.text_or(x, "diverged_at", "")
+        })
+    }
+    s
+}

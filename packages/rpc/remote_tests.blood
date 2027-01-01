@@ -1,0 +1,432 @@
+namespace hermes.rpc
+
+/// Gives one ticket after the other, each with the address of the door, and says how it was asked.
+priv layer Tickets(port: u64, given: std.sync.Shared<std.sync.Mutex<(Vec<str>, Vec<str>)>>): WayFinder {
+    fn find(how: Search) -> WayIn fails { NoWay } {
+        let next: Option<str> = given.with_mutex { mut g =>
+            g.1.push(match how { .First => "First", .Again => "Again", .Recover => "Recover" })
+            (try g.0.remove(0)).ok()
+        }
+        match next {
+            .Some("gone") => fail NoWay { message: "gateway inaccessible: owner_lock_free" },
+            .Some("never") => fail NoWay { message: "gateway unavailable: bootstrap_dependencies\nrepair it", is_final: true },
+            .Some(ticket) => WayIn { url: "ws://127.0.0.1:$port/api/ws", ticket, profile: "/h", instance: "life" },
+            .None => fail NoWay { message: "no more tickets" },
+        }
+    }
+}
+
+priv layer LineWorld = { std.sys.Poll.Live, std.sys.TlsRoots.Live, tls.Disabled, http.LiteralLookup, hermes.socket.Sockets.Live }
+
+/// Short waits, as nobody has 15 seconds here.
+priv fn hasty() -> Patience { Patience { ready_ms: 20_000, call_ms: 20_000, first_wait_ms: 50, longest_wait_ms: 200 } }
+
+/// The next event `wanted` accepts.
+priv fn until(wanted: |hermes.core.HostEvent| -> bool) -> Option<hermes.core.HostEvent> needs { hermes.core.SessionHost } {
+    for _ in 0..500 {
+        let .Some(e) = hermes.core.SessionHost.next() else { return .None }
+        if wanted(e) { return .Some(e) }
+    }
+    .None
+}
+
+priv fn is_kind(e: hermes.core.HostEvent, kind: str) -> bool {
+    match e { .Turn { event: .Extra { kind: k, .. }, .. } => k == kind, _ => false }
+}
+
+priv fn ends_turn(e: hermes.core.HostEvent) -> bool { match e { .Turn { event: .TurnFinished { .. }, .. } => true, _ => false } }
+
+test "a front talks to the host of a gateway as to one in its own process" {
+    provide { DoorWorld, LineWorld } {
+        let own = hermes.gateway.Grant { profile_id: "/h" }
+        with_door([("one", own.clone()), ("two", own.clone())]) { l, addr =>
+            let tickets: Vec<str> = ["one", "two"]
+            let given = std.sync.Shared.new_mutex((tickets, Vec.new<str>()))
+            defer std.sync.Shared.release_mutex(move given)
+            let line = Line.new(hasty())
+            defer line.release()
+            let talk = ""
+            provide { Tickets(addr.port().to_u64(), given), RemoteSessions(line) } {
+                scope {
+                    let keeping = fork { line.keep() }
+                    defer keeping.join_ok()
+                    defer line.close()
+                    let made = hermes.core.SessionHost.create("Größe")?
+                    assert !made.id.is_empty() && made.title == "Größe" && !made.busy
+                    hermes.core.SessionHost.submit(made.id, "hello", .Queue)?
+                    assert until({ e => ends_turn(e) }).is_some()
+                    // Opened again it has all that was said.
+                    let again = hermes.core.SessionHost.open(made.id)?
+                    assert again.id == made.id && !again.busy && hermes.core.text_or(again.info, "execution_epoch", "") == "7"
+                    assert hermes.core.SessionHost.sessions(5)?.any({ r => r.id == made.id })
+                    assert !hermes.core.SessionHost.steer(made.id, "more")? && !hermes.core.SessionHost.redirect(made.id, "more")?
+                    hermes.core.SessionHost.interrupt(made.id)?
+                    hermes.core.SessionHost.answer("nobody asked", "yes")?
+                    talk = made.id.clone()
+                    // A refusal keeps its code and its words.
+                    assert (try hermes.core.SessionHost.open("nothing")) is .Err(e) && e.code != 0 && e.message == "not_found"
+                    let log = hermes.core.text_or(hermes.core.SessionHost.call(LINE_LOG, .Null)?, "text", "")
+                    assert log.contains("attached shared gateway start url=ws://127.0.0.1:") && log.contains("profile=/h instance=life") && !log.contains("ticket")
+                }
+                assert (try hermes.core.SessionHost.call("ping", .Null)) is .Err(e) && e.code == 0 && e.message == "gateway closed"
+            }
+            // The program that left took nothing with it: the next one finds the session at the same host.
+            let next = Line.new(hasty())
+            defer next.release()
+            provide { Tickets(addr.port().to_u64(), given), RemoteSessions(next) } {
+                scope {
+                    let keeping = fork { next.keep() }
+                    defer keeping.join_ok()
+                    defer next.close()
+                    let back = hermes.core.SessionHost.open(talk)?
+                    assert back.id == talk && hermes.core.text_or(back.info, "execution_epoch", "") == "7" && !l.is_closed()
+                }
+            }
+        }
+    }
+}
+
+/// A gateway that plays by rules: what it says to each method, and what it heard.
+priv struct Rules {
+    /// The method and the result. `!code message` is an error, `-` is no answer at all, `bye` hangs up. The first rule of a
+    /// method is used up when another one follows.
+    says: Vec<(str, str)> = []
+    /// Goes out as it is.
+    news: Vec<str> = []
+    heard: Vec<(str, std.json.Value)> = []
+    rounds: u64 = 0
+    is_over: bool = false
+}
+
+priv struct Stand { rules: std.sync.Shared<std.sync.Mutex<Rules>> }
+
+priv fn Stand.say(s: Stand, method: str, answer: str) { s.rules.with_mutex { mut r => r.says.push((method.clone(), answer.clone())) } }
+priv fn Stand.tell(s: Stand, frame: str) { s.rules.with_mutex { mut r => r.news.push(frame.clone()) } }
+/// The parameters of every call of `method`.
+priv fn Stand.calls(s: Stand, method: str) -> Vec<std.json.Value> {
+    s.rules.with_mutex { mut r => r.heard.filter({ h => h.0 == method }).map({ h => h.1.clone() }) }
+}
+priv fn Stand.rounds(s: Stand) -> u64 { s.rules.with_mutex { mut r => r.rounds } }
+priv fn Stand.end(s: Stand) { s.rules.with_mutex { mut r => r.is_over = true } }
+
+priv fn Stand.take_down(move s: Stand) {
+    let Stand { rules } = move s
+    std.sync.Shared.release_mutex(move rules)
+}
+
+priv fn answer_by(mut r: Rules, method: str) -> str {
+    let first: Option<u64> = .None
+    let more = false
+    for i in 0..r.says.len() { if r.says[i].0 == method { if first is .None { first = .Some(i) } else { more = true } } }
+    let .Some(i) = first else { return "{}" }
+    let out = r.says[i].1.clone()
+    if more { let _ = try r.says.remove(i) }
+    out
+}
+
+/// One connection after the other, until `end`.
+priv fn serve_stand(s: Stand, listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    while !s.rules.with_mutex({ mut r => r.is_over }) {
+        let .Ok(fd) = move (try std.sys.Net.accept(listener)) else { std.sys.Clock.sleep(std.time.millis(5)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, false)
+        let .Some(buf) = move upgrade(fd, Gate { token: "open" }, 0, { _t => true }) else { continue }
+        s.rules.with_mutex { mut r => r.rounds += 1 }
+        put_text(fd, r#"{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}}"#)
+        play(s, fd, mut buf)
+    }
+}
+
+priv fn put_text(fd: std.os.Fd, text: str) needs { std.sys.Net } {
+    let _ = try std.sys.Net.send(fd, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .None).view_of())
+}
+
+priv fn play(s: Stand, fd: std.os.Fd, mut buf: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
+    while !s.rules.with_mutex({ mut r => r.is_over }) {
+        for text in s.rules.with_mutex({ mut r => std.mem.take(mut r.news) }) { if text == "bye" { return }; put_text(fd, text) }
+        if buf.len() == 0 && (std.sys.Net.readable(fd) ?? 0) == 0 { std.sys.Clock.sleep(std.time.millis(3)); continue }
+        if (std.sys.Net.readable(fd) ?? 0) > 0 && !read_more(fd, mut buf) { return }
+        for text in messages_of(mut buf) {
+            if text == "close:" { return }
+            let frame = match (try std.json.Value.parse(text)) { .Ok(v) => v.clone(), .Err(_) => std.json.Value.Null }
+            let (method, id) = (hermes.core.text_or(frame, "method", ""), hermes.core.text_or(frame, "id", ""))
+            let answer = s.rules.with_mutex { mut r =>
+                r.heard.push((if method.is_empty() { "answer" } else { method.clone() }, if method.is_empty() { frame.clone() } else { hermes.core.at(frame, "params") ?? .Null }))
+                answer_by(mut r, method)
+            }
+            if answer == "bye" { return }
+            if answer == "-" || method.is_empty() { continue }
+            if answer.starts_with("!") {
+                let (code, words): (str, str) = match (try answer.split_once(" ")) { .Ok(p) => (p.before.replace("!", ""), p.after.clone()), .Err(_) => ("1", "") }
+                put_text(fd, "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"error\":{\"code\":$code,\"message\":\"$words\"}}")
+            } else { put_text(fd, "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":$answer}") }
+        }
+    }
+}
+
+priv const ABOUT: str = r#"{"session_create":{"sources":["tui"],"parameters":["title","source","request_id"]}}"#
+
+priv fn usual() -> Vec<(str, str)> { [("runtime.describe", ABOUT)] }
+
+/// A front at a gateway that plays by rules. `says` is asked for a ticket per dial.
+@inline
+priv fn with_stand(tickets: Vec<str>, patience: Patience, says: Vec<(str, str)>, story: |Stand, Line, std.sync.Shared<std.sync.Mutex<(Vec<str>, Vec<str>)>>| -> () from { story } fails E)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks, hermes.socket.Sockets } fails E
+{
+    let made = try listen_loopback(0)
+    assert made is .Ok(_)
+    let .Ok(listener) = move made else { return }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let .Ok(addr) = try door_address(listener) else { assert false; return }
+    let given = std.sync.Shared.new_mutex((tickets.clone(), Vec.new<str>()))
+    defer std.sync.Shared.release_mutex(move given)
+    let s = Stand { rules: std.sync.Shared.new_mutex(Rules { says: says.clone() }) }
+    defer s.take_down()
+    let line = Line.new(patience)
+    defer line.release()
+    provide { Tickets(addr.port().to_u64(), given) } {
+        scope {
+            let serving = fork { serve_stand(s, listener) }
+            defer serving.join_ok()
+            let keeping = fork { line.keep() }
+            defer keeping.join_ok()
+            defer s.end()
+            defer line.close()
+            story(s, line, given)?
+        }
+    }
+}
+
+priv fn log_text(l: Line) -> str { std.text.join(l.noted(200), "\n") }
+
+priv fn told_word(e: hermes.core.HostEvent, key: str) -> str { match e { .Turn { event: .Extra { data, .. }, .. } => hermes.core.text_or(data, key, ""), _ => "" } }
+
+test "a lost connection is dialled again with a new ticket, and the front opens its sessions again" {
+    provide { DoorWorld, LineWorld } {
+        with_stand(["one", "gone", "two"], hasty(), usual()) { s, line, given =>
+            provide { RemoteSessions(line) } {
+                s.say("session.resume", r#"{"session_id":"s1","running":false,"messages":[]}"#)
+                assert until({ e => is_kind(e, "gateway.ready") }).is_some()
+                let _ = hermes.core.SessionHost.open("s1")?
+                s.say("session.list", "bye")
+                s.say("session.list", r#"{"sessions":[]}"#)
+                // Who waits for an answer hears that the connection is gone, and is not asked to wait for the next one.
+                assert (try hermes.core.SessionHost.call("session.list", .Null)) is .Err(e) && e.code == 0 && e.message.starts_with("gateway websocket closed")
+                let left = until({ e => is_kind(e, "gateway.exit") }) ?? hermes.core.HostEvent.AskClosed { request_id: "", timed_out: false }
+                assert told_word(left, "reason").starts_with("gateway websocket closed")
+                // The second look for the gateway finds none, the third one does.
+                let gap = until({ e => is_kind(e, "session.replay_gap") }) ?? hermes.core.HostEvent.AskClosed { request_id: "", timed_out: false }
+                assert gap is .Turn { session_id, .. } && session_id == "s1" && s.rounds() == 2
+                let _ = hermes.core.SessionHost.call("session.list", .Null)?
+                let asked = given.with_mutex { mut g => g.1.clone() }
+                assert asked == ["First", "Recover", "Recover"]
+                let log = log_text(line)
+                assert log.contains("scheduling gateway reconnect in 50ms (attempt 1)") && log.contains("owner_lock_free") && log.contains("gateway recover url=")
+            }
+        }
+    }
+}
+
+test "a gateway that always falls is started again three times, then it is only looked for" {
+    provide { DoorWorld, LineWorld } {
+        with_stand(["gone", "gone", "gone", "gone", "gone", "gone", "one"], Patience { ready_ms: 20_000, call_ms: 20_000, first_wait_ms: 5, longest_wait_ms: 20 }, usual()) { _s, line, given =>
+            provide { RemoteSessions(line) } {
+                assert until({ e => is_kind(e, "gateway.ready") }).is_some()
+                let asked = given.with_mutex { mut g => g.1.clone() }
+                assert asked == ["First", "Recover", "Recover", "Recover", "Again", "Again", "Again"]
+            }
+        }
+    }
+}
+
+test "what no later attempt can mend ends the looking, and every call says why" {
+    provide { DoorWorld, LineWorld } {
+        with_stand(["never", "one"], hasty(), usual()) { s, line, given =>
+            provide { RemoteSessions(line) } {
+                let told = until({ e => is_kind(e, "gateway.start_timeout") }) ?? hermes.core.HostEvent.AskClosed { request_id: "", timed_out: false }
+                assert told_word(told, "stderr_tail") == "gateway unavailable: bootstrap_dependencies\nrepair it"
+                std.sys.Clock.sleep(std.time.millis(600))
+                assert given.with_mutex({ mut g => g.1.len() }) == 1 && s.rounds() == 0
+                assert (try hermes.core.SessionHost.sessions(5)) is .Err(e) && e.code == 0 && e.message.contains("bootstrap_dependencies")
+                assert log_text(line).contains("cannot start; not retrying")
+            }
+        }
+    }
+}
+
+test "a host that never says who it is and one that falls silent are both noticed" {
+    provide { DoorWorld, LineWorld } {
+        let quick = Patience { ready_ms: 300, call_ms: 400, first_wait_ms: 20, longest_wait_ms: 50, ping_ms: 300, dead_ms: 2_000 }
+        with_stand(["one", "two", "three", "four", "five", "six"], quick, [("runtime.describe", "-"), ("gateway.ping", "-"), ("runtime.describe", ABOUT)]) { s, line, _g =>
+            provide { RemoteSessions(line) } {
+                let told = until({ e => is_kind(e, "gateway.start_timeout") }) ?? hermes.core.HostEvent.AskClosed { request_id: "", timed_out: false }
+                assert told_word(told, "python") == "websocket" && told_word(told, "cwd").starts_with("ws://127.0.0.1:") && told_word(told, "stderr_tail").contains("timed out waiting for gateway.ready")
+                // Without any frame the connection is given up, and the next one works.
+                assert until({ e => is_kind(e, "gateway.exit") }).is_some()
+                s.say("gateway.ping", "{}")
+                assert until({ e => is_kind(e, "gateway.ready") }).is_some() && log_text(line).contains("heartbeat ack timeout")
+                s.say("slow.thing", "-")
+                assert (try hermes.core.SessionHost.call("slow.thing", .Null)) is .Err(e) && e.code == 0 && e.message.starts_with("request timed out after ") && e.message.ends_with("s: slow.thing")
+            }
+        }
+    }
+}
+
+test "the front hears of noise and declines what it has no window for" {
+    provide { DoorWorld, LineWorld } {
+        with_stand(["one"], hasty(), usual()) { s, line, _g =>
+            provide { RemoteSessions(line) } {
+                assert until({ e => is_kind(e, "gateway.ready") }).is_some()
+                // What came before anybody asked is kept in its order.
+            for i in 0..50 { s.tell("{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tick\",\"session_id\":\"s1\",\"payload\":{\"n\":$i}}}") }
+            let _ = hermes.core.SessionHost.call("session.list", .Null)?
+            for i in 0..50 {
+                let e = until({ e => is_kind(e, "tick") }) ?? hermes.core.HostEvent.AskClosed { request_id: "", timed_out: false }
+                assert e is .Turn { event: .Extra { data, .. }, .. } && hermes.core.uint_at(data, "n") == .Some(i)
+            }
+            s.tell("größer { not json ${"ü".repeat(300)}")
+                let noise = until({ e => is_kind(e, "gateway.protocol_error") }) ?? hermes.core.HostEvent.AskClosed { request_id: "", timed_out: false }
+                assert told_word(noise, "preview").starts_with("größer { not json ü") && told_word(noise, "preview").len() <= 244
+                s.tell(r#"{"jsonrpc":"2.0","id":"w1","method":"browser.pick_tab","params":{"session_id":"s1"}}"#)
+                for _ in 0..1000 { if s.calls("answer").is_empty() { std.sys.Clock.sleep(std.time.millis(5)) } }
+                let said = s.calls("answer")
+                assert said.len() == 1 && hermes.core.text_or(said[0], "id", "") == "w1" && said[0].encode().contains("-32601")
+                assert log_text(line).contains("unhandled server request: browser.pick_tab")
+                // The longest line that is kept, and how many.
+                for i in 0..250 { line.note("line $i") }
+                line.note("ä".repeat(3000))
+                let kept = line.noted(500)
+                assert kept.len() == 200 && kept[0] == "line 51" && kept[199].ends_with("… [truncated 6000 bytes]")
+            }
+        }
+    }
+}
+
+test "a correction whose answer is lost is no message, and one the turn cannot take is" {
+    provide { DoorWorld, LineWorld } {
+        with_stand(["one", "two", "three"], hasty(), usual()) { s, line, _g =>
+            provide { RemoteSessions(line) } {
+                s.say("session.resume", r#"{"session_id":"s1","running":true,"execution_generation":4,"messages":[]}"#)
+                s.say("session.steer", "!4009 execution_not_ready")
+                s.say("session.steer", "!4001 stale_generation")
+                s.say("session.steer", "!5000 disk full")
+                s.say("session.steer", "bye")
+                let _ = hermes.core.SessionHost.open("s1")?
+                assert !hermes.core.SessionHost.steer("s1", "näher")?
+                // The same refusal for a message that should go into the turn: then it waits for the next one.
+                hermes.core.SessionHost.submit("s1", "näher", .Steer)?
+                assert s.calls("prompt.submit").len() == 1
+                assert (try hermes.core.SessionHost.submit("s1", "two", .Steer)) is .Err(e) && e.code == 5000
+                assert (try hermes.core.SessionHost.submit("s1", "three", .Steer)) is .Err(lost) && lost.code == 0
+                assert s.calls("prompt.submit").len() == 1
+                let steers = s.calls("session.steer")
+                assert steers.len() == 4 && hermes.core.uint_at(steers[0], "execution_generation") == .Some(4) && hermes.core.text_or(steers[0], "text", "") == "näher"
+            }
+        }
+    }
+}
+
+test "a message and a new session whose answer got lost keep their ids" {
+    provide { DoorWorld, LineWorld } {
+        with_stand(["one", "two", "three"], hasty(), usual()) { s, line, _g =>
+            provide { RemoteSessions(line) } {
+                s.say("prompt.submit", "bye")
+                s.say("prompt.submit", "{}")
+                s.say("session.create", "bye")
+                s.say("session.create", r#"{"session_id":"n1"}"#)
+                assert (try hermes.core.SessionHost.submit("s1", "hallo", .Queue)).is_err()
+                assert until({ e => is_kind(e, "gateway.exit") }).is_some() && until({ e => is_kind(e, "gateway.ready") }).is_some()
+                hermes.core.SessionHost.submit("s1", "hallo", .Queue)?
+                hermes.core.SessionHost.submit("s1", "hallo", .Queue)?
+                let inputs = s.calls("prompt.submit").map({ p => hermes.core.text_or(p, "input_id", "") })
+                assert inputs.len() == 3 && !inputs[0].is_empty() && inputs[0] == inputs[1] && inputs[1] != inputs[2]
+                assert (try hermes.core.SessionHost.create("Neu")).is_err()
+                assert until({ e => is_kind(e, "gateway.exit") }).is_some() && until({ e => is_kind(e, "gateway.ready") }).is_some()
+                assert hermes.core.SessionHost.create("Neu")?.id == "n1"
+                let made = s.calls("session.create")
+                let ids = made.map({ p => hermes.core.text_or(p, "request_id", "") })
+                assert ids.len() == 2 && !ids[0].is_empty() && ids[0] == ids[1] && hermes.core.text_or(made[0], "source", "") == "tui"
+                // What the host does not know of the terminal stays here.
+            let _ = hermes.core.SessionHost.call("session.create", parsed_json(r#"{"cols":80,"client_env":{"A":"b"},"client":{"name":"x"},"title":"ä"}"#))?
+            let last = s.calls("session.create")[2].clone()
+            assert hermes.core.text_or(last, "title", "") == "ä" && hermes.core.at(last, "cols") is .None && hermes.core.at(last, "client_env") is .None && hermes.core.at(last, "client") is .None
+            let _ = hermes.core.SessionHost.call("prompt.submit", parsed_json(r#"{"session_id":"s1","text":"x","submission_id":"u7"}"#))?
+            let sent = s.calls("prompt.submit")[3].clone()
+            assert hermes.core.text_or(sent, "input_id", "") == "u7" && hermes.core.at(sent, "submission_id") is .None
+            let _ = hermes.core.SessionHost.call("session.activate", parsed_json(r#"{"session_id":"s1","cols":80}"#))?
+            assert s.calls("session.activate").is_empty() && s.calls("session.resume")[0].encode() == "{\"session_id\":\"s1\"}"
+            // What the host does not take is said, not dropped.
+                assert (try hermes.core.SessionHost.call("session.create", one("worktree", .Bool(true)))) is .Err(e) && e.message == "gateway does not support TUI launch options: worktree"
+            }
+        }
+    }
+}
+
+test "every event goes to the mirror as it came, and a mirror that is not there costs nothing" {
+    provide { DoorWorld, LineWorld } {
+        let made = try listen_loopback(0)
+        assert made is .Ok(_)
+        let .Ok(far) = move made else { return }
+        defer std.sys.Net.close_quiet(move far)
+        let _ = try std.sys.Net.set_nonblocking(far, true)
+        let .Ok(addr) = try door_address(far) else { assert false; return }
+        let mirror = Stand { rules: std.sync.Shared.new_mutex(Rules {}) }
+        defer mirror.take_down()
+        with_stand(["one"], hasty(), usual()) { s, line, _g =>
+            provide { RemoteSessions(line) } {
+                scope {
+                    let reflected = fork { serve_stand(mirror, far) }
+                    defer reflected.join_ok()
+                    defer mirror.end()
+                    let sending = fork { line.mirror_to("ws://127.0.0.1:${addr.port()}/api/ws?token=open") }
+                    defer sending.join_ok()
+                    defer line.close()
+                    for _ in 0..1000 { if mirror.rounds() == 0 { std.sys.Clock.sleep(std.time.millis(5)) } }
+                    std.sys.Clock.sleep(std.time.millis(200))
+                    let frame = r#"{"jsonrpc":"2.0","method":"event","params":{"type":"status.update","session_id":"s1","payload":{"text":"größer"}}}"#
+                    s.tell(frame)
+                    for _ in 0..1000 { if mirror.calls("event").is_empty() { std.sys.Clock.sleep(std.time.millis(5)) } }
+                    let got = mirror.calls("event")
+                    assert got.len() == 1 && hermes.core.text_or(hermes.core.at(got[0], "payload") ?? .Null, "text", "") == "größer"
+                }
+            }
+        }
+        with_stand(["one"], hasty(), usual()) { s, line, _g =>
+            provide { RemoteSessions(line) } {
+                scope {
+                    let sending = fork { line.mirror_to("ws://127.0.0.1:1/api/ws") }
+                    defer sending.join_ok()
+                    defer line.close()
+                    let _ = hermes.core.SessionHost.call("session.list", .Null)?
+                    for _ in 0..1000 { if !log_text(line).contains("[sidecar]") { std.sys.Clock.sleep(std.time.millis(5)) } }
+                    assert log_text(line).contains("[sidecar] mirror connection error") && s.rounds() == 1
+                }
+            }
+        }
+    }
+}
+
+test "an address in the log has no password and no token" {
+    for (url, shown) in [
+        ("ws://127.0.0.1:9/api/ws?token=abc", "ws://127.0.0.1:9/api/ws?***"), ("wss://jürgen:geheim@host/ä?x=1#y", "wss://***@host/ä?***"),
+        ("wss://a@b@host", "wss://***@host"), ("wss://host/a@b", "wss://host/a@b"), ("ü", "ü"), ("", ""),
+    ] { assert without_keys(url) == shown }
+}
+
+priv fn parsed_json(text: str) -> std.json.Value { match (try std.json.Value.parse(text)) { .Ok(v) => v.clone(), .Err(_) => std.json.Value.Null } }
+
+test "after a sleep of this program the other side gets one more chance" {
+    let ears = Hearing { heard: 1_000, pinged: 10_000 }
+    assert heard_at(ears, 32_500, 15_000) == 1_000 && heard_at(ears, 32_501, 15_000) == 32_501
+    let p = Patience {}
+    assert p.ping_ms == 15_000 && p.dead_ms == 45_000 && MOST_PINGS == 8 && p.ready_ms == 15_000 && p.approval_ms == 300_000
+    assert p.first_wait_ms == 1_000 && p.longest_wait_ms == 30_000 && RECOVERIES == 3 && RECOVERY_MS == 60_000 && DIAL_MS == 15_000
+}
+
+test "the times come from the environment, and never below the least" {
+    for (a, b, ready, call) in [("", "", 15_000u64, 120_000u64), ("100", "100", 5_000, 30_000), ("60000", "99999999999999999999", 60_000, 120_000), ("ä", "0", 15_000, 120_000)] {
+        let p = Patience.of(std.sys.EnvMap.from([("HERMES_TUI_STARTUP_TIMEOUT_MS", a.clone()), ("HERMES_TUI_RPC_TIMEOUT_MS", b.clone())])?)
+        assert p.ready_ms == ready && p.call_ms == call
+    }
+}

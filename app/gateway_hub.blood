@@ -25,6 +25,8 @@ struct GatewayBus {
     greeted: Vec<str> = []
     /// Platforms that are away: `retryable` ones are tried again, the others stay off until the gateway starts again.
     failed: Vec<hermes.gateway.Failure> = []
+    /// Another profile's gateway serves this one beside its own.
+    is_guest: bool = false
     /// Only sends (`hermes send`); no platform is asked for new messages.
     post_only: bool = false
     /// Sends nobody waits for any more: their receipts are dropped.
@@ -48,6 +50,8 @@ fn is_halted(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, platform: str) ->
 /// Settings that were read after the program started, else those from its start.
 priv layer Renewed(values: std.json.Value): hermes.core.Settings needs { hermes.core.Settings } {
     fn value(path: str) -> Option<std.json.Value> { if values is .Null { hermes.core.Settings.value(path) } else { hermes.config.value_at(values, path) } }
+    /// Settings read again do not say who wrote them.
+    fn own(path: str) -> Option<std.json.Value> { if values is .Null { hermes.core.Settings.own(path) } else { .None } }
 }
 
 priv struct PendingSend {
@@ -64,6 +68,7 @@ enum Dispatch {
     /// A thread below a chat. The receipt has its id.
     Open { source: hermes.gateway.Source, title: str },
     Topics { source: hermes.gateway.Source },
+    Rooms { source: hermes.gateway.Source },
 }
 
 fn tell_bus(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, wish: hermes.gateway.Wish) {
@@ -111,6 +116,8 @@ fn longest_wait(action: Dispatch) -> u64 {
 }
 
 fn deliver(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, platform: str, action: Dispatch) -> hermes.gateway.Receipt needs { std.sys.Clock } {
+    // The webhook is a channel like the others, but nobody fetches orders for it: an answer there is a request of its own.
+    if platform == "webhook" { return .Refused }
     let id = std.sync.Shared.with_mutex(bus) { mut b =>
         if b.stopped || !b.active.contains(platform) { return 0u64 }
         b.serial += 1
@@ -124,6 +131,13 @@ fn deliver(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, platform: str, acti
         let reply = std.sync.Shared.with_mutex(bus) { mut b =>
             if b.receipts.lookup(id) is .Some(r) { let found = r.clone(); let _ = b.receipts.remove(id); return Option.Some(found) }
             if b.stopped || !b.active.contains(platform) { return Option.Some(hermes.gateway.Receipt.Refused) }
+            // The gateway ends, and it waits for whoever asked: a list of channels is not worth that.
+            if b.shutdown && action is .Rooms(_) {
+                let waiting = b.outgoing.len()
+                b.outgoing = b.outgoing.filter({ r => r.serial != id })
+                if b.outgoing.len() == waiting { b.left.push(id) }
+                return Option.Some(hermes.gateway.Receipt.Refused)
+            }
             Option.None
         }
         if reply is .Some(result) { return result.clone() }
@@ -139,9 +153,19 @@ fn deliver(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, platform: str, acti
     }
 }
 
+/// A channel mends its own line: until it holds again, the status says that the channel is trying.
+fn note_line(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, platform: str, trouble: str, code: str) needs { std.sys.Clock } {
+    let since = std.sys.Clock.wall().ns.to_f64() / 1000000000.0
+    std.sync.Shared.with_mutex(bus) { mut b =>
+        for f in b.failed { if f.platform == platform { since = f.since } }
+        b.failed = b.failed.filter { f => f.platform != platform }
+        if !trouble.is_empty() { b.failed.push(hermes.gateway.Failure { platform: platform.clone(), code: code.clone(), message: trouble.clone(), retryable: true, since }) }
+    }
+}
+
 /// Marks a platform as greeted when its adapter reports the connection.
 priv layer Greeting(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>): hermes.platforms.kit.InboxReader
-    needs { hermes.platforms.kit.InboxReader, hermes.platforms.kit.Adapter } {
+    needs { hermes.platforms.kit.InboxReader, hermes.platforms.kit.Adapter, std.sys.Clock } {
     fn next(timeout_ms: u64) -> Option<hermes.platforms.kit.Event> {
         let event = hermes.platforms.kit.InboxReader.next(timeout_ms)
         if event is .Some(.Connected(_)) {
@@ -151,6 +175,7 @@ priv layer Greeting(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>): hermes.pl
                 b.failed = b.failed.filter { f => f.platform != platform }
             }
         }
+        if event is .Some(.Line { trouble, code }) { note_line(bus, hermes.platforms.kit.Adapter.info().name, trouble, code) }
         event
     }
 }
@@ -187,6 +212,7 @@ priv fn post_next(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, platform: st
         .Open { source, title } => { let made = hermes.gateway.Adapter.open_thread(source, title); if made.is_empty() { .Refused } else { .Sent(made) } },
         .Rename { source, title } => { hermes.gateway.Adapter.rename_thread(source, title); .Sent("") },
         .Topics { source } => .Sent(hermes.gateway.Adapter.topic_state(source).name()),
+        .Rooms { source } => .Sent(hermes.gateway.Adapter.rooms(source).encode()),
     }
     std.sync.Shared.with_mutex(bus) { mut b =>
         if b.left.contains(req.serial) { b.left = b.left.filter { n => n != req.serial } } else { b.receipts.insert(req.serial, receipt.clone()) }
@@ -194,12 +220,37 @@ priv fn post_next(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, platform: st
     true
 }
 
-priv fn pump(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, platform: str) -> Result<(), hermes.platforms.kit.Fatal>
-    needs { hermes.gateway.Inbox, hermes.gateway.Adapter, hermes.platforms.kit.Adapter, std.tasks.Tasks, std.sys.Clock } {
+/// How long a channel may take to be connected and to let go, in milliseconds. Zero: as long as it likes.
+struct ChannelLimits {
+    connect: u64 = 0
+    leave: u64 = 5_000
+}
+
+/// Without a setting every channel keeps the limits it has for its own steps.
+fn channel_limits(p: hermes.gateway.Profile) -> ChannelLimits {
+    let ms: fn(Option<f64>, u64) -> u64 = { set, default => match set { .Some(s) => if s > 0.0 && s < 1_000_000.0 { (s * 1000.0).to_u64() } else { 0 }, .None => default } }
+    let typed = p.env.get("HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT") ?? ""
+    let set = p.setting("platform_connect_timeout")
+    if typed.trim().is_empty() && !set.is_null() { typed = set.as_str() ?? set.encode() }
+    ChannelLimits {
+        connect: ms((try std.num.parse_f64(typed.trim())).ok(), 0)
+        leave: ms((try std.num.parse_f64((p.env.get("HERMES_GATEWAY_ADAPTER_DISCONNECT_TIMEOUT") ?? "").trim())).ok(), 5_000)
+    }
+}
+
+priv fn pump(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, platform: str, limits: ChannelLimits = ChannelLimits {}) -> Result<(), hermes.platforms.kit.Fatal>
+    needs { hermes.gateway.Inbox, hermes.gateway.Adapter, hermes.platforms.kit.Adapter, std.Log, std.tasks.Tasks, std.sys.Clock } {
     std.sync.Shared.with_mutex(bus) { mut b => b.active.push(platform.clone()) }
     let ended = scope {
         let listener = fork { try hermes.platforms.kit.Adapter.listen() }
+        let since = gateway_ms()
+        let is_in = limits.connect == 0
+        let is_late = false
         while !is_halted(bus, platform) {
+            if !is_in {
+                is_in = std.sync.Shared.with_mutex(bus) { mut b => b.greeted.contains(platform) }
+                if !is_in && gateway_ms() - since >= limits.connect { is_late = true; break }
+            }
             // What nobody will answer stays with the platform for the next start.
             let is_leaving = std.sync.Shared.with_mutex(bus) { mut b => b.leaving }
             if is_leaving { std.sys.Clock.sleep(std.time.millis(5)) }
@@ -209,7 +260,14 @@ priv fn pump(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, platform: str) ->
             if listener.is_finished() { break }
         }
         hermes.gateway.Inbox.stop()
-        listener.join_ok()
+        let asked = gateway_ms()
+        while limits.leave > 0 && !listener.is_finished() && gateway_ms() - asked < limits.leave { std.sys.Clock.sleep(std.time.millis(5)) }
+        let end: Result<(), hermes.platforms.kit.Fatal> = .Ok(())
+        if limits.leave == 0 || listener.is_finished() { end = listener.join_ok() } else {
+            std.Log.warn("$platform did not let go within ${limits.leave} ms and is cut off")
+            listener.cancel()
+        }
+        if is_late { .Err(hermes.platforms.kit.Fatal { code: "connect_timeout", message: "$platform connect timed out after ${if limits.connect % 1000 == 0 { "${limits.connect / 1000}" } else { "${limits.connect.to_f64() / 1000.0}" }}s", retryable: true }) } else { end }
     }
     std.sync.Shared.with_mutex(bus) { mut b =>
         b.active = b.active.filter { n => n != platform }
@@ -249,6 +307,7 @@ priv fn listen_platform(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync
     let attempt: u64 = 0
     let is_first = true
     let fight = hermes.gateway.TokenFight {}
+    let limits = channel_limits(p)
     provide { Greeting(bus), hermes.gateway.Platform(p.name, p.home) } {
         if std.sync.Shared.with_mutex(bus, { mut b => b.post_only }) {
             std.sync.Shared.with_mutex(bus) { mut b => b.active.push(platform.clone()) }
@@ -258,7 +317,7 @@ priv fn listen_platform(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync
             return
         }
         loop {
-            let .Err(e) = pump(bus, platform) else { return }
+            let .Err(e) = pump(bus, platform, limits) else { return }
             // What fails after the stop is no news and no reason to try again.
             if is_halted(bus, platform) { return }
             let greeted = std.sync.Shared.with_mutex(bus) { mut b =>
@@ -398,12 +457,13 @@ priv fn channel(name: str, p: hermes.gateway.Profile, bus: std.sync.Shared<std.s
         return
     }
     let proxied = via.proxy.is_some()
+    let pool = provide { std.sys.Env.Fixed(env.clone()) } { hermes.platforms.kit.pooled(private) }
     provide {
         ChannelWarnings(name), http.DnsLookup, hermes.net.GuardedLookup(false), ApiLookup(endpoint),
         // Above every other resolver, so that the proxy gets the names of the channel's own servers.
         hermes.net.Tunnel(via), hermes.net.ThroughLookup, hermes.net.ThroughNet,
         hermes.socket.Sockets.Live,
-        http.Client.Reactor(http.ClientReactorConfig { allow_http: private, allow_private_ips: private }), ChannelHttp(endpoint),
+        http.Client.Reactor(pool.clone()), ChannelHttp(endpoint),
         std.sys.Env.Fixed(move env), hermes.gateway.Intake(p), hermes.platforms.kit.Inbox.Queue, hermes.platforms.webhook.State.Local,
         hermes.platforms.webhook.State.Persistent("${p.home}/gateway-$name.json"), SideEyes(bus),
     } {
@@ -459,7 +519,7 @@ priv fn channel(name: str, p: hermes.gateway.Profile, bus: std.sync.Shared<std.s
                 let others = if proxied || !config.api_hosts().contains("api.telegram.org") { [] } else { hermes.platforms.telegram.load_fallback_ips() }
                 provide {
                     hermes.platforms.telegram.FallbackHosts(others),
-                    http.Client.Reactor(http.ClientReactorConfig { allow_http: private, allow_private_ips: private }), ChannelHttp(endpoint),
+                    http.Client.Reactor(pool.clone()), ChannelHttp(endpoint),
                     hermes.platforms.telegram.Telegram(config),
                 } { listen_platform(p, bus) }
             },
@@ -486,6 +546,7 @@ priv fn channel(name: str, p: hermes.gateway.Profile, bus: std.sync.Shared<std.s
             "ntfy" => provide { hermes.platforms.ntfy.Ntfy(hermes.platforms.ntfy.Config.load()) } { listen_platform(p, bus) },
             "whatsapp" => {
                 let c = hermes.platforms.whatsapp.Config.load()
+                if std.sync.Shared.with_mutex(bus, { mut b => b.is_guest }) { c.beside_others() }
                 let bridge = provide { http.LiteralLookup } { channel_api(name, "http://127.0.0.1:${c.port}/") }
                 provide {
                     ApiLookup(bridge), http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
@@ -533,6 +594,7 @@ priv fn carry(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, what: hermes.gat
         .Rename { source, title } => deliver(bus, source.channel(), Dispatch.Rename { source: source.clone(), title: title.clone() }),
         .Open { source, title } => deliver(bus, source.channel(), Dispatch.Open { source: source.clone(), title: title.clone() }),
         .Topics { source } => deliver(bus, source.channel(), Dispatch.Topics { source: source.clone() }),
+        .Rooms { source } => deliver(bus, source.channel(), Dispatch.Rooms { source: source.clone() }),
     }
 }
 
@@ -595,7 +657,7 @@ layer GatewayHub(p: hermes.gateway.Profile, names: Vec<str>, bus: std.sync.Share
         std.sync.Shared.with_mutex(bus, { mut b => b.stopped || b.shutdown })
     }
     fn next(timeout_ms: u64) -> hermes.gateway.Input {
-        let start = gateway_ms()
+        let (start, nap) = (gateway_ms(), 5i64)
         loop {
             if hermes.gateway.handed_mail(board, p.name) is .Some(m) { return .Message(m.clone()) }
             let done = std.sync.Shared.with_mutex(bus) { mut b => { let keys = b.relayed.clone(); b.relayed = []; keys } }
@@ -612,9 +674,13 @@ layer GatewayHub(p: hermes.gateway.Profile, names: Vec<str>, bus: std.sync.Share
                 return if kept is .Some(mine) { .Message(mine.clone()) } else { .Tick }
             }
             if !(input is .Tick) || gateway_ms() - start >= timeout_ms { return input }
-            std.sys.Clock.sleep(std.time.millis(5))
+            // Each profile waits here all day: soon it looks fifty times in a second and no longer two hundred.
+            std.sys.Clock.sleep(std.time.millis(nap))
+            nap = std.num.min(nap * 2, 20)
         }
     }
+    fn takes_turn() -> bool { hermes.gateway.takes_berth(board, p.name, hermes.agent.spawn_depth()) }
+    fn turn_over() { hermes.gateway.leaves_berth(board, p.name) }
     fn is_ending() -> bool { is_ending(bus) }
     fn is_unplanned() -> bool { std.sync.Shared.with_mutex(bus) { mut b => b.unplanned } }
     fn comes_back() -> bool { std.sync.Shared.with_mutex(bus) { mut b => b.returns } }
@@ -633,6 +699,9 @@ layer GatewayHub(p: hermes.gateway.Profile, names: Vec<str>, bus: std.sync.Share
     fn hold(platform: str, paused: bool) { hold_channel(bus, platform, paused) }
     fn topic_state(source: hermes.gateway.Source) -> hermes.platforms.kit.Topics {
         match do_it(p, bus, board, .Topics { source: source.clone() }) { .Sent(name) => hermes.platforms.kit.topics_named(name), _ => .Unknown }
+    }
+    fn rooms(source: hermes.gateway.Source) -> std.json.Value {
+        match carry(bus, .Rooms { source: source.clone() }) { .Sent(list) => std.json.Value.parse(list) ?? .Null, _ => .Null }
     }
     fn open_thread(source: hermes.gateway.Source, title: str) -> str {
         match do_it(p, bus, board, .Open { source: source.clone(), title: title.clone() }) { .Sent(id) => id.clone(), _ => "" }

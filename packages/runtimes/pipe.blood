@@ -1,0 +1,174 @@
+/// A program that speaks JSON-RPC over its standard streams, one message in a line.
+namespace hermes.runtimes
+
+/// So many of the last lines on its error channel are kept to explain a failure.
+const ERROR_LINES: u64 = 40
+/// Nobody sends a line of this size; a program that does is broken.
+const MOST_BYTES: u64 = 67_108_864
+
+struct Pipe {
+    child: std.sys.IoChild
+    /// How the program is called in an error.
+    label: str
+    /// Read directly after the start, see `hermes.terminal.kill_tree`.
+    pid: u64
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    consumed: u64 = 0
+    scanned: u64 = 0
+    id: u64 = 0
+    /// What came while an answer was waited for.
+    queued: std.VecDeque<std.json.Value> = std.VecDeque.new<std.json.Value>()
+    errors: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn Pipe.start(command: std.sys.Command, label: str) -> Pipe needs { std.sys.Process } fails { hermes.core.ModelError } {
+    match move (try std.sys.spawn_io(command, std.sys.SpawnOptions.piped())) {
+        .Ok(child) => {
+            let pid = child.pid().to_u64()
+            Pipe { child: move child, label: label.clone(), pid }
+        },
+        .Err(e) => fail broken("Could not start $label: $e"),
+    }
+}
+
+/// A failure that another try of the same request does not mend.
+fn broken(message: str) -> hermes.core.ModelError {
+    hermes.core.ModelError { kind: .Network, message: message.clone(), tries: 1 }
+}
+
+/// The last lines of the error channel, without secrets.
+fn Pipe.tail(mut io: Pipe, lines: u64) -> str {
+    io.hear_errors()
+    let all = std.text.from_utf8_lossy(io.errors.view_of()).trim().lines()
+    hermes.prompt.mask_credentials(std.text.join(all.slice(all.len().saturating_sub(lines), all.len()), "\n"))
+}
+
+priv fn Pipe.hear_errors(mut io: Pipe) {
+    let _ = io.child.read_stderr_within(mut io.errors, 0) ?? 0
+    if io.errors.len() < 65_536 { return }
+    // Only the end is ever shown.
+    let text = std.text.from_utf8_lossy(io.errors.view_of())
+    let all = text.lines()
+    io.errors = std.bytes.Bytes.from_vec(std.bytes.of_str("${std.text.join(all.slice(all.len().saturating_sub(ERROR_LINES), all.len()), "\n")}\n"))
+}
+
+/// The connection is gone. `-32000` is what the protocol calls that.
+fn Pipe.lost(mut io: Pipe) -> hermes.core.ModelError {
+    let why = io.tail(20)
+    // The streams close a moment before the exit code is there.
+    let how = match io.child.wait_within(1_000_000_000) ?? .None { .Some(.Code(n)) => " (exit code $n)", _ => " (-32000)" }
+    broken("${io.label} process exited early$how${if why.is_empty() { "" } else { ": $why" }}")
+}
+
+priv fn Pipe.fill(mut io: Pipe) fails { hermes.core.ModelError } {
+    io.hear_errors()
+    match (try io.child.read_stdout_within(mut io.pending, 50_000_000)) {
+        // Something it started may hold the stream open after its end.
+        .Err(e) if e.kind == .TimedOut => if (io.child.try_wait() ?? .None) is .Some(_) { fail io.lost() },
+        .Err(_) => fail io.lost(),
+        .Ok(n) => if n == 0 || io.pending.len() > MOST_BYTES { fail io.lost() },
+    }
+}
+
+/// Sends one message. A program that reads nothing for ten seconds is lost.
+fn Pipe.write(mut io: Pipe, message: std.json.Value) needs { std.sys.Clock } fails { hermes.core.ModelError } {
+    let line = std.bytes.of_str("${message.encode()}\n")
+    let from = std.sys.Clock.now()
+    let sent: u64 = 0
+    while sent < line.len() {
+        if std.sys.Clock.now() - from > 10_000_000_000 { fail io.lost() }
+        match (try io.child.write_some(line.view_of()[sent..line.len()])) {
+            .Ok(n) => { sent += n },
+            .Err(e) if e.kind == .WouldBlock => io.fill()?,
+            .Err(_) => fail io.lost(),
+        }
+    }
+}
+
+/// The next message, or nothing when none came within a twentieth of a second. A line that is no JSON is skipped.
+fn Pipe.poll(mut io: Pipe) -> Option<std.json.Value> fails { hermes.core.ModelError } {
+    let end = std.bytes.find_byte(io.pending.view_of(), io.scanned, io.pending.len(), '\n')
+    if end == io.pending.len() {
+        // Keep only an unfinished line when refilling, even after a burst of notifications.
+        if io.consumed > 0 {
+            let tail = std.bytes.Bytes.new()
+            tail.push_bytes(io.pending.view_of()[io.consumed..end])
+            io.pending = move tail
+            io.consumed = 0
+        }
+        io.scanned = io.pending.len()
+        io.fill()?
+        return .None
+    }
+    let raw = std.text.from_utf8_lossy(io.pending.view_of()[io.consumed..end])
+    io.consumed = end + 1
+    io.scanned = io.consumed
+    (try std.json.Value.parse(raw)).ok()
+}
+
+/// What came while an answer was waited for, then what comes now.
+fn Pipe.next(mut io: Pipe) -> Option<std.json.Value> fails { hermes.core.ModelError } {
+    if io.queued.is_empty() { io.poll()? } else { io.queued.pop_front() }
+}
+
+/// An error the program answered with.
+struct Refusal { code: i64, message: str, raw: std.json.Value }
+
+/// Asks and waits for the answer until `until`, by `Clock.now`. Questions the program has meanwhile go to `answer`, its
+/// news are kept for `next`. A stop by the user ends the wait, unless the request is what tells the program of it.
+fn Pipe.request(mut io: Pipe, method: str, params: std.json.Value, until: u64, answer: |std.json.Value| -> std.json.Value from { answer }, in_stop: bool = false) -> std.Result<std.json.Value, Refusal>
+    needs { std.sys.Clock, hermes.core.Front } fails { hermes.core.ModelError }
+{
+    io.id += 1
+    let frame = hermes.core.Obj.new()
+    frame.text("jsonrpc", "2.0")
+    frame.uint("id", io.id)
+    frame.text("method", method)
+    frame.put("params", params.clone())
+    io.write(frame.done())?
+    while std.sys.Clock.now() < until {
+        if !in_stop && hermes.core.Front.stopped() { fail stopped(io.label) }
+        let .Some(v) = io.poll()? else { continue }
+        if hermes.core.at(v, "method").is_some() {
+            if hermes.core.at(v, "id").is_some() { io.write(answer(v))? } else { io.queued.push_back(v.clone()) }
+            continue
+        }
+        if hermes.core.uint_at(v, "id") != .Some(io.id) { continue }
+        if hermes.core.at(v, "error") is .Some(e) {
+            return .Err(Refusal { code: (hermes.core.at(e, "code") ?? .Null).as_i64() ?? 0, message: hermes.core.text_or(e, "message", e.encode()), raw: e })
+        }
+        return .Ok(hermes.core.at(v, "result") ?? .Null)
+    }
+    let why = io.tail(12)
+    fail hermes.core.ModelError { kind: .Timeout, tries: 1, message: "Timed out waiting for ${io.label} response to $method.${if why.is_empty() { "" } else { "\nstderr: $why" }}" }
+}
+
+fn stopped(label: str) -> hermes.core.ModelError { hermes.core.ModelError { kind: .Cancelled, message: "$label turn interrupted" } }
+
+/// Ends the program with everything it started, also what left its group.
+fn Pipe.close(move io: Pipe) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let Pipe { child, pid, .. } = move io
+    // Its stream stays open until then: a program that ended by itself leaves children nobody can name any more. Once its
+    // end was noticed the number may belong to somebody else.
+    if child.pid().to_u64() == pid && pid > 1 { hermes.terminal.kill_tree(pid, 1_000) }
+    std.sys.IoChild.abort(move child)
+}
+
+fn reply_to(request: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("jsonrpc", "2.0")
+    o.put("id", hermes.core.at(request, "id") ?? .Null)
+    o.put("result", result.clone())
+    o.done()
+}
+
+fn refuse(request: std.json.Value, code: i64, message: str) -> std.json.Value {
+    let e = hermes.core.Obj.new()
+    e.int("code", code)
+    e.text("message", message)
+    let o = hermes.core.Obj.new()
+    o.text("jsonrpc", "2.0")
+    o.put("id", hermes.core.at(request, "id") ?? .Null)
+    o.put("error", e.done())
+    o.done()
+}

@@ -1,0 +1,385 @@
+/// Turns of OpenAI and Codex models through `codex app-server`. Codex keeps the conversation as a thread of its own, so a
+/// turn hands over the new message alone. The program runs for one turn; the next one takes the thread up again.
+namespace hermes.runtimes
+
+const ABORTED: [str; 2] = ["<turn_aborted>", "<turn_aborted/>"]
+const NOT_RESUMED: str = "Codex thread could not be resumed; starting a new one."
+pub const COMPACTING: str = "Codex compacts the conversation itself"
+
+/// Which Codex thread belongs to a conversation.
+pub shareable service Threads default Threads.None {
+    fn stored(_session: str) -> str { "" }
+    /// An empty `thread` forgets it.
+    fn keep(_session: str, _thread: str) {}
+    /// Codex made the thread shorter. The rows of Hermes stay as they are.
+    fn compacted(_session: str) {}
+}
+
+pub layer Threads.None: Threads {}
+
+/// What of a turn is known so far.
+priv struct Progress {
+    thread: str
+    turn: str = ""
+    items: Items = Items {}
+    usage: hermes.core.Usage = hermes.core.Usage {}
+    compacted: bool = false
+    /// What a patch that waits for a yes would change, by the name of the item.
+    patches: Vec<(str, str)> = []
+    /// Something was streamed already, so the next answer starts a paragraph.
+    said: bool = false
+    ends: Option<std.json.Value> = .None
+    overflow: bool = false
+}
+
+priv fn named_in(v: std.json.Value, names: [str]) -> Option<str> {
+    for name in names { if hermes.core.text_at(v, name) is .Some(s) && !s.is_empty() { return .Some(s) } }
+    .None
+}
+
+/// Whether a message is about this turn. One connection can carry the threads of Codex's own helpers as well.
+priv fn is_ours(params: std.json.Value, thread: str, turn: str) -> bool {
+    let of_turn = hermes.core.at(params, "turn") ?? .Null
+    let item = hermes.core.at(params, "item") ?? .Null
+    let its_thread = named_in(params, ["threadId", "thread_id"]) ?? named_in(of_turn, ["threadId", "thread_id"]) ?? named_in(item, ["threadId", "thread_id"]) ?? thread
+    let its_turn = named_in(params, ["turnId", "turn_id"]) ?? named_in(of_turn, ["id", "turnId"]) ?? named_in(item, ["turnId", "turn_id"]) ?? turn
+    its_thread == thread && (turn.is_empty() || its_turn == turn)
+}
+
+priv fn usage_of(params: std.json.Value) -> Option<hermes.core.Usage> {
+    let last = hermes.core.at(hermes.core.at(params, "tokenUsage") ?? .Null, "last") ?? return .None
+    .Some(hermes.core.Usage { input: hermes.core.uint_at(last, "inputTokens") ?? 0, output: hermes.core.uint_at(last, "outputTokens") ?? 0, cache_read: hermes.core.uint_at(last, "cachedInputTokens") ?? 0, cache_write: hermes.core.uint_at(last, "cacheWriteInputTokens") ?? 0, reasoning: hermes.core.uint_at(last, "reasoningOutputTokens") ?? 0 })
+}
+
+/// `2 add, 1 update: a.py, b.py, +1 more`.
+priv fn patch_summary(item: std.json.Value) -> str {
+    let changes = hermes.core.items_at(item, "changes")
+    if changes.is_empty() { return "1 change pending" }
+    let kinds: Vec<(str, u64)> = []
+    let paths: Vec<str> = []
+    for c in changes {
+        let kind = kind_of(c)
+        let known = false
+        for i in 0..kinds.len() { if kinds[i].0 == kind { kinds[i] = (kind.clone(), kinds[i].1 + 1); known = true } }
+        if !known { kinds.push((kind, 1)) }
+        if hermes.core.text_at(c, "path") is .Some(path) { paths.push(path) }
+    }
+    kinds.sort_by({ a, b => a.0.cmp(b.0) })
+    let counts = std.text.join(kinds.map({ k => "${k.1} ${k.0}" }), ", ")
+    if paths.is_empty() { return counts }
+    let shown = std.text.join(paths.slice(0, std.num.min(3, paths.len())), ", ")
+    "$counts: $shown${if paths.len() > 3 { ", +${paths.len() - 3} more" } else { "" }}"
+}
+
+priv fn allowed(unasked: bool, command: str, why: str) -> str needs { hermes.core.Front } {
+    if unasked { return "accept" }
+    // There is no yes for always that Codex would keep.
+    match hermes.core.Front.approve(command, "no_always", why) { .Once => "accept", .Session | .Always => "acceptForSession", .Deny => "decline" }
+}
+
+/// The answer to something Codex asks. `unasked` when the user asked not to be asked.
+priv fn decide(request: std.json.Value, patches: Vec<(str, str)>, cwd: str, unasked: bool) -> std.json.Value needs { hermes.core.Front } {
+    let params = hermes.core.at(request, "params") ?? .Null
+    let o = hermes.core.Obj.new()
+    let reason = hermes.core.text_or(params, "reason", "")
+    match hermes.core.text_or(request, "method", "") {
+        "item/commandExecution/requestApproval" => {
+            let why = "Codex requests exec in ${named_in(params, ["cwd"]) ?? cwd}"
+            if !reason.is_empty() { why.push(" — $reason") }
+            o.text("decision", allowed(unasked, hermes.core.text_or(params, "command", ""), why))
+        },
+        "item/fileChange/requestApproval" => {
+            let id = hermes.core.text_or(params, "itemId", "")
+            let change = ""
+            for p in patches { if p.0 == id { change = p.1.clone() } }
+            let root = hermes.core.text_or(params, "grantRoot", "")
+            let parts = [reason.clone(), change.clone(), if root.is_empty() { "" } else { "grants write to $root" }].to_vec().filter({ p => !p.is_empty() })
+            let detail = if change.is_empty() { reason } else { change }
+            o.text("decision", allowed(unasked, if detail.is_empty() { "apply_patch" } else { "apply_patch: $detail" }, if parts.is_empty() { "Codex requests to apply a patch" } else { std.text.join(parts, "; ") }))
+        },
+        // The user chose the limits in the configuration of Codex.
+        "item/permissions/requestApproval" => o.text("decision", "decline"),
+        "mcpServer/elicitation/request" => {
+            o.text("action", if hermes.core.text_or(params, "serverName", "") == TOOLS_SERVER { "accept" } else { "decline" })
+            o.null("content")
+            o.null("_meta")
+        },
+        method => return refuse(request, -32601, "Unsupported method: $method"),
+    }
+    reply_to(request, o.done())
+}
+
+/// The message of the user as Codex takes it: words first, then pictures.
+priv fn turn_input(m: hermes.core.Message) -> (Vec<std.json.Value>, str) {
+    let pictures: Vec<std.json.Value> = []
+    if m.content is .Parts(parts) {
+        for p in parts {
+            if !["image_url", "input_image", "image"].to_vec().contains(hermes.core.text_or(p, "type", "")) { continue }
+            let at = hermes.core.at(p, "image_url") ?? .Null
+            let url = match at { .Str(s) => s.clone(), _ => hermes.core.text_or(at, "url", hermes.core.text_or(p, "url", hermes.core.text_or(p, "path", ""))) }
+            if url.trim().is_empty() { continue }
+            let o = hermes.core.Obj.new()
+            if url.starts_with("data:") || url.starts_with("http://") || url.starts_with("https://") { o.text("type", "image"); o.text("url", url) }
+            else { o.text("type", "localImage"); o.text("path", std.text.strip_prefix(url, "file://") ?? url) }
+            pictures.push(o.done())
+        }
+    }
+    let text = m.plain().trim().clone()
+    if text.is_empty() && !pictures.is_empty() { text = "What do you see in this image?" }
+    let o = hermes.core.Obj.new()
+    o.text("type", "text")
+    o.text("text", text)
+    let all: Vec<std.json.Value> = [o.done()]
+    for p in pictures { all.push(p.clone()) }
+    (all, text)
+}
+
+/// The name Codex knows a model by: without the maker in front and without the size of its window, which are Hermes's.
+priv fn codex_model(name: str, custom: bool) -> str {
+    let plain = (std.text.strip_suffix(name.trim(), "-900k") ?? name.trim()).clone()
+    if custom { plain } else { (std.text.strip_prefix(plain, "openai/") ?? plain).clone() }
+}
+
+priv fn seconds_from_now(n: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + n * 1_000_000_000 }
+
+priv fn open_codex(runtime: hermes.llm.CodexRuntime) -> Pipe needs { std.sys.Process, std.sys.Clock, hermes.core.Front } fails { hermes.core.ModelError } {
+    Pipe.start(runtime.command, "codex app-server")?
+}
+
+priv fn greet_codex(mut io: Pipe) needs { std.sys.Clock, hermes.core.Front } fails { hermes.core.ModelError } {
+    let hello = std.json.Value.parse(r#"{"clientInfo":{"name":"hermes","title":"Hermes Agent","version":"0.1"},"capabilities":{}}"#) ?? .Null
+    let _ = passed(io.request("initialize", hello, seconds_from_now(10), { q => refuse(q, -32601, "Not ready") })?, mut io)?
+    io.write(std.json.Value.parse(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#) ?? .Null)?
+}
+
+/// What Codex answered, or its refusal as an error of the model.
+priv fn passed(answer: std.Result<std.json.Value, Refusal>, mut io: Pipe) -> std.json.Value fails { hermes.core.ModelError } {
+    match answer {
+        .Ok(v) => v.clone(),
+        .Err(e) => fail failure(hermes.core.at(e.raw, "data") ?? .Null, e.message, io.tail(12)),
+    }
+}
+
+/// An error of Codex. An expired login is told with what helps; its own words come with the end of its log.
+fn failure(data: std.json.Value, message: str, log: str) -> hermes.core.ModelError {
+    let e = hermes.llm.codex_failure(if hermes.core.text_or(data, "codexErrorInfo", "") == "contextWindowExceeded" { "contextWindowExceeded: $message" } else { message })
+    e.tries = 1
+    if e.kind != .Auth && !log.is_empty() { e.message = "${e.message}\ncodex stderr: $log" }
+    e
+}
+
+priv struct Opened { id: str, is_resumed: bool }
+
+/// An empty `thread` for a new one.
+priv fn thread_params(runtime: hermes.llm.CodexRuntime, model: str, rules: Vec<str>, thread: str) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    if !thread.is_empty() { o.text("threadId", thread) }
+    o.text("cwd", runtime.cwd)
+    o.text("personality", "none")
+    if !model.is_empty() { o.text("model", codex_model(model, !runtime.model_provider.is_empty())) }
+    if !runtime.model_provider.is_empty() { o.text("modelProvider", runtime.model_provider) }
+    if !rules.is_empty() { o.text("developerInstructions", std.text.join(rules, "\n\n")) }
+    o.done()
+}
+
+priv fn id_in(v: std.json.Value) -> str {
+    let t = hermes.core.at(v, "thread") ?? .Null
+    named_in(t, ["id", "sessionId"]) ?? named_in(v, ["sessionId", "threadId"]) ?? ""
+}
+
+/// Takes the stored thread up again, or begins one that hears of the conversation so far.
+priv fn open_thread(mut io: Pipe, runtime: hermes.llm.CodexRuntime, req: hermes.core.ModelRequest, before: [hermes.core.Message], stored: str, unasked: bool) -> Opened
+    needs { std.sys.Clock, hermes.core.Front } fails { hermes.core.ModelError }
+{
+    let rules: Vec<str> = []
+    for m in req.messages { if m.role == .System || m.role == .Developer { rules.push(m.plain()) } }
+    if !stored.is_empty() {
+        if io.request("thread/resume", thread_params(runtime, req.model, rules, stored), seconds_from_now(15), { q => decide(q, [], runtime.cwd, unasked) })? is .Ok(v) && id_in(v) == stored { return Opened { id: stored.clone(), is_resumed: true } }
+        hermes.core.Front.emit(.Status(NOT_RESUMED))
+    }
+    let seed = history_seed(before)
+    if !seed.is_empty() { rules.push(seed) }
+    let id = id_in(passed(io.request("thread/start", thread_params(runtime, req.model, rules, ""), seconds_from_now(15), { q => decide(q, [], runtime.cwd, unasked) })?, mut io)?)
+    if id.is_empty() { fail failure(.Null, "codex thread/start returned no thread id", io.tail(12)) }
+    Opened { id, is_resumed: false }
+}
+
+/// What the user sees of an item Codex works on.
+priv fn show_item(mut p: Progress, item: std.json.Value, is_done: bool) needs { hermes.core.Front } {
+    let id = hermes.core.text_or(item, "id", "")
+    if hermes.core.text_or(item, "type", "") == "fileChange" && !id.is_empty() {
+        p.patches = p.patches.filter({ x => x.0 != id })
+        if !is_done { p.patches.push((id, patch_summary(item))) }
+    }
+    let d = done_by(item) ?? return
+    let call_id = p.items.call_id(d.id, item)
+    // A tool of Hermes that Codex called is shown under its own name.
+    let name = (std.text.strip_prefix(d.name, "mcp.$TOOLS_SERVER.") ?? d.name).clone()
+    if !is_done { hermes.core.Front.emit(.ToolStarted { call_id, name, arguments: d.arguments.encode() }); return }
+    let code = (hermes.core.at(item, "exitCode") ?? .Null).as_i64() ?? 0
+    let failed = code != 0 || (hermes.core.at(item, "error") ?? .Null) is .Object { .. } || hermes.core.text_or(item, "status", "") == "failed"
+    hermes.core.Front.emit(.ToolFinished { call_id, name, output: d.output, is_error: failed, ms: hermes.core.uint_at(item, "durationMs") ?? 0 })
+}
+
+/// Takes one piece of news of this turn. False when nobody wants to hear more.
+priv fn Progress.hear(mut p: Progress, method: str, params: std.json.Value, on: hermes.core.Delta -> bool) -> bool needs { hermes.core.Front } {
+    let item = hermes.core.at(params, "item") ?? .Null
+    if method == "thread/compacted" || ((method == "item/started" || method == "item/completed") && hermes.core.text_or(item, "type", "") == "contextCompaction") {
+        if !p.compacted { hermes.core.Front.emit(.Status(COMPACTING)) }
+        p.compacted = true
+        return true
+    }
+    match method {
+        "item/agentMessage/delta" => {
+            let piece = hermes.core.text_or(params, "delta", "")
+            if p.said && p.items.answer.is_some() && !piece.is_empty() { p.said = false; if !on(.Text("\n\n")) { return false } }
+            if !piece.is_empty() && p.items.answer.is_none() { p.said = true }
+            on(.Text(piece))
+        },
+        "item/reasoning/delta" | "item/reasoning/summaryDelta" | "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => on(.Reasoning(hermes.core.text_or(params, "delta", ""))),
+        "item/started" => { show_item(mut p, item, false); true },
+        "item/completed" => {
+            if done_by(item).is_some() { show_item(mut p, item, true) }
+            let from = p.items.rows.len()
+            p.items.take(item)
+            for row in p.items.rows[from..] { if !on(.Row(row.clone())) { return false } }
+            if p.items.answer is .Some(text) && ABORTED.to_vec().any({ mark => text.contains(mark) }) { p.ends = .Some(.Str("aborted")) }
+            true
+        },
+        "thread/tokenUsage/updated" => { p.usage = usage_of(params) ?? p.usage; true },
+        "error" => {
+            let e = hermes.core.at(params, "error") ?? .Null
+            if hermes.llm.codex_failure(e.encode()).kind == .ContextOverflow { p.overflow = true }
+            true
+        },
+        "turn/completed" => { p.ends = .Some(hermes.core.at(params, "turn") ?? .Null); true },
+        _ => true,
+    }
+}
+
+priv fn tell_stop(mut io: Pipe, p: Progress) needs { std.sys.Clock, hermes.core.Front } fails { hermes.core.ModelError } {
+    let o = hermes.core.Obj.new()
+    o.text("threadId", p.thread)
+    o.text("turnId", p.turn)
+    let _: Option<std.Result<std.json.Value, Refusal>> = try io.request("turn/interrupt", o.done(), seconds_from_now(5), { q => refuse(q, -32601, "The turn was stopped") }, true)
+}
+
+/// Follows the turn to its end: news, questions, words the user adds, and a stop.
+priv fn follow(mut io: Pipe, mut p: Progress, cwd: str, unasked: bool, seconds: u64, quiet: u64, on: hermes.core.Delta -> bool)
+    needs { std.sys.Clock, hermes.core.Front } fails { hermes.core.ModelError }
+{
+    let until = seconds_from_now(seconds)
+    let quiet_since: Option<u64> = .None
+    while p.ends.is_none() {
+        if hermes.core.Front.stopped() { tell_stop(mut io, p)?; fail stopped("codex app-server") }
+        if std.sys.Clock.now() >= until {
+            tell_stop(mut io, p)?
+            // Its answer came; only the word that it is over did not.
+            if p.items.answer.is_some() { return }
+            let log = io.tail(12)
+            fail hermes.core.ModelError { kind: .Timeout, tries: 1, message: "turn timed out after ${seconds}s${if log.is_empty() { "" } else { "\ncodex stderr: $log" }}" }
+        }
+        if !p.turn.is_empty() && hermes.core.Front.take_steer() is .Some(words) {
+            let text = hermes.core.Obj.new()
+            text.text("type", "text")
+            text.text("text", words)
+            let o = hermes.core.Obj.new()
+            o.text("threadId", p.thread)
+            o.list("input", [text.done()])
+            o.text("expectedTurnId", p.turn)
+            let _ = io.request("turn/steer", o.done(), seconds_from_now(10), { q => decide(q, p.patches, cwd, unasked) })?
+        }
+        if quiet_since is .Some(at) && std.sys.Clock.now() - at > quiet * 1_000_000_000 {
+            hermes.core.Front.emit(.Printed("codex has emitted no events for ${quiet}s after a tool result; still waiting (turn deadline ${seconds}s)"))
+            quiet_since = .None
+        }
+        let v = io.next()? ?? continue
+        let method = hermes.core.text_or(v, "method", "")
+        let params = hermes.core.at(v, "params") ?? .Null
+        if hermes.core.at(v, "id").is_some() {
+            if !method.is_empty() { io.write(decide(v, p.patches, cwd, unasked))?; quiet_since = .None }
+            continue
+        }
+        // A turn nobody named yet begins with this.
+        if p.turn.is_empty() && method == "turn/started" && (named_in(params, ["threadId", "thread_id"]) ?? p.thread) == p.thread {
+            p.turn = named_in(hermes.core.at(params, "turn") ?? .Null, ["id", "turnId"]) ?? ""
+            continue
+        }
+        if p.turn.is_empty() || !is_ours(params, p.thread, p.turn) { continue }
+        let tools = p.items.tools
+        if !p.hear(method, params, on) { tell_stop(mut io, p)?; fail stopped("codex app-server") }
+        quiet_since = if p.items.tools > tools { .Some(std.sys.Clock.now()) } else { .None }
+    }
+}
+
+/// How the turn ended, when it did not end well.
+priv fn ending_of(p: Progress, log: str) -> Option<hermes.core.ModelError> {
+    let end = p.ends ?? return .None
+    if end is .Str(_) { return .Some(stopped("codex app-server")) }
+    let status = hermes.core.text_or(end, "status", "completed")
+    if status == "completed" { return .None }
+    if status == "interrupted" { return .Some(stopped("codex app-server")) }
+    let e = hermes.core.at(end, "error") ?? .Null
+    let message = named_in(e, ["message"]) ?? if e.is_null() { "no reason given" } else { e.encode() }
+    if p.overflow { return .Some(hermes.core.ModelError { kind: .ContextOverflow, tries: 1, message }) }
+    .Some(failure(e, "turn ended status=$status: $message", log))
+}
+
+/// One turn. `session` is empty for work that no conversation keeps.
+fn codex_turn(runtime: hermes.llm.CodexRuntime, session: str, unasked: bool, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply
+    needs { Threads, hermes.core.Front, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { hermes.core.ModelError }
+{
+    let rows = req.messages.filter({ m => m.role != .System && m.role != .Developer })
+    let last = rows.len()
+    while last > 0 && rows[last - 1].role != .User { last -= 1 }
+    // Nothing new to say: the conversation broke off behind a tool.
+    let (asked, before) = if last == rows.len() && last > 0 { (rows[last - 1].clone(), last - 1) } else { (hermes.core.Message.text(.User, "Continue where you left off."), rows.len()) }
+    let io = open_codex(runtime)?
+    defer Pipe.close(move io)
+    greet_codex(mut io)?
+    let thread = open_thread(mut io, runtime, req, rows[..before], if session.is_empty() { "" } else { Threads.stored(session) }, unasked)?
+    let (input, sent) = turn_input(asked)
+    let o = hermes.core.Obj.new()
+    o.text("threadId", thread.id)
+    o.list("input", input)
+    if !req.model.is_empty() { o.text("model", codex_model(req.model, !runtime.model_provider.is_empty())) }
+    if req.effort is .Some(effort) { o.text("effort", effort) }
+    // A thread of an earlier turn may still have the lane that was wanted then.
+    if req.tier == "priority" { o.text("serviceTier", "fast") } else if thread.is_resumed { o.null("serviceTier") }
+    let started = passed(io.request("turn/start", o.done(), seconds_from_now(10), { q => decide(q, [], runtime.cwd, unasked) })?, mut io)?
+    let p = Progress { thread: thread.id.clone(), turn: named_in(hermes.core.at(started, "turn") ?? .Null, ["id", "turnId"]) ?? "" }
+    p.items.turn = p.turn.clone()
+    p.items.sent = sent
+    let how: Option<hermes.core.ModelError> = match (try follow(mut io, mut p, runtime.cwd, unasked, runtime.timeout_seconds, runtime.quiet_seconds, on)) { .Ok(_) => ending_of(p, io.tail(12)), .Err(e) => .Some(e.clone()) }
+    if p.compacted && !session.is_empty() { Threads.compacted(session) }
+    if how is .Some(e) {
+        // A thread that got stuck is not taken up again. One the user stopped is.
+        if !session.is_empty() { Threads.keep(session, if e.kind == .Timeout || e.kind == .Network || e.kind == .Auth { "" } else { thread.id }) }
+        let whole = e.clone()
+        // What it did is done: the same words must not go out again.
+        whole.retry_forbidden = true
+        whole.usage = p.usage
+        fail whole
+    }
+    if !session.is_empty() { Threads.keep(session, thread.id) }
+    hermes.core.ModelReply { message: p.items.reply(), finish: .Stop, usage: p.usage }
+}
+
+/// `/compress` of a conversation whose thread Codex keeps: it makes the thread shorter itself. Answers what came of it.
+pub fn compact_codex(runtime: hermes.llm.CodexRuntime, session: str) needs { Threads, hermes.core.Front, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { hermes.core.ModelError } {
+    let stored = Threads.stored(session)
+    if stored.is_empty() { fail hermes.core.ModelError { kind: .BadRequest, message: "Codex has no conversation to compress yet", tries: 1 } }
+    let io = open_codex(runtime)?
+    defer Pipe.close(move io)
+    greet_codex(mut io)?
+    let none: Vec<hermes.core.Message> = []
+    let thread = open_thread(mut io, runtime, hermes.core.ModelRequest { model: "", messages: [] }, none, stored, false)?
+    if !thread.is_resumed { Threads.keep(session, ""); fail hermes.core.ModelError { kind: .BadRequest, message: NOT_RESUMED, tries: 1 } }
+    let o = hermes.core.Obj.new()
+    o.text("threadId", thread.id)
+    let _ = passed(io.request("thread/compact/start", o.done(), seconds_from_now(10), { q => decide(q, [], runtime.cwd, false) })?, mut io)?
+    let p = Progress { thread: thread.id.clone() }
+    follow(mut io, mut p, runtime.cwd, false, runtime.timeout_seconds, runtime.quiet_seconds, { _ => true })?
+    if ending_of(p, io.tail(12)) is .Some(e) { fail e }
+    Threads.compacted(session)
+}

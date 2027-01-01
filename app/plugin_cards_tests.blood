@@ -1,0 +1,100 @@
+namespace hermes
+
+priv fn card_of(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+priv fn code_of(v: std.json.Value) -> str { hermes.core.text_or(v, "error", hermes.core.text_or(v, "status", "?")) }
+
+/// The rows of a conversation as `line | what people see`.
+priv fn card_rows(path: str, id: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = hermes.store.open(path) ?? return ["no store"]
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT content,json_extract(display_metadata,'$.display_text'),role FROM messages WHERE session_id=? AND display_kind='plugin_card' ORDER BY id", [bsqlite.OwnedVal.text(id)]) ?? return ["no rows"]
+    [std.text.join(r.vals.map({ v => v.as_str() ?? "-" }), " | ") for r in rows.rows]
+}
+
+test "a plugin with the user's consent puts a card into the window's conversation, once, and after the running turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, hermes.core.Front.Silent, hermes.core.SideModel.None, hermes.plugins.Session, hermes.core.HostMethods.None, hermes.core.SessionBook.None, hermes.core.Journal.None, hermes.plugins.HostSide.None } {
+        let t = std.r#test.TempDir.with_prefix("plugin-cards")?
+        defer t.close_quiet()
+        let home = t.path()
+        std.sys.Fs.make_dir_all("$home/plugins/demo")?
+        std.sys.write_text("$home/plugins/demo/plugin.yaml", "name: demo\ncapabilities: [conversation.cards, llm.side_question, llm.session_fork]\n")?
+        hermes.config.write_file("$home/plugins/demo/plugin", PLANNER, .Some(0o755u32))?
+        let env = std.sys.EnvMap.from([("HOME", home.clone()), ("HERMES_HOME", home.clone()), ("PATH", "/usr/bin:/bin")])?
+        let rt = provide { hermes.core.Settings.None } { hermes.plugins.load(hermes.plugins.Profile { home: home.clone(), cwd: home.clone() }, home, hermes.plugins.parse_yaml("plugins: {enabled: [demo]}"), hermes.plugins.Builtins {}) }
+        let path = "$home/state.db"
+        let desk = std.sync.Shared.new_mutex(CardDesk {})
+        defer std.sync.Shared.release_mutex(move desk)
+        let h = hermes.rpc.Host.new("default")?
+        defer h.release()
+        let who = h.connect("desk") ?? 0
+        provide { hermes.core.Settings.None, WindowHost(h) } { provide { WindowCards(h, desk, path) } {
+            let id = hermes.core.text_or(card_of(client_call(h, who, "session.create", r#"{"source":"tui","request_id":"a"}"#)), "session_id", "")
+            let _ = client_call(h, who, "session.resume", "{\"session_id\":\"$id\"}")
+            let here = hermes.plugins.Seat { session_id: id.clone() }
+            let post = r#"[["ctx.post_card",{"card":{"id":"c1","text":"Fertig: 3 Prüfungen 🎉","directive":{"name":"report","attrs":{"runId":"7"}}}}]]"#
+            // Without consent nothing happens, and what upstream answers with None is null.
+            let refused = planned(rt, env, here, r#"[["ctx.post_card",{"card":{"text":"x"}}],["ctx.side_question",{"token":"t","prompt":"p"}],["ctx.fork_session",{"token":"t","prompt":"p"}]]"#)?
+            assert refused == [r#"{"ok":false,"error":"consent_required","detail":"grant the conversation.cards capability to this plugin"}"#, "null", "null"]
+            provide { hermes.core.Settings.Of([("plugins", hermes.plugins.parse_yaml("entries: {demo: {granted_capabilities: [conversation.cards]}}"))]) } {
+                assert planned(rt, env, here, post)?[0].contains("\"no_conversation\"")
+                let db = hermes.store.open(path)?
+                defer bsqlite.Database.close(move db)
+                hermes.store.create(mut db, hermes.store.NewSession { id: id.clone() })?
+                // While a turn runs the card waits, and the plugin hears at once that it is taken.
+                assert hermes.store.acquire(mut db, .Turn, id, "turn")?
+                assert planned(rt, env, here, post)? == [r#"{"ok":true,"card_id":"c1","status":"queued"}"#]
+                hermes.plugins.HostSide.settle_cards()
+                assert card_rows(path, id).is_empty()
+                assert planned(rt, env, here, post)?[0].contains("\"duplicate\"")
+                hermes.store.release(mut db, .Turn, id, "turn")?
+                scope {
+                    let work = fork { settles_cards() }
+                    defer std.tasks.Task.cancel(move work)
+                    let up = std.time.Timer.start()
+                    while card_rows(path, id).is_empty() && up.elapsed_ms() < 20_000 { std.tasks.sleep(std.time.millis(50)) ?? () }
+                }
+                let rows = card_rows(path, id)
+                std.test.assert_msg(rows.len() == 1 && rows[0].starts_with("[demo posted a card ") && rows[0].ends_with("] | Fertig: 3 Prüfungen 🎉 | user") && !rows[0].contains("c1"), std.text.join(rows, "\n"))
+                // The window paints it, and the same card again is no second one.
+                let shown = heard(h, who, "plugin.card")
+                assert shown.contains("\"card_id\":\"c1\"") && shown.contains("\"text\":\"Fertig: 3 Prüfungen 🎉\"") && shown.contains("\"attrs\":{\"runId\":\"7\"}")
+                let more = planned(rt, env, here, "[[\"ctx.post_card\",{\"card\":{\"id\":\"c1\",\"text\":\"other\"}}],[\"ctx.post_card\",{\"card\":{\"text\":\"\"}}],[\"ctx.post_card\",{\"card\":{\"text\":\"a\"},\"session_key\":\"gone\"}],[\"ctx.post_card\",{\"card\":{\"text\":\"a\"},\"session_key\":\"$id\",\"origin\":{}}]]")?
+                assert more.map({ m => code_of(card_of(m)) }) == ["card_conflict", "invalid_card", "no_conversation", "invalid_target"]
+                // Six new ones in a minute, and a card that is there still counts as there.
+                for n in 2..7 { assert planned(rt, env, here, "[[\"ctx.post_card\",{\"card\":{\"id\":\"c$n\",\"text\":\"a\"}}]]")?[0].contains("\"queued\"") }
+                assert planned(rt, env, here, r#"[["ctx.post_card",{"card":{"id":"c7","text":"a"}}]]"#)?[0].contains("more than 6 cards in 60s for this session")
+                assert planned(rt, env, here, post)?[0].contains("\"duplicate\"") && card_rows(path, id).len() == 6
+            }
+        } }
+        h.close()
+    }
+}
+
+test "a card goes to a private chat of the gateway, never to a group or a chat nobody knows" {
+    provide { std.sys.Host, std.Log.Null, hermes.plugins.HostSide.None } {
+        let t = std.r#test.TempDir.with_prefix("chat-cards")?
+        defer t.close_quiet()
+        let path = "${t.path()}/state.db"
+        let p = hermes.gateway.Profile { name: "default", home: t.path() }
+        let dm = hermes.gateway.Source { profile: "default", platform: "telegram", chat_id: "42", user_id: "7" }
+        let group = hermes.gateway.Source { chat_id: "-5", chat_type: "group", ..dm.clone() }
+        let state = std.sync.Shared.new_mutex(hermes.gateway.Gateway { profile: p.clone() })
+        defer std.sync.Shared.release_mutex(move state)
+        let desk = std.sync.Shared.new_mutex(CardDesk {})
+        defer std.sync.Shared.release_mutex(move desk)
+        let db = hermes.store.open(path)?
+        defer bsqlite.Database.close(move db)
+        for (id, s) in [("s1", dm.clone()), ("s2", group.clone())] {
+            hermes.store.create(mut db, hermes.store.NewSession { id: id.clone() })?
+            std.sync.Shared.with_mutex(state) { mut g => g.active.push(hermes.gateway.Active { key: p.session_key(s), session_id: id.clone(), id: "t-$id", message: hermes.gateway.Inbound { source: s.clone(), message_id: "5", text: "hi" } }) }
+        }
+        provide { ChatCards(state, p, .None, desk, path) } {
+            let .Ok(card) = hermes.plugins.checked_card("demo", card_of(r#"{"id":"c1","text":"é"}"#), "x") else { fail NotFound {} }
+            assert code_of(hermes.plugins.HostSide.card(card, "s1", "", .Null)) == "queued" && card_rows(path, "s1").len() == 1
+            assert code_of(hermes.plugins.HostSide.card(card, "s2", "", .Null)) == "group_not_allowed" && card_rows(path, "s2").is_empty()
+            assert code_of(hermes.plugins.HostSide.card(card, "s9", "", .Null)) == "no_conversation"
+            assert code_of(hermes.plugins.HostSide.card(card, "s1", "agent:main:telegram:dm:99", .Null)) == "no_conversation"
+            assert code_of(hermes.plugins.HostSide.card(card, "s1", "", card_of(r#"{"platform":"telegram","chat_id":"99"}"#))) == "no_conversation"
+        }
+    }
+}

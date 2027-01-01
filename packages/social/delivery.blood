@@ -1,0 +1,441 @@
+/// The way of a message to another bot. The tool call only writes the message down and starts this program once more in the background;
+/// that second run has the receiver's own Bot Chat answer, or asks the peer or waits for the other machine, and prints what came back.
+/// The notice that a background process ended brings that to the sender.
+namespace hermes.social
+
+/// The word this second run starts with. It is no command of a user and stands in no help.
+pub const DELIVERY_COMMAND: str = "--bot-delivery"
+priv const STALE_NS: i64 = 86_400_000_000_000
+/// A teammate's turn may take this long.
+priv const TURN_SECONDS: u64 = 1800
+priv const QUIET: str = "Sent as notify-only: no reply comes back and nothing will wake you. Do not resend."
+
+/// Starts a command of this program in the background, as the terminal tool does. `tells` says that its end wakes the conversation.
+pub shareable service Errands default Errands.None {
+    /// `{session_id, notify_on_complete}`, or `{error}`.
+    fn start(command: str, tells: bool) -> std.json.Value;
+}
+
+pub layer Errands.None: Errands {
+    fn start(_command: str, _tells: bool) -> std.json.Value { problem("nothing here runs commands in the background") }
+}
+
+priv fn mail_dir(home: str) -> str { std.path.join(home, "cache/hermes-dm") }
+
+/// Messages whose run never came for them are cleared away after a day.
+priv fn clear_mail(dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let path = std.path.join(dir, e.name)
+        let st = std.sys.Fs.lstat(path) ?? continue
+        if st.kind is .File && e.name.starts_with("dm-") && now - st.modified.ns > STALE_NS { std.sys.Fs.remove(path) ?? () }
+    }
+}
+
+priv fn private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+}
+
+priv fn with_field(v: std.json.Value, key: str, move value: std.json.Value) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(v) { k, x => if k != key { o.put(k, x.clone()) } }
+    o.put(key, move value)
+    hermes.core.Obj.done(move o)
+}
+
+priv fn receipts_dir(home: str) -> str { std.path.join(home, "runtime/bot_live_delivery") }
+
+priv fn is_over(receipt: std.json.Value) -> bool { ["settled", "failed", "cancelled"].any({ s => s == arg(receipt, "status") }) }
+
+priv fn read_receipt(home: str, id: str) -> std.json.Value needs { std.sys.Fs } {
+    std.json.Value.parse(std.sys.Fs.read_text("${receipts_dir(home)}/$id.json") ?? return .Null) ?? .Null
+}
+
+/// Changes a receipt under the lock its other writers take. What is finished stays as it is. Answers what then stands there.
+priv fn note_receipt(home: str, id: str, fields: [(str, std.json.Value)]) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = receipts_dir(home)
+    private_dir(dir)?
+    let lock = std.sys.Fs.lock_path("$dir/.lock")?
+    defer std.sys.Fs.Lock.release(move lock)
+    let receipt = read_receipt(home, id)
+    if is_over(receipt) { return receipt }
+    for (key, value) in fields { receipt = with_field(receipt, key, value.clone()) }
+    hermes.config.write_private("$dir/$id.json", receipt.encode())?
+    receipt
+}
+
+priv fn new_id() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail std.sys.io(.Invalid, "random") }
+    std.enc.hex_str(bytes.view_of())
+}
+
+/// The message as the second run reads it. `kind` is `local`, `peer` or `relay`.
+priv fn entry(letter: Letter, kind: str, id: str, target: str, home: str) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("kind", kind)
+    o.text("id", id)
+    o.text("to", letter.label)
+    o.text("target", target)
+    o.text("home", home)
+    o.text("text", if kind == "relay" { "" } else { letter.text })
+    o.put("author", letter.author.clone())
+    hermes.core.Obj.done(move o)
+}
+
+/// Writes down what one letter needs: its entry for the second run, or nothing when the other machine takes it by itself.
+priv fn prepare(home: str, letter: Letter) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    match letter.route {
+        .Local { id, home: there } => {
+            let delivery = new_id()?
+            let _ = note_receipt(there, delivery, [("delivery_id", .Str(delivery.clone())), ("profile_home", .Str(there.clone())), ("message", .Str(letter.text.clone())),
+                ("author", letter.author.clone()), ("runner", .Bool(true)), ("status", .Str("queued"))])?
+            entry(letter, "local", delivery, id, there)
+        },
+        .Peer { name, agent } => {
+            let host = (std.sys.Fs.read_text("/proc/sys/kernel/hostname") ?? "").trim()
+            let from = letter.clone()
+            if !host.is_empty() { from.author = with_field(from.author, "origin", .Str(host.clone())) }
+            entry(from, "peer", new_id()?, if agent.is_empty() { name.clone() } else { "$name/$agent" }, home)
+        },
+        .Relay { row } => {
+            let me = arg(letter.author, "id")
+            let envelope = hermes.rooms.enqueue(home, row, letter.text, me[std.num.min(4, me.len())..me.len()].clone(), arg(letter.author, "name"))?
+            entry(letter, "relay", arg(envelope, "id"), arg(row, "handle"), home)
+        },
+    }
+}
+
+/// Starts the second run for these entries.
+priv fn start_run(home: str, program: str, entries: [std.json.Value], tells: bool) -> std.json.Value needs { Errands, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let dir = mail_dir(home)
+    let o = hermes.core.Obj.new()
+    o.list("letters", entries.to_vec())
+    let path = "$dir/dm-${new_id() ?? return problem("no random numbers")}.json"
+    if (try private_dir(dir)).is_err() || (try hermes.config.write_private(path, hermes.core.Obj.encode(move o))).is_err() { return problem("the message could not be written to $dir") }
+    clear_mail(dir)
+    let started = Errands.start("${quoted(program)} $DELIVERY_COMMAND ${quoted(path)}", tells)
+    let why = arg(started, "error")
+    if why.is_empty() && arg(started, "session_id").is_empty() { why = "no process id returned" }
+    if why.is_empty() { return started }
+    std.sys.Fs.remove(path) ?? ()
+    problem(why)
+}
+
+priv fn quoted(word: str) -> str { "'${word.replace("'", "'\\''")}'" }
+
+/// Brings the letters to their receivers. `program` is this program's own file.
+pub layer Deliveries(home: str, program: str): Post needs { Errands, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn send(letters: [Letter]) -> (Vec<std.json.Value>, std.json.Value) {
+        let acks: Vec<std.json.Value> = []
+        let entries: Vec<std.json.Value> = []
+        for letter in letters {
+            match (try prepare(home, letter)) {
+                .Ok(e) => {
+                    let o = hermes.core.Obj.new()
+                    o.text("status", "queued")
+                    o.text("delivery_id", arg(e, "id"))
+                    o.text("to", letter.label)
+                    acks.push(hermes.core.Obj.done(move o))
+                    entries.push(e.clone())
+                },
+                .Err(e) => {
+                    let offline = e.path.contains("runtime_offline")
+                    let o = hermes.core.Obj.new()
+                    o.text("error", if offline { "${letter.label} is offline: the Desktop that connects it has not been seen lately, so the message was NOT sent." }
+                        else { "NOT sent: the message to ${letter.label} could not be written down." })
+                    o.text("reason", if offline { "runtime_offline" } else { "unknown" })
+                    acks.push(hermes.core.Obj.done(move o))
+                    entries.push(.Null)
+                },
+            }
+        }
+        let joint: std.json.Value = .Null
+        for tells in [true, false] {
+            let mine: Vec<u64> = []
+            for i in 0..letters.len() {
+                // The other machine takes its message by itself; only a reply is waited for.
+                if letters[i].wakes == tells && !entries[i].is_null() && (tells || arg(entries[i], "kind") != "relay") { mine.push(i) }
+                if !tells && !letters[i].wakes && !entries[i].is_null() {
+                    acks[i] = with_field(with_field(acks[i], "expects_reply", .Bool(false)), "detail", .Str(QUIET.clone()))
+                }
+            }
+            if mine.is_empty() { continue }
+            let batch: Vec<std.json.Value> = []
+            for i in mine { batch.push(entries[i].clone()) }
+            let started = start_run(home, program, batch, tells)
+            let why = arg(started, "error")
+            if !why.is_empty() {
+                for i in mine { acks[i] = not_started(entries[i], letters[i].label, why) }
+                continue
+            }
+            if tells { joint = how_it_returns(started, if batch.len() == 1 { letters[mine[0]].label } else { "${batch.len()} teammates" }) }
+        }
+        if letters.len() == 1 && arg(acks[0], "error").is_empty() && !joint.is_null() {
+            let one = acks[0].clone()
+            hermes.core.each_field(joint) { k, v => one = with_field(one, k, v.clone()) }
+            acks[0] = one
+        } else if arg(joint, "reply_delivery") != "poll" {
+            // The tool says for all of them that one notice brings every reply.
+            let short = hermes.core.Obj.new()
+            hermes.core.each_field(joint) { k, v => if k != "detail" { short.put(k, v.clone()) } }
+            joint = hermes.core.Obj.done(move short)
+        }
+        (acks, joint)
+    }
+
+    fn cancel(delivery: str, author: str, there: str) -> std.json.Value {
+        let places: Vec<str> = []
+        if there.is_empty() { for m in team_of(home).mates { places.push(m.home.clone()) } } else { places.push(there.clone()) }
+        for place in places {
+            let receipt = read_receipt(place, delivery)
+            if receipt.is_null() { continue }
+            if arg(hermes.core.at(receipt, "author") ?? .Null, "id") != author { return problem("Only the agent that sent a request can cancel it. Do not retry.") }
+            if hermes.core.flag_at(receipt, "runner") != .Some(true) && !is_over(receipt) { return problem("That request has no admission to cancel (its outcome is unknown). Do not retry.") }
+            let before = arg(receipt, "status")
+            if !is_over(receipt) {
+                let wish: (str, std.json.Value) = if before == "queued" { ("status", .Str("cancelled")) } else { ("cancel", .Bool(true)) }
+                let now = note_receipt(place, delivery, [wish]) catch { _ => return problem("Cancel failed: its receipt cannot be written.") }
+                // Its turn may have begun or ended in between.
+                before = if arg(now, "status") == "cancelled" { "withdrawn" } else if is_over(now) { arg(now, "status") } else { "stopping" }
+            }
+            let o = hermes.core.Obj.new()
+            o.text("status", if before == "withdrawn" { "cancelled" } else { before })
+            o.text("delivery_id", delivery)
+            o.text("detail", match before {
+                "withdrawn" => "Withdrawn before it ran; it will not run.",
+                "stopping" => "Its turn was running and was told to stop; its delivery process reports how it ended.",
+                _ => "That request already finished; nothing to cancel.",
+            })
+            return hermes.core.Obj.done(move o)
+        }
+        problem(UNKNOWN_DELIVERY)
+    }
+}
+
+/// What the sender hears when the second run did not start. Another machine has its message already.
+priv fn not_started(e: std.json.Value, label: str, why: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+    let o = hermes.core.Obj.new()
+    if arg(e, "kind") == "relay" {
+        o.text("status", "queued")
+        o.text("delivery_id", arg(e, "id"))
+        o.text("to", label)
+        o.text("notification_error", why)
+        o.text("detail", "Message queued for $label; the relay delivers it on its own, but the reply waiter did not start, so the reply will NOT wake you. Do NOT resend.")
+        return hermes.core.Obj.done(move o)
+    }
+    if arg(e, "kind") == "local" {
+        let _ = try note_receipt(arg(e, "home"), arg(e, "id"), [("status", .Str("failed")), ("error", .Str(why.clone())), ("reason", .Str("runtime_unavailable"))])
+    }
+    problem("Delivery to $label failed to start: $why${if why.ends_with(".") { "" } else { "." }} The message was NOT sent.")
+}
+
+priv fn how_it_returns(started: std.json.Value, label: str) -> std.json.Value needs { std.sys.Clock } {
+    let id = arg(started, "session_id")
+    let polls = hermes.core.flag_at(started, "notify_on_complete") == .Some(false)
+    let o = hermes.core.Obj.new()
+    o.text("reply_delivery", if polls { "poll" } else { "notification" })
+    o.text("detail", if polls {
+        "Message handed to a background delivery process for $label, but THIS session cannot receive completion notifications, so the reply will NOT arrive on its own. Before ending your turn, retrieve the outcome with process_manage(action='wait', session_id='$id') — its output is the reply (relay it, attributed to that agent) or the delivery failure (report it; the message was NOT delivered); if wait returns status=timeout, call wait again until the process exits."
+    } else {
+        "Message queued for $label: this acknowledges the hand-off to a background delivery process, not a delivery receipt — do NOT wait or poll. Finish your turn now; that process's completion notification carries the delivery outcome — the reply (relay it then, attributed to that agent) or the delivery failure (report it; the message was NOT delivered)."
+    })
+    o.text("process_id", id)
+    o.uint("queued_at", std.num.max(std.sys.Clock.wall().ns / 1_000_000_000, 0).to_u64())
+    hermes.core.Obj.done(move o)
+}
+
+/// Runs what [[Deliveries]] started. `.None` when `args` mean something else. `program` is the file a receiver's turn runs in, this
+/// one unless it is named.
+pub fn run_delivery(args: [str], program: str = "") -> Option<u8>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if args.is_empty() || args[0] != DELIVERY_COMMAND { return .None }
+    if args.len() != 2 { return .Some(2) }
+    let .Some((text, all)) = deliver(args[1], if program.is_empty() { std.sys.Process.self_path() ?? "" } else { program }) else {
+        std.sys.Stdio.eprintln("The message is gone.")
+        return .Some(2)
+    }
+    std.sys.Stdio.write_out("$text\n") ?? ()
+    .Some(if all { 0 } else { 1 })
+}
+
+/// Brings the letters in the file `path` to their receivers, all at once, and answers what the sender reads and whether all were answered.
+priv fn deliver(path: str, program: str) -> Option<(str, bool)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let saved = std.sys.Fs.read_text(path) ?? return .None
+    std.sys.Fs.remove(path) ?? ()
+    let letters = hermes.core.items_at(std.json.Value.parse(saved) ?? .Null, "letters")
+    if letters.is_empty() { return .None }
+    let none: Vec<(u64, std.json.Value)> = []
+    let found = std.sync.Shared.new_mutex(move none)
+    defer std.sync.Shared.release_mutex(move found)
+    let own = own_env()
+    let _ = std.tasks.for_n_bounded<bool>(letters.len(), letters.len(), |i: u64| -> bool {
+        let result = carry(letters[i], program, own)
+        std.sync.Shared.with_mutex(found) { mut all => all.push((i, result.clone())) }
+        true
+    })
+    let rows = std.sync.Shared.with_mutex(found) { mut all => all.clone() }
+    rows.sort_by({ a, b => a.0.cmp(b.0) })
+    let results = rows.map({ r => r.1.clone() })
+    let settled = results.filter({ r => arg(r, "status") == "settled" }).len()
+    .Some((told(results, settled), settled == letters.len()))
+}
+
+/// What the sender reads. A single answer of another machine stands for itself, as it came.
+priv fn told(results: Vec<std.json.Value>, settled: u64) -> str {
+    let o = hermes.core.Obj.new()
+    if results.len() == 1 {
+        let (r, to) = (results[0].clone(), arg(results[0], "to"))
+        let reply = arg(r, "reply")
+        if arg(r, "kind") == "relay" {
+            if arg(r, "status") == "settled" { return "Reply from $to:\n${if reply.is_empty() { "(empty reply)" } else { reply }}" }
+            let code = arg(r, "reason")
+            if arg(r, "status") == "failed" { return "Delivery to $to failed${if code.is_empty() { "" } else { " [reason: $code]" }}: ${arg(r, "error")}" }
+            return arg(r, "detail")
+        }
+        if arg(r, "kind") == "peer" { return if arg(r, "status") == "settled" { reply } else { "${arg(r, "error")}${arg(r, "detail")}" } }
+        o.text("outcome", hermes.rooms.outcome(to, r))
+        for key in ["reply", "error", "reason", "detail", "status", "delivery_id"] { if !arg(r, key).is_empty() { o.text(key, arg(r, key)) } }
+        return hermes.core.Obj.encode(move o)
+    }
+    o.text("outcome", hermes.rooms.summary(results))
+    let rows: Vec<std.json.Value> = []
+    for r in results {
+        let row = hermes.core.Obj.new()
+        for key in ["to", "delivery_id", "status", "reply", "error", "reason", "detail"] { if !arg(r, key).is_empty() { row.text(key, arg(r, key)) } }
+        rows.push(hermes.core.Obj.done(move row))
+    }
+    o.list("replies", move rows)
+    o.uint("settled", settled)
+    o.uint("of", results.len())
+    hermes.core.Obj.encode(move o)
+}
+
+priv fn result_of(e: std.json.Value, fields: [(str, str)]) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("kind", arg(e, "kind"))
+    o.text("to", arg(e, "to"))
+    o.text("delivery_id", arg(e, "id"))
+    for (key, value) in fields { o.text(key, value) }
+    hermes.core.Obj.done(move o)
+}
+
+/// One letter, until there is an answer or none is to be expected any more.
+priv fn carry(e: std.json.Value, program: str, own: [str]) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match arg(e, "kind") {
+        "local" => answer_of(e, program, own),
+        "peer" => {
+            let run = run_child(e, program, own, ["--profile", "default", "peer", "dm", arg(e, "target")], .None)
+            if run.code == .Some(0) { return result_of(e, [("status", "settled"), ("reply", run.out)]) }
+            if run.code is .None || std.text.ascii_lower_str(run.said).contains("do not resend") {
+                return result_of(e, [("status", "pending"), ("detail", if run.said.is_empty() { "No outcome within the bound. Do not resend." } else { run.said })])
+            }
+            let why = if run.said.is_empty() { "the delivery ended with code ${run.code ?? -1}" } else { run.said }
+            result_of(e, [("status", "failed"), ("error", why.clone()), ("reason", hermes.rooms.reason(why))])
+        },
+        _ => {
+            let path = "${arg(e, "home")}/bot_relay/replies/${arg(e, "id")}.json"
+            for _ in 0..hermes.rooms.WAIT_SECONDS * 4 {
+                let reply = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? .Null
+                if reply.is_object() {
+                    let why = arg(reply, "error")
+                    if why.is_empty() { return result_of(e, [("status", "settled"), ("reply", arg(reply, "reply"))]) }
+                    return result_of(e, [("status", "failed"), ("error", why), ("reason", arg(reply, "reason"))])
+                }
+                std.sys.Clock.sleep(std.time.millis(250))
+            }
+            result_of(e, [("status", "pending"), ("detail", "No reply from ${arg(e, "to")} within ${hermes.rooms.WAIT_SECONDS}s. The message may still be delivered when the Desktop reconnects; do not resend blindly.")])
+        },
+    }
+}
+
+/// A turn in the Bot Chat of a bot of this install. Its receipt says how far it is, and takes the wish to stop.
+priv fn answer_of(e: std.json.Value, program: str, own: [str]) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let (home, id) = (arg(e, "home"), arg(e, "id"))
+    let now = note_receipt(home, id, [("status", .Str("claimed"))]) catch { _ => return result_of(e, [("status", "failed"), ("error", "Its receipt cannot be written; the message was NOT sent."), ("reason", "runtime_unavailable")]) }
+    if is_over(now) { return result_of(e, [("status", arg(now, "status"))]) }
+    let at = home.clone()
+    for line in own { if line.starts_with("HOME=") { at = line[5..line.len()].clone() } }
+    let words: Vec<str> = ["--profile", arg(e, "target"), "chat", "--in", at, "-c", BOT_CHAT, "--create-if-missing", "-Q", "--query-file", "-"]
+    let run = run_child(e, program, own, words, .Some((home.clone(), id.clone())))
+    let fields: Vec<(str, str)> = if run.stopped { [("status", "cancelled")] }
+        else if run.code is .None { [("status", "failed"), ("error", "its turn was still running after ${TURN_SECONDS / 60} minutes and was stopped"), ("reason", "delivery_timeout")] }
+        else if run.code == .Some(0) { [("status", "settled"), ("reply", run.out)] }
+        else {
+            let why = if run.said.is_empty() { "its turn ended with code ${run.code ?? -1}" } else { run.said }
+            [("status", "failed"), ("error", why.clone()), ("reason", hermes.rooms.reason(why))]
+        }
+    let saved: Vec<(str, std.json.Value)> = []
+    for (key, value) in fields { saved.push((key.clone(), .Str(value.clone()))) }
+    let _ = try note_receipt(home, id, saved)
+    result_of(e, fields)
+}
+
+priv struct Run {
+    /// `.None` when it was ended here.
+    code: Option<i64> = .None
+    stopped: bool = false
+    out: str = ""
+    /// What it said when it failed, the cause last.
+    said: str = ""
+}
+
+/// The surroundings of this program as a receiver gets them, without what belongs to the sender's conversation.
+priv fn own_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        if ["HERMES_SESSION", "HERMES_TURN_", "HERMES_KANBAN_", "HERMES_CRON_", "HERMES_TUI_", "HERMES_GATEWAY_SESSION", "HERMES_YOLO_MODE", "HERMES_EXEC_ASK", "HERMES_INTERACTIVE"].any({ p => name.starts_with(p) }) { continue }
+        out.push("$name=$value")
+    }
+    out
+}
+
+/// Runs this program with the message on its input. `receipt` names the receipt that can ask it to stop.
+priv fn run_child(e: std.json.Value, program: str, own: [str], words: [str], receipt: Option<(str, str)>) -> Run needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let dir = mail_dir(arg(e, "home"))
+    if (try private_dir(dir)).is_err() { return Run { code: .Some(1), said: "cannot write to $dir; the message was NOT sent" } }
+    let base = "$dir/dm-${arg(e, "id")}"
+    let (out, err) = ("$base.out", "$base.err")
+    defer { for path in [out.clone(), err.clone()] { std.sys.Fs.remove(path) ?? () } }
+    for path in [out.clone(), err.clone()] { let _ = try hermes.config.write_private(path, "") }
+    let cmd = std.sys.command(program)
+    cmd.args = words.to_vec()
+    let env = own.to_vec()
+    env.push("HERMES_TURN_AUTHOR=${(hermes.core.at(e, "author") ?? .Null).encode()}")
+    cmd.env = .Some(env)
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .File { path: out.clone(), append: true }, stderr: .File { path: err.clone(), append: true }, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options) catch { _ => return Run { code: .Some(1), said: "cannot start $program; the message was NOT sent" } }
+    child.write_all(arg(e, "text")) ?? ()
+    child.close_stdin()
+    let run = Run {}
+    for _ in 0..TURN_SECONDS * 4 {
+        if (child.try_wait() ?? .Some(.Unknown)) is .Some(exit) {
+            run.code = .Some(match exit { .Code { code } => code.to_i64(), .Signal { number } => 0 - number.to_i64(), .Unknown => -1 })
+            break
+        }
+        if receipt is .Some((home, id)) && hermes.core.flag_at(read_receipt(home, id), "cancel") == .Some(true) { run.stopped = true; break }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    if run.code.is_none() { child.abort() } else { let _ = child.close_exit() ?? .Unknown }
+    run.out = without_silence(std.sys.Fs.read_text(out) ?? "")
+    let said: Vec<str> = []
+    for path in [out.clone(), err.clone()] {
+        let text = (std.sys.Fs.read_text(path) ?? "").trim()
+        if !text.is_empty() { said.push(text) }
+    }
+    let all = std.text.join(said, "\n")
+    // The cause stands at the end.
+    run.said = all[std.text.floor_char_boundary(all, all.len() - std.num.min(all.len(), 2000))..all.len()].clone()
+    run
+}
+
+/// The answer without the word that says there is none.
+priv fn without_silence(text: str) -> str {
+    let lines: Vec<str> = []
+    for l in text.trim().lines() { lines.push(l.clone()) }
+    if lines.is_empty() { return "" }
+    let last = std.text.ascii_upper_str(lines[lines.len() - 1].trim())
+    if last != "[SILENT]" && last != "NO_REPLY" { return text.trim() }
+    std.text.join(lines.slice(0, lines.len() - 1), "\n").trim()
+}

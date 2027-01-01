@@ -8,37 +8,231 @@ priv fn candidate(p: Profile, s: Skill, installed: std.json.Value, bundled: Map<
     text(row, "created_by") == "agent" && !(hermes.core.flag_at(row, "pinned") ?? false) && path_refusal(p, s.dir()).is_empty()
 }
 
-/// Synchronous entry point for `hermes curator run` and `/curator run`.
-pub fn run_curator(p: Profile, args: Vec<str>) -> hermes.core.ToolOutput
+/// What one pass of the curator did. `report` is the folder with its run.json and REPORT.md, "" when there is none.
+pub struct Pass {
+    pub text: str
+    pub is_error: bool = false
+    pub report: str = ""
+    pub dry: bool = false
+}
+
+pub fn Pass.output(p: Pass) -> hermes.core.ToolOutput { printed(p.text, p.is_error) }
+
+/// What the model's half of a pass did.
+priv struct Merged {
+    /// For the summary of the pass.
+    pub summary: str
+    pub error: str = ""
+    /// The answer of the model.
+    pub answer: str = ""
+    pub changes: Vec<std.json.Value> = []
+    pub jobs: u64 = 0
+}
+
+priv fn not_merged(why: str) -> Merged { Merged { summary: "error ($why)", error: why.clone() } }
+
+/// Entry point for `hermes curator run` and `/curator run`. It ends when the pass is over.
+pub fn run_curator(p: Profile, args: Vec<str>) -> Pass
     needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings, hermes.core.SideModel } {
-    if !hermes.core.setting_flag("curator.enabled", true) { return printed("curator: disabled via config; enable with `curator.enabled: true`", true) }
-    if args.contains("--background") { return printed("Background curator review is not ported yet.", true) }
+    if !hermes.core.setting_flag("curator.enabled", true) { return Pass { text: "curator: disabled via config; enable with `curator.enabled: true`", is_error: true } }
+    if args.contains("--background") { return Pass { text: "Background curator review is not ported yet.", is_error: true } }
     let dry = args.contains("--dry-run")
     let merge = args.contains("--consolidate") || hermes.core.setting_flag("curator.consolidate", false)
-    let .Some(protected) = cron_skills(p) else { return printed("Cannot verify scheduled skills.", true) }
     let out = if dry { "curator: running DRY-RUN (report only, no mutations)...\n" } else { "curator: running review pass...\n" }
+    if !merge { out.push("curator: consolidation is off — running prune-only (deterministic stale/archive). Pass --consolidate or set `curator.consolidate: true` to enable the LLM merge pass.\n") }
+    let done = curator_pass(p, dry, merge)
+    out.push("${done.text}\n")
+    if dry && !done.report.is_empty() { out.push("dry-run: no changes applied. Read the report with `hermes curator status` and run `hermes curator run` (no flag) to apply.\n") }
+    done.text = out
+    done
+}
+
+priv const PASS_STATES: Vec<(str, str)> = [("stale", "marked stale"), ("archive", "archived"), ("active", "reactivated")]
+
+priv fn changed_to(changes: std.json.Value, action: str) -> u64 {
+    let n = 0u64
+    hermes.core.each_field(changes) { _, value => if (value.as_str() ?? "") == action { n += 1 } }
+    n
+}
+
+priv fn auto_text(changes: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    for (action, label) in PASS_STATES {
+        let n = changed_to(changes, action)
+        if n > 0 { parts.push("$n $label") }
+    }
+    if parts.is_empty() { "no changes" } else { std.text.join(parts, ", ") }
+}
+
+/// One pass over the skills the agent wrote: ages them, lets a model merge them when `merge` says so, and writes down what
+/// happened. A dry one changes no skill and does not count as a run, but is in the record with its report.
+pub fn curator_pass(p: Profile, dry: bool, merge: bool) -> Pass
+    needs { std.sys.Fs, std.sys.Clock, hermes.core.SideModel } {
+    let path = "${p.home}/skills/.curator_state"
+    let started = now()
+    let up = std.time.Timer.start()
+    if record(path).is_none() { return Pass { text: "Cannot read curator state.", is_error: true, dry } }
+    let .Some(protected) = cron_skills(p) else { return Pass { text: "Cannot verify scheduled skills.", is_error: true, dry } }
+    let .Some(before) = managed_skills(p) else { return Pass { text: "Cannot verify installed skills.", is_error: true, dry } }
+    let before_states = states_of(p, before)
     let changes = curate(p, protected, dry)
-    if changes is .Null { return printed("Cannot verify installed skills.", true) }
-    if merge {
-        let result = consolidate(p, dry)
-        if result.is_error { return result }
-        out.push(result.text)
-    } else {
-        out.push("curator: consolidation is off — running prune-only (deterministic stale/archive). Pass --consolidate or set `curator.consolidate: true` to enable the LLM merge pass.\n")
+    let auto = "${if dry { "dry-run auto: " } else { "auto: " }}${auto_text(changes)}"
+    // Saved before the model is asked, so that a crash meanwhile still leaves a run on record.
+    let state = updated(record(path) ?? .Null, "last_run_summary", .Str(auto.clone()))
+    if !dry {
+        state = updated(state, "last_run_at", .Str(started.clone()))
+        state = updated(state, "run_count", std.json.Value.from_u64(std.num.min(hermes.core.uint_at(state, "run_count") ?? 0, std.u64.MAX - 1) + 1))
     }
-    hermes.core.each_field(changes) { name, action =>
-        let state = action.as_str() ?? ""
-        out.push("$name: $state\n")
+    if !within(p.home, "skills") || (try std.sys.Fs.write_atomic(path, state.encode())).is_err() { return Pass { text: "Cannot save curator state.", is_error: true, dry } }
+    let merged = if merge { merge_skills(p, dry) } else { Merged { summary: "skipped (consolidation off)" } }
+    let final = "$auto; llm: ${merged.summary.trim()}"
+    let seconds = up.elapsed_ms() / 1000
+    let report = pass_report(started, seconds, dry, before_states, states_of(p, managed_skills(p) ?? []), changes, merged)
+    let dir = write_report(p, started, report)
+    let text = "curator: $final"
+    if dry {
+        hermes.core.each_field(changes) { name, action => text.push("\n$name: ${action.as_str() ?? ""}") }
     }
-    if dry { out.push("dry-run: no changes applied. Read the report with `hermes curator status` and run `hermes curator run` (no flag) to apply.\n") }
-    hermes.core.ToolOutput { text: out }
+    let done = updated(record(path) ?? state, "last_run_summary", .Str(move final))
+    done = updated(done, "last_run_duration_seconds", std.json.Value.from_u64(seconds))
+    if !dir.is_empty() { done = updated(done, "last_report_path", .Str(dir.clone())) } else { text.push("\nFailed to write curator report.") }
+    std.sys.Fs.write_atomic(path, done.encode()) ?? return Pass { text: "Cannot save curator state.", is_error: true, report: dir, dry }
+    Pass { text, is_error: !merged.error.is_empty() || dir.is_empty(), report: dir, dry }
+}
+
+priv fn states_of(p: Profile, skills: Vec<Skill>) -> Map<str, str> needs { std.sys.Fs } {
+    let out = Map.new<str, str>()
+    for s in skills {
+        let state = text(usage_row(p, s.name), "state")
+        out.insert(s.name.clone(), if state.is_empty() { "active" } else { state })
+    }
+    out
+}
+
+priv fn pass_report(started: str, seconds: u64, dry: bool, before: Map<str, str>, after: Map<str, str>, changes: std.json.Value, merged: Merged) -> std.json.Value {
+    let gone: Vec<str> = []
+    let added: Vec<str> = []
+    let moved: Vec<std.json.Value> = []
+    for (name, state) in before.entries() {
+        match (try after.get(name)) {
+            .Ok(next) => if next != state {
+                let row = hermes.core.Obj.new()
+                row.text("name", name)
+                row.text("from", state)
+                row.text("to", next)
+                moved.push(row.done())
+            },
+            .Err(_) => gone.push(name.clone()),
+        }
+    }
+    for (name, _) in after.entries() { if !before.contains(name) { added.push(name.clone()) } }
+    gone.sort()
+    added.sort()
+    let pruned: Vec<std.json.Value> = []
+    let pruned_names: Vec<str> = []
+    for name in gone {
+        if merged.changes.any({ c => text(c, "name") == name }) { continue }
+        let row = hermes.core.Obj.new()
+        row.text("name", name)
+        row.text("source", "no-evidence fallback")
+        row.text("reason", "")
+        pruned.push(row.done())
+        pruned_names.push(name.clone())
+    }
+    let auto = hermes.core.Obj.new()
+    auto.uint("checked", before.len())
+    for (key, action) in [("marked_stale", "stale"), ("archived", "archive"), ("reactivated", "active")] { auto.uint(key, if dry { 0 } else { changed_to(changes, action) }) }
+    let counts = hermes.core.Obj.new()
+    counts.uint("before", before.len())
+    counts.uint("after", after.len())
+    counts.put("delta", std.json.Value.from_i64(after.len().to_i64() - before.len().to_i64()))
+    counts.uint("archived_this_run", gone.len())
+    counts.uint("added_this_run", added.len())
+    counts.uint("consolidated_this_run", if dry { 0 } else { merged.changes.len() })
+    counts.uint("pruned_this_run", pruned.len())
+    counts.uint("state_transitions", moved.len())
+    counts.uint("cron_jobs_rewritten", merged.jobs)
+    counts.uint("tool_calls_total", 0)
+    let o = hermes.core.Obj.new()
+    o.text("started_at", started)
+    o.uint("duration_seconds", seconds)
+    o.flag("dry_run", dry)
+    o.put("auto_transitions", auto.done())
+    o.put("counts", counts.done())
+    o.put("archived", array(gone))
+    o.list("consolidated", merged.changes.clone())
+    o.list("pruned", move pruned)
+    o.put("pruned_names", array(pruned_names))
+    o.put("added", array(added))
+    o.list("state_transitions", move moved)
+    o.text("llm_final", merged.answer)
+    o.text("llm_summary", merged.summary)
+    if merged.error.is_empty() { o.null("llm_error") } else { o.text("llm_error", merged.error) }
+    o.done()
+}
+
+priv fn tally(o: std.json.Value, key: str) -> u64 { hermes.core.uint_at(o, key) ?? 0 }
+
+/// The report for a person. Its parts and words are upstream's; the model and the tool calls are not known here.
+priv fn report_page(r: std.json.Value) -> str {
+    let counts = hermes.core.at(r, "counts") ?? .Null
+    let auto = hermes.core.at(r, "auto_transitions") ?? .Null
+    let seconds = tally(r, "duration_seconds")
+    let took = if seconds >= 60 { "${seconds / 60}m ${seconds % 60}s" } else { "${seconds}s" }
+    let (was, is) = (tally(counts, "before"), tally(counts, "after"))
+    let change = if is >= was { "+${is - was}" } else { "-${was - is}" }
+    let out = "# Curator run — ${text(r, "started_at")}\n\n"
+    if hermes.core.flag_at(r, "dry_run") ?? false { out.push("**DRY RUN — no skill was changed.**\n\n") }
+    out.push("Duration: $took  ·  Agent-created skills: $was → $is ($change)\n\n")
+    let error = text(r, "llm_error")
+    if !error.is_empty() { out.push("> ⚠ LLM pass error: `$error`\n\n") }
+    out.push("## Auto-transitions (pure, no LLM)\n\n- checked: ${tally(auto, "checked")}\n- marked stale: ${tally(auto, "marked_stale")}\n- archived (no LLM, pure time-based staleness): ${tally(auto, "archived")}\n- reactivated: ${tally(auto, "reactivated")}\n\n")
+    out.push("## LLM consolidation pass\n\n- consolidated into umbrellas: **${tally(counts, "consolidated_this_run")}**\n- pruned (archived for staleness): **${tally(counts, "pruned_this_run")}**\n- new skills this run: **${tally(counts, "added_this_run")}**\n- state transitions (active ↔ stale ↔ archived): **${tally(counts, "state_transitions")}**\n\n")
+    let merged = hermes.core.items_at(r, "consolidated")
+    if !merged.is_empty() {
+        out.push("### Consolidated into umbrella skills (${merged.len()})\n\n")
+        for row in merged {
+            let why = text(row, "reason").trim()
+            out.push("- `${text(row, "name")}` → merged into `${text(row, "into")}`${if why.is_empty() { "" } else { " — $why" }}\n")
+        }
+        out.push("\n")
+    }
+    let pruned = strings(r, "pruned_names")
+    if !pruned.is_empty() { out.push("### Pruned — archived for staleness (${pruned.len()})\n\n${std.text.join(pruned.map({ x => "- `$x`\n" }), "")}\n") }
+    let added = strings(r, "added")
+    if !added.is_empty() { out.push("### New skills this run (${added.len()})\n\n${std.text.join(added.map({ x => "- `$x`\n" }), "")}\n") }
+    let moved = hermes.core.items_at(r, "state_transitions")
+    if !moved.is_empty() {
+        out.push("### State transitions (${moved.len()})\n\n")
+        for row in moved { out.push("- `${text(row, "name")}`: ${text(row, "from")} → ${text(row, "to")}\n") }
+        out.push("\n")
+    }
+    let final = text(r, "llm_final").trim()
+    if !final.is_empty() { out.push("## LLM final summary\n\n$final\n\n") }
+    else if error.is_empty() && !text(r, "llm_summary").is_empty() { out.push("## LLM summary\n\n${text(r, "llm_summary")}\n\n") }
+    out.push("## Recovery\n\n- Restore an archived skill: `hermes curator restore <name>`\n- All archives live under `~/.hermes/skills/.archive/` and are recoverable by `mv`\n- See `run.json` in this directory for the full machine-readable record.\n")
+    out
+}
+
+/// A folder of its own for each run. "" when it could not be written.
+priv fn write_report(p: Profile, started: str, report: std.json.Value) -> str needs { std.sys.Fs } {
+    let slug = hermes.core.clip(started, 19).replace("-", "").replace(":", "").replace("T", "-")
+    let base = "${p.home}/logs/curator"
+    let dir = "$base/$slug"
+    for i in 2..1000 {
+        if !(std.sys.Fs.exists(dir) ?? true) { break }
+        dir = "$base/$slug-$i"
+    }
+    if (try std.sys.Fs.make_dir_all(base)).is_err() || !within(p.home, "logs/curator") ||
+        (try std.sys.Fs.create_dir(dir)).is_err() || (try std.sys.Fs.write_atomic("$dir/run.json", report.encode())).is_err() ||
+        (try std.sys.Fs.write_atomic("$dir/REPORT.md", report_page(report))).is_err() { return "" }
+    dir
 }
 
 /// The model proposes pairs. A proposal alone cannot remove instructions or supporting files.
-pub fn consolidate(p: Profile, dry_run: bool) -> hermes.core.ToolOutput
+priv fn merge_skills(p: Profile, dry_run: bool) -> Merged
     needs { std.sys.Fs, std.sys.Clock, hermes.core.SideModel } {
-    let stamp = now()
-    let .Some(installed) = install_records(p.home) else { return reject("Unreadable hub lock.") }
+    let .Some(installed) = install_records(p.home) else { return not_merged("Unreadable hub lock.") }
     let stock = manifest("${p.home}/skills")
     let all = discover(p)
     let choices: Vec<str> = []
@@ -50,14 +244,14 @@ pub fn consolidate(p: Profile, dry_run: bool) -> hermes.core.ToolOutput
             catalog.push("\n- ${s.name}: $desc")
         }
     }
-    if choices.len() < 2 { return printed("Skipped consolidation (no candidates).") }
+    if choices.len() < 2 { return Merged { summary: "skipped (no candidates)" } }
     let prefix = if dry_run { "DRY RUN — " } else { "" }
     let prompt = "${prefix}Identify redundant skills to consolidate into an existing umbrella skill. Return a YAML block with a consolidations list. Each item must have from, into and reason. Use only these skill names:$catalog"
-    let answer = hermes.core.SideModel.ask("curator", [hermes.core.Message.text(.User, prompt)]) ?? return reject("Curator model unavailable.")
+    let answer = hermes.core.SideModel.ask("curator", [hermes.core.Message.text(.User, prompt)]) ?? return not_merged("Curator model unavailable.")
     let yaml_text = answer.clone()
     if (try answer.split_once("```yaml")) is .Ok(parts) { yaml_text = parts.after.split("```")[0].trim() }
     let plan = header(yaml_text)
-    if !(hermes.core.at(plan, "consolidations") is .Some(.List)) { return reject("Invalid curator summary.") }
+    if !(hermes.core.at(plan, "consolidations") is .Some(.List)) { return not_merged("Invalid curator summary.") }
     let proposals = hermes.core.items_at(plan, "consolidations")
     let changes: Vec<std.json.Value> = []
     let seen: Vec<str> = []
@@ -78,7 +272,7 @@ pub fn consolidate(p: Profile, dry_run: bool) -> hermes.core.ToolOutput
         if body.is_empty() || paths(source.dir()).len() != 1 { continue }
         if !dry_run {
             if !saved && p.aging.backup {
-                if (backup(p, "pre-consolidation") ?? "").is_empty() { return reject("Could not back up skills.") }
+                if (backup(p, "pre-consolidation") ?? "").is_empty() { return not_merged("Could not back up skills.") }
                 saved = true
             }
             if !parse(target.raw).body.contains(body) {
@@ -118,27 +312,6 @@ pub fn consolidate(p: Profile, dry_run: bool) -> hermes.core.ToolOutput
         row.text("reason", reason)
         changes.push(hermes.core.Obj.done(move row))
     }
-    let report = hermes.core.Obj.new()
-    report.text("started_at", stamp)
-    report.flag("dry_run", dry_run)
-    report.text("llm_final", answer)
-    report.text("llm_summary", summary)
-    let counts = hermes.core.Obj.new()
-    counts.uint("consolidated_this_run", if dry_run { 0 } else { changes.len() })
-    counts.uint("cron_jobs_rewritten", updated_jobs)
-    report.put("counts", hermes.core.Obj.done(move counts))
-    report.list("consolidated", move changes)
-    let slug = hermes.core.clip(stamp, 19).replace("-", "").replace(":", "").replace("T", "-")
-    let base = "${p.home}/logs/curator"
-    let dir = "$base/$slug"
-    for i in 2..1000 {
-        if !(std.sys.Fs.exists(dir) ?? true) { break }
-        dir = "$base/$slug-$i"
-    }
-    if !within(p.home, "logs/curator") || (try std.sys.Fs.make_dir_all(base)).is_err() ||
-        (try std.sys.Fs.create_dir(dir)).is_err() || (try std.sys.Fs.write_atomic("$dir/run.json", hermes.core.Obj.encode(move report))).is_err() ||
-        (try std.sys.Fs.write_atomic("$dir/REPORT.md", "# $summary")).is_err() {
-        return printed("${summary}Failed to write curator report.", true)
-    }
-    printed(summary)
+    if changes.is_empty() && summary.ends_with("consolidations\n") { summary = "${prefix}no change" }
+    Merged { summary, answer, changes, jobs: updated_jobs }
 }

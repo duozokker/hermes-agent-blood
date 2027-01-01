@@ -1,17 +1,23 @@
 # Executable Hermes plugins
 
-Place a directory under `$HERMES_HOME/plugins/` with the usual `plugin.yaml` and an executable named `plugin`. Enable its name in `plugins.enabled` in config.yaml. Restart the session to refresh registrations. A category directory uses `category/folder` as its key. A disabled entry wins. Python modules such as `__init__.py`, `handler.py` and `plugin_api.py` cannot be imported by the Blood port. Keep the manifest and port the handlers to this executable interface.
+Place a directory under `$HERMES_HOME/plugins/` with the usual `plugin.yaml` and an executable named `plugin`. Enable its name in `plugins.enabled` in config.yaml. A running program notices within two seconds, see [Changes while Hermes runs](#changes-while-hermes-runs). A category directory uses `category/folder` as its key. A disabled entry wins. Python modules such as `__init__.py`, `handler.py` and `plugin_api.py` cannot be imported by the Blood port. Keep the manifest and port the handlers to this executable interface.
 
 ## Protocol
 
-One process per plugin and profile home runs in the plugin directory with PATH, HERMES_HOME, HERMES_PROFILE and, when set, HOME, USER, LOGNAME, SHELL, LANG, LC_ALL, LC_CTYPE, TERM, TZ and TMPDIR. No credential is in that environment. It runs with the user's OS permissions. Only enable code you trust. The first request starts the child. For normal plugins this is registration during session setup. Read UTF-8 JSON-RPC 2.0 lines from stdin until EOF. Flush one compact JSON response line to stdout per request with the same id. Responses are limited to 8 MiB. Send diagnostics to stderr; they are shown with known secrets and credential shapes blanked. Calls to one plugin are serialized. Different plugins can run concurrently. On a crash or timeout the current call fails. The next call may start a fresh child and repeat registration once per session. A failed tool call is never replayed. Session shutdown closes stdin and stops the process group if the child lingers.
+One process per plugin and profile home runs in the plugin directory with PATH, HERMES_HOME, HERMES_PROFILE and, when set, HOME, USER, LOGNAME, SHELL, LANG, LC_ALL, LC_CTYPE, TERM, TZ and TMPDIR. No credential is in that environment. It runs with the user's OS permissions. Only enable code you trust. The first request starts the child. For normal plugins this is registration during session setup. Read UTF-8 JSON-RPC 2.0 lines from stdin until EOF. Flush one compact JSON response line to stdout per request with the same id. Responses are limited to 8 MiB. Send diagnostics to stderr; they are shown with known secrets and credential shapes blanked. Calls to one plugin are serialized. Different plugins can run concurrently. On a crash or timeout the current call fails. The next call may start a fresh child and repeat registration once per session. A failed tool call is never replayed. At the end stdin is closed; the process group gets three seconds to leave and is then stopped. A plugin that ended is started again at most three times in ten minutes; after that its calls fail until it is loaded anew, and Hermes goes on. The answer to `register` has `plugins.load_timeout_seconds` (10).
+
+Every plugin is a process of its own, so none of its code ever runs inside Hermes, whatever `plugins.isolation` says. With `plugins.isolation: host`, a plugin that did not come with Hermes is started behind `plugins.host.launcher`, for example `[bwrap, --dev-bind, /, /]`; `./plugin` is added at the end. A launcher that is not a command leaves these plugins off.
+
+## Changes while Hermes runs
+
+The terminal, the gateway and the app notice when a plugin is installed, switched on or off, updated, edited or configured, or when `.env` changes. Hooks and commands count at once; tools, skills, prompt sections and the context engine from the next turn on. A turn that is running keeps what it began with. A plugin nothing changed for keeps its process. Of the MCP servers that plugins bring, only those start anew whose command, arguments, variables or address changed. A one-shot run (`-z`) does not look.
 
 | Method | params | result |
 | --- | --- | --- |
 | `register` | `name` (registry key), `profile_name`, `data_dir`, `settings` (resolved snapshot or null), `env` (the set values of `requires_env` and `optional_env`) | Object with optional registrations described below |
 | `hook` | `name`, `payload` (upstream keyword arguments) | Directive, replacement string, or null |
 | `tool` | `tool_name`, `args`, `session_id`, `tool_call_id`, `task_id` | A text or an object for the model, or `{"_multimodal":true,"content":[…],"text_summary":…}` with pictures. A list, a number or null is told as a mistake of the plugin |
-| `middleware` | `name`, `payload` | Object replacing `args` for tool_request or `request` for llm_request, or null |
+| `middleware` | `name`, `payload` | Object replacing `args` for tool_request or `request` for llm_request; `result` for tool_execution, `response` for llm_execution; or null |
 | `context_reference` | `prefix`, `value` | JSON value for the reference |
 | `command` | `name`, `raw_args` | Reply string, null, a choice request or a settings change |
 | `slack_action` | `body`, `action` | null, the adapter already acknowledged the button |
@@ -20,7 +26,7 @@ One process per plugin and profile home runs in the plugin directory with PATH, 
 | `idle_task` | `name`, `idle_for_seconds`, `last_run_at`, `run_count` | A line that says what was done, or null |
 | `cli` | `name`, `args`, `cwd` | The text to print, or an object with `output`, `error` and `code` |
 
-An error reply looks like `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Missing text"}}`. Process death, invalid responses and timeouts surface as tool errors. A failed pre_tool_call vetoes execution. Other callback failures are logged and skipped. Declare pre_tool_call in provides_hooks so a failed registration also blocks. The default load budget is 10 seconds, tool and command calls get 30 seconds. Hooks use plugins.hook_callback_timeout (default 30 seconds, hard ceiling 600 seconds even when set to zero). A timed-out hook is suppressed for 60 seconds. A suppressed pre_tool_call still blocks.
+An error reply looks like `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Missing text"}}`. Process death, invalid responses and timeouts surface as tool errors. A failed pre_tool_call vetoes execution. Other callback failures are logged and skipped. Declare pre_tool_call in provides_hooks so a failed registration also blocks. The default load budget is 10 seconds, tool and command calls get 30 seconds. Hooks use plugins.hook_callback_timeout (default 30 seconds, hard ceiling 600 seconds even when set to zero). A timed-out hook is suppressed for 60 seconds. A suppressed pre_tool_call still blocks. Hermes ends the process of a plugin that runs out of time, so there is no number of abandoned workers to limit.
 
 Tool entries have name, description and parameters (JSON Schema). `toolset` names the group the user turns on and off together; without it the tool belongs to a toolset named after the plugin. `default_platforms` lists the platforms the toolset is on for by itself, and a toolset with one tool that leaves it out is on everywhere. A toolset stays on until the user leaves it out of a saved list (`platform_toolsets`), names it in `agent.disabled_toolsets` or starts with `--toolsets` and does not name it; `spotify`, `a2a` and the other toolsets that are off by default have to be named. The model finds these tools with `tool_search`. A built-in replacement requires both override and plugins.entries.KEY.allow_tool_override. Command entries support description, args_hint, argument_mode (options, text, mixed) and busy_policy (dispatch). See [the hook fields](port/extensions.md#41-hook-names-and-payload-fields) for the full event list. A pre_tool_call handler can return `{"action":"modify","args":{"limit":5}}` to merge arguments, `{"action":"approve","message":"Proceed?"}` to request confirmation, or a block with a message. All callbacks run in order. A block takes priority over approval.
 
@@ -49,12 +55,15 @@ Every answer is about the plugin that asks and the conversation it works for.
 | `ctx.cron_ensure_named_job` | `name`, `prompt`, `schedule`, `repeat`, `deliver`, `enabled_toolsets` | The job with this name, made when there is none |
 | `ctx.ask_choice` | `question`, `choices` | The value picked, or null. Only in a slash command |
 | `ctx.request_approval` | `action`, `reason`, `rule_key` | True for a yes to this one act. Only in a tool call |
+| `ctx.oauth.status`, `ctx.oauth.sign_out` | `client` | `state` and the hosts of a sign-in; whether one was removed |
+| `ctx.oauth.request` | `client`, `url`, optional `method`, `headers`, `json` or `content`, `timeout` in seconds (1 to 600, default 30) | `status`, `headers` and `body`, or `body_base64` when it is not text. Hermes adds the token, see below |
 | `ctx.emit` | `event`, `payload` | How many plugins hear of it |
 | `ctx.broadcast_event` | `event`, `payload` | `null`. Every open window gets the event `plugin.<your key>.<event>` |
 | `ctx.emit_to_session` | `session_id`, `event`, `payload` | `true` when a window shows that session and got it |
 | `ctx.request_client` | `session_id`, `name`, `payload`, `timeout` in seconds (up to 600, default 60) | `ok` with `value`, or `ok: false` with `reason` (`unanswered` or `failed`) and `error`. Asks the plugin's own half in a window that shows the session, one window after another |
 | `ctx.session_viewers`, `ctx.active_clients` | | The windows that show the conversation, or all that are connected: `name`, `kind`, `idle_seconds`, `basis`, `can_alert`, `connection_id`. Null is unknown. Empty for a subagent |
 | `ctx.post_message`, `ctx.edit_message` | `text`, `message_id` | `ok` with `message_id`, or `error` and `detail` |
+| `ctx.post_card` | `card` with `text` (2000 characters at most), optional `id` and `directive` (`name`, `attrs`); optional `session_key` or `origin` | `ok` with the card's id, or `ok: false` with `error`. People see the text, the model only a line that a card was posted. `certain: false` means the card may be there: send the same card again. Needs the capability `conversation.cards`. During a turn it waits for the end of the turn, in memory only. In the gateway only a private chat gets one |
 | `ctx.inject_message` | `content`, `role`, `session_key` | True when the message is in line for the conversation of the call, or the one with that key. In a window it starts at once when nothing runs there |
 
 What the user decides under `plugins.entries.KEY` in config.yaml:
@@ -67,20 +76,53 @@ What the user decides under `plugins.entries.KEY` in config.yaml:
 
 Work of its own a plugin starts in its own process; nothing has to be registered for it. When Hermes ends, or the plugin is switched off, stdin reaches its end: clean up then and leave.
 
-Not available yet: `side_question`, `fork_session` and `post_card`.
+### Asking beside the conversation
+
+Two calls send the request of the turn that just ended once more, with one message of the plugin behind it. The provider finds all but that message in its cache. Nothing of it enters the conversation, and the user sees the cost in `/usage`. They work only while the plugin answers the hook `post_llm_call`, whose payload then carries a `side_question_token`. A turn allows one of the two, one time, for all plugins together. Scheduled jobs and one-shot runs offer no token.
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `ctx.side_question` | `token`, `prompt` (up to 4096 characters), `timeout` in seconds (up to 60, default 15) | The answer, or null. No tool runs |
+| `ctx.fork_session` | `token`, `prompt` (up to 8192 characters), `tools` (names), `max_iterations` (1 to 16, default 8), `input_budget` in tokens, `timeout` in seconds (up to 1800) | The name of the fork, or null. It works in the background |
+
+`ctx.side_question` needs the capability `llm.side_question`, `ctx.fork_session` needs `llm.session_fork`. A fork may run the plugin's own tools, and other ones the user lists in `plugins.entries.KEY.fork_tools`. A command that needs an approval is refused, because nobody is there to ask. The next message of the user ends a fork that still works.
+
+When a fork is over, the plugin gets the method `fork_done` with `fork`, `session_id`, `outcome` (`ok`, `cancelled` or the reason it failed), `result` (text or null) and `actions`, the tools that ran.
+
+Null means that the question cannot be asked: the token is not the one of this turn, the prompt is empty or too long, the turn's request is used up, or the provider runs tools of its own, which nobody could hold back.
 
 ### Keys and other environment values
 
 A manifest names the variables a plugin needs in `requires_env` and `optional_env`, as plain names or `{name, description, url, secret}`. `register` hands the plugin the ones that are set, read from the profile's `.env` and then the host's environment, in `env`. Read them there, not from the process environment. A plugin gets every name it declares, so look at that list before you enable it. Values of secret names are blanked as `***` in everything the plugin returns. `plugins install` asks for the required ones that are missing.
 
+### Signing in at a service
+
+A plugin that needs the user's account somewhere declares the sign-in, and Hermes does it:
+
+```yaml
+requires_env: [CLOUD_CLIENT_ID]
+oauth:
+  - id: cloud
+    authorize_url: https://login.vendor.example/authorize
+    token_url: https://login.vendor.example/token
+    scopes: [files.read]
+    client_id_env: CLOUD_CLIENT_ID
+    hosts: [api.vendor.example]
+```
+
+Optional are `client_secret_env`, `authorize_params`, `scope_separator`, `redirect_port`, `redirect_path`, `redirect_host` and `store` (`plugin`, or `provider` for a plugin that keeps its own earlier provider login). The user signs in with `hermes auth add PLUGIN:ID`; `hermes auth status`, `refresh` and `logout` take the same name. The plugin then calls `ctx.oauth.request`: Hermes sends the request with the token, only by https and only to a host in `hosts`, and replaces the token in the answer with `[REDACTED]`. The plugin never receives a token. Grants are in the profile's `auth.json` and go when the plugin is removed. When the entry changes, the user has to sign in again. `ctx.oauth.sign_in` opens no browser; it answers with the command to run.
+
+A plugin that lists `openai-codex` or `nous` in `requires_auth` may use that sign-in of Hermes in the same way, with the provider's name as `client`.
+
 ### Registration fields
 
-Each plugin receives its own settings. For each key, `plugins.entries.KEY.settings` takes precedence over `plugins.entries.KEY.config`, then `plugins.KEY`, then the plugin’s own legacy section declared by `legacy_config_key`. A command may return `{"set_config":{"key":"retry.count","value":3},"reply":"Saved"}`. The host validates every segment and locks the profile configuration while it writes the change to this plugin’s settings. The roots model, plugins, security and settings are reserved. Managed installations reject writes. A command may also return `{"set_secret":{"name":"MY_TOKEN","value":"..."},"reply":"Saved"}` or `{"delete_secret":{"name":"MY_TOKEN"}}`. The name has to be in the plugin’s `requires_env` or `optional_env`; reserved runtime variables, names Hermes or a provider reads, and names another installed plugin requires are refused. Use the interactive `plugins config NAME` editor for secret fields and required environment variables. These go to the profile’s .env file. Restart the session after editing configuration.
+Each plugin receives its own settings. For each key, `plugins.entries.KEY.settings` takes precedence over `plugins.entries.KEY.config`, then `plugins.KEY`, then the plugin’s own legacy section declared by `legacy_config_key`. A command may return `{"set_config":{"key":"retry.count","value":3},"reply":"Saved"}`. The host validates every segment and locks the profile configuration while it writes the change to this plugin’s settings. The roots model, plugins, security and settings are reserved. Managed installations reject writes. A command may also return `{"set_secret":{"name":"MY_TOKEN","value":"..."},"reply":"Saved"}` or `{"delete_secret":{"name":"MY_TOKEN"}}`. The name has to be in the plugin’s `requires_env` or `optional_env`; reserved runtime variables, names Hermes or a provider reads, and names another installed plugin requires are refused. Use the interactive `plugins config NAME` editor for secret fields and required environment variables. These go to the profile’s .env file. A running session has the change with its next turn.
 
 The following fields in the registration result are optional.
 
 * `slack_actions` lists exact Slack button IDs or regular expressions. For example, `["pick",{"pattern":"^inbox_"}]` matches the button named `pick` and IDs starting with `inbox_`. The Slack adapter checks the user before handing the click to the first matching registration. IDs starting with `hermes_` stay with the adapter. The plugin receives the original Slack body and the selected action. Treat these as private. A failure or a three-second timeout ends that callback.
 * `hook_fields` maps hook names to arrays of accepted payload fields. For example, `{"pre_tool_call":["tool_name","args"]}` filters out fields added in later versions. Omit a hook from this map to receive its entire payload. Hermes redacts sensitive request and response keys and limits each API payload to `HERMES_PLUGIN_PAYLOAD_MAX_CHARS` (default 50,000, minimum 1,000).
+* The hook `gateway_platform_event` tells what happened in a chat without being a message to the bot. Its payload has `platform`, `event_type` and `payload`. Telegram reports `message_edited` and `reaction`, Discord `message_edited`, `message_deleted`, `thread_created` and `thread_renamed`. Only events of people who may write to the bot arrive, and the answer of the hook changes nothing.
 * `on_stream_start`, `on_stream_delta` (`delta`, `kind`), `on_stream_end` (`final_text`, `finished`, `error`) and `on_interim_message` come from behind a line while the model goes on. Pieces that wait for a slow plugin come as one, and when 64 wait the oldest is dropped. The model's thoughts (`kind: reasoning`) come only with `plugins.stream_reasoning_deltas: true`.
 * `subscriptions` lists events of other plugins, `PLUGIN:EVENT`. The plugin gets each as the method `event`. An event a plugin emits in answer to one counts one level deeper; at the eighth it ends. At most 64 events wait.
 * `auxiliary_tasks` lists `{"key":"summary"}` entries. The plugin may name the key as `task` in `ctx.llm`, and the user can give it a model of its own under `auxiliary.KEY` in config.yaml. An entry may bring `defaults` (`provider`, `model`, `timeout` and so on), which lie under what the user set, and `inherit_from`, the key of another task whose settings count where this one has none. From a task of Hermes itself the provider, the address and the key come along only with `llm.allow_task_override`.
@@ -90,7 +132,9 @@ The following fields in the registration result are optional.
 * `idle_tasks` lists `{"name":"tidy","interval_hours":24,"min_idle_hours":2,"first_run":"defer"}` entries: work of the plugin's own that belongs to no conversation. The gateway runs each at most once per interval, an hour at the least, in a process of its own that is told `register` first. The first run comes one interval after the task was first seen, or at once with `"first_run":"immediate"`. A gateway does not count its idle time, so there the interval alone decides. A task has an hour; keep it short and safe to repeat, because a gateway that stops cuts it and runs it again later. `hermes plugins idle-tasks` lists the tasks, `--pause TASK` and `--resume TASK` stop and restart one.
 * `redaction_patterns` lists regular expressions for keys Hermes does not know. Each starts with at least two literal characters. Hermes hides what they match wherever it hides keys. A pattern can only add to that.
 * `skills` lists objects with a `name` and an optional `path` inside the plugin directory. Use letters, digits, hyphens and underscores in names. The default path is `skills/NAME/SKILL.md`. The loader reads the file in place as `PLUGIN:NAME`.
-* `middleware` lists request handlers. Each receives the current and original arguments or request, `middleware_schema_version` set to `hermes.middleware.v1`, and a trace. Return a complete replacement object under the corresponding key. Optional `source`, `name` and `reason` fields describe the change. The tool chain runs before pre_tool_call. Execution middleware is not yet dispatched.
+* `middleware` lists request handlers. Each receives the current and original arguments or request, `middleware_schema_version` set to `hermes.middleware.v1`, and a trace. Return a complete replacement object under the corresponding key. Optional `source`, `name` and `reason` fields describe the change. The tool chain runs before pre_tool_call, and a tool whose chain failed does not run. An `llm_request` has the fields of OpenAI's chat whatever the provider speaks; fields Hermes does not know go into the body as they are, and the model stays the one of the route. When such a plugin fails, the request goes out without its change.
+* `tool_execution` and `llm_execution` middleware stands around the work itself and hears of it twice. With `phase` `call` it may answer in its place: `result` (and `is_error`) for a tool, `response`, a text or an assistant message, for the model. Null lets it go on. With `phase` `result` it gets what came out and may return another `result` or `response`. The plugin that registered first is asked first and sees the result last. A tool's arguments are checked by then and cannot be changed here. An answer that was already streamed stays on the screen. A plugin that fails is passed over.
+* The hook `transform_api_error_classification` may return `reason`, one of upstream's names such as `billing` or `context_overflow`, and a `message`. `should_compress` counts too; `retryable`, `should_rotate_credential` and `should_fallback` follow from the reason.
 * `system_prompt_sections` contains objects with `id`, `content`, optional `max_chars`, and position `after_memory`. They stand after the memory in the system prompt of a new conversation, and stay as they are for as long as it lasts: later words of the plugin are for new conversations. The shared budget defaults to the larger of 8,000 characters and the context file limit. Set `plugins.system_prompt_sections_max_chars` to override it. Long sections spill to `cache/spillover` under the profile home.
 * `context_references` lists prefixes handled by `rt.reference(prefix, value)`. Built-in prefixes diff, staged, file, folder, git and url are reserved. What a person types as `@prefix:value` in the terminal, the full-screen interface, a window or a chat is looked up before the turn and stands below the message as attached context. Requests of the API server, scheduled jobs, editors over ACP and other agents are not looked up.
 * `context_engine` is a name. The first registration owns the engine slot. `approval_transports` lists lowercase names up to 64 characters, starting with a letter or digit and allowing hyphens and underscores. The name builtin is reserved. How an engine is asked is told under "Context engines" below.
@@ -141,11 +185,43 @@ exec jq --unbuffered -c '
    else {error:{code:-32601,message:"Method not found"}} end)'
 ```
 
-Some of upstream’s hooks, and the `tool_execution`, `llm_request` and `llm_execution` middleware, are not fired by this program yet. A plugin that registers one is told at start.
+Some of upstream’s hooks are not fired by this program yet. A plugin that registers one is told at start.
+
+## Languages
+
+A language pack is a plugin with `provides_locales: [pl]` (or `{id: pl, endonym: Polski, rtl: false}`) and a folder `locales` with `pl.yaml` for the program itself, `pl.tui.yaml` and `pl.desktop.yaml`. Each may hold only some of the texts. A plugin that declares nothing else needs no program. One with a program can also answer `register` with `{"locales":[{"lang":"pl","surface":"core","messages":{"gateway":{"restarting":"..."}}}]}`; `file` names a file of the plugin instead of `messages`. Words of plugins go over those in `$HERMES_HOME/locales`, and the last plugin wins. `display.language` stays what you set.
 
 ## Providers
 
 Use `kind: exclusive` in plugin.yaml. Hermes selects the directory by memory.provider, context.engine, or the secret store name supplied by the caller. Bundled providers take precedence. The built-in defaults are empty, compressor and local respectively. The `provider` method receives `{kind,name,method,args}` with kind memory, context_engine or secret_store. For example, an external memory provider receives its prefetch request with method `prefetch`. Return the requested method's JSON result. A failed secret store selection is an error and must never fall back to local files.
+
+### Secret sources
+
+A plugin that fetches keys from a vault names it in its answer to `register`:
+
+```json
+{"secret_sources":[{"name":"vault","label":"My vault","shape":"mapped","token_env_key":"token_env","default_token_env":"VAULT_TOKEN","override_existing_default":false}]}
+```
+
+`secrets.vault.enabled: true` in config.yaml switches it on. Hermes then calls `secret_source` with `{"name":"vault","settings":{...}}`, where `settings` is the section `secrets.vault`, and takes `{"secrets":{"SOME_API_KEY":"..."}}`. `shape` is `mapped` for a source that binds single names and `bulk` for one that brings all a vault has; mapped ones go first, then the order of `secrets.sources`, and the first one with a name wins. A variable that is set already stays, unless `override_existing` allows it; the variable with the key to the vault is never replaced. The values are in the environment of the turns and are gone when the source is switched off.
+
+### Pictures, films, speech and search
+
+A plugin names what it can make in its answer to `register`:
+
+```json
+{"media_providers":[{"family":"image_gen","name":"lab","label":"My lab","capabilities":{"modalities":["text","image"],"max_reference_images":2}}]}
+```
+
+`family` is `image_gen`, `video_gen`, `tts` or `web_search`; the name must not be one Hermes uses itself. The user chooses it with `image_gen.provider`, `video_gen.provider`, `tts.provider` or `web.search_backend`. The tools then call `media` with `{family,name,action,args,session_id,tool_call_id}`, where `action` is `generate`, `synthesize` or `search` and `args` is what the model sent. The answer holds `image`, `video` or `audio` with an absolute path or an address, or the bytes in `image_base64`, `video_base64` or `audio_base64` with an `extension`; a search answers `{"web":[{"title","url","description"}]}`. `{"success":false,"error":"...","error_type":"..."}` tells the model what went wrong. `capabilities.voice_compatible: true` sends Ogg and Opus files as voice notes. Files the model may not read are refused before the plugin is asked. `ctx.provider_setting` with `family`, `name` and `key` (`api`, `key_env` or `model`) reads the open settings of the plugin's own provider. Transcription by a plugin, page extraction and the spoken replies of the messaging platforms do not go to plugins yet.
+
+## Addresses on the servers
+
+```json
+{"http_routes":[{"method":"GET","path":"/items/{id}"},{"method":"POST","path":"/hook","surface":"dashboard"}]}
+```
+
+A route of the surface `api`, which is the default, is at `/plugins/<your key><path>` on the API server, behind its key. One of the surface `dashboard` is at `/api/plugins/<your key><path>` on the dashboard, behind its sign-in and its check of where a request comes from. `{name}` is one segment of the path and `{name:path}` at the end is the rest. Hermes calls `http` with `{surface,method,route,path,params,query,content_type,body}`; a body that is no text arrives as `body_base64`. Answer `{"status":200,"content_type":"text/plain","body":"..."}` within two minutes; a `body` that is an object or a list goes out as JSON, `body_base64` as bytes. Headers of the request are not passed on, so a plugin sees no cookie and no key. A failure is a 500 without its reason, which is in the log. The addresses come and go with the plugin while Hermes runs. Plugins of a project folder get none on the dashboard, and another profile's plugins answer only in that profile's own dashboard.
 
 ## Host integration
 
@@ -169,7 +245,7 @@ Catalog refresh tries the assets feed and then the docs mirror. A cached catalog
 
 `plugins update` without a name lists what has an update and asks once; `--yes` answers for a script. A failure does not stop the others. An update from the catalog that brings new tools, hooks, middleware, sign-ins, required variables, MCP servers or a Desktop half asks first, unless the plugin is an official one in use. A new capability always asks. Without a terminal such an update is left alone. For a Git source of your own, `plugins update NAME` tells what is new and goes on.
 
-The gateway checks once a day and applies updates that need no decision, one after the other. What it finds is in its log and in `logs/update_receipts`. What it updated, and once for each version what waits for you, is told in the next turn you see. `plugins.auto_update_check_hours` sets the hours (0 turns the check off), `plugins auto-update off` only names the updates. New code loads in new sessions; restart the gateway for its own.
+The gateway checks once a day and applies updates that need no decision, one after the other. What it finds is in its log and in `logs/update_receipts`. What it updated, and once for each version what waits for you, is told in the next turn you see. `plugins.auto_update_check_hours` sets the hours (0 turns the check off), `plugins auto-update off` only names the updates. New code counts from the next turn on.
 
 Git runs noninteractively without personal configuration. Install and update scan the staged checkout before publication. A caution verdict needs confirmation or `--force`. A dangerous verdict always stops installation. Install records live in `plugins/.install-metadata.json`. Replacements and removals preserve the previous directory under `plugins-backup`. Reinstalls from the same Git source carry local untracked and ignored files into the new checkout. Edited tracked files are also saved separately under `plugins-backup/<name>-<revision prefix>` for manual reapplication.
 
@@ -190,7 +266,9 @@ skills: [owner/skill]
 
 Every `ref` is a full commit. `plugins pack show FILE` prints what the pack would install and changes nothing. An install prints the same and needs a yes in a terminal; there is no `--yes`. Then each plugin goes through the scan and asks for its own capabilities, as if you had installed it alone. One that fails does not stop the others, and the command ends with an error. `config` only fills settings you have not set. A pack with a secret, a grant or an `mcp_allowlist` in `config` is refused. Skills are listed, not installed. `plugins pack export [--enabled-only] [--name NAME]` prints the pack of what you have installed; a plugin without a Git source becomes a comment.
 
-Use `plugins doctor PATH` on a trusted executable plugin to probe registration. `plugins manifest PATH --check` compares the declared tools and hooks with the registration response. Omit `--check` to update the YAML. These commands and executable validation run plugin code. Validation covers the executable protocol, required manifest fields and the scanner. Python SDK inspection, dependency installation, and live gateway reload are unavailable. Plugin pack installs require interactive confirmation. Enabling a plugin asks separately for the declared capabilities. Noninteractive activation grants no new capabilities unless you explicitly pass `--allow-tool-override`.
+Use `plugins doctor PATH` on a trusted executable plugin to probe registration. `plugins manifest PATH --check` compares the declared tools and hooks with the registration response. Omit `--check` to update the YAML. These commands and executable validation run plugin code. `plugins validate` checks the manifest and its required fields, scans the files, starts the plugin once and compares what it registers with `provides_tools`, `provides_hooks` and `provides_middleware`, looks for moves outside the SDK in `plugin.js` and `desktop/`, and reads the language packs of `provides_locales`. A plugin the scan calls dangerous is not started. Warnings do not fail it. Python SDK inspection, dependency installation, and live gateway reload are unavailable. Plugin pack installs require interactive confirmation. After an install at a terminal Hermes asks whether to switch the plugin on, or to use it as the memory provider, and offers its settings; the default is no, except while a required setting is empty. A context engine (`kind: exclusive` with the tag `context_engine`) is only named. Enabling a plugin asks separately for the declared capabilities. Noninteractive activation grants no new capabilities unless you explicitly pass `--allow-tool-override`.
+
+A running gateway looks at the shell hooks in config.yaml every ten seconds and takes over what changed and is approved. A file with a mistake leaves the hooks as they were.
 
 ## Hooks of the gateway
 
@@ -278,14 +356,19 @@ The board is a plugin in upstream and part of this program. Its requests are bel
 
 A context engine decides when a long conversation is made shorter, and how. `context.engine: NAME` in config.yaml chooses it: a plugin that is on and registers `context_engine: "NAME"`, or the folder `plugins/NAME/` with `kind: exclusive` in its `plugin.yaml`, which needs no other switch. Without one the built-in compressor does this.
 
-It starts with `register` like every plugin and may bring tools there, best in the toolset `context_engine`. Everything else is the method `provider` with `{kind: "context_engine", name, session_id, method, args}`. One process serves all conversations. All `args` hold `prompt_tokens` (counted by the model's provider for the last request, 0 before the first), `context_length`, `model` and `provider`.
+It starts with `register` like every plugin and may bring tools there, best in the toolset `context_engine`. The last three calls of the table come only to an engine that names them there, as `context_engine_calls: ["select_context", "on_session_start", "on_session_end"]`. Everything else is the method `provider` with `{kind: "context_engine", name, session_id, method, args}`. One process serves all conversations. All `args` hold `prompt_tokens` (the size of the request that goes out next: what the model's provider counted for the last one and the messages since, or an estimate of messages and tools while nothing was counted; never 0), `context_length`, `model` and `provider`.
 
 | `method` | more `args` | result |
 | --- | --- | --- |
 | `should_compress` | `message_count` | `true` or `false`. Asked before every request, so answer at once; ten seconds at most |
-| `compress` | `messages`, `force` (the provider refused the request as too large), `memory_context` (what the memory provider wants kept) | The messages to go on with. Five minutes at most; the user may stop it |
+| `compress` | `messages`, `force` (the provider refused the request as too large, somebody typed `/compress`, or a chat rests), `memory_context` (what the memory provider wants kept), `focus_topic` (the words after `/compress`, else empty) | The messages to go on with. Five minutes at most; the user may stop it |
+| `select_context` | `messages` | The messages this one request sends, or null for all. Asked before every request, with `compression.enabled: false` too. The conversation itself stays whole. Thirty seconds at most |
+| `on_session_start` | `hermes_home`, `platform` | Ignored. Comes before the first turn this program runs in a conversation |
+| `on_session_end` | `messages` | Ignored. The conversation ended for good, or the program ends. Not sent after each turn |
 
-The system prompt stays as it was, whatever comes back. The rest needs a message of the user, and every tool call its result. An engine that fails, or returns something else, is named to the user, and the built-in compressor does that one. An engine that returns nothing shorter is not asked again in the same turn. `compression.enabled: false` turns engines off too. `/compress` uses the built-in compressor.
+The system prompt stays as it was, whatever comes back. The rest needs a message of the user, and every tool call its result. An engine that fails, or returns something else, is named to the user, and the built-in compressor does that one. An engine that returns nothing shorter is not asked again in the same turn. `compression.enabled: false` turns both calls off.
+
+Some folds are not the engine's to decide, so `compress` comes without `should_compress`: `/compress`; a conversation that comes back after `compression.idle_compact_after_seconds`, or a chat of the gateway that rests that long; and a chat that grew too large between two turns (85 percent of the window, or `compression.hygiene_hard_message_limit` messages).
 
 ## Memory providers
 

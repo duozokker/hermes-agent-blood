@@ -1,0 +1,185 @@
+/// The tunnels to saved gateways that are reached over SSH. Each belongs to this process: the token of the server there is
+/// kept in memory only, so a later process starts that server anew.
+namespace hermes.gateways
+
+/// For so long a tunnel that answered is used without asking again.
+priv const TRUST_MS: i64 = 5_000
+/// So long a request waits for a tunnel somebody else is opening. Opening one may take minutes, and the few hands of this
+/// server must not all wait for it.
+priv const TURN_MS: u64 = 10_000
+priv const STORE_ID: str = "gateway-ssh-store-id"
+
+priv struct Tunnel {
+    id: str
+    /// What it was opened with; a row that says something else needs another one.
+    made_of: str
+    far: Far
+    served: Served
+    /// When it last answered, in milliseconds; 0 when it did not.
+    good_at: i64
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn made_of(row: std.json.Value) -> str {
+    let out = ""
+    for key in ["host", "user", "port", "keyPath", "remoteHermesPath", "remoteProfile"] { out.push("${said(row, key)}\n") }
+    out
+}
+
+/// This list of gateways, told from every other one: two that use the same machine never end each other's server. The word
+/// lies outside of the list, so that a copied list is not taken for this one.
+pub fn owner_of(root: str, id: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { Error } {
+    let path = "$root/$STORE_ID"
+    if !(std.sys.Fs.exists(path) ?? true) {
+        let _ = hermes.config.create_file(path, random_hex(16)?) catch { _ => fail ssh_failed("unknown", "Cannot load the SSH connections store identity.") }
+    }
+    let word = std.sys.Fs.read_text(path) catch { _ => fail ssh_failed("unknown", "Cannot load the SSH connections store identity.") }
+    if !is_hex_of(word, 32) { fail ssh_failed("unknown", "Invalid SSH connections store identity.") }
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("hermes-gateway-connections\0$word\0$root\0$id").view_of()))[..32].clone()
+}
+
+priv fn kept_tunnel(held: std.sync.Mutex<Held>, id: str) -> Option<Tunnel> {
+    held.with({ mut h => { for t in h.tunnels { if t.id == id { return .Some(t.clone()) } }; .None } })
+}
+
+priv fn keep_tunnel(held: std.sync.Mutex<Held>, id: str, t: Option<Tunnel>) {
+    held.with({ mut h => { h.tunnels.retain({ had => had.id != id }); if t is .Some(now) { h.tunnels.push(now.clone()) } } })
+}
+
+/// `take_turn`, but not for ever.
+priv fn take_turn_soon(held: std.sync.Mutex<Held>, id: str) -> bool needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    while !held.with({ mut h => if h.busy.contains(id) { false } else { h.busy.push(id.clone()); true } }) {
+        if timer.elapsed_ms() > TURN_MS { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    true
+}
+
+priv fn link_of(root: str, row: std.json.Value, owner: str) -> Link needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let exe = std.sys.which("ssh", .AllowScripts) ?? fail ssh_failed("unknown", "The OpenSSH client (`ssh`) is not installed on the gateway host.")
+    let (host, user, port, key) = (said(row, "host"), said(row, "user"), hermes.core.uint_at(row, "port") ?? 22, said(row, "keyPath"))
+    Link { exe, socket: socket_of(socket_dir(root), owner, user, host, port, key), host, user, port, key }
+}
+
+priv fn through_tunnel(held: std.sync.Mutex<Held>, root: str, row: std.json.Value) -> Target
+    needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net } fails { Error } {
+    let (id, label) = (id_of(row), label_of(row))
+    if kept_tunnel(held, id) is .Some(t) { if t.made_of == made_of(row) && now_ms() - t.good_at < TRUST_MS { return target_at(t, label) } }
+    if !take_turn_soon(held, id) { fail ssh_failed("transient-transport-error", "The connection to \"$label\" is still being opened. Try again in a moment.") }
+    defer leave_turn(held, id)
+    target_at(live_tunnel(held, root, row)?, label)
+}
+
+priv fn target_at(t: Tunnel, label: str) -> Target { Target { id: t.id.clone(), label: label.clone(), url: far_address(t.served.here), token: t.served.token.clone() } }
+
+/// A tunnel that answers now: the one there is, or a new one. The caller has the turn.
+priv fn live_tunnel(held: std.sync.Mutex<Held>, root: str, row: std.json.Value) -> Tunnel
+    needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net } fails { Error } {
+    let id = id_of(row)
+    let token = ""
+    if kept_tunnel(held, id) is .Some(t) {
+        let (same, s) = (t.made_of == made_of(row), t.served.clone())
+        if same && t.far.link.is_open() && is_healthy(s.here) && proves_itself(s.here, s.token, s.word) == .Some(true) {
+            let good = Tunnel { good_at: now_ms(), ..t.clone() }
+            keep_tunnel(held, id, .Some(good.clone()))
+            return good
+        }
+        if same {
+            // The server there may be well; its token lets it be used again.
+            keep_tunnel(held, id, .Some(Tunnel { good_at: 0, ..t.clone() }))
+            t.far.link.drop_forward(s.here, s.there)
+            token = s.token.clone()
+        } else {
+            keep_tunnel(held, id, .None)
+            end_tunnel(t)?
+        }
+    }
+    let owner = owner_of(root, id)?
+    let link = link_of(root, row, owner)?
+    link.open()?
+    let got = try {
+        let far = look_around(link, owner, said(row, "remoteHermesPath"), said(row, "remoteProfile"))?
+        let served = serve_there(far, token)?
+        Tunnel { id: id.clone(), made_of: made_of(row), far, served, good_at: now_ms() }
+    }
+    match got {
+        .Ok(t) => {
+            keep_tunnel(held, id, .Some(t.clone()))
+            if field(row, "agentToolsOnly") == .Bool(true) { note_hermes(root, row, true) }
+            t.clone()
+        },
+        .Err(e) => {
+            if e.why == "hermes-not-found" { if has_hermes(link) is .Some(is_there) { note_hermes(root, row, is_there) } }
+            link.close()
+            fail e.clone()
+        },
+    }
+}
+
+/// Keeps whether the machine has Hermes; the list says so beside it. A note that cannot be written is none.
+priv fn note_hermes(root: str, row: std.json.Value, is_there: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let _ = try edit_note(root, id_of(row), false, [("noHermesAt", .Str(if is_there { "" } else { target_of(row) }))])
+}
+
+/// Ends the server there, which would run on without its tunnel, and then the connection.
+priv fn end_tunnel(t: Tunnel) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    t.far.link.drop_forward(t.served.here, t.served.there)
+    let got = try end_far_serve(t.far)
+    t.far.link.close()
+    if got is .Err(e) { fail e.clone() }
+}
+
+priv fn ssh_row(root: str, id: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let row = find(root, id)?
+    if kind_of(row) != "ssh" { fail invalid("\"${label_of(row)}\" is not an SSH connection.") }
+    row
+}
+
+/// Whether there is a tunnel to `id`, and what it leads to; never its token.
+pub fn tunnel_state(held: std.sync.Mutex<Held>, root: str, id: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let _ = ssh_row(root, id)?
+    let o = hermes.core.Obj.new()
+    let now = kept_tunnel(held, id)
+    let is_on = now is .Some(t) && t.good_at > 0
+    o.flag("connected", is_on)
+    if is_on && now is .Some(t) {
+        o.uint("localPort", t.served.here.to_u64())
+        o.uint("remotePort", t.served.there)
+        o.uint("pid", t.served.pid)
+        o.flag("reused", t.served.reused)
+        o.text("hermesVersion", t.far.version)
+        o.text("host", t.far.link.host)
+    }
+    o.done()
+}
+
+/// Opens the tunnel to `id`, or looks whether the one there is still answers.
+pub fn open_tunnel(held: std.sync.Mutex<Held>, root: str, id: str) -> std.json.Value
+    needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net } fails { Error } {
+    let row = ssh_row(root, id)?
+    if !take_turn_soon(held, id) { fail ssh_failed("transient-transport-error", "The connection to \"${label_of(row)}\" is still being opened. Try again in a moment.") }
+    {
+        defer leave_turn(held, id)
+        let _ = live_tunnel(held, root, row)?
+    }
+    tunnel_state(held, root, id)?
+}
+
+/// Ends the tunnel to `id` and the server behind it. Answers whether there was one.
+pub fn close_tunnel(held: std.sync.Mutex<Held>, id: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if kept_tunnel(held, id) is .None { return false }
+    take_turn(held, id)
+    defer leave_turn(held, id)
+    let t = kept_tunnel(held, id) ?? return false
+    keep_tunnel(held, id, .None)
+    end_tunnel(t)?
+    true
+}
+
+/// Ends all of them, when this process ends. A machine that does not answer keeps its server; the next start ends it.
+pub fn close_tunnels(held: std.sync.Mutex<Held>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let all = held.with({ mut h => { let had = h.tunnels.clone(); h.tunnels = []; had } })
+    for t in all { if t.far.link.is_open() { let _ = try end_tunnel(t) } }
+}

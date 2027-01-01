@@ -1,0 +1,121 @@
+namespace hermes.cli
+
+priv const REAL_TIME: str = "BETWEEN 0.0 AND 4200000000.0"
+
+/// The later of a session's own mark and its last message, else its start. A time out of range is damage and does not count.
+priv fn last_active_sql(a: str) -> str {
+    "coalesce(nullif(max(CASE WHEN $a.last_activity_at $REAL_TIME THEN $a.last_activity_at ELSE -1.0 END, coalesce((SELECT max(m.timestamp) FROM messages m WHERE m.session_id=$a.id AND m.timestamp $REAL_TIME),-1.0)),-1.0), CASE WHEN $a.started_at $REAL_TIME THEN $a.started_at END)"
+}
+
+/// A session with messages that no chat leads to, and the session it took over from, when that is beyond doubt.
+priv struct Orphan {
+    id: str
+    source: str
+    messages: i64
+    donor: str = ""
+    key: str = ""
+    evidence: str = ""
+    reason: str = ""
+}
+
+priv fn cell_text(v: bsqlite.OwnedVal) -> str { (v.as_str() ?? "").clone() }
+
+priv const SAME_PROFILE: str = "coalesce(nullif(d.profile_name,''),?1)=?2"
+
+priv fn orphans(mut db: bsqlite.Database, profile: str, gap: f64) -> Vec<Orphan> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found: Vec<Orphan> = []
+    let all = db.query("SELECT o.id, coalesce(o.source,''), coalesce(o.user_id,''), o.started_at, coalesce(o.parent_session_id,''), coalesce(o.profile_name,''), ${last_active_sql("o")}, (SELECT count(*) FROM messages m WHERE m.session_id=o.id) FROM sessions o WHERE o.session_key IS NULL AND EXISTS (SELECT 1 FROM messages m WHERE m.session_id=o.id) AND coalesce(o.source,'')!='tool' AND CASE WHEN json_valid(o.model_config) THEN json_extract(o.model_config,'$$._branched_from') IS NULL AND json_extract(o.model_config,'$$._delegate_from') IS NULL ELSE 1 END ORDER BY o.started_at")?
+    for row in all.rows {
+        let one = Orphan { id: cell_text(row.vals[0]), source: cell_text(row.vals[1]), messages: row.vals[7].as_i64() ?? 0 }
+        let (user, parent, owner) = (cell_text(row.vals[2]), cell_text(row.vals[4]), cell_text(row.vals[5]))
+        if owner.is_empty() { owner = profile.clone() }
+        let bind: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(profile), bsqlite.OwnedVal.text(owner), bsqlite.OwnedVal.text(one.source)]
+        if !parent.is_empty() {
+            bind.push(bsqlite.OwnedVal.text(parent))
+            let donors = db.query_params("SELECT d.id, d.session_key FROM sessions d WHERE d.id=?4 AND d.session_key IS NOT NULL AND coalesce(d.source,'')=?3 AND $SAME_PROFILE", bind)?
+            if donors.rows.is_empty() { one.reason = "parent session carries no gateway identity of this source" }
+            else {
+                one.donor = cell_text(donors.rows[0].vals[0])
+                one.key = cell_text(donors.rows[0].vals[1])
+                one.evidence = "lineage"
+            }
+        } else {
+            let started = row.vals[3].as_f64() ?? 0.0
+            for more in [bsqlite.OwnedVal.text(one.id), bsqlite.OwnedVal.text(user), .Real(started - gap), .Real(started + gap), row.vals[6].clone()] { bind.push(more.clone()) }
+            let last = last_active_sql("d")
+            let donors = db.query_params("SELECT d.id, d.session_key FROM sessions d WHERE d.session_key IS NOT NULL AND d.id!=?4 AND coalesce(d.source,'')=?3 AND (coalesce(d.user_id,'')='' OR ?5='' OR d.user_id=?5) AND $last BETWEEN ?6 AND ?7 AND $last < ?8 AND $SAME_PROFILE ORDER BY $last DESC LIMIT 2", bind)?
+            let n = donors.rows.len()
+            if n == 1 {
+                one.donor = cell_text(donors.rows[0].vals[0])
+                one.key = cell_text(donors.rows[0].vals[1])
+                one.evidence = "contiguity"
+            } else if n == 0 { one.reason = "no keyed predecessor fell quiet within ${std.text.fmt_f64_fixed_ties_even(gap, 0)}s of this session's start" }
+            else { one.reason = "ambiguous: more than one keyed predecessor matches this window" }
+        }
+        found.push(one)
+    }
+    // Two successors claim one predecessor: at most one goes on with that chat, and nothing says which.
+    let claimed: Vec<str> = [o.donor.clone() for o in found if !o.donor.is_empty()]
+    for i in 0..found.len() {
+        let donor = found[i].donor.clone()
+        if claimed.count({ d => d == donor }) > 1 {
+            found[i].donor = ""
+            found[i].reason = "ambiguous: more than one unkeyed session claims this predecessor"
+        }
+    }
+    found
+}
+
+/// Gives the chat of `donor` to `orphan` and ends the donor for a reason no gateway takes up again.
+/// False when either row changed since it was looked at.
+priv fn take_over(mut db: bsqlite.Database, profile: str, orphan: str, donor: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let (to, from) = (bsqlite.OwnedVal.text(orphan), bsqlite.OwnedVal.text(donor))
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    let fit = db.query_params("SELECT 1 FROM sessions o, sessions d WHERE o.id=?1 AND d.id=?2 AND o.session_key IS NULL AND coalesce(d.session_key,'')!='' AND coalesce(o.source,'')=coalesce(d.source,'') AND coalesce(nullif(o.profile_name,''),?3)=coalesce(nullif(d.profile_name,''),?3)", [to.clone(), from.clone(), bsqlite.OwnedVal.text(profile)])?
+    if fit.rows.is_empty() {
+        let _ = db.exec("ROLLBACK")?
+        return false
+    }
+    let keep = std.text.join("chat_id chat_type thread_id user_id origin_json display_name".split(" ").map({ c => "$c=coalesce($c,(SELECT d.$c FROM sessions d WHERE d.id=?2))" }), ", ")
+    let _ = db.exec_params("UPDATE sessions SET session_key=(SELECT d.session_key FROM sessions d WHERE d.id=?2), $keep, parent_session_id=coalesce(parent_session_id,?2) WHERE id=?1", [to, from.clone()])?
+    let now = std.sys.Clock.wall().ns.to_f64() / 1000000000.0
+    let _ = db.exec_params("UPDATE sessions SET ended_at=coalesce(ended_at,?1), end_reason='superseded_by_repair' WHERE id=?2", [.Real(now), from])?
+    let _ = db.exec("COMMIT")?
+    true
+}
+
+fn repair_routing(mut db: bsqlite.Database, profile: str, args: Invocation) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let found = orphans(mut db, profile, std.num.parse_f64(args.value("max_gap_seconds")) ?? 900.0)?
+    if found.is_empty() { return Outcome { text: "✓ No gateway sessions are missing their routing identity." } }
+    let lines: Vec<str> = []
+    for o in found {
+        lines.push("${o.id}  (${o.source}, ${o.messages} messages)")
+        lines.push(if o.donor.is_empty() { "  ✗ not repairable — ${o.reason}" } else { "  → adopt into ${o.key} (from ${o.donor}, evidence: ${o.evidence})" })
+    }
+    let sure: Vec<Orphan> = [o.clone() for o in found if !o.donor.is_empty()]
+    if sure.is_empty() {
+        lines.push("\n${found.len()} orphaned session(s) found, none unambiguously repairable. Nothing to do.")
+        return Outcome { text: std.text.join(lines, "\n") }
+    }
+    if !args.has("apply") {
+        lines.push("\n${sure.len()} of ${found.len()} orphaned session(s) can be repaired. Re-run with --apply to perform them.")
+        return Outcome { text: std.text.join(lines, "\n") }
+    }
+    lines.push("\nStop the gateway before applying — a running gateway still holds the old routing mapping in memory.")
+    std.sys.Stdio.write_out("${clean(std.text.join(lines, "\n"))}\n") ?? ()
+    let reply = std.text.lower(console_line("Adopt ${sure.len()} orphaned session(s)? [y/N] ")
+        ?? return Outcome { code: 1, text: "No answer on a non-interactive stdin; nothing was changed. Run it from an interactive terminal." })
+    if reply.trim() != "y" && reply.trim() != "yes" { return Outcome { text: "Aborted — nothing was changed." } }
+    let (done, said): (u64, Vec<str>) = (0, [])
+    for o in sure {
+        if take_over(mut db, profile, o.id, o.donor)? {
+            done += 1
+            said.push("✓ ${o.id} now owns ${o.key}")
+        } else { said.push("✗ ${o.id} was not adopted (the row changed since it was reported)") }
+    }
+    said.push("\nRepaired $done of ${sure.len()} session(s).")
+    Outcome { text: std.text.join(said, "\n") }
+}

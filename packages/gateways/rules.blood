@@ -1,0 +1,443 @@
+/// What a saved gateway may look like. Upstream has these rules twice, for its window and its server; `cases.json` is
+/// the file both are held against, and so are these.
+namespace hermes.gateways
+
+/// Why a change is refused. The kind says which answer a page gets.
+@derive(Eq)
+pub enum Fault { Invalid, Missing, Busy, SignedOut, Refused }
+
+pub struct Error {
+    pub kind: Fault
+    pub message: str
+    /// What went wrong with a machine behind `ssh`, in the words of upstream's pages; empty for everything else.
+    pub why: str = ""
+}
+
+pub fn invalid(message: str) -> Error { Error { kind: .Invalid, message: message.clone() } }
+pub fn missing(id: str) -> Error { Error { kind: .Missing, message: "No connection with id \"$id\"." } }
+
+pub const LOCAL: str = "local"
+priv const KEPT_ASIDE: u64 = 20
+priv const LABEL_MAX: u64 = 64
+priv const FORBIDDEN_HEADERS: str = "authorization connection content-length content-type cookie host origin referer te trailer transfer-encoding upgrade x-hermes-session-token"
+/// What only a sync with the account writes, never a page.
+priv const SERVER_FIELDS: str = "cloudAccountId cloudMachineId autoDiscovered cloudSelfAccountId cloudSelfLabel portalAgentId"
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { hermes.core.at(v, key) ?? .Null }
+priv fn has(v: std.json.Value, key: str) -> bool { hermes.core.at(v, key) is .Some(_) }
+
+/// A loose value as text, the way the window reads it: what counts as nothing there is empty here.
+priv fn loose(v: std.json.Value) -> str {
+    match v {
+        .Null => "",
+        .Bool(b) => if b { "true" } else { "" },
+        .Number { .. } => {
+            let n = v.as_f64() ?? 0.0
+            if n == 0.0 { "" } else if n == n.floor() && n.abs() < 9.0e15 { "${n.to_i64()}" } else { v.encode() }
+        },
+        .Str(s) => s.clone(),
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() { out.push(if items.get(i) is .Bool(false) { "false" } else { loose(items.get(i)) }) }
+            std.text.join(out, ",")
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+/// The trimmed text of a field.
+priv fn said(v: std.json.Value, key: str) -> str { loose(field(v, key)).trim() }
+
+priv fn label_key(label: str) -> str { std.text.lower(label.trim()) }
+
+/// The first `max` characters.
+priv fn first_of(text: str, max: u64) -> str {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if !text.is_char_boundary(i) { continue }
+        if n == max { return text[..i].clone() }
+        n += 1
+    }
+    text.clone()
+}
+
+priv fn unique_label(wanted: str, taken: Vec<str>) -> str {
+    let base = first_of(wanted.trim(), LABEL_MAX - 4)
+    if !taken.contains(label_key(base)) { return base }
+    let n: u64 = 2
+    while taken.contains(label_key("$base $n")) { n += 1 }
+    "$base $n"
+}
+
+priv fn slug_of(label: str) -> str {
+    let lower = std.text.lower(label.trim())
+    let out = ""
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if std.text.is_ascii_alnum(b) { out.push(lower[i..i + 1]) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    let end = std.num.min(out.len() - if out.ends_with("-") { 1 } else { 0 }, 48)
+    if end == 0 { "connection" } else { out[..end].clone() }
+}
+
+priv fn id_for(label: str, taken: Vec<str>) -> str {
+    let base = slug_of(label)
+    if !taken.contains(base) && base != LOCAL { return base }
+    let n: u64 = 2
+    while taken.contains("$base-$n") { n += 1 }
+    "$base-$n"
+}
+
+priv fn auth_mode(kind: str, entry: std.json.Value, token: std.json.Value) -> str {
+    if (kind == "cloud" && loose(token).is_empty()) || field(entry, "authMode") == .Str("oauth") { "oauth" } else { "token" }
+}
+
+/// An address cut up. `port` is `.None` when it is the usual one of the scheme.
+priv struct Address { scheme: str, user: str, host: str, port: Option<u64>, path: str }
+
+/// The scheme in front of `://`, empty when there is none.
+priv fn scheme_of(text: str) -> str {
+    let cut = (try text.split_once("://")).ok() ?? return ""
+    let name = cut.before
+    if name.is_empty() || !std.text.is_ascii_alpha(name.byte(0)) { return "" }
+    for i in 0..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) && !hermes.core.is_one_of(name.byte(i), "+.-") { return "" } }
+    std.text.ascii_lower_str(name)
+}
+
+priv fn cut_address(text: str) -> Address fails { Error } {
+    let bad = "Remote gateway URL is not valid: Invalid URL"
+    for i in 0..text.len() { if text.byte(i) <= 32 || text.byte(i) == 127 || text.byte(i) == '\\' { fail invalid(bad) } }
+    let scheme = scheme_of(text)
+    let rest = text[scheme.len() + 3..].clone()
+    for mark in ["#", "?"] { rest = rest[..rest.find(mark) ?? rest.len()].clone() }
+    let end = rest.find("/") ?? rest.len()
+    let (authority, path) = (rest[..end].clone(), rest[end..].clone())
+    let user = ""
+    if (try authority.rfind("@")) is .Ok(at) { user = authority[..at + 1].clone(); authority = authority[at + 1..].clone() }
+    let host = authority.clone()
+    let digits = ""
+    let from = if authority.starts_with("[") { authority.find("]") ?? fail invalid(bad) } else { 0 }
+    if (try authority[from..].rfind(":")) is .Ok(at) { host = authority[..from + at].clone(); digits = authority[from + at + 1..].clone() }
+    if host.is_empty() || (!host.starts_with("[") && host.contains(":")) { fail invalid(bad) }
+    let port: Option<u64> = .None
+    if !digits.is_empty() {
+        let n = std.num.parse_u64(digits) catch { _ => fail invalid(bad) }
+        if n > 65535 { fail invalid(bad) }
+        port = .Some(n)
+    }
+    if port == usual_port(scheme) { port = .None }
+    while path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    Address { scheme, user, host: std.text.lower(host), port, path }
+}
+
+priv fn usual_port(scheme: str) -> Option<u64> { match scheme { "http" | "ws" => .Some(80), "https" | "wss" => .Some(443), _ => .None } }
+
+/// The address of a gateway as it is kept: `http://` when it names no scheme, without a question, a mark or a slash at
+/// the end.
+pub fn base_address(raw: str) -> str fails { Error } {
+    let text = raw.trim()
+    if text.is_empty() { fail invalid("Remote gateway URL is required.") }
+    if scheme_of(text).is_empty() { text = "http://$text" }
+    let scheme = scheme_of(text)
+    if scheme != "http" && scheme != "https" { fail invalid("Remote gateway URL must be http:// or https://, got $scheme:") }
+    let a = cut_address(text)?
+    "${a.scheme}://${a.user}${a.host}${match a.port { .Some(n) => ":$n", .None => "" }}${a.path}"
+}
+
+priv fn host_label(raw: str) -> Option<str> {
+    let text = raw.trim()
+    if scheme_of(text).is_empty() { return .None }
+    let a = cut_address(text) ?? return .None
+    .Some(match a.port { .Some(n) if n != 80 && n != 443 => "${a.host}:$n", _ => a.host.clone() })
+}
+
+priv fn plain_header(value: str) -> str { value.replace("\r", "").replace("\n", "").trim() }
+
+/// A kept secret as the list has it.
+priv fn sealed(value: str) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("encoding", "plain")
+    o.text("value", value)
+    o.done()
+}
+
+priv fn clean_headers(raw: std.json.Value) -> Option<std.json.Value> {
+    let out = hermes.core.Obj.new()
+    let n: u64 = 0
+    hermes.core.each_field(raw, { key, v =>
+        let name = key.trim()
+        let is_name = !name.is_empty() && !FORBIDDEN_HEADERS.split(" ").any({ f => f == std.text.ascii_lower_str(name) })
+        let fits = is_name
+        for i in 0..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) && !hermes.core.is_one_of(name.byte(i), "!#$%&'*+.^_`|~-") { fits = false } }
+        if fits {
+            match v {
+                .Str(s) => { let value = plain_header(s); if !value.is_empty() { out.put(name, sealed(value)); n += 1 } },
+                .Object { .. } => {
+                    let (how, value) = (loose(field(v, "encoding")), loose(field(v, "value")))
+                    if !value.is_empty() && (how == "safeStorage" || how == "plain" || how.is_empty()) {
+                        let o = hermes.core.Obj.new()
+                        o.text("encoding", if how.is_empty() { "plain" } else { how })
+                        o.text("value", value)
+                        out.put(name, o.done())
+                        n += 1
+                    }
+                },
+                _ => (),
+            }
+        }
+    })
+    if n == 0 { .None } else { .Some(out.done()) }
+}
+
+/// (host, user, port) of `user@host:port`, `[fe80::1]:22` or a plain host.
+priv fn cut_host(text: str) -> (str, str, Option<u64>) {
+    let (host, user) = (text.clone(), "")
+    if (try host.find("@")) is .Ok(at) { if at > 0 { user = host[..at].clone(); host = host[at + 1..].clone() } }
+    if host.starts_with("[") {
+        let end = host.find("]") ?? return (host, user, .None)
+        let rest = host[end + 1..].clone()
+        if end < 2 || !(rest.is_empty() || (rest.starts_with(":") && is_digits(rest[1..]))) { return (host, user, .None) }
+        return (host[1..end].clone(), user, if rest.is_empty() { .None } else { .Some(std.num.parse_u64(rest[1..]) ?? 0) })
+    }
+    let parts = host.split(":")
+    if parts.len() == 2 && is_digits(parts[1]) { return (parts[0].clone(), user, .Some(std.num.parse_u64(parts[1]) ?? 0)) }
+    (host, user, .None)
+}
+
+priv fn is_digits(text: str) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    !text.is_empty()
+}
+
+priv fn is_profile(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || !(std.text.is_ascii_digit(name.byte(0)) || (name.byte(0) >= 'a' && name.byte(0) <= 'z')) { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'z') || b == '_' || b == '-') { return false }
+    }
+    !["hermes", "test", "tmp", "root", "sudo"].any({ r => r == name })
+}
+
+/// The fields that say how to reach a machine by `ssh`, `.None` without a host.
+priv fn clean_ssh(entry: std.json.Value) -> Option<Vec<(str, std.json.Value)>> {
+    let host = said(entry, "host")
+    if host.len() > 4 && std.text.ascii_lower_str(hermes.core.clip(host, 3)) == "ssh" && hermes.core.is_one_of(host.byte(3), " \t") { host = host[3..].trim().clone() }
+    if host.is_empty() { return .None }
+    let (name, user, port) = cut_host(host)
+    if name.is_empty() { return .None }
+    let out: Vec<(str, std.json.Value)> = [("host", .Str(name))]
+    if !said(entry, "user").is_empty() { user = said(entry, "user") }
+    if !user.is_empty() { out.push(("user", .Str(user))) }
+    let given = match field(entry, "port") { .Number { .. } => field(entry, "port").encode(), v => loose(v).trim() }
+    if is_digits(given) { port = .Some(std.num.parse_u64(given) ?? 0) }
+    if port is .Some(n) { if n > 0 && n <= 65535 && n != 22 { out.push(("port", std.json.Value.from_u64(n))) } }
+    for key in ["keyPath", "remoteHermesPath"] { if !said(entry, key).is_empty() { out.push((key.clone(), .Str(said(entry, key)))) } }
+    if is_profile(said(entry, "remoteProfile")) { out.push(("remoteProfile", .Str(said(entry, "remoteProfile")))) }
+    .Some(out)
+}
+
+priv fn machine_link(entry: std.json.Value) -> Option<(str, str)> {
+    let (account, machine) = (said(entry, "cloudAccountId"), said(entry, "cloudMachineId"))
+    if account.is_empty() || machine.is_empty() { .None } else { .Some((account, machine)) }
+}
+
+/// The machines of an account that the user took off the list, each once.
+priv fn taken_off(raw: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .List { items } = raw else { return out }
+    for i in 0..items.len() {
+        let account = (hermes.core.text_at(items.get(i), "accountId") ?? "").trim()
+        let machine = (hermes.core.text_at(items.get(i), "machineId") ?? "").trim()
+        if account.is_empty() || machine.is_empty() { continue }
+        let o = hermes.core.Obj.new()
+        o.text("accountId", account)
+        o.text("machineId", machine)
+        let row = o.done()
+        if !out.any({ had => hermes.config.same_value(had, row) }) { out.push(row) }
+    }
+    out
+}
+
+/// A row of the list with only what its kind has. Fails with the reason it is put aside for.
+priv fn clean_row(entry: std.json.Value, id: str, kind: str, label: str) -> std.json.Value fails { Error } {
+    let o = hermes.core.Obj.new()
+    o.text("id", id)
+    o.text("kind", kind)
+    o.text("label", label)
+    if kind == "local" {
+        let (account, name) = (said(entry, "cloudSelfAccountId"), said(entry, "cloudSelfLabel"))
+        if !account.is_empty() && !name.is_empty() { o.text("cloudSelfAccountId", account); o.text("cloudSelfLabel", name) }
+        return o.done()
+    }
+    if kind == "ssh" {
+        for (key, value) in clean_ssh(entry) ?? fail invalid("entry-missing-ssh-host") { o.put(key, value.clone()) }
+        if field(entry, "agentExec") == .Bool(true) { o.flag("agentExec", true) }
+        if has(entry, "token") { o.put("token", field(entry, "token")) }
+        let owners = hermes.core.Obj.new()
+        let n: u64 = 0
+        hermes.core.each_field(field(entry, "ownerTokens"), { key, v =>
+            let is_id = key.len() == 32
+            for i in 0..key.len() { if !(std.text.is_ascii_digit(key.byte(i)) || (key.byte(i) >= 'a' && key.byte(i) <= 'f')) { is_id = false } }
+            if is_id && !(v is .Null) { owners.put(key, v.clone()); n += 1 }
+        })
+        if n > 0 { o.put("ownerTokens", owners.done()) }
+        return o.done()
+    }
+    let url = said(entry, "url")
+    if url.is_empty() { fail invalid("entry-missing-url") }
+    o.text("url", url)
+    o.text("authMode", auth_mode(kind, entry, field(entry, "token")))
+    if has(entry, "token") { o.put("token", field(entry, "token")) }
+    if clean_headers(field(entry, "headers")) is .Some(h) { o.put("headers", h.clone()) }
+    if kind == "cloud" { for key in ["name", "org"] { if !said(entry, key).is_empty() { o.text(key, said(entry, key)) } } }
+    if machine_link(entry) is .Some((account, machine)) {
+        o.text("cloudAccountId", account)
+        o.text("cloudMachineId", machine)
+        if field(entry, "autoDiscovered") == .Bool(true) { o.flag("autoDiscovered", true) }
+    } else if kind == "cloud" && field(entry, "portalAgentId") is .Str(agent) {
+        if !agent.trim().is_empty() { o.text("portalAgentId", agent.trim()) }
+    }
+    o.done()
+}
+
+priv fn is_kind(kind: str) -> bool { ["local", "remote", "cloud", "ssh"].any({ k => k == kind }) }
+
+priv struct Sorter { labels: Vec<str> = [], ids: Vec<str> = [], rows: Vec<std.json.Value> = [], aside: Vec<std.json.Value> = [] }
+
+fn Sorter.put_aside(mut s: Sorter, reason: str, entry: std.json.Value) {
+    if s.aside.len() >= KEPT_ASIDE { return }
+    let o = hermes.core.Obj.new()
+    o.text("reason", reason)
+    o.put("entry", entry.clone())
+    s.aside.push(o.done())
+}
+
+fn Sorter.add(mut s: Sorter, entry: std.json.Value) {
+    if loose(entry).is_empty() && !(entry is .List { .. }) { return }
+    if entry is .List { .. } { s.put_aside("entry-unrecognized-kind", entry); return }
+    if !entry.is_object() { s.put_aside("entry-malformed", entry); return }
+    let kind = hermes.core.text_or(entry, "kind", "")
+    if !is_kind(kind) { s.put_aside("entry-unrecognized-kind", entry); return }
+    let label = said(entry, "label")
+    if label.is_empty() {
+        label = if kind == "ssh" { let h = loose(field(entry, "host")); if h.is_empty() { "ssh" } else { h } } else { host_label(loose(field(entry, "url"))) ?? kind.clone() }
+    }
+    label = unique_label(label, s.labels)
+    let id = if kind == LOCAL { LOCAL.clone() } else { said(entry, "id") }
+    if id.is_empty() || (s.ids.contains(id) && kind != LOCAL) { id = id_for(label, s.ids) }
+    if s.ids.contains(id) { return }
+    s.labels.push(label_key(label))
+    s.ids.push(id.clone())
+    match (try clean_row(entry, id, kind, label)) { .Ok(row) => s.rows.push(row.clone()), .Err(e) => s.put_aside(e.message, entry) }
+}
+
+/// The list in order: exactly one row for this machine, every name once, and what cannot be read put aside, not lost.
+pub fn clean_list(raw: std.json.Value) -> std.json.Value {
+    let s = Sorter {}
+    for had in hermes.core.items_at(raw, "quarantined") {
+        if !has(had, "entry") { continue }
+        let reason = loose(field(had, "reason"))
+        s.put_aside(if reason.is_empty() { "unknown" } else { reason }, field(had, "entry"))
+    }
+    for entry in hermes.core.items_at(raw, "connections") { s.add(entry) }
+    let rows: Vec<std.json.Value> = []
+    if !s.rows.any({ r => hermes.core.text_at(r, "kind") == .Some(LOCAL) }) {
+        let o = hermes.core.Obj.new()
+        o.text("id", LOCAL)
+        o.text("kind", LOCAL)
+        o.text("label", "This device")
+        rows.push(o.done())
+    }
+    for r in s.rows { rows.push(r.clone()) }
+    let first = said(raw, "primary")
+    if !rows.any({ r => id_of(r) == first }) { first = LOCAL.clone() }
+    let last = said(raw, "lastUsed")
+    if !rows.any({ r => id_of(r) == last }) { last = first.clone() }
+    let o = hermes.core.Obj.new()
+    o.uint("version", 2)
+    o.text("primary", first)
+    o.text("launchMode", if field(raw, "launchMode") == .Str("last-used") { "last-used" } else { "primary" })
+    o.text("lastUsed", last)
+    o.list("connections", rows)
+    if !s.aside.is_empty() { o.list("quarantined", s.aside.clone()) }
+    let off = taken_off(field(raw, "disconnectedCloudMachines"))
+    if !off.is_empty() { o.list("disconnectedCloudMachines", off) }
+    o.done()
+}
+
+pub fn id_of(row: std.json.Value) -> str { hermes.core.text_or(row, "id", "") }
+pub fn kind_of(row: std.json.Value) -> str { hermes.core.text_or(row, "kind", "") }
+pub fn label_of(row: std.json.Value) -> str { hermes.core.text_or(row, "label", "") }
+pub fn rows_of(list: std.json.Value) -> Vec<std.json.Value> { hermes.core.items_at(list, "connections") }
+
+pub fn row_of(list: std.json.Value, id: str) -> Option<std.json.Value> {
+    for r in rows_of(list) { if id_of(r) == id { return .Some(r.clone()) } }
+    .None
+}
+
+priv fn host_key(row: std.json.Value) -> str {
+    let port = hermes.core.uint_at(row, "port") ?? 22
+    "${std.text.lower(said(row, "user"))}@${std.text.lower(said(row, "host"))}:$port::${said(row, "remoteProfile")}"
+}
+
+priv fn url_key(url: str) -> str {
+    let out = std.text.lower(url.trim())
+    while out.ends_with("/") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+/// What somebody typed as a row for the list, or why it cannot be one.
+priv fn new_row(input: std.json.Value, list: std.json.Value) -> std.json.Value fails { Error } {
+    let label = said(input, "label")
+    let given = loose(field(input, "id"))
+    if label.is_empty() { fail invalid("Every connection needs a name. Give this instance a device name (e.g. \"Homelab\", \"Work laptop\").") }
+    if std.text.char_count(label) > LABEL_MAX { fail invalid("Connection name is too long (max $LABEL_MAX characters).") }
+    let rows = rows_of(list)
+    for r in rows { if label_key(label_of(r)) == label_key(label) && id_of(r) != given { fail invalid("A connection named \"${label_of(r)}\" already exists. Connection names must be unique.") } }
+    let kind = loose(field(input, "kind"))
+    let o = hermes.core.Obj.new()
+    if kind == LOCAL { o.text("id", LOCAL); o.text("kind", LOCAL); o.text("label", label); return o.done() }
+    if given == LOCAL { fail invalid("The id \"local\" is reserved for the local connection.") }
+    let id = if given.is_empty() { id_for(label, rows.map({ r => id_of(r) })) } else { given }
+    o.text("id", id)
+    o.text("kind", kind)
+    o.text("label", label)
+    if kind == "ssh" {
+        let fields = clean_ssh(input) ?? fail invalid("SSH connections need a host.")
+        for (key, value) in fields { o.put(key, value.clone()) }
+        if field(input, "agentExec") == .Bool(true) {
+            if id == "agent" || id == "user" { fail invalid("The machine id \"$id\" is reserved; pick another label.") }
+            o.flag("agentExec", true)
+        }
+        if has(input, "token") { o.put("token", field(input, "token")) }
+        let row = o.done()
+        for r in rows { if kind_of(r) == "ssh" && id_of(r) != id && host_key(r) == host_key(row) { fail invalid("A connection to this SSH host already exists (\"${label_of(r)}\").") } }
+        return row
+    }
+    if kind != "remote" && kind != "cloud" { fail invalid("Unknown connection kind: ${if has(input, "kind") { kind } else { "undefined" }}") }
+    let url = base_address(loose(field(input, "url")))?
+    for r in rows {
+        if (kind_of(r) == "remote" || kind_of(r) == "cloud") && id_of(r) != id && url_key(said(r, "url")) == url_key(url) { fail invalid("A connection to this gateway URL already exists (\"${label_of(r)}\").") }
+    }
+    let mode = auth_mode(kind, input, .Null)
+    o.text("url", url)
+    o.text("authMode", mode)
+    if has(input, "token") && kind == "remote" && mode == "token" { o.put("token", field(input, "token")) }
+    if clean_headers(field(input, "headers")) is .Some(h) { o.put("headers", h.clone()) }
+    if kind == "cloud" { for key in ["name", "org"] { if !said(input, key).is_empty() { o.text(key, said(input, key)) } } }
+    o.done()
+}
+
+/// `input` with what the form does not show taken from the row it changes.
+priv fn with_had(input: std.json.Value, had: Option<std.json.Value>) -> std.json.Value fails { Error } {
+    let .Some(old) = had else { return input.clone() }
+    if loose(field(input, "kind")) != kind_of(old) { return input.clone() }
+    let out = input.clone()
+    let keys: Vec<str> = ["url", "authMode", "org", "host", "keyPath", "remoteHermesPath", "remoteProfile", "agentExec", "headers"]
+    if kind_of(old) == "cloud" {
+        if !has(input, "url") || base_address(loose(field(input, "url")))? == base_address(said(old, "url"))? { keys.push("name") }
+    }
+    if said(input, "host").is_empty() { keys.push("user"); keys.push("port") }
+    for key in keys { if !has(out, key) { if hermes.core.at(old, key) is .Some(v) { out = hermes.config.with_field(out, key, v.clone()) } } }
+    out
+}

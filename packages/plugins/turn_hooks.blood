@@ -23,7 +23,7 @@ priv fn turn_payload(turn: hermes.core.TurnRequest, model: str) -> hermes.core.O
     o.text("task_id", turn.session_id)
     o.text("turn_id", turn.turn_id)
     o.text("model", if turn.model.is_empty() { model } else { turn.model })
-    o.text("platform", turn.platform)
+    o.text("platform", shown_platform(turn.platform))
     o
 }
 
@@ -48,7 +48,7 @@ priv fn before_turn(rt: Runtime, turn: hermes.core.TurnRequest) -> Prepared
     payload.put("conversation_history", messages_json(messages))
     payload.flag("is_first_turn", history.is_empty())
     payload.text("parent_session_id", "")
-    payload.text("sender_id", "")
+    payload.text("sender_id", turn.sender)
     let reply = hermes.core.Hooks.invoke("pre_llm_call", payload.done())
     if hermes.core.text_or(reply, "action", "") == "block" {
         prepared.veto = hidden(rt.profile.redactions, hermes.core.text_or(reply, "message", "")).trim().clone()
@@ -83,7 +83,7 @@ priv fn exit_reason(report: hermes.core.TurnReport) -> str {
 
 priv fn after_turn(rt: Runtime, turn: hermes.core.TurnRequest, history: Vec<hermes.core.Message>, vetoed: bool,
     move done: hermes.core.TurnReport) -> hermes.core.TurnReport
-    needs { hermes.core.Hooks, hermes.core.Journal, hermes.core.CommandGuard } {
+    needs { hermes.core.Hooks, hermes.core.Journal, hermes.core.CommandGuard, hermes.core.Settings, std.sys.Clock } {
     let report = move done
     let answered = !vetoed && report.ending != .Interrupted && !report.text.is_empty()
     if answered && hermes.core.Hooks.has("transform_llm_output") {
@@ -99,10 +99,16 @@ priv fn after_turn(rt: Runtime, turn: hermes.core.TurnRequest, history: Vec<herm
         let payload = turn_payload(turn, rt.model)
         payload.text("user_message", turn.text)
         payload.text("assistant_response", report.text)
-        let messages = history.clone()
-        messages.push(hermes.core.Message.text(.User, turn.text))
-        messages.push(hermes.core.Message.text(.Assistant, report.text))
+        // What was stored, with the tools the turn used. A caller that keeps the conversation itself stored nothing.
+        let messages: Vec<hermes.core.Message> = if turn.history.is_none() { hermes.core.Journal.load(turn.session_id) ?? [] } else { [] }
+        if messages.is_empty() {
+            messages = history.clone()
+            messages.push(hermes.core.Message.text(.User, turn.text))
+            messages.push(hermes.core.Message.text(.Assistant, report.text))
+        }
         payload.put("conversation_history", messages_json(messages))
+        payload.put("review_signals", report.review_signals.clone())
+        if rt.offers_forks(turn) { payload.text("side_question_token", turn.turn_id) }
         let _ = hermes.core.Hooks.invoke("post_llm_call", payload.done())
     }
     if hermes.core.Hooks.has("on_session_end") {
@@ -112,6 +118,7 @@ priv fn after_turn(rt: Runtime, turn: hermes.core.TurnRequest, history: Vec<herm
         payload.flag("interrupted", report.ending == .Interrupted)
         payload.text("turn_exit_reason", if vetoed { "blocked_by_plugin_pre_llm_call" } else { exit_reason(report) })
         payload.text("conversation_id", turn.session_id)
+        put_failure(mut payload, report)
         let _ = hermes.core.Hooks.invoke("on_session_end", payload.done())
     }
     report
@@ -120,9 +127,13 @@ priv fn after_turn(rt: Runtime, turn: hermes.core.TurnRequest, history: Vec<herm
 /// Fires `on_session_start`, `pre_llm_call`, `transform_llm_output`, `post_llm_call` and `on_session_end`.
 /// Put it right over the agent. Approvals inside the turn stay the agent's own.
 pub layer TurnHooks(rt: Runtime): hermes.core.Turns
-    needs { hermes.core.Turns, hermes.core.Journal, hermes.core.CommandGuard, Processes, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    needs { hermes.core.Turns, hermes.core.Journal, hermes.core.CommandGuard, hermes.core.Settings, Processes, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
-        let idle = rt.hooks.is_empty() && rt.shell.is_empty() && rt.webhooks.is_empty()
+        // What a plugin still does with the last turn gives way to this one.
+        if turn.background.is_empty() { Processes.forks_cancel(turn.session_id) }
+        let rt = rt.take()
+        defer rt.give_back()
+        let idle = rt.hooks.is_empty() && rt.shell_now().is_empty() && rt.webhooks.is_empty()
         // Background work is no turn of the conversation.
         if idle || !turn.background.is_empty() { return hermes.core.Turns.run(turn) }
         if from_a_person(turn) { Processes.reset_wakes(turn.session_id) }
@@ -135,7 +146,7 @@ pub layer TurnHooks(rt: Runtime): hermes.core.Turns
             }
             hermes.core.TurnReport { ending: .Answered, text: prepared.veto.clone() }
         } else { hermes.core.Turns.run(prepared.request) }
-        provide { hermes.core.Front.Silent } { provide { Live(rt) } {
+        provide { hermes.core.Front.Silent, AfterTurn(rt, turn, report.text.clone()) } { provide { Live(rt) } {
             after_turn(rt, turn, prepared.history, vetoed, move report)
         } }
     }
@@ -183,16 +194,7 @@ priv fn finished_payload(name: str, args: std.json.Value, ctx: hermes.core.ToolC
     let o = call_payload(name, args, ctx)
     o.text("result", result)
     o.uint("duration_ms", millis)
-    if failed {
-        o.text("status", "error")
-        o.text("error_type", "tool_error")
-        let body = std.json.Value.parse(result) ?? .Null
-        o.text("error_message", hermes.core.text_or(body, "error", result))
-    } else {
-        o.text("status", "ok")
-        o.null("error_type")
-        o.null("error_message")
-    }
+    put_outcome(mut o, name, result, failed)
     o.done()
 }
 
@@ -235,7 +237,8 @@ priv fn within(text: str, most: u64) -> str {
     "${text[0..char_offset(text, head)]}$line${text[char_offset(text, total - (room - head))..text.len()]}"
 }
 
-/// Fires `on_tool_start`, `post_tool_call`, `transform_terminal_output` and `transform_tool_result`.
+/// Fires `on_tool_start`, `post_tool_call`, `transform_terminal_output` and `transform_tool_result`, and stands the
+/// `tool_execution` middleware around the tool itself.
 /// Put it under the tool registry, which fires `pre_tool_call`, and under the guard that hides secrets.
 pub layer ToolHooks: hermes.core.Tools
     needs { hermes.core.Tools, hermes.core.Hooks, hermes.core.CommandGuard, hermes.core.Settings, std.sys.Clock } {
@@ -246,7 +249,7 @@ pub layer ToolHooks: hermes.core.Tools
             let _ = hermes.core.Hooks.invoke("on_tool_start", call_payload(name, args, ctx).done())
         }
         let began = std.sys.Clock.now()
-        let out = hermes.core.Tools.call(name, args, ctx)
+        let out = mediated_call(name, args, ctx)
         // The agent gave this call up and tells its end itself.
         if std.tasks.scope_cancelled() { return out }
         let millis = (std.sys.Clock.now() - began) / 1_000_000
@@ -285,60 +288,80 @@ priv fn finish_name(f: hermes.core.Finish) -> str {
 }
 
 /// Fires `pre_api_request`, `post_api_request` and `api_request_error` around the model requests of one
-/// turn. Retries inside the model service count as one request.
-pub layer ApiHooks(session_id: str, turn_id: str, platform: str, provider: str): hermes.core.Model
-    needs { hermes.core.Model, hermes.core.Hooks, std.sys.Clock } {
-    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
-
-    fn send(req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
-        let before = hermes.core.Hooks.has("pre_api_request")
-        let after = hermes.core.Hooks.has("post_api_request")
-        let failed = hermes.core.Hooks.has("api_request_error")
-        if !before && !after && !failed { return hermes.core.Model.send(req, on)? }
-        let n = calls.with { mut count =>
-            count += 1
-            count
-        }
+/// turn, and hands the request to the `llm_request` and `llm_execution` middleware. Retries inside the model service count
+/// as one request.
+pub layer ApiHooks(session_id: str, turn_id: str, platform: str, provider: str, base_url: str, said: str, about: RequestFacts): hermes.core.Model
+    needs { hermes.core.Model, hermes.core.Hooks, hermes.core.CommandGuard, ModelCalls, std.sys.Clock, std.Log } {
+    fn send(asked: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        if about.is_off { return hermes.core.Model.send(asked, on)? }
+        // A request beside the conversation is none of the turn's. What plugins change in requests they change in it too.
+        let of_turn = !asked.aside
+        let before = of_turn && hermes.core.Hooks.has("pre_api_request")
+        let after = of_turn && hermes.core.Hooks.has("post_api_request")
+        let failed = of_turn && hermes.core.Hooks.has("api_request_error")
+        let mediated = hermes.core.Hooks.has("llm_request") || hermes.core.Hooks.has("llm_execution")
+        // Counted whoever listens: the tool calls that follow name this request.
+        let n = ModelCalls.next()
+        if !before && !after && !failed && !mediated { return hermes.core.Model.send(asked, on)? }
         let base = hermes.core.Obj.new()
         base.text("session_id", session_id)
         base.text("task_id", session_id)
         base.text("turn_id", turn_id)
-        base.text("model", req.model)
-        base.text("platform", platform)
+        base.text("model", asked.model)
+        base.text("platform", shown_platform(platform))
         base.text("provider", provider)
-        base.text("api_request_id", "$turn_id:$n")
+        base.text("base_url", base_url)
+        base.text("api_mode", about.api_mode)
+        base.text("api_request_id", request_id(turn_id, n))
         base.uint("api_call_count", n)
+        base.float("started_at", std.sys.Clock.wall().ns.to_f64() / 1000000000.0)
         let shared = base.done()
+        let (req, trace) = mediated_request(asked, shared)
         let began = std.sys.Clock.now()
         if before {
             let p = hermes.config.with_field(shared, "message_count", std.json.Value.from_u64(req.messages.len()))
             p = hermes.config.with_field(p, "tool_count", std.json.Value.from_u64(req.tools.len()))
-            if req.max_tokens is .Some(max) { p = hermes.config.with_field(p, "max_tokens", std.json.Value.from_u64(max)) }
-            p = hermes.config.with_field(p, "request_messages", messages_json(req.messages))
-            let _ = hermes.core.Hooks.invoke("pre_api_request", p)
+            p = hermes.config.with_field(p, "max_tokens", match req.max_tokens { .Some(max) => std.json.Value.from_u64(max), .None => .Null })
+            p = hermes.config.with_field(p, "retry_count", std.json.Value.from_u64(0))
+            p = hermes.config.with_field(p, "user_message", .Str(said.clone()))
+            let all = messages_json(req.messages)
+            let chars = std.text.char_count(all.encode())
+            p = hermes.config.with_field(p, "request_char_count", std.json.Value.from_u64(chars))
+            p = hermes.config.with_field(p, "approx_input_tokens", std.json.Value.from_u64(chars / 4))
+            p = hermes.config.with_field(p, "request_messages", all.clone())
+            let (rules, talk) = (req.messages.filter({ m => m.role == .System }), req.messages.filter({ m => m.role != .System }))
+            p = hermes.config.with_field(p, "system_prompt", .Str(if rules.is_empty() { "" } else { rules[0].plain() }))
+            p = hermes.config.with_field(p, "conversation_history", messages_json(talk))
+            p = hermes.config.with_field(p, "middleware_trace", trace)
+            p = hermes.config.with_field(p, "request", request_payload(req, all))
+            tell_hidden("pre_api_request", p)
         }
-        let result = try hermes.core.Model.send(req, on)
+        let first_chunk: Option<f64> = .None
+        let result = try mediated_send(req, shared, { d =>
+            if first_chunk is .None { first_chunk = .Some(std.sys.Clock.wall().ns.to_f64() / 1000000000.0) }
+            on(d)
+        })
         let duration = std.sys.Clock.now() - began
         let seconds = std.json.Value.from_f64(duration.to_f64() / 1000000000.0)
         let p = hermes.config.with_field(shared, "api_duration", seconds)
+        p = hermes.config.with_field(p, "ended_at", std.json.Value.from_f64(std.sys.Clock.wall().ns.to_f64() / 1000000000.0))
         match result {
             .Ok(reply) => {
                 if after {
                     let served = req.model.clone()
                     if reply.served_model is .Some(name) { served = name.clone() }
+                    p = hermes.config.with_field(p, "message_count", std.json.Value.from_u64(req.messages.len()))
                     p = hermes.config.with_field(p, "finish_reason", .Str(finish_name(reply.finish)))
                     p = hermes.config.with_field(p, "response_model", .Str(served.clone()))
                     p = hermes.config.with_field(p, "assistant_message", reply.message.to_json())
                     p = hermes.config.with_field(p, "assistant_content_chars", std.json.Value.from_u64(std.text.char_count(reply.message.plain())))
                     p = hermes.config.with_field(p, "assistant_tool_call_count", std.json.Value.from_u64(reply.message.tool_calls.len()))
-                    let usage = hermes.core.Obj.new()
-                    usage.uint("input_tokens", reply.usage.uncached().input)
-                    usage.uint("output_tokens", reply.usage.output)
-                    usage.uint("cache_read_tokens", reply.usage.cache_read)
-                    usage.uint("cache_write_tokens", reply.usage.cache_write)
-                    usage.uint("reasoning_tokens", reply.usage.reasoning)
-                    p = hermes.config.with_field(p, "usage", usage.done())
-                    let _ = hermes.core.Hooks.invoke("post_api_request", p)
+                    p = hermes.config.with_field(p, "usage", usage_payload(reply.usage))
+                    p = hermes.config.with_field(p, "first_chunk_at", match first_chunk { .Some(at) => std.json.Value.from_f64(at), .None => .Null })
+                    p = hermes.config.with_field(p, "context_length", if about.context_length == 0 { .Null } else { std.json.Value.from_u64(about.context_length) })
+                    p = hermes.config.with_field(p, "moa_references", advisers_payload(reply))
+                    p = hermes.config.with_field(p, "response", response_payload(reply, served, finish_name(reply.finish)))
+                    tell_hidden("post_api_request", p)
                 }
                 reply.clone()
             },
@@ -347,8 +370,14 @@ pub layer ApiHooks(session_id: str, turn_id: str, platform: str, provider: str):
                     p = hermes.config.with_field(p, "status_code", std.json.Value.from_u64(e.status.to_u64()))
                     p = hermes.config.with_field(p, "retryable", .Bool(!e.retry_forbidden))
                     p = hermes.config.with_field(p, "reason", .Str(error_reason(e)))
-                    p = hermes.config.with_field(p, "error", .Str(hermes.core.clip(e.message, 500)))
-                    let _ = hermes.core.Hooks.invoke("api_request_error", p)
+                    let error = hermes.core.Obj.new()
+                    error.text("type", error_reason(e))
+                    error.text("message", hermes.core.clip(e.message, 500))
+                    p = hermes.config.with_field(p, "error", error.done())
+                    p = hermes.config.with_field(p, "retry_count", std.json.Value.from_u64(e.tries.saturating_sub(1)))
+                    p = hermes.config.with_field(p, "max_retries", .Null)
+                    p = hermes.config.with_field(p, "request", request_payload(req, messages_json(req.messages)))
+                    tell_hidden("api_request_error", p)
                 }
                 fail e.clone()
             },

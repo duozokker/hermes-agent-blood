@@ -1,0 +1,325 @@
+/// Models behind an agent of their own that speaks ACP (Agent Client Protocol) over its standard streams. The whole
+/// conversation goes in as one prompt with the tools of Hermes written out, and calls come back as text; Hermes runs them.
+/// The agent signs in by itself, so nothing here knows a key.
+namespace hermes.runtimes
+
+/// One budget for the whole visit, from the greeting to the last word.
+const ACP_SECONDS: u64 = 900
+const AUTH_NEEDED: i64 = -32000
+const PREAMBLE: str = "You are being used as the active ACP agent backend for Hermes.\n\nUse ACP capabilities to complete tasks.\n\nIMPORTANT: If you take an action with a tool, you MUST output tool calls using <tool_call>{...}</tool_call> blocks with JSON exactly in OpenAI function-call shape.\n\nIf no tool is needed, answer normally."
+const CONTRACT: str = "Available tools (OpenAI function schema). When using a tool, emit ONLY <tool_call>{...}</tool_call> with one JSON object containing id/type/function{name,arguments}. arguments must be a JSON string."
+
+pub struct AcpAgent {
+    /// The provider's name in the configuration, for errors.
+    pub name: str
+    pub command: std.sys.Command
+    pub cwd: str
+    pub seconds: u64 = ACP_SECONDS
+    /// How the user signs in to it, such as `acme login`; empty when unknown.
+    pub login: str = ""
+    pub files: hermes.tools.FileOptions
+}
+
+priv fn label_of(role: hermes.core.Role) -> str {
+    match role { .System | .Developer => "System", .User => "User", .Assistant => "Assistant", .Tool => "Tool" }
+}
+
+fn acp_prompt(req: hermes.core.ModelRequest) -> str {
+    let parts: Vec<str> = [PREAMBLE.clone()]
+    if !req.tools.is_empty() {
+        let list = hermes.core.list(req.tools.map({ t =>
+            let o = hermes.core.Obj.new()
+            o.text("name", t.name)
+            o.text("description", t.description)
+            o.put("parameters", t.parameters.clone())
+            o.done()
+        }))
+        parts.push("$CONTRACT\n${list.encode()}")
+    }
+    let talk: Vec<str> = []
+    for m in req.messages {
+        let text = m.plain().trim()
+        if !text.is_empty() { talk.push("${label_of(m.role)}:\n$text") }
+    }
+    if !talk.is_empty() { parts.push("Conversation transcript:\n\n${std.text.join(talk, "\n\n")}") }
+    parts.push("Continue the conversation from the latest user request.")
+    std.text.join(parts, "\n\n")
+}
+
+/// Where the JSON object that begins at `from` ends, one behind its last brace.
+priv fn object_end(text: str, from: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    for i in from..text.len() {
+        let b = text.byte(i)
+        if escaped { escaped = false; continue }
+        if quoted { if b == '\\' { escaped = true } else if b == '"' { quoted = false }; continue }
+        if b == '"' { quoted = true } else if b == '{' { depth += 1 }
+        else if b == '}' { depth = depth.saturating_sub(1); if depth == 0 { return .Some(i + 1) } }
+    }
+    .None
+}
+
+priv fn call_in(raw: str, n: u64) -> Option<hermes.core.ToolCall> {
+    let v = (try std.json.Value.parse(raw)).ok()?
+    let f = hermes.core.at(v, "function")?
+    let name = (hermes.core.text_at(f, "name")?).trim().clone()
+    if name.is_empty() { return .None }
+    let arguments = match hermes.core.at(f, "arguments") { .Some(.Str(s)) => s.clone(), .Some(other) => other.encode(), .None => "{}" }
+    let id = hermes.core.text_or(v, "id", "").trim().clone()
+    .Some(hermes.core.ToolCall { id: if id.is_empty() { "acp_call_$n" } else { id }, name, arguments })
+}
+
+priv fn push_words(text: str, from: u64, to: u64, mut rest: Vec<str>) {
+    let piece = text[from..to].trim()
+    if !piece.is_empty() { rest.push(piece.clone()) }
+}
+
+/// The calls an answer asks for, and the answer without them. Calls stand between `<tool_call>` marks; an agent that forgot
+/// the marks is understood as well.
+fn calls_in(text: str) -> (Vec<hermes.core.ToolCall>, str) {
+    let calls: Vec<hermes.core.ToolCall> = []
+    let rest: Vec<str> = []
+    let at: u64 = 0
+    let shown: u64 = 0
+    while at < text.len() {
+        let open = at + (text[at..].find("<tool_call>") ?? break)
+        let body = open + 11
+        let brace = body
+        while brace < text.len() && hermes.core.is_one_of(text.byte(brace), " \n\r\t") { brace += 1 }
+        at = body
+        if brace >= text.len() || text.byte(brace) != '{' { continue }
+        let end = object_end(text, brace) ?? continue
+        let close = end
+        while close < text.len() && hermes.core.is_one_of(text.byte(close), " \n\r\t") { close += 1 }
+        if !text.matches_at(close, "</tool_call>") { continue }
+        if call_in(text[brace..end], calls.len() + 1) is .Some(c) { calls.push(c) }
+        push_words(text, shown, open, mut rest)
+        shown = close + 12
+        at = shown
+    }
+    if calls.is_empty() && shown == 0 {
+        at = 0
+        while at < text.len() {
+            let open = at + (text[at..].find("{") ?? break)
+            at = open + 1
+            let end = object_end(text, open) ?? continue
+            let raw = text[open..end]
+            let v = std.json.Value.parse(raw) ?? continue
+            if hermes.core.text_or(v, "type", "") != "function" || hermes.core.text_or(v, "id", "").is_empty() { continue }
+            calls.push(call_in(raw, calls.len() + 1) ?? continue)
+            push_words(text, shown, open, mut rest)
+            shown = end
+            at = end
+        }
+    }
+    push_words(text, shown, text.len(), mut rest)
+    (calls, std.text.join(rest, "\n"))
+}
+
+priv fn model_option(session: std.json.Value) -> Option<std.json.Value> {
+    for o in hermes.core.items_at(session, "configOptions") {
+        if hermes.core.text_or(o, "category", "") == "model" || hermes.core.text_or(o, "id", "") == "model" { return .Some(o.clone()) }
+    }
+    .None
+}
+
+priv fn ids_in(list: Vec<std.json.Value>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in list { let id = hermes.core.text_or(v, key, "").trim().clone(); if !id.is_empty() && !out.contains(id) { out.push(id) } }
+    out
+}
+
+/// The models the account may use, as the new session names them.
+fn offered_models(session: std.json.Value) -> Vec<str> {
+    if model_option(session) is .Some(o) { return ids_in(hermes.core.items_at(o, "options"), "value") }
+    ids_in(hermes.core.items_at(hermes.core.at(session, "models") ?? .Null, "availableModels"), "modelId")
+}
+
+/// What asks for this model, or nothing when the agent does not offer it: then its own choice stands.
+fn model_choice(session: std.json.Value, model: str, provider: str) -> Option<(str, std.json.Value)> {
+    let id = hermes.core.text_or(session, "sessionId", "")
+    if id.is_empty() || model.is_empty() || model == provider { return .None }
+    let known = offered_models(session)
+    let o = hermes.core.Obj.new()
+    o.text("sessionId", id)
+    if model_option(session) is .Some(option) {
+        if !known.contains(model) { return .None }
+        o.text("configId", hermes.core.text_or(option, "id", "model"))
+        o.text("value", model)
+        return .Some(("session/set_config_option", o.done()))
+    }
+    if !known.is_empty() && !known.contains(model) { return .None }
+    o.text("modelId", model)
+    .Some(("session/set_model", o.done()))
+}
+
+priv layer InsideOnly: hermes.core.ToolAccess { fn path(_ctx: hermes.core.ToolContext, _path: str, _write: bool) -> Option<str> { .None } }
+
+/// The file an agent asked for, when it lies in the folder of the session and is no secret.
+priv fn allowed_path(agent: AcpAgent, raw: str, write: bool) -> std.Result<str, str> needs { std.sys.Fs } {
+    if hermes.tools.namespace_error(raw, if write { "Write" } else { "Read" }) is .Some(why) { return .Err(why) }
+    if !raw.starts_with("/") { return .Err("ACP file-system paths must be absolute.") }
+    let root = std.sys.Fs.resolve(agent.cwd) ?? std.path.normalize(agent.cwd)
+    // A new file has no real path yet: the nearest folder that is there decides, so that no link leads out.
+    let there = std.path.normalize(raw)
+    let missing: Vec<str> = []
+    let real = loop {
+        if (try std.sys.Fs.resolve(there)) is .Ok(found) { break found }
+        // Also a link that leads nowhere yet.
+        if (try std.sys.Fs.lstat(there)) is .Ok(_) { return .Err("Path '$raw' is a link to nowhere.") }
+        missing.push((std.path.file_name(there) ?? "").clone())
+        let up = (std.path.parent(there) ?? "/").clone()
+        if up == there { break up }
+        there = up
+    }
+    missing.reverse()
+    for name in missing { real = std.path.join(real, name) }
+    if real != root && !real.starts_with(if root == "/" { "/" } else { "$root/" }) { return .Err("Path '$real' is outside the session cwd '$root'.") }
+    let ctx = hermes.core.ToolContext { session_id: "", call_id: "", workdir: agent.cwd.clone() }
+    let no = provide { InsideOnly, hermes.tools.FileAccess(agent.files, false) } { hermes.core.ToolAccess.path(ctx, real, write) }
+    match no { .Some(why) => .Err(why.clone()), .None => .Ok(real) }
+}
+
+priv fn read_for(agent: AcpAgent, params: std.json.Value) -> std.Result<std.json.Value, str> needs { std.sys.Fs } {
+    let path = match allowed_path(agent, hermes.core.text_or(params, "path", ""), false) { .Ok(p) => p.clone(), .Err(why) => return .Err(why.clone()) }
+    let text = match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes.view_of()).clone(),
+        .Err(e) if e.kind is .NotFound => "",
+        .Err(e) => return .Err("$e"),
+    }
+    text = (std.text.strip_prefix(text, "\u{feff}") ?? text).clone()
+    let from = hermes.core.uint_at(params, "line") ?? 0
+    if from > 1 {
+        let lines = text.split("\n")
+        let most = hermes.core.uint_at(params, "limit") ?? 0
+        let first = std.num.min(from - 1, lines.len())
+        let end = if most == 0 || most > lines.len() - first { lines.len() } else { first + most }
+        text = std.text.join(lines.slice(first, end), "\n")
+        if end < lines.len() { text.push("\n") }
+    }
+    let o = hermes.core.Obj.new()
+    o.text("content", hermes.prompt.mask_credentials(text))
+    .Ok(o.done())
+}
+
+priv fn write_for(agent: AcpAgent, params: std.json.Value) -> std.Result<std.json.Value, str> needs { std.sys.Fs } {
+    let path = match allowed_path(agent, hermes.core.text_or(params, "path", ""), true) { .Ok(p) => p.clone(), .Err(why) => return .Err(why.clone()) }
+    let text = hermes.core.text_or(params, "content", "")
+    let grants = hermes.tools.Grants.none()
+    // Nobody can be asked from here, so what needs a yes is a no.
+    if provide { InsideOnly } { hermes.tools.needs_approval(path, std.sys.Fs.read_text(path) ?? "", text, agent.files, mut grants) }.is_some() {
+        return .Err("Write denied: '$path' requires interactive approval and cannot be written through the ACP file bridge.")
+    }
+    let done = try { std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?; std.sys.write_text(path, text)? }
+    match done { .Ok(_) => .Ok(.Null), .Err(e) => .Err("$e") }
+}
+
+/// The answer to something the agent asks of its client.
+priv fn answer_agent(agent: AcpAgent, request: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let params = hermes.core.at(request, "params") ?? .Null
+    let done = match hermes.core.text_or(request, "method", "") {
+        "session/request_permission" => return reply_to(request, std.json.Value.parse(r#"{"outcome":{"outcome":"cancelled"}}"#) ?? .Null),
+        "fs/read_text_file" => read_for(agent, params),
+        "fs/write_text_file" => write_for(agent, params),
+        method => return refuse(request, -32601, "ACP client method '$method' is not supported by Hermes yet."),
+    }
+    match done { .Ok(v) => reply_to(request, v), .Err(why) => refuse(request, -32602, why) }
+}
+
+/// An error the agent answered with. Many say "Internal error" and put the cause beside it.
+priv fn acp_failure(agent: AcpAgent, method: str, e: Refusal) -> hermes.core.ModelError {
+    let text = "${agent.name} $method failed: ${e.message}"
+    let data = hermes.core.at(e.raw, "data") ?? .Null
+    let more = match data { .Null => "", .Str(s) => s.trim().clone(), _ => data.encode() }
+    if !more.is_empty() && more != e.message.trim() {
+        let masked = hermes.prompt.mask_credentials(more)
+        text.push(": ${hermes.core.clip(masked, 1_000)}${if masked.len() > 1_000 { "…" } else { "" }}")
+    }
+    let needs_login = e.code == AUTH_NEEDED
+    if needs_login && !agent.login.is_empty() { text.push(" Sign in with `${agent.login}`, then try again.") }
+    hermes.core.ModelError { kind: if needs_login { .Auth } else { .ServerError }, message: text, tries: 1 }
+}
+
+/// Whether the program knows `--acp`. One that does not would leave us waiting for a word that never comes. Nothing when
+/// its help says neither.
+priv fn speaks_acp(command: std.sys.Command) -> Option<bool> needs { std.sys.Process } {
+    if !command.args.contains("--acp") { return .Some(true) }
+    let ask = command.clone()
+    ask.args = ["--help"]
+    ask.timeout_ns = 5_000_000_000
+    let done = (try std.sys.Process.run_status(ask)).ok()?
+    if done.timed_out || done.status != .Code(0) { return .None }
+    for word in done.stdout.replace("[", " ").replace("]", " ").replace("|", " ").replace(",", " ").replace("=", " ").split_whitespace() { if word == "--acp" { return .Some(true) } }
+    .Some(false)
+}
+
+priv fn hello_acp() -> std.json.Value {
+    std.json.Value.parse(r#"{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true}},"clientInfo":{"name":"hermes-agent","title":"Hermes Agent","version":"0.0.0"}}"#) ?? .Null
+}
+
+priv fn started(agent: AcpAgent) -> Pipe needs { std.sys.Process } fails { hermes.core.ModelError } {
+    if speaks_acp(agent.command) == .Some(false) {
+        fail hermes.core.ModelError { kind: .BadRequest, tries: 1, message: "ACP transport not supported by '${agent.command.program}': `--acp` is rejected as an unknown option. Install a release that supports it, or set a working command and args in providers.${agent.name}." }
+    }
+    Pipe.start(agent.command, agent.name)?
+}
+
+/// Greets the agent and opens a session, which is what it answers.
+priv fn greet_agent(mut io: Pipe, agent: AcpAgent, until: u64, files: bool) -> std.json.Value needs { std.sys.Clock, std.sys.Fs, hermes.core.Front } fails { hermes.core.ModelError } {
+    if io.request("initialize", hello_acp(), until, { q => if files { answer_agent(agent, q) } else { refuse(q, -32601, "File access is unavailable during model discovery.") } })? is .Err(e) { fail acp_failure(agent, "initialize", e) }
+    let o = hermes.core.Obj.new()
+    o.text("cwd", agent.cwd)
+    o.list("mcpServers", [])
+    let session = match io.request("session/new", o.done(), until, { q => if files { answer_agent(agent, q) } else { refuse(q, -32601, "File access is unavailable during model discovery.") } })? { .Ok(v) => v.clone(), .Err(e) => fail acp_failure(agent, "session/new", e) }
+    if hermes.core.text_or(session, "sessionId", "").trim().is_empty() { fail broken("${agent.name} did not return a sessionId.") }
+    session
+}
+
+/// The models of the signed-in account.
+pub fn acp_models(agent: AcpAgent) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, hermes.core.Front } fails { hermes.core.ModelError } {
+    let io = started(agent)?
+    defer Pipe.close(move io)
+    offered_models(greet_agent(mut io, agent, std.sys.Clock.now() + 15_000_000_000, false)?)
+}
+
+fn acp_turn(agent: AcpAgent, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply
+    needs { hermes.core.Front, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { hermes.core.ModelError }
+{
+    let until = std.sys.Clock.now() + agent.seconds * 1_000_000_000
+    let io = started(agent)?
+    defer Pipe.close(move io)
+    let session = greet_agent(mut io, agent, until, true)?
+    if model_choice(session, req.model, agent.name) is .Some((method, params)) {
+        // The choice of the model degrades to the agent's own; the turn goes on.
+        if io.request(method, params, until, { q => answer_agent(agent, q) })? is .Err(e) { hermes.core.Front.emit(.Printed("${agent.name} model selection for '${req.model}' failed; continuing with the session default: ${hermes.prompt.mask_credentials(e.message)}")) }
+    } else if !req.model.is_empty() && req.model != agent.name {
+        hermes.core.Front.emit(.Printed("${agent.name} does not offer model '${req.model}'; using the session default."))
+    }
+    let text = hermes.core.Obj.new()
+    text.text("type", "text")
+    text.text("text", acp_prompt(req))
+    let o = hermes.core.Obj.new()
+    o.text("sessionId", hermes.core.text_or(session, "sessionId", ""))
+    o.list("prompt", [text.done()])
+    // What an agent says before it is asked is no answer.
+    io.queued = std.VecDeque.new<std.json.Value>()
+    if io.request("session/prompt", o.done(), until, { q => answer_agent(agent, q) })? is .Err(e) { fail acp_failure(agent, "session/prompt", e) }
+    let (said, thought) = ("", "")
+    loop {
+        let v = io.queued.pop_front() ?? break
+        if hermes.core.text_or(v, "method", "") != "session/update" { continue }
+        let update = hermes.core.at(hermes.core.at(v, "params") ?? .Null, "update") ?? .Null
+        let piece = hermes.core.text_or(hermes.core.at(update, "content") ?? .Null, "text", "")
+        match hermes.core.text_or(update, "sessionUpdate", "") { "agent_message_chunk" => said.push(piece), "agent_thought_chunk" => thought.push(piece), _ => {} }
+    }
+    let (calls, shown) = calls_in(said)
+    if !thought.is_empty() { let _ = on(.Reasoning(thought.clone())) }
+    if !shown.is_empty() && !on(.Text(shown.clone())) { fail stopped(agent.name) }
+    let message = hermes.core.Message { role: .Assistant, content: if shown.is_empty() { .Empty } else { .Text(shown) } }
+    if !thought.is_empty() { message.reasoning = .Some(thought) }
+    let finish: hermes.core.Finish = if calls.is_empty() { .Stop } else { .ToolCalls }
+    message.tool_calls = calls
+    hermes.core.ModelReply { message, finish }
+}

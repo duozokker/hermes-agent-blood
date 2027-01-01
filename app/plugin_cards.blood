@@ -1,0 +1,153 @@
+/// Cards of plugins on their way into a conversation.
+namespace hermes
+
+/// A card that waits for the end of a turn.
+priv struct LaidCard { card: hermes.plugins.Card, session: str }
+
+pub struct CardDesk {
+    waiting: Vec<LaidCard> = []
+    is_writing: bool = false
+    /// When this plugin posted into this conversation lately, in milliseconds.
+    lately: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+}
+
+priv const CARDS_A_MINUTE: u64 = 6
+
+priv fn card_row(c: hermes.plugins.Card) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("display_text", c.text)
+    o.put("plugin_card", c.stored())
+    o.text("presentation", "notice")
+    o.done()
+}
+
+priv fn laid(c: hermes.plugins.Card, status: str) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.flag("ok", true)
+    o.text("card_id", c.id)
+    o.text("status", status)
+    o.done()
+}
+
+/// What windows paint at once. Others find the row when they load the conversation.
+priv fn card_event(c: hermes.plugins.Card) -> std.json.Value { hermes.config.with_field(c.stored(), "text", .Str(c.text.clone())) }
+
+/// Writes one card. `.Ok(false)`: a turn runs there, so it waits.
+priv fn write_card(path: str, c: LaidCard) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = hermes.store.open(path) ?? return .Err("the session store cannot be opened")
+    defer bsqlite.Database.close(move db)
+    let _ = hermes.store.append_plugin_card(mut db, c.session, c.card.line(), card_row(c.card)) catch {
+        bsqlite.Error.Busy => return .Ok(false),
+        _ => return .Err("the session store refused the card"),
+    }
+    .Ok(true)
+}
+
+priv struct Settled { written: Vec<LaidCard> = [], failed: Vec<(LaidCard, str)> = [] }
+
+/// Writes what can be written now, oldest first. One at a time: two at once could write a card twice.
+priv fn settle(desk: std.sync.Shared<std.sync.Mutex<CardDesk>>, path: str) -> Settled needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let todo = std.sync.Shared.with_mutex(desk) { mut d =>
+        if d.is_writing || d.waiting.is_empty() { return Vec.new<LaidCard>() }
+        d.is_writing = true
+        d.waiting.clone()
+    }
+    let out = Settled {}
+    if todo.is_empty() { return out }
+    for c in todo {
+        match write_card(path, c) {
+            .Ok(true) => out.written.push(c.clone()),
+            .Ok(false) => continue,
+            .Err(why) => out.failed.push((c.clone(), why.clone())),
+        }
+        std.sync.Shared.with_mutex(desk) { mut d => d.waiting.retain { w => w.session != c.session || w.card.plugin != c.card.plugin || w.card.id != c.card.id } }
+    }
+    std.sync.Shared.with_mutex(desk) { mut d => d.is_writing = false }
+    out
+}
+
+/// Takes a card for a conversation: it stands there at once, or when the running turn is over. The same card again is
+/// no second one, and another with its id is refused.
+priv fn lay_card(desk: std.sync.Shared<std.sync.Mutex<CardDesk>>, path: str, session: str, card: hermes.plugins.Card) -> (std.json.Value, Settled)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let own = card_row(card).encode()
+    let db = hermes.store.open(path) ?? return (hermes.plugins.refused_card("post_failed", "the session store cannot be opened"), Settled {})
+    let known = try hermes.store.lineage(mut db, session)
+    let old = try hermes.store.plugin_card(mut db, session, card.plugin, card.id)
+    bsqlite.Database.close(move db)
+    let (.Ok(chain), .Ok(found)) = (known, old) else { return (hermes.plugins.refused_card("post_failed", "the session store cannot be read"), Settled {}) }
+    if chain.is_empty() { return (hermes.plugins.refused_card("no_conversation", "the conversation has no committed turn to post into yet"), Settled {}) }
+    let now = std.sys.Clock.now() / 1_000_000
+    let refusal: Option<std.json.Value> = std.sync.Shared.with_mutex(desk) { mut d =>
+        let there = found.clone()
+        for w in d.waiting { if w.session == session && w.card.plugin == card.plugin && w.card.id == card.id { there = .Some(card_row(w.card)) } }
+        if there is .Some(row) {
+            return .Some(if row.encode() == own { laid(card, "duplicate") } else { hermes.plugins.refused_card("card_conflict", "card '${card.id}' was posted with different content") })
+        }
+        let who = "${card.plugin}\0$session"
+        let times = (d.lately.lookup(who) ?? Vec.new<u64>()).filter({ t => now - t < 60_000 })
+        if times.len() >= CARDS_A_MINUTE { return .Some(hermes.plugins.refused_card("rate_limited", "more than $CARDS_A_MINUTE cards in 60s for this session")) }
+        times.push(now)
+        let _ = d.lately.insert(who, times)
+        d.waiting.push(LaidCard { card: card.clone(), session: session.clone() })
+        .None
+    }
+    if refusal is .Some(reply) { return (reply.clone(), Settled {}) }
+    let done = settle(desk, path)
+    for (c, why) in done.failed {
+        if c.session == session && c.card.plugin == card.plugin && c.card.id == card.id { return (hermes.plugins.refused_card("post_failed", why), done) }
+    }
+    (laid(card, "queued"), done)
+}
+
+priv fn log_cards(done: Settled) needs { std.Log } {
+    for c in done.written { std.Log.log(.Info, "gateway.plugin_cards", "plugin_card plugin=${c.card.plugin} session=${c.session} card=${c.card.id} queued") }
+    for (c, why) in done.failed { std.Log.log(.Warn, "gateway.plugin_cards", "plugin_card plugin=${c.card.plugin} session=${c.session} refused: $why") }
+}
+
+/// Cards for the windows of this machine. Lay it over `WindowHost`.
+layer WindowCards(h: hermes.rpc.Host, desk: std.sync.Shared<std.sync.Mutex<CardDesk>>, path: str): hermes.plugins.HostSide
+    needs { hermes.plugins.HostSide, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    fn card(card: hermes.plugins.Card, session: str, key: str, origin: std.json.Value) -> std.json.Value {
+        let id = if key.is_empty() { session.clone() } else { key.clone() }
+        if !(origin is .Null) || h.card(id).is_none() { return hermes.plugins.refused_card("no_conversation", "the local session is not live in this plugin's profile") }
+        let (reply, done) = lay_card(desk, path, id, card)
+        show_cards(h, done)
+        reply
+    }
+    fn settle_cards() { show_cards(h, settle(desk, path)) }
+    ..
+}
+
+priv fn show_cards(h: hermes.rpc.Host, done: Settled) needs { std.sys.Clock, std.Log } {
+    for c in done.written { let _ = h.plugin_event(c.session, "plugin.card", card_event(c.card)) }
+    log_cards(done)
+}
+
+/// Cards for the chats of a gateway. Hermes sends nothing there: the plugin sends a card of the platform itself, and the
+/// conversation keeps that it did. `at` is where a typed command came from.
+layer ChatCards(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, p: hermes.gateway.Profile, at: Option<hermes.gateway.Source>,
+    desk: std.sync.Shared<std.sync.Mutex<CardDesk>>, path: str): hermes.plugins.HostSide
+    needs { hermes.plugins.HostSide, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Log } {
+    fn card(card: hermes.plugins.Card, session: str, key: str, origin: std.json.Value) -> std.json.Value {
+        let to: Option<hermes.gateway.Source> = if origin.is_object() {
+            match hermes.gateway.stored_source(origin) { .Some(s) => known_source(p, p.session_key(s)), .None => .None }
+        } else if !key.is_empty() { known_source(p, key) } else if at is .Some(s) { .Some(s.clone()) } else { std.sync.Shared.with_mutex(state) { mut g => source_in(g, session) } }
+        let .Some(source) = to else { return hermes.plugins.refused_card("no_conversation", if origin.is_object() { "the origin is not a chat of this plugin's profile" } else { "session '${if key.is_empty() { session.clone() } else { key.clone() }}' is not known to this gateway" }) }
+        if source.chat_type != "dm" { return hermes.plugins.refused_card("group_not_allowed", "cards go to private chats only") }
+        let id = if key.is_empty() && !origin.is_object() && at.is_none() { session.clone() } else { p.peek_session_id(source) ?? "" }
+        let (reply, done) = lay_card(desk, path, id, card)
+        log_cards(done)
+        reply
+    }
+    fn settle_cards() { log_cards(settle(desk, path)) }
+    ..
+}
+
+/// Writes the cards that wait, until the scope ends.
+fn settles_cards() needs { hermes.plugins.HostSide, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        if (try std.tasks.sleep(std.time.millis(300))) is .Err(_) { break }
+        hermes.plugins.HostSide.settle_cards()
+    }
+}

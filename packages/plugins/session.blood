@@ -26,15 +26,41 @@ pub shareable service Processes {
     /// Puts an event of the plugins' own bus in line. False when 64 wait already.
     fn publish(_event: PluginEvent) -> bool { false }
     fn published() -> Option<PluginEvent> { .None }
+    /// Puts a plugin's fork in line. False when too many wait.
+    fn fork_add(_job: ForkJob) -> bool { false }
+    fn fork_next() -> Option<ForkJob> { .None }
+    /// Whether the fork whose request has this `turn_id` is to end.
+    fn fork_cancelled(_turn_id: str) -> bool { false }
+    fn fork_over(_id: str) {}
+    /// Ends the forks of a conversation, those in line too.
+    fn forks_cancel(_session: str) {}
+    /// Notes that the context engine heard of this conversation. False when it had before.
+    fn engine_open(_key: str) -> bool { false }
+    /// Strikes the conversation off. False when the engine had not heard of it.
+    fn engine_close(_key: str) -> bool { false }
+    fn engine_open_keys() -> Vec<str> { [] }
     /// Puts an event back to the front of the line, for whoever takes over.
     fn put_back(_event: PluginEvent) {}
+    /// The shell hooks of the profile `home` since its settings changed, `.None` before that.
+    fn shell_hooks(_home: str) -> Option<Vec<ShellHook>> { .None }
+    fn use_shell_hooks(_home: str, _hooks: Vec<ShellHook>) {}
+    /// The plugins of the profile `home` as `adopt` got them last, `.None` while they are those of the start.
+    fn latest(_home: str) -> Option<std.sync.Shared<Runtime>> { .None }
+    /// `next` counts from now on. The processes only `before` uses end when nobody holds it.
+    fn adopt(_next: Runtime, _before: Runtime) {}
+    /// `latest` for somebody who works with it for a while; `edition` is the one they know. Goes with `let_go`.
+    fn hold(_home: str, _edition: u64) -> Option<std.sync.Shared<Runtime>> { .None }
+    fn let_go(_home: str, _edition: u64) {}
+    /// Whether the plugin ended so often that it is not started any more.
+    fn is_spent(_p: Profile, _m: Manifest) -> bool { false }
 }
 
 priv struct Worker {
     child: Option<std.sys.IoChild> = .None
     init: std.json.Value = .Null
     id: u64 = 0
-    starts: u64 = 0
+    /// When it was started, as far as that still counts.
+    starts: Vec<u64> = []
     suppressed: Map<str,u64> = Map.new()
     /// Secrets it read or saved since it registered.
     given: Vec<str> = []
@@ -44,26 +70,44 @@ priv struct Worker {
 
 priv struct Slot {
     path: str
+    edition: u64
     worker: std.sync.Shared<std.sync.Mutex<Worker>>
     away: u64 = 0
 }
 
+/// A plugin that keeps dying is left alone: so many new starts in so long.
+priv const MAX_RESTARTS: u64 = 3
+priv const RESTART_WINDOW: u64 = 600_000_000_000
+
+/// Whether it was started again as often as it may be.
+priv fn Worker.is_worn(w: Worker, now: u64) -> bool { w.starts.filter({ t => now < t + RESTART_WINDOW }).len() > MAX_RESTARTS }
+
+/// How long a plugin has to end by itself once it hears nothing more.
+priv const SHUTDOWN_GRACE: u64 = 3_000_000_000
+
 priv fn release(move handle: std.sync.Shared<std.sync.Mutex<Worker>>) needs { std.sys.Process } {
     std.sync.Shared.release_mutex_with(move handle) { move w =>
         let Worker { child, .. } = move w
-        if move child is .Some(c) {
-            c.close_stdin()
-            let _ = c.wait_within(100_000_000) ?? .None
-            // Clean up any descendants even when the leader exited on EOF.
-            c.abort()
-        }
+        // In a cancelled scope a wait answers at once, except inside a `defer`.
+        if move child is .Some(c) { defer dismiss(move c) }
     }
+}
+
+/// Gives a plugin whose input closes its last seconds.
+priv fn dismiss(move c: std.sys.IoChild) needs { std.sys.Process } {
+    c.close_stdin()
+    let _ = c.wait_within(SHUTDOWN_GRACE) ?? .None
+    // Clean up any descendants even when the leader exited on EOF.
+    c.abort()
 }
 
 /// How often a session edited a file, and which call did it last: several hooks on one call share the number.
 priv struct Edit { file: str, revision: u64, call: str }
 
 priv const MAX_EDITS: u64 = 4096
+
+/// So many conversations are kept in mind for the context engine; the oldest goes first.
+priv const MAX_ENGINE_CHATS: u64 = 4096
 
 priv struct Pool {
     slots: Vec<Slot>
@@ -74,17 +118,105 @@ priv struct Pool {
     /// The files that fired hooks edited, the latest edit last.
     edits: Vec<Edit> = []
     events: Vec<PluginEvent> = []
+    /// Plugins' forks, until they are over.
+    forks: Vec<ForkJob> = []
+    /// The conversations the context engine heard of, the latest last.
+    engine_open: Vec<str> = []
+    /// By the home of their profile.
+    hooks: Map<str, Vec<ShellHook>> = Map.new<str, Vec<ShellHook>>()
+    /// The last load of each profile, and every load that may still be in use.
+    adopted: Vec<Adopted>
+    editions: Vec<Edition> = []
 }
 
+priv struct Adopted { home: str, number: u64, runtime: std.sync.Shared<Runtime> }
+
 priv fn shutdown(move pool: std.sync.Mutex<Pool>) needs { std.sys.Process } {
-    let Pool { slots, .. } = std.sync.Mutex.into_inner(move pool)
+    let Pool { slots, adopted, .. } = std.sync.Mutex.into_inner(move pool)
+    for a in move adopted {
+        let Adopted { runtime, .. } = move a
+        runtime.release()
+    }
+    end_all(move slots)
+}
+
+priv fn slot_of(p: Profile, m: Manifest) -> str { "${p.home}\0${m.dir}\0${m.edition}" }
+
+priv fn slots_of(rt: Runtime) -> Vec<str> { rt.plugins.map({ m => slot_of(rt.profile, m) }) }
+
+priv fn Pool.newest(p: Pool, home: str) -> Option<std.sync.Shared<Runtime>> {
+    for a in p.adopted { if a.home == home { return .Some(a.runtime.share()) } }
+    .None
+}
+
+/// Counts somebody in (`1`) or out (`-1`) who works with an edition. Before the first new load there is nothing to end, but
+/// whoever began then is counted too.
+priv fn Pool.count(mut p: Pool, home: str, number: u64, step: i64) {
+    for i in 0..p.editions.len() {
+        if p.editions[i].home == home && p.editions[i].number == number {
+            p.editions[i].holders = std.num.max(0i64, p.editions[i].holders.to_i64() + step).to_u64()
+            return
+        }
+    }
+    if step > 0 { p.editions.push(Edition { home: home.clone(), number, slots: [], holders: 1 }) }
+}
+
+/// Notes which processes a load uses.
+priv fn Pool.keep_edition(mut p: Pool, rt: Runtime) {
+    for i in 0..p.editions.len() {
+        if p.editions[i].home == rt.profile.home && p.editions[i].number == rt.edition { p.editions[i].slots = slots_of(rt); return }
+    }
+    p.editions.push(Edition { home: rt.profile.home.clone(), number: rt.edition, slots: slots_of(rt) })
+}
+
+/// Takes the processes out that no edition uses any more which is the last one or held.
+priv fn Pool.unused(mut p: Pool, home: str) -> Vec<Slot> {
+    let out = Vec.new_linear<Slot>()
+    let last = p.adopted.find_index({ a => a.home == home }) ?? return move out
+    let newest = p.adopted[last].number
+    p.editions.retain({ e => e.home != home || e.holders > 0 || e.number == newest })
+    let used: Vec<str> = []
+    for e in p.editions { if e.home == home { for s in e.slots { used.push(s.clone()) } } }
+    let i: u64 = 0
+    while i < p.slots.len() {
+        // Later ones belong to a load that is still under way.
+        if p.slots[i].path.starts_with("$home\0") && p.slots[i].edition <= newest && !used.contains(p.slots[i].path) {
+            if move p.slots.try_remove(i) is .Some(s) { out.push(move s) }
+        } else { i += 1 }
+    }
+    move out
+}
+
+priv fn Pool.worker_of(p: Pool, identity: str) -> Option<std.sync.Shared<std.sync.Mutex<Worker>>> {
+    for s in p.slots { if s.path == identity { return .Some(s.worker.share()) } }
+    .None
+}
+
+/// The plugin's worker, a new one when it has none yet, `.None` when its edition is over.
+priv fn Pool.worker_for(mut p: Pool, home: str, identity: str, edition: u64) -> Option<std.sync.Shared<std.sync.Mutex<Worker>>> {
+    if move p.worker_of(identity) is .Some(w) { return .Some(move w) }
+    if p.is_over(home, identity, edition) { return .None }
+    let worker = std.sync.Shared.new_mutex<Worker>(Worker {})
+    p.slots.push(Slot { path: identity.clone(), edition, worker: worker.share() })
+    .Some(move worker)
+}
+
+/// Whether the process of this name ended with its edition. Nobody starts it again.
+priv fn Pool.is_over(p: Pool, home: str, identity: str, edition: u64) -> bool {
+    for a in p.adopted {
+        if a.home == home { return edition <= a.number && !p.editions.any({ e => e.home == home && e.slots.contains(identity) }) }
+    }
+    false
+}
+
+priv fn end_all(move slots: Vec<Slot>) needs { std.sys.Process } {
+    // All hear it at once, so that their last seconds run side by side. A busy one hears it when its work is done.
+    for s in slots { let _ = s.worker.try_with_mutex({ mut w => if move w.child.take() is .Some(c) { c.close_stdin(); w.attach(move c) } }) }
     for s in move slots {
         let Slot { worker, .. } = move s
         release(move worker)
     }
 }
-
-priv fn slot_of(p: Profile, m: Manifest) -> str { "${p.home}\0${m.dir}" }
 
 /// Notes that a plugin starts (`1`) or stops (`-1`) waiting for an answer of Hermes.
 priv fn leave_for(pool: std.sync.Mutex<Pool>, identity: str, step: i64) {
@@ -112,7 +244,7 @@ priv fn Pool.edit(mut p: Pool, file: str, call: str) -> u64 {
 priv fn streak(w: Watch) -> str { "${w.session}\0${w.hook.event}\0${w.hook.command}" }
 
 pub layer Session: Processes needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
-    let pool: std.sync.Mutex<Pool> = std.sync.Mutex.new(Pool { slots: Vec.new_linear<Slot>() })
+    let pool: std.sync.Mutex<Pool> = std.sync.Mutex.new(Pool { slots: Vec.new_linear<Slot>(), adopted: Vec.new_linear<Adopted>() })
     defer shutdown(move pool)
 
     fn schedule(watch: Watch) -> bool {
@@ -129,6 +261,61 @@ pub layer Session: Processes needs { std.sys.Process, std.sys.Clock, std.sys.Std
             state.waiting.push(run)
             true
         }
+    }
+
+    fn shell_hooks(home: str) -> Option<Vec<ShellHook>> { pool.with { mut state => (try state.hooks.get(home)).ok() } }
+
+    fn use_shell_hooks(home: str, hooks: Vec<ShellHook>) { pool.with { mut state => state.hooks.insert(home.clone(), hooks.clone()) } }
+
+    fn latest(home: str) -> Option<std.sync.Shared<Runtime>> { pool.with { mut state => state.newest(home) } }
+
+    fn hold(home: str, edition: u64) -> Option<std.sync.Shared<Runtime>> {
+        pool.with { mut state =>
+            let number = edition
+            for a in state.adopted { if a.home == home { number = a.number } }
+            state.count(home, number, 1)
+            state.newest(home)
+        }
+    }
+
+    fn let_go(home: str, edition: u64) {
+        end_all(pool.with { mut state =>
+            state.count(home, edition, -1)
+            state.unused(home)
+        })
+    }
+
+    fn is_spent(p: Profile, m: Manifest) -> bool {
+        let identity = slot_of(p, m)
+        match move pool.with({ mut state => state.worker_of(identity) }) {
+            // A busy one is at work.
+            .Some(w) => { defer release(move w); w.try_with_mutex({ mut w => w.child.is_none() && w.is_worn(std.sys.Clock.now()) }) ?? false },
+            .None => !m.native,
+        }
+    }
+
+    fn adopt(next: Runtime, before: Runtime) {
+        let home = next.profile.home.clone()
+        end_all(pool.with { mut state =>
+            state.keep_edition(before)
+            state.keep_edition(next)
+            // What still waits in line goes to the plugin as it is now, or to nobody.
+            for i in 0..state.events.len() {
+                if state.events[i].profile.home != home { continue }
+                let to: Vec<Manifest> = []
+                for m in state.events[i].to { if next.plugins.find({ n => n.dir == m.dir && n.error.is_empty() }) is .Some(n) { to.push(n.clone()) } }
+                state.events[i].to = to
+            }
+            let fresh = Adopted { home: home.clone(), number: next.edition, runtime: std.sync.Shared.new(next.clone()) }
+            match state.adopted.find_index({ a => a.home == home }) {
+                .Some(i) => {
+                    let Adopted { runtime, .. } = std.mem.replace<Adopted>(mut state.adopted[i], move fresh)
+                    runtime.release()
+                },
+                .None => state.adopted.push(move fresh),
+            }
+            state.unused(home)
+        })
     }
 
     fn watch() -> Option<Watch> { pool.with { mut state => state.waiting.try_remove(0) } }
@@ -191,6 +378,52 @@ pub layer Session: Processes needs { std.sys.Process, std.sys.Clock, std.sys.Std
 
     fn published() -> Option<PluginEvent> { pool.with { mut state => state.events.try_remove(0) } }
 
+    fn fork_add(job: ForkJob) -> bool {
+        pool.with { mut state =>
+            if state.forks.len() >= MAX_FORKS { return false }
+            state.forks.push(job.clone())
+            true
+        }
+    }
+
+    fn fork_next() -> Option<ForkJob> {
+        pool.with { mut state =>
+            for i in 0..state.forks.len() {
+                if state.forks[i].is_taken { continue }
+                state.forks[i].is_taken = true
+                return .Some(state.forks[i].clone())
+            }
+            .None
+        }
+    }
+
+    fn fork_cancelled(turn_id: str) -> bool { pool.with { mut state => state.forks.any({ f => f.is_cancelled && f.request.turn_id == turn_id }) } }
+
+    fn fork_over(id: str) { pool.with { mut state => state.forks.retain { f => f.id != id } } }
+
+    fn forks_cancel(session: str) {
+        pool.with { mut state => for i in 0..state.forks.len() { if state.forks[i].request.session_id == session { state.forks[i].is_cancelled = true } } }
+    }
+
+    fn engine_open(key: str) -> bool {
+        pool.with { mut state =>
+            if state.engine_open.contains(key) { return false }
+            if state.engine_open.len() >= MAX_ENGINE_CHATS { let _ = state.engine_open.try_remove(0) }
+            state.engine_open.push(key.clone())
+            true
+        }
+    }
+
+    fn engine_close(key: str) -> bool {
+        pool.with { mut state =>
+            let before = state.engine_open.len()
+            state.engine_open.retain { k => k != key }
+            state.engine_open.len() < before
+        }
+    }
+
+    fn engine_open_keys() -> Vec<str> { pool.with { mut state => state.engine_open.clone() } }
+
     fn put_back(event: PluginEvent) { pool.with { mut state => state.events.insert(0, event.clone()) ?? () } }
 
     fn away(p: Profile, m: Manifest) -> bool {
@@ -221,14 +454,7 @@ priv fn work(pool: std.sync.Mutex<Pool>, p: Profile, m: Manifest, method: str, p
     needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { PluginError } {
     let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
     let identity = slot_of(p, m)
-    let handle = pool.with { mut state =>
-        for slot in state.slots {
-            if slot.path == identity { return slot.worker.share() }
-        }
-        let worker = std.sync.Shared.new_mutex<Worker>(Worker {})
-        state.slots.push(Slot { path: identity.clone(), worker: worker.share() })
-        move worker
-    }
+    let .Some(handle) = move pool.with({ mut state => state.worker_for(p.home, identity, m.edition) }) else { fail PluginError { message: "was loaded anew meanwhile" } }
     defer release(move handle)
     loop {
         let result = handle.try_with_mutex { mut w =>
@@ -252,6 +478,15 @@ priv fn work(pool: std.sync.Mutex<Pool>, p: Profile, m: Manifest, method: str, p
 
 priv fn timeout() -> PluginError { PluginError { message: "timed out waiting for plugin" } }
 
+/// A plugin that did not come with Hermes runs under `plugins.host.launcher`, such as a sandbox.
+priv fn plugin_command(p: Profile, m: Manifest) -> std.sys.Command {
+    if m.launcher.is_empty() { return child_command(p, "./plugin", 0) }
+    let cmd = child_command(p, m.launcher[0], 0)
+    for word in m.launcher[1..m.launcher.len()] { cmd.args.push(word.clone()) }
+    cmd.args.push("./plugin")
+    cmd
+}
+
 priv fn Worker.attach(mut w: Worker, move child: std.sys.IoChild) needs { std.sys.Process } {
     let previous = std.mem.replace<Option<std.sys.IoChild>>(mut w.child, .Some(move child))
     if move previous is .Some(old) { old.abort() }
@@ -263,11 +498,13 @@ priv fn Worker.request(mut w: Worker, p: Profile, m: Manifest, method: str, para
     let hook = if method == "hook" { hermes.core.text_or(params, "name", "") } else { "" }
     if !hook.is_empty() && (w.suppressed.get(hook) ?? 0) > std.sys.Clock.now() { fail timeout() }
     if w.child.is_none() {
-        if w.starts >= 2 { fail PluginError { message: "exited again after restart" } }
-        let cmd = child_command(p, "./plugin", 0)
+        let now = std.sys.Clock.now()
+        w.starts.retain({ t => now < t + RESTART_WINDOW })
+        if w.is_worn(now) { fail PluginError { message: "exited again after $MAX_RESTARTS restarts in 10 minutes, so it is not started again for now" } }
+        let cmd = plugin_command(p, m)
         cmd.cwd = m.dir.clone()
         let options = std.sys.SpawnOptions.piped()
-        w.starts += 1
+        w.starts.push(now)
         match (try std.sys.spawn_io(cmd, options)) {
             .Ok(c) => w.attach(move c),
             .Err(e) => fail PluginError { message: "could not run: ${e.kind.message()}" },

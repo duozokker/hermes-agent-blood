@@ -1,0 +1,164 @@
+/// What the store knows of subagents that go on by themselves (`delegation.auto_resume`): who was promised it, whose time
+/// has come, and the one message about those nobody takes up any more.
+namespace hermes
+
+priv fn unix_now() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0 }
+
+/// The chat a unit was started from.
+priv fn chat_of(p: LedgerPlace, unit: str) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let row = unit_row(p, unit)?
+    hermes.core.at(row.task, CHAT_FACT)
+}
+
+priv fn unit_row(p: LedgerPlace, unit: str) -> Option<hermes.store.Owed> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if unit.is_empty() { return .None }
+    with_ledger(p, Option<hermes.store.Owed>.None) { mut db => hermes.store.delegation(mut db, unit) ?? .None }
+}
+
+priv fn subagent_row(p: LedgerPlace, id: str) -> Option<hermes.store.SubagentRecord> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    with_ledger(p, Option<hermes.store.SubagentRecord>.None) { mut db => hermes.store.get_subagent(mut db, id) ?? .None }
+}
+
+/// Writes what is now known of a subagent, unless its row moved since it was read.
+priv fn rewrite(p: LedgerPlace, row: hermes.store.SubagentRecord, past: hermes.agent.Past, state: hermes.store.SubagentState) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let next = hermes.store.SubagentWrite {
+        state, pinned: row.pinned, stop_cause: row.stop_cause.clone(), owner_pid: row.owner_pid, owner_started_at: row.owner_started_at
+        document: std.json.Value.parse(hide_keys(past.record().encode(), p.keys)) ?? .Null, expires_at: row.expires_at
+    }
+    with_ledger(p, false) { mut db => hermes.store.put_subagent(mut db, row.subagent_id, next, .Some(row.clone())) ?? false }
+}
+
+/// Everything that is still owed its one message.
+priv fn owed_rows(p: LedgerPlace) -> Vec<(hermes.store.SubagentRecord, hermes.agent.Past)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !(std.sys.Fs.exists(p.path) ?? false) { return [] }
+    let out: Vec<(hermes.store.SubagentRecord, hermes.agent.Past)> = []
+    for row in with_ledger(p, Vec<hermes.store.SubagentRecord>.new(), { mut db => hermes.store.list_auto_resume_candidates(mut db, true) ?? [] }) {
+        if hermes.agent.Past.from_record(row.subagent_id, row.document) is .Some(past) { out.push((row.clone(), past)) }
+    }
+    out
+}
+
+/// Those of them that work for this conversation.
+priv fn promised(p: LedgerPlace, session: str) -> Vec<(hermes.store.SubagentRecord, hermes.agent.Past)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    owed_rows(p).filter({ x => x.1.is_under(session) })
+}
+
+/// Nobody takes this one up any more, and nobody hears of that: a person decided it.
+priv fn take_back(p: LedgerPlace, row: hermes.store.SubagentRecord, past: hermes.agent.Past, state: hermes.store.SubagentState) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let now = past.clone()
+    now.again.promised = false
+    rewrite(p, row, now, state)
+}
+
+priv fn dismiss_resume(p: LedgerPlace, session: str, id: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    // A start that is refused meanwhile hands the row back, so one that moved is read again.
+    for _ in 0..3 {
+        let row = subagent_row(p, id) ?? return ""
+        let past = hermes.agent.Past.from_record(id, row.document) ?? return ""
+        if !past.is_under(session) || !(past.again.promised || row.state == .Claimed) { return "" }
+        if with_ledger(p, Option<str>.None, { mut db => hermes.store.dismiss_subagent(mut db, row, "dismissed by its parent") ?? .None }) is .Some(done) { return done }
+    }
+    ""
+}
+
+/// Promises the subagents of a chat's unit that was cut off that they go on, and answers them all. Those whose run was
+/// their last chance are among them: the next look gives them up, with one message each.
+priv fn promise_resumes(p: LedgerPlace, unit: hermes.store.Inflight) -> Vec<hermes.agent.Past> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let out: Vec<hermes.agent.Past> = []
+    if hermes.core.at(unit.task, CHAT_FACT).is_none() { return out }
+    let picks = hermes.core.items_at(unit.task, "task_indexes")
+    let ids = hermes.core.items_at(unit.task, "subagent_ids")
+    for k in 0..std.num.min(picks.len(), ids.len()) {
+        let row = subagent_row(p, ids[k].as_str() ?? "") ?? continue
+        let past = hermes.agent.Past.from_record(row.subagent_id, row.document) ?? continue
+        if row.state == .Resumable && past.again.promised { out.push(past); continue }
+        if (row.state != .Running && row.state != .Claimed) || is_at_work(p, row) || !past.again.off.is_empty() { continue }
+        let again = past.again.clone()
+        if again.first_stop.is_none() { again.first_stop = .Some(unix_now()) }
+        again.mode = hermes.agent.ON_BOOT.clone()
+        again.at = .None
+        again.reason = "crash"
+        again.promised = true
+        again.unit = unit.id.clone()
+        again.index = (picks[k].as_i64() ?? 0).to_u64()
+        past.again = again
+        past.state = "resumable"
+        if keep_child(p, past, .Resumable) { out.push(past) }
+    }
+    out
+}
+
+/// Takes the subagents whose time has come, one for each endpoint at a time, and gives up those that had their chances.
+priv fn due_resumes(p: LedgerPlace, deadline: Option<f64>, free: u64) -> Vec<hermes.core.TurnRequest> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let out: Vec<hermes.core.TurnRequest> = []
+    if !(std.sys.Fs.exists(p.path) ?? false) { return out }
+    hand_back_lost(p)
+    let now = unix_now()
+    let lanes: Vec<str> = []
+    for (row, past) in owed_rows(p) {
+        let a = past.again
+        let over: Option<str> = if row.state == .Expired || (row.expires_at is .Some(end) && end <= now) { .Some("gave up: its record expired (delegation.resumable_ttl_hours) before it could resume") }
+            else if deadline is .Some(most) { if a.off.is_empty() { a.gives_up(now, most) } else { .Some("not resumed automatically: ${a.off}") } }
+            else { .Some("gave up: automatic resume was turned off (delegation.auto_resume: false)") }
+        if over is .Some(why) { give_up_work(p, row, past, why); continue }
+        if a.mode == hermes.agent.AT_TIME && now < (a.at ?? 0.0) { continue }
+        if a.mode == hermes.agent.ON_BOOT && row.owner_pid == .Some(p.pid.to_i64()) && row.owner_started_at == .Some(p.started.to_i64()) { continue }
+        if out.len() >= free || lanes.contains(past.endpoint) { continue }
+        let unit = unit_row(p, a.unit) ?? continue
+        // The attempt counts before it begins: one that takes the program down with it is spent too.
+        let claim = with_ledger(p, hermes.store.AutoResumeClaim {}) { mut db =>
+            hermes.store.claim_auto_resume(mut db, past.id, a.attempts.to_i64(), unit.session_id, p.pid.to_i64(), .Some(p.started.to_i64())) ?? hermes.store.AutoResumeClaim {}
+        }
+        let claimed = claim.record ?? continue
+        let taken = hermes.agent.Past.from_record(past.id, claimed.document) ?? continue
+        lanes.push(past.endpoint.clone())
+        out.push(hermes.agent.resume_request(taken, unit.session_id, hermes.core.at(unit.task, "request") ?? .Null))
+    }
+    out
+}
+
+/// A program that ended between taking a subagent and starting it leaves it taken.
+priv fn hand_back_lost(p: LedgerPlace) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    for row in with_ledger(p, Vec<hermes.store.SubagentRecord>.new(), { mut db => hermes.store.list_inflight_subagents(mut db) ?? [] }) {
+        if row.state != .Claimed || hermes.core.at(row.document, "auto_claim").is_none() { continue }
+        if still_there(row.owner_pid ?? 0, row.owner_started_at ?? 0) { continue }
+        if hermes.agent.Past.from_record(row.subagent_id, row.document) is .Some(past) { let _ = rewrite(p, row, past, .Resumable) }
+    }
+}
+
+/// A start that was refused: it may be tried again, or it never works.
+priv fn refuse_resume(p: LedgerPlace, id: str, why: str, later: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    for _ in 0..3 {
+        let row = subagent_row(p, id) ?? return
+        if row.state != .Claimed && row.state != .Resumable { return }
+        let past = hermes.agent.Past.from_record(id, row.document) ?? return
+        past.again.promised = true
+        if later { past.again.attempts = past.again.attempts.saturating_sub(1) } else { past.again.off = "automatic continue refused: ${hermes.core.clip(why, 400)}" }
+        if rewrite(p, row, past, .Resumable) { return }
+    }
+}
+
+/// Tells the chat once that a subagent does not go on. Its row names no program, so the gateway brings it like what an
+/// earlier one owes.
+priv fn give_up_work(p: LedgerPlace, row: hermes.store.SubagentRecord, past: hermes.agent.Past, why: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if unit_row(p, past.again.unit) is .Some(unit) {
+        let log = hermes.core.text_or(hermes.core.at(unit.task, "task_transcripts") ?? .Null, "${past.again.index}", "")
+        let tail = if log.is_empty() { "" } else { hide_keys(log_tail(log), p.keys) }
+        let event = hermes.agent.given_up(unit.task, unit.session_id, past, why, tail)
+        let id = hermes.agent.given_up_id(past)
+        let task = hermes.core.Obj.new()
+        for key in [CHAT_FACT, "goal", "goals"] { if hermes.core.at(unit.task, key) is .Some(v) { task.put(key, v) } }
+        let next = hermes.store.Delegation { id: id.clone(), origin: "gateway", session_id: unit.session_id.clone(), parent: .Some(unit.session_id.clone()), pid: 0, started: 0, task: task.done() }
+        with_ledger(p, ()) { mut db =>
+            let _: Option<()> = try hermes.store.dispatch(mut db, [next.clone()])
+            let _: Option<bool> = try hermes.store.complete_delegation(mut db, id, "failed", event, event)
+        }
+    }
+    let over = past.clone()
+    over.again.gave_up = why.clone()
+    let _ = rewrite(p, row, over, row.state)
+}

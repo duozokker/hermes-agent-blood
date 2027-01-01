@@ -73,9 +73,9 @@ There is no SMS and no Feishu adapter in this tree (`ls plugins/platforms` shows
 - [x] PLT-010 After exhausted network retries the user gets the `gateway.notify.delivery_failed_retry` notice, except when rate limited (base.py:3440-3470)
 - [x] PLT-011 A non-network send failure retries once as plain text prefixed by `gateway.notify.plain_fallback_prefix`, content cut to 3500 chars; never after a partial split delivery (base.py:3470-3525)
 - [x] PLT-012 Text debounce batching: consecutive inbound texts per session+sender are merged and flushed after `text_batch_delay_seconds`, or `text_batch_split_delay_seconds` when the last chunk is near the platform split size (base.py:2300-2388)
-- [ ] PLT-013 A follow-up arriving while a session is busy merges photo bursts/albums into one queued event; busy text debounce 0.35s, hard cap 1.0s (base.py:110-111, 1609-1652) (open, gateway: a busy chat does not merge photo bursts or debounce text yet)
+- [x] PLT-013 A follow-up arriving while a session is busy merges photo bursts/albums into one queued event; busy text debounce 0.35s, hard cap 1.0s (base.py:110-111, 1609-1652) — the gateway does it for every platform; tests `what one sender sends in one go while a turn runs becomes one turn`, `a voice message interrupts like words and is left for its own turn to hear, a photo waits`
 - [x] PLT-014 `display.ephemeral_system_ttl` (default 0 = off) auto-deletes system notices only on adapters that implement delete (base.py:2516-2545, 3307-3319) — test `replies about the gateway delete themselves after the time in the settings, once, and by default never`
-- [ ] PLT-015 Typing is refreshed every 2.0s, each call bounded to <=1.5s, paused during approval waits and stopped on completion (base.py:3120-3190) (the gateway refreshes every 2 s and stops at an approval or at the end; not every adapter bounds one call to 1.5 s)
+- [x] PLT-015 Typing is refreshed every 2.0s, each call bounded to <=1.5s, paused during approval waits and stopped on completion (base.py:3120-3190) — the gateway bounds every call; test `a typing hint that hangs is given up, and the next chat gets its own`
 - [x] PLT-016 Reaction lifecycle for adapters that opt in: remove in-progress emoji then add success/failure emoji; cancelled turns get none (base.py:3253-3272) (on Telegram a cancelled turn clears the reaction, as upstream's adapter does; test: telegram/rules_tests.blood)
 - [x] PLT-017 `MEDIA:<path>` tags in replies are extracted (quoted/backticked paths allowed), deduplicated, stripped from text; tags inside code fences, inline code, blockquotes and JSON string values are ignored (base.py:3040-3078, 2997-3038)
 - [x] PLT-018 `[[audio_as_voice]]` marks audio files as voice notes; `[[as_document]]` forces document upload; both removed from text (base.py:3040-3050)
@@ -99,7 +99,7 @@ There is no SMS and no Feishu adapter in this tree (`ls plugins/platforms` shows
 - [x] PLT-036 Adapters without buttons answer slash confirmations by text `/approve`, `/always`, `/cancel` (base.py:2664-2672)
 - [x] PLT-037 `channel_prompts` per channel id then parent id; `channel_skill_bindings` entries `{id, skills|skill}` exact id first (base.py:1662-1696)
 - [x] PLT-038 Proxy resolution per platform env var then HTTPS_PROXY/HTTP_PROXY/ALL_PROXY with NO_PROXY honoured; SOCKS supported (base.py:322-457) (the gateway installs the tunnel for each channel)
-- [ ] PLT-039 Env credentials enable a platform through declarative steps; `<PLATFORM>_HOME_CHANNEL[_NAME|_THREAD_ID]` set the home channel (default name "Home"); `*_REPLY_TO_MODE` in `off|first|all` (gateway/platform_env.py:90-125) (the `_HOME_CHANNEL_NAME` variables have no reader)
+- [x] PLT-039 Env credentials enable a platform through declarative steps; `<PLATFORM>_HOME_CHANNEL[_NAME|_THREAD_ID]` set the home channel (default name "Home"); `*_REPLY_TO_MODE` in `off|first|all` (gateway/platform_env.py:90-125) — the name of a home channel is read by the session context; test `the context names every channel in a fixed order, the home channels and …`
 - [x] PLT-040 YAML platform keys are bridged to env only when the env var is unset (env wins over YAML) (gateway/platforms/_shared.py:146-171, 692-710)
 
 ### 3.2 Telegram
@@ -120,7 +120,7 @@ Transport and connection
 - [x] PLT-053 Updates run concurrently across chats (default 32, `extra.max_concurrent_updates`), FIFO within a chat (tg/update_admission.py:29,225, tg/adapter.py:2971-2974) (tests: telegram/rules_tests.blood (webhook and pace, slow file))
 - [x] PLT-054 Network error ladder: 5s*2^n capped 60s, 10 attempts, then retryable fatal so the gateway rebuilds the adapter; a confirmed polling stall skips the ladder (tg/adapter.py:1909-1980) (no separate stall detector: every poll has its own deadline; test: telegram/topics_tests.blood)
 - [x] PLT-055 409 polling conflict: 5 retries waiting 10+10n s, then fatal `telegram_polling_conflict` (retryable) with "another process is using the same bot token" text (tg/adapter.py:2212-2303)
-- [ ] PLT-056 Watchdogs: heartbeat `getMe` every 90s (15s timeout), no getUpdates round trip for 150s = stall, pending updates not consumed twice = recovery, stopped updater twice = recovery (tg/adapter.py:364-381, 1981-2150) (open: each `getUpdates` has its own deadline; the 90 s `getMe` heartbeat and the stall counters are not ported)
+- [x] PLT-056 Watchdogs: heartbeat `getMe` every 90s (15s timeout), no getUpdates round trip for 150s = stall, pending updates not consumed twice = recovery, stopped updater twice = recovery (tg/adapter.py:364-381, 1981-2150) — tests `a line that answers nothing and a desk that finishes nothing are told apart from a busy one`, `messages that keep waiting at Telegram end listen after a second look, so that the gateway connects anew`
 - [x] PLT-057 While degraded `send` fails with `send_path_degraded` (retryable) (tg/adapter.py:3391-3393) (a failed request for updates holds sends until one gets through)
 - [x] PLT-058 Inbound events held during teardown are re-dispatched by the replacement adapter, not lost (tg/telegram_held_inbound.py, tg/adapter.py:5959-6004)
 
@@ -140,7 +140,7 @@ Outbound text
 - [x] PLT-071 Partial split failure reports `partial_overflow` and resume sends only the undelivered tail (tg/adapter.py:3465-3506)
 - [x] PLT-072 Silent delivery: `notifications` mode `important` (default) sets `disable_notification` except final replies/approvals; `all` always notifies; `HERMES_TELEGRAM_NOTIFICATIONS` / `display.platforms.telegram.notifications` (tg/telegram_outbound.py:31-55)
 - [x] PLT-073 `extra.disable_link_previews` sets `link_preview_options.is_disabled` (tg/adapter.py:1155-1163)
-- [ ] PLT-074 Status bubbles: one message per `(chat,status_key)` edited in place (cap 2000) (tg/telegram_status.py, tg/adapter.py:417) (open: the gateway sends no keyed status bubbles to adapters)
+- [x] PLT-074 Status bubbles: one message per `(chat,status_key)` edited in place (cap 2000) — the gateway keeps the keys, for every platform that can change a message; test `a status line replaces the one before it where messages can change, and each turn has its own`
 
 Rich messages, edits, drafts
 - [x] PLT-075 Opt-in `extra.rich_messages`: `sendRichMessage` (raw markdown, 32768 cap, `reply_parameters`) only for tables, task lists, `<details>`, `$$` math; CJK skipped unless `allow_cjk_rich_messages`; math inside `<details>` skipped; capability errors latch it off; transient errors are not resent as legacy (tg/adapter.py:1165-1420, tg/rich_parts.py:203-233)
@@ -160,7 +160,7 @@ Media
 - [x] PLT-085 Voice: `.ogg/.opus` -> `sendVoice`, `.mp3/.m4a` -> `sendAudio` (with title/performer/cover), other audio -> document; `[[audio_as_voice]]` transcodes to Opus; duration probed (tg/adapter.py:4832-4890, tg/telegram_audio_meta.py)
 - [x] PLT-086 Video: `sendVideo` with probed width/height/duration and JPEG thumbnail (tg/adapter.py:4970-5002)
 - [x] PLT-087 Captions cut to 1024; voice captions rendered MarkdownV2 with plain fallback (tg/adapter.py:4793-4830)
-- [ ] PLT-088 Media upload budgets: read 60s, total 300s widened by file size; retried only when provably unsent; flood refusals are re-sent after the window from a private copy (tg/adapter.py:384-397, tg/telegram_media_budget.py, tg/telegram_media_retry.py, tg/telegram_media_flood.py:40-210) (open: an upload gets 60 s plus its size at 100 kB/s; the 300 s floor, the retry of unsent uploads and the re-send after a flood wait are not ported)
+- [x] PLT-088 Media upload budgets: read 60s, total 300s widened by file size; retried only when provably unsent; flood refusals are re-sent after the window from a private copy (tg/adapter.py:384-397, tg/telegram_media_budget.py, tg/telegram_media_retry.py, tg/telegram_media_flood.py:40-210) — test `files in a flood wait go up after it from a copy of their own, and only then does the chat hear of a lost one`
 - [x] PLT-089 Inbound photos/voice/audio/video/video_note/documents/stickers are cached locally; getFile cap 20MB (2GB with `base_url`) with a note to the agent for oversize; download retried after 2s,5s (tg/adapter.py:6121-6252, 605, tg/telegram_media_fetch.py:22-106)
 - [x] PLT-090 Image documents take the photo path; text documents <=100KB are inlined as `[Content of <name>]:` unless the caption is a command (tg/adapter.py:6121-6197)
 - [x] PLT-091 Stickers: static ones described by vision and cached by `file_unique_id`; animated/video get an emoji placeholder (tg/adapter.py:6261-6293)
@@ -182,7 +182,7 @@ Group gating, topics, auth
 - [x] PLT-105 `extra.dm_topics[{chat_id,topics:[{name,thread_id,skill,...}]}]` creates private-chat topics (`createForumTopic`), persists `thread_id` to config.yaml, hot-reloads; topic `skill` auto-loads (tg/adapter.py:2314-2480, 6295-6348)
 - [x] PLT-106 `extra.group_topics` binds skills to forum topics by `thread_id` (list or legacy map) (tg/adapter.py:6350-6390)
 - [x] PLT-107 Forum General topic is thread "1" inbound and sent without `message_thread_id`; reply-UI anchors are not threads (tg/adapter.py:5325-5352, 923-990)
-- [ ] PLT-108 A thread-less opener of a client-created DM topic is routed into it; `extra.ignore_root_dm`, `disable_topic_auto_rename`, `dm_topic_auto_transfer` (tg/telegram_topic_routing.py, tg/telegram_topic_transfer.py) (open: the adapter side is done and tested and the gateway renames threads; it does not implement `Access.last_topic`, which the auto transfer needs)
+- [x] PLT-108 A thread-less opener of a client-created DM topic is routed into it; `extra.ignore_root_dm`, `disable_topic_auto_rename`, `dm_topic_auto_transfer` (tg/telegram_topic_routing.py, tg/telegram_topic_transfer.py) — `Access.last_topic` comes from the gateway; packages/gateway/topic_mode_tests.blood, packages/platforms/telegram/lobby_tests.blood
 - [x] PLT-109 `createForumTopic` backs CLI→Telegram handoff; topic rename supported (tg/adapter.py:2314-2406)
 
 Commands, buttons
@@ -190,18 +190,18 @@ Commands, buttons
 - [x] PLT-111 Inline mode picker `@bot <query>`: 50 per page, cache 10s personal, unauthorized get nothing; tapping sends `/cmd args` (tg/inline_picker.py, tg/adapter.py:4257-4302)
 - [x] PLT-112 Exec approval: HTML card, inline buttons two per row, `callback_data` `ea:<choice>:<id>`; actor check; card edited to resolved/expired; typing resumes (tg/adapter.py:3861-3881, 4377-4421) (the card is MarkdownV2, not HTML; tests: telegram/flow_tests.blood, gateway/approvers_tests.blood)
 - [x] PLT-113 Slash confirm buttons `sc:once|always|cancel:<confirm_id>` (tg/adapter.py:3883-3899, 4423-4475)
-- [ ] PLT-114 Clarify: numbered list in body, buttons `cl:<id>:<idx>` + "Other" `cl:<id>:other` (64-byte limit); multi-select toggles + Send; typed answer mode (tg/adapter.py:3901-3922, 4477-4532, tg/telegram_clarify_multi.py) (Open: multi-select is not ported; the rest works.)
-- [ ] PLT-115 Model picker `mp:/mpg:/mpv:/mm:/mc:/mb/mx/mg:` provider→model, 10 providers/8 models per page, expensive-model confirm; choice picker `cp:<i>`; only opener/admin may tap; stale cards answer "expired" (tg/adapter.py:3932-4236, 4322-4366) (open: the gateway offers no model or choice picker)
-- [ ] PLT-116 Update prompt `update_prompt:y|n:<id>` writes `$HERMES_HOME/.update_response` (tg/adapter.py:3811-3830, 4534-4574) (open: there is no update prompt to answer)
-- [ ] PLT-117 `gt:<verb>:<arg>` buttons run `$HERMES_HOME/scripts/gmail-triage/*.sh` (60s) for send/archive/draft/spam/mute/trust/vip verbs (tg/adapter.py:4576-4628) (open: not ported)
+- [x] PLT-114 Clarify: numbered list in body, buttons `cl:<id>:<idx>` + "Other" `cl:<id>:other` (64-byte limit); multi-select toggles + Send; typed answer mode (tg/adapter.py:3901-3922, 4477-4532, tg/telegram_clarify_multi.py) — tests `several answers are ticked on the card and sent together, and a tick nobody can see is none`, `typed words to ticks: a list answers, a wrong one leaves it open, after Other everything is the answer`
+- [x] PLT-115 Model picker `mp:/mpg:/mpv:/mm:/mc:/mb/mx/mg:` provider→model, 10 providers/8 models per page, expensive-model confirm; choice picker `cp:<i>`; only opener/admin may tap; stale cards answer "expired" (tg/adapter.py:3932-4236, 4322-4366) — packages/gateway/picker_tests.blood; test `a dear model, one that trains on the data and a change in a long conversation are asked about, typed and in the menu`
+- [ ] PLT-116 Update prompt `update_prompt:y|n:<id>` writes `$HERMES_HOME/.update_response` (tg/adapter.py:3811-3830, 4534-4574) <!-- void: see GWY-112: nothing waits for an answer to an update -->
+- [x] PLT-117 `gt:<verb>:<arg>` buttons run `$HERMES_HOME/scripts/gmail-triage/*.sh` (60s) for send/archive/draft/spam/mute/trust/vip verbs (tg/adapter.py:4576-4628) — Tests `a button below a mail runs the script of its owner and says what came of it` (packages/gateway/triage_tests.blood), `a button below a mail is handed on as it is, and the mail keeps its links and the buttons about its sender` (packages/platforms/telegram/flow_tests.blood)
 - [x] PLT-118 Every callback is answered, authorised, and unknown data acked (tg/adapter.py:4312-4366)
 - [ ] PLT-119 Vault one-time-code prompt: ForceReply card, the reply is deleted and never logged or turned into chat (tg/telegram_vault_code.py) (open: there is no vault code prompt)
-- [ ] PLT-120 Plugin PTB handlers register before core handlers; `gateway_platform_event` hook gets reaction and edit events (tg/adapter.py:2570-2700, 2716-2760) (open: Python handlers cannot run (D3); the gateway fires no `gateway_platform_event` hook)
+- [x] PLT-120 Plugin PTB handlers register before core handlers; `gateway_platform_event` hook gets reaction and edit events (tg/adapter.py:2570-2700, 2716-2760) — Python handlers cannot run (D3); the hook: tests `reactions and edits are events for plugins, in upstream's words`, `what happens in a chat reaches the plugins that listen, never a turn, and not from people without access`
 
 Standalone send and setup
-- [ ] PLT-121 `hermes send`/cron without a gateway: same request builder, MarkdownV2/rich, media by extension, caption when one captionable file and text <=1024, albums, thread 1 omitted, `MEDIA:` only-empty error "No deliverable text or media remained after processing MEDIA tags", secrets redacted in errors (tg/standalone.py:23-491) (open: `hermes send` uses the gateway's adapter; a single file does not take the text as its caption)
+- [x] PLT-121 `hermes send`/cron without a gateway: same request builder, MarkdownV2/rich, media by extension, caption when one captionable file and text <=1024, albums, thread 1 omitted, `MEDIA:` only-empty error "No deliverable text or media remained after processing MEDIA tags", secrets redacted in errors (tg/standalone.py:23-491) — `hermes send` uses the gateway's adapter; test `on Telegram one file takes the words of its message below it, and the conversation keeps them` (app/send_tests.blood)
 - [x] PLT-122 Target syntax for `send_message` (`chat_id[:thread_id]`, @username)
-- [ ] PLT-123 Setup: choose automatic (QR managed bot via `https://setup.hermes-agent.nousresearch.com`, override `TELEGRAM_ONBOARDING_URL`, 180s/2s poll) or paste token matching `^\d+:[A-Za-z0-9_-]{30,}$`; prompts allowlist and home channel (hermes_cli/setup_platforms.py:101-198, hermes_cli/telegram_managed_bot.py:17-150) (open: pasting a token works; the automatic set-up over a QR code is not ported)
+- [ ] PLT-123 Setup: choose automatic (QR managed bot via `https://setup.hermes-agent.nousresearch.com`, override `TELEGRAM_ONBOARDING_URL`, 180s/2s poll) or paste token matching `^\d+:[A-Za-z0-9_-]{30,}$`; prompts allowlist and home channel (hermes_cli/setup_platforms.py:101-198, hermes_cli/telegram_managed_bot.py:17-150) <!-- void: D11: the automatic way goes through the hosted service of Nous Research; pasting a token works, and the setup asks for it -->
 - [x] PLT-124 YAML `telegram:` keys (`require_mention, mention_patterns, reactions, proxy_url, reply_to_mode, allow_from, group_allow_from, group_allowed_chats, …`) bridge to env/extra, env wins (tg/adapter.py:6575-6650) (test: telegram/rules_tests.blood)
 - [x] PLT-125 Platform hint text for the system prompt, byte-exact (tg/adapter_hint.py)
 - [x] PLT-126 Display defaults: tier high, `tool_progress` off, `busy_ack_detail` false (tg/adapter.py:6652-6671)
@@ -231,7 +231,7 @@ Ingress policy
 - [x] PLT-144 Participated threads persisted (ThreadParticipationTracker) (dc/adapter.py:765-767, gateway/platforms/helpers.py:456-542)
 - [x] PLT-145 `auto_thread` default true: a mention in a text channel creates a thread (name = message minus mentions, 80 chars, "..."), excluding `no_thread_channels`, replies, voice-linked, free-response (unless `free_response_auto_thread`); failure posts an error and runs no turn (dc/adapter.py:5468-5508, 4723-4783)
 - [x] PLT-146 Auto-thread renamed once to the LLM session title only if still the placeholder; the pinned chat name keeps the old name (dc/adapter.py:4785-4836, dc/adapter_thread_titles.py)
-- [ ] PLT-147 `history_backfill` default true, `history_backfill_limit` 50: prepend `[Recent channel messages]` since the bot's last message (mention-gated, threads, replies); status/lifecycle messages excluded and tracked in `discord_nonconversational_messages.json` (dc/adapter.py:4470-4633, 441-535) (history and the tracked file work for status lines the adapter recognises; `Target.status` marks such a send; the gateway does not set it yet)
+- [x] PLT-147 `history_backfill` default true, `history_backfill_limit` 50: prepend `[Recent channel messages]` since the bot's last message (mention-gated, threads, replies); status/lifecycle messages excluded and tracked in `discord_nonconversational_messages.json` (dc/adapter.py:4470-4633, 441-535) — the gateway marks its status lines; packages/platforms/discord/recovery.blood with its tests, `a status line replaces the one before it where messages can change, and each turn has its own`
 - [x] PLT-148 Bare mention with nothing else is dropped unless backfill has context; empty text becomes "(The user sent a message with no text content)" (dc/adapter.py:5574-5585)
 - [x] PLT-149 Forwarded-message snapshots supply text/attachments with inert mentions; replied-to files join the turn (own bot audio excluded); others' files are path-noted, never inlined (dc/adapter.py:5421-5434, dc/adapter_media.py:31-52)
 - [x] PLT-150 Text batching 0.6s, split 2.0s (`HERMES_DISCORD_TEXT_BATCH_DELAY_SECONDS`, `..._SPLIT_DELAY_SECONDS`) (dc/adapter.py:737-738, 5623-5638)
@@ -260,18 +260,18 @@ Slash commands and components
 - [x] PLT-167 Remaining gateway registry and plugin commands auto-added up to 99, plus one `/skill name args` with autocomplete (25 results, empty for unauthorized) (dc/adapter.py:3861-4081)
 - [x] PLT-168 Command sync policy safe (default)/bulk/off; safe diffs per command, 4.5s between mutations, fingerprint and rate-limit state in `$HERMES_HOME/gateway/discord_command_sync_state.json` (dc/adapter.py:1646-1878, 2466-2476, dc/adapter_command_sync.py)
 - [x] PLT-169 `DISCORD_HIDE_SLASH_COMMANDS` sets default_member_permissions=0 (dc/adapter.py:3943-3968)
-- [ ] PLT-170 Slash invocations pass the same gates as messages; rejection is ephemeral and admins are alerted cross-platform (dc/adapter_slash_auth.py, dc/adapter.py:3487-3615) (open: the gates and the private refusal are there; no alert goes to the operator's other platforms)
+- [x] PLT-170 Slash invocations pass the same gates as messages; rejection is ephemeral and admins are alerted cross-platform (dc/adapter_slash_auth.py, dc/adapter.py:3487-3615) — test `a refused command is told to the owner: on Telegram first, on Slack when that surely did not arrive, never elsewhere`
 - [x] PLT-171 `/thread name [message] [auto_archive_duration 60|1440|4320|10080]`, seed-message fallback; starter text runs a turn in the thread (dc/adapter.py:4139-4190, 4670-4719)
 - [x] PLT-172 Exec approval: content card + orange embed, buttons per choice; optional `approval_mentions`; admin-only when `require_admin_for_exec_approval` + `allow_admin_from` (fails closed); card retired when settled elsewhere (dc/adapter.py:4909-5024, dc/adapter_exec_approval_view.py, dc/adapter_config_readers.py:56-75)
-- [ ] PLT-173 Component auth: allowlist/role (live-refreshed); some views restricted to opener (dc/adapter_component_auth.py, dc/adapter.py:5647-5745) (open: who may press is tested; the lists are not read again while the gateway runs)
-- [ ] PLT-174 View timeout `approvals.discord_prompt_timeout` 300s (min 30) for confirm/update/clarify; pickers 120s (dc/adapter_config_readers.py:30-55, dc/adapter.py:5751-6096) (open: the timeout of confirm, update and clarify cards works; there are no pickers (PLT-176))
+- [x] PLT-173 Component auth: allowlist/role (live-refreshed); some views restricted to opener (dc/adapter_component_auth.py, dc/adapter.py:5647-5745) — a change of the lists connects that bot again, which then reads them (tests `a bot is connected again when the people or roles that may press its buttons change, and only that bot`, app/live_settings_tests.blood); who opened a menu: `a press on a card asks again who may use the command`
+- [x] PLT-174 View timeout `approvals.discord_prompt_timeout` 300s (min 30) for confirm/update/clarify; pickers 120s (dc/adapter_config_readers.py:30-55, dc/adapter.py:5751-6096) — menus end after two minutes; tests `a press on a card asks again who may use the command`, `a question nobody answers is closed`
 - [x] PLT-175 Clarify buttons `clarify:<id>:<idx|other>` (max 24 + Other), numbered full text in content when labels >40 cols (dc/adapter.py:5044-5100, 6078-6100)
-- [ ] PLT-176 Slash confirm, update yes/no, provider->model select-menu picker (25 options/menu), flat choice picker (dc/adapter.py:5026-5169, 5746-6077) (open: pickers are not offered by the gateway)
+- [x] PLT-176 Slash confirm, update yes/no, provider->model select-menu picker (25 options/menu), flat choice picker (dc/adapter.py:5026-5169, 5746-6077) — packages/gateway/picker_tests.blood, `a question nobody answers is closed`
 - [ ] PLT-177 Vault one-time-code view/modal (dc/adapter_vault_code.py) (open: there is no vault code prompt)
 - [x] PLT-178 Handoff thread under a text/forum channel, auto-archive 1440; none for DMs/voice/threads (dc/adapter.py:4838-4889)
 
 Events and voice
-- [ ] PLT-179 `gateway_platform_event` for message edit/delete, thread create/update when subscribed (dc/adapter.py:1221-1363) (open: the gateway fires no `gateway_platform_event` hook)
+- [x] PLT-179 `gateway_platform_event` for message edit/delete, thread create/update when subscribed (dc/adapter.py:1221-1363) — tests `edits, deletions and threads are events for plugins, in upstream's words`, `what happens in a chat reaches the plugins that listen, never a turn, and not from people without access`
 - [ ] PLT-180 `/voice join|channel|leave|on|tts|off|status`: join the caller's voice channel, bind transcripts to the text channel, auto-leave on inactivity (dc/adapter.py:3060-3300) (open: Blood has no Opus codec and no DAVE/MLS, so no live voice channel)
 - [ ] PLT-181 Voice receive: RTP transport decrypt + DAVE E2EE, Opus per SSRC, utterance ends after 1.5s silence (min 0.5s), allowlisted speakers only, STT, Whisper hallucinations dropped (dc/voice/receiver.py:36-60, dc/adapter.py:3301-3388) (open: needs Opus and DAVE/MLS, which Blood lacks)
 - [ ] PLT-182 Outgoing 48kHz stereo 20ms mixer: ambient bed, ducked speech, ack phrases (`voice_fx.*`) (dc/voice_mixer.py, dc/adapter.py:2839-3057) (open: needs an Opus encoder, which Blood lacks)
@@ -281,7 +281,7 @@ Events and voice
 Config and setup
 - [x] PLT-185 YAML `discord:` keys bridge into extra/env: `allow_from, allowed_roles, allow_all_users, allow_bots, approval_mentions, free_response_channels, require_mention, auto_thread, free_response_auto_thread, reactions, missed_message_backfill, ignored_channels, allowed_channels, no_thread_channels, history_backfill(_limit), allow_mentions, reply_to_mode, websocket_*` (YAML `off` -> "off") (dc/adapter.py:6440-6540)
 - [x] PLT-186 Setup wizard: verify token via `GET /applications/@me` (3 tries), check Message Content intent, print invite URL with permission bits, prompt allowlist and home channel (dc/onboarding.py:18-294)
-- [ ] PLT-187 Env `DISCORD_HOME_CHANNEL[_NAME|_THREAD_ID]`, `DISCORD_REPLY_TO_MODE` (dc/gateway_env.py) (`_NAME` has no reader: the session context lists no home channels yet)
+- [x] PLT-187 Env `DISCORD_HOME_CHANNEL[_NAME|_THREAD_ID]`, `DISCORD_REPLY_TO_MODE` (dc/gateway_env.py) — the name is read by the session context (PLT-039)
 - [x] PLT-188 Platform hint text for the system prompt, byte-exact (dc/adapter_hint.py)
 
 ### 3.4 Slack (`sl/` = `plugins/platforms/slack/`)
@@ -290,7 +290,7 @@ Transport, lifecycle
 - [x] PLT-189 Socket Mode (WebSocket via `apps.connections.open`) + Web API; `SLACK_BOT_TOKEN` (xoxb) and `SLACK_APP_TOKEN` (xapp) required, missing is fatal non-retryable `missing_<env>`; lock `slack-app-token` (sl/adapter.py:1772-1851, 1269-1278)
 - [x] PLT-190 Several workspaces: bot token is a comma list or token file entries, each `auth.test`ed; events routed by team id, unknown workspace ignored (sl/adapter.py:6700-6733, 1750-1771, 4602-4607)
 - [x] PLT-191 Connect warnings: missing `mpim:history` scope; a user token (xoxp) instead of bot token (sl/adapter.py:1547-1605)
-- [ ] PLT-192 Socket watchdog every 15s: restart on dead task, disconnected transport, or ping/pong older than 4x interval (60s first-ping grace) (sl/adapter.py:1064-1068, 1319-1423) (open: the socket pings every 15 s and gives a pong 60 s; no test drives a dead line into a reconnect)
+- [x] PLT-192 Socket watchdog every 15s: restart on dead task, disconnected transport, or ping/pong older than 4x interval (60s first-ping grace) — test `a Slack line that answers no ping any more is made anew`
 - [x] PLT-193 Proxy from generic env/`NO_PROXY` for slack.com, files.slack.com, wss-primary.slack.com (sl/adapter.py:899-917)
 
 Inbound
@@ -343,32 +343,32 @@ Slash commands, interactivity, setup
 ### 3.5 WhatsApp (bridge) (`wa/` = `plugins/platforms/whatsapp/`, `br/` = `scripts/whatsapp-bridge/`, `wc` = `gateway/platforms/whatsapp_common.py`)
 
 Bridge process and lifecycle
-PLT-241..254 describe upstream's Node bridge, which the port does not contain (D17): they stay open. The adapter's side of the loopback HTTP calls is exercised against a fake bridge in `packages/platforms/whatsapp/bridge_tests.blood`.
+PLT-241..254 describe upstream's Node bridge, which the port does not contain (D17): they are void. The adapter's side of the loopback HTTP calls is exercised against a fake bridge in `packages/platforms/whatsapp/bridge_tests.blood`.
 
 - [x] PLT-235 Adapter spawns `node bridge.js --port <bridge_port=3000> --session <dir> --mode <self-chat|bot>` and talks HTTP on 127.0.0.1; enabled by `WHATSAPP_ENABLED` (wa/adapter.py:1083-1105, 682-716) (a configured `bridge_script` is started; the bridge itself is not part of the port, D17)
 - [x] PLT-236 Fatal codes: `whatsapp_node_missing`, `whatsapp_node_probe_timeout`, `whatsapp_bridge_missing`, `whatsapp_not_paired` (no creds.json), `whatsapp_aiohttp_missing`, `whatsapp_web_version_invalid`, `whatsapp_bridge_conflict|foreign_session|unresponsive|exited`, `whatsapp_passkey_required` (wa/adapter.py:897-1000, 1035-1145) (`whatsapp_node_probe_timeout` and `whatsapp_aiohttp_missing` are about Python and do not exist here)
 - [ ] PLT-237 Session lock; pidfile and env fingerprint; a healthy own bridge is reused unless script hash, package hash, receipts or env changed; a foreign or silent port holder is never killed (wa/adapter.py:137-262, 296-325, 804-858, 1117-1145) (lock and reuse of a proven bridge are there; no pidfile, script hashes or environment fingerprint)
-- [ ] PLT-238 Bridge dependencies installed with npm on demand; log at `<session>/../bridge.log`, rotated at 5MiB, owner-only (wa/adapter.py:284-295, 731-779, 1079-1094) (the port installs no npm packages)
-- [ ] PLT-239 Health wait: 15x1s for HTTP, then connection; dead process reported with exit code (wa/adapter.py:897-950) (health wait and exit code are there; no test of the 15 s and 30 s limits)
-- [ ] PLT-240 Secondary profiles need a distinct `extra.bridge_port` (wa/bridge_ownership.py, wa/adapter.py:1025-1042) (open: the port is read from the settings or the profile's `bridge_port` file; a second profile without one is not refused)
+- [ ] PLT-238 Bridge dependencies installed with npm on demand; log at `<session>/../bridge.log`, rotated at 5MiB, owner-only (wa/adapter.py:284-295, 731-779, 1079-1094) (the port installs no npm packages) <!-- void: D17: this port installs no npm packages -->
+- [x] PLT-239 Health wait: 15x1s for HTTP, then connection; dead process reported with exit code (wa/adapter.py:897-950) (health wait and exit code are there; no test of the 15 s and 30 s limits) — Test `a bridge that does not answer is given 15 seconds, one that finds no line to WhatsApp 30` (packages/platforms/whatsapp/bridge_tests.blood)
+- [x] PLT-240 Secondary profiles need a distinct `extra.bridge_port` (wa/bridge_ownership.py, wa/adapter.py:1025-1042) — a second profile gets a free port and keeps it instead of being refused; test `a second profile of one gateway gets a bridge port of its own and keeps it`
 
 Bridge HTTP API (br/bridge.js)
-- [ ] PLT-241 Binds 127.0.0.1; rejects non-loopback Host (400) (br/bridge.js:954-981, 1335)
-- [ ] PLT-242 `GET /auth-proof` with `X-Hermes-Bridge-Challenge` returns `authProof` = HMAC-SHA256(token, nonce); client proves listener before sending `Authorization: Bearer`; all other routes 401 without it; token in `<session>/.bridge-token`, env `HERMES_WHATSAPP_BRIDGE_TOKEN`, rotated per spawn (br/bridge.js:983-996, br/bridge_auth.js, wa/adapter.py:427-541)
-- [ ] PLT-243 `GET /messages` drains queued inbound + delivery-status + session_health events (inbound queue max 100) (br/bridge.js:297, 998-1003)
-- [ ] PLT-244 `POST /send {chatId,message,replyTo,mentions}` -> `{success,messageId,messageIds}`; chunks 4096 (`WHATSAPP_MAX_MESSAGE_LENGTH`) with 300ms delay (br/bridge.js:172-173, 1005-1043)
-- [ ] PLT-245 `POST /edit {chatId,messageId,message}`; overflow sent as new messages (br/bridge.js:1045-1077)
-- [ ] PLT-246 `POST /send-media {chatId,filePath,mediaType,caption,fileName,mentions}`: GIF->mp4 gifPlayback (ffmpeg), audio->ogg/opus ptt, else document; 404 if file missing (br/bridge.js:1079-1180)
-- [ ] PLT-247 `POST /send-poll {chatId,question,options,selectableCount}`, `/send-location {chatId,latitude,longitude,name,address}`, `/typing {chatId}`, `/read {key}`, `GET /chat/:id` (br/bridge.js:1182-1290)
-- [ ] PLT-248 `GET /health` -> status, healthy, decrypt, queueLength, uptime, scriptHash, sendReadReceipts, waVersion(+Source), versionRefusals, session, capabilities.outboundMentions (br/bridge.js:1292-1310)
-- [ ] PLT-249 All socket sends serialised with 60s timeout (`WHATSAPP_SEND_TIMEOUT_MS`) (br/bridge.js:174-210)
+- [ ] PLT-241 Binds 127.0.0.1; rejects non-loopback Host (400) (br/bridge.js:954-981, 1335) <!-- void: D17: the bridge program is not part of this port; what the port asks of it is checked against a fake bridge in `packages/platforms/whatsapp/bridge_tests.blood` -->
+- [ ] PLT-242 `GET /auth-proof` with `X-Hermes-Bridge-Challenge` returns `authProof` = HMAC-SHA256(token, nonce); client proves listener before sending `Authorization: Bearer`; all other routes 401 without it; token in `<session>/.bridge-token`, env `HERMES_WHATSAPP_BRIDGE_TOKEN`, rotated per spawn (br/bridge.js:983-996, br/bridge_auth.js, wa/adapter.py:427-541) <!-- void: D17: the bridge program is not part of this port; what the port asks of it is checked against a fake bridge in `packages/platforms/whatsapp/bridge_tests.blood` -->
+- [ ] PLT-243 `GET /messages` drains queued inbound + delivery-status + session_health events (inbound queue max 100) (br/bridge.js:297, 998-1003) <!-- void: D17: the bridge program is not part of this port; what the port asks of it is checked against a fake bridge in `packages/platforms/whatsapp/bridge_tests.blood` -->
+- [ ] PLT-244 `POST /send {chatId,message,replyTo,mentions}` -> `{success,messageId,messageIds}`; chunks 4096 (`WHATSAPP_MAX_MESSAGE_LENGTH`) with 300ms delay (br/bridge.js:172-173, 1005-1043) <!-- void: D17: the bridge program is not part of this port; what the port asks of it is checked against a fake bridge in `packages/platforms/whatsapp/bridge_tests.blood` -->
+- [ ] PLT-245 `POST /edit {chatId,messageId,message}`; overflow sent as new messages (br/bridge.js:1045-1077) <!-- void: D17: the bridge program is not part of this port; what the port asks of it is checked against a fake bridge in `packages/platforms/whatsapp/bridge_tests.blood` -->
+- [ ] PLT-246 `POST /send-media {chatId,filePath,mediaType,caption,fileName,mentions}`: GIF->mp4 gifPlayback (ffmpeg), audio->ogg/opus ptt, else document; 404 if file missing (br/bridge.js:1079-1180) <!-- void: D17: the bridge program is not part of this port; what the port asks of it is checked against a fake bridge in `packages/platforms/whatsapp/bridge_tests.blood` -->
+- [ ] PLT-247 `POST /send-poll {chatId,question,options,selectableCount}`, `/send-location {chatId,latitude,longitude,name,address}`, `/typing {chatId}`, `/read {key}`, `GET /chat/:id` (br/bridge.js:1182-1290) <!-- void: D17: the bridge program is not part of this port; what the port asks of it is checked against a fake bridge in `packages/platforms/whatsapp/bridge_tests.blood` -->
+- [ ] PLT-248 `GET /health` -> status, healthy, decrypt, queueLength, uptime, scriptHash, sendReadReceipts, waVersion(+Source), versionRefusals, session, capabilities.outboundMentions (br/bridge.js:1292-1310) <!-- void: D17: the bridge program is not part of this port; what the port asks of it is checked against a fake bridge in `packages/platforms/whatsapp/bridge_tests.blood` -->
+- [ ] PLT-249 All socket sends serialised with 60s timeout (`WHATSAPP_SEND_TIMEOUT_MS`) (br/bridge.js:174-210) <!-- void: D17: the bridge program is not part of this port; what the port asks of it is checked against a fake bridge in `packages/platforms/whatsapp/bridge_tests.blood` -->
 
 WhatsApp Web protocol behaviour (Baileys 7.0.0-rc13)
-- [ ] PLT-250 Multi-device Web protocol with multi-file auth state in the session dir; QR printed in terminal; `--pair-only`, `--pair-json` events (started, qr, connected, disconnected, error) (br/bridge.js:135-139, 512-606, 1312-1325)
-- [ ] PLT-251 Reconnect: 515 after 1s, else 3s; 405 exponential to 300s with version hint after 3; logged-out exits (br/bridge.js:548-585, br/bridge_helpers.js:808-840)
-- [ ] PLT-252 WA Web version: newest of several fetchers (15s bound, cached); pin `whatsapp.web_version` `x.y.z` / `WHATSAPP_WEB_VERSION` (br/bridge_helpers.js:773-897, wc apply_web_version_env)
-- [ ] PLT-253 Passkey pairing with local Chrome/Edge `--passkey-browser`; gateway exits code 78 on challenge before open (br/PASSKEY.md, br/passkey_*.js, br/bridge.js:137-158, 512-530)
-- [ ] PLT-254 Status-broadcast stanzas are acked (br/status_ack.js)
+- [ ] PLT-250 Multi-device Web protocol with multi-file auth state in the session dir; QR printed in terminal; `--pair-only`, `--pair-json` events (started, qr, connected, disconnected, error) (br/bridge.js:135-139, 512-606, 1312-1325) <!-- void: D17: the bridge program is not part of this port; what the port asks of it is checked against a fake bridge in `packages/platforms/whatsapp/bridge_tests.blood` -->
+- [ ] PLT-251 Reconnect: 515 after 1s, else 3s; 405 exponential to 300s with version hint after 3; logged-out exits (br/bridge.js:548-585, br/bridge_helpers.js:808-840) <!-- void: D17: the bridge program is not part of this port; what the port asks of it is checked against a fake bridge in `packages/platforms/whatsapp/bridge_tests.blood` -->
+- [ ] PLT-252 WA Web version: newest of several fetchers (15s bound, cached); pin `whatsapp.web_version` `x.y.z` / `WHATSAPP_WEB_VERSION` (br/bridge_helpers.js:773-897, wc apply_web_version_env) <!-- void: D17: the bridge program is not part of this port; what the port asks of it is checked against a fake bridge in `packages/platforms/whatsapp/bridge_tests.blood` -->
+- [ ] PLT-253 Passkey pairing with local Chrome/Edge `--passkey-browser`; gateway exits code 78 on challenge before open (br/PASSKEY.md, br/passkey_*.js, br/bridge.js:137-158, 512-530) <!-- void: D17: the bridge program is not part of this port; what the port asks of it is checked against a fake bridge in `packages/platforms/whatsapp/bridge_tests.blood` -->
+- [ ] PLT-254 Status-broadcast stanzas are acked (br/status_ack.js) <!-- void: D17: the bridge program is not part of this port; what the port asks of it is checked against a fake bridge in `packages/platforms/whatsapp/bridge_tests.blood` -->
 - [x] PLT-255 Decrypt-failure health marks the adapter degraded `whatsapp_session_desync` with re-pair text (br/session_health.js, wa/adapter.py:1436-1470) (said once as a notice; the port has no platform health field to mark)
 
 Intake, behaviour, formatting
@@ -504,7 +504,7 @@ Outbound
 ### 3.12 Email (`em/` = `plugins/platforms/email/`)
 
 - [x] PLT-361 Required `EMAIL_ADDRESS`, `EMAIL_PASSWORD`, `EMAIL_IMAP_HOST`, `EMAIL_SMTP_HOST` (blank = missing); `EMAIL_IMAP_PORT` 993, `EMAIL_SMTP_PORT` 587, `EMAIL_POLL_INTERVAL` 15, `platforms.email.*` equivalents (em/adapter.py:234-240, 497-530, 658-664)
-- [ ] PLT-362 `EMAIL_{IMAP,SMTP}_SECURITY` tls|starttls|plain (aliases; SMTP default tls on 465 else starttls); `..._TLS_VERIFY` true, off warns on non-loopback (em/adapter.py:42, 117-132, 511-515) (Adapter warning tested. The gateway reports unsupported verification opt-out and always verifies certificates.)
+- [ ] PLT-362 `EMAIL_{IMAP,SMTP}_SECURITY` tls|starttls|plain (aliases; SMTP default tls on 465 else starttls); `..._TLS_VERIFY` true, off warns on non-loopback (em/adapter.py:42, 117-132, 511-515) (Adapter warning tested. The gateway reports unsupported verification opt-out and always verifies certificates.) — open: the warning is tested; certificates are always verified, because Blood's TLS client cannot leave it out, and the gateway says so
 - [x] PLT-363 SMTP 30s; connection failure retried IPv4-only; TLS errors not retried (em/adapter.py:151-190, 576-586)
 - [x] PLT-364 IMAP `ID` sent only if advertised (name/version/vendor/support-email) (em/adapter.py:192-216)
 - [x] PLT-365 First connect marks all existing UIDs seen; reconnect restores snapshot and processes outage mail; seen set capped 2000 (em/adapter.py:535-545, 594-617)
@@ -522,7 +522,7 @@ Outbound
 ### 3.13 Google Chat (`gc/` = `plugins/platforms/google_chat/`)
 
 - [x] PLT-376 Inbound either Pub/Sub pull (`GOOGLE_CHAT_SUBSCRIPTION_NAME` = `projects/P/subscriptions/S`) or HTTP events; project from `GOOGLE_CHAT_PROJECT_ID`/`GOOGLE_CLOUD_PROJECT`/subscription, mismatch is config error (gc/adapter.py:148, 566-592)
-- [ ] PLT-377 Credentials: `service_account_json` (path or inline) -> `GOOGLE_APPLICATION_CREDENTIALS` -> ADC (refused across profiles); scopes chat.bot, pubsub; distinct error texts (gc/adapter.py:38-58, 151, 276-308, 370-382) (open: a service account by path or inline and `GOOGLE_APPLICATION_CREDENTIALS` work; Application Default Credentials are not ported)
+- [x] PLT-377 Credentials: `service_account_json` (path or inline) -> `GOOGLE_APPLICATION_CREDENTIALS` -> ADC (refused across profiles); scopes chat.bot, pubsub; distinct error texts (gc/adapter.py:38-58, 151, 276-308, 370-382) — test `Google Chat takes the login of gcloud when nothing else is set, for the gateway's own profile only, and says what is wrong`
 - [x] PLT-378 Connect: check subscription (not found / permission fatal), resolve and cache bot user id (gc/adapter.py:626-668, 700-765)
 - [x] PLT-379 Pub/Sub flow control `max_messages` 1, `max_bytes` 16MiB; reconnect full-jitter 2..120s, 10 attempts; always ack (nack only on shutdown) (gc/adapter.py:472-474, 785-830, 910-953)
 - [x] PLT-380 HTTP events: Google ID token (audience = `http_events_audience` or url; certs cached 300s) with allowed service-account emails; error codes `missing_google_bearer`, `invalid_google_bearer`, `unexpected_google_bearer_identity`, `google_chat_http_events_not_configured` (gc/adapter.py:66-112, 978-992)
@@ -537,7 +537,7 @@ Outbound
 - [x] PLT-389 Edit = patch with updateMask, truncated `…`; delete supported (gc/adapter.py:1302-1346)
 - [x] PLT-390 Clarify renders cardsV2 buttons `hermes_clarify{clarify_id,choice}` + Other; card spec schema (text, decorated text, image, buttons, selection) (gc/adapter.py:1254-1300, gc/cards.py:72-196). UNKNOWN: no handler for the card-click event found; clicks are only logged (gc/adapter.py:942-944)
 - [x] PLT-391 Native file upload needs per-user OAuth (`chat.messages.create`, redirect `http://localhost:1`, PKCE); per-sender token, legacy fallback; else notice with host path and `/setup-files` hint (gc/adapter.py:1615-1750, gc/oauth.py:40-57)
-- [ ] PLT-392 `/setup-files` status|start|revoke|<code or URL> (authorised only); CLI equivalents; private token files; user supplies client_secret.json (gc/setup_files.py:36-130, gc/oauth.py:269-430) (open: the chat command works; the CLI equivalents are not ported)
+- [x] PLT-392 `/setup-files` status|start|revoke|<code or URL> (authorised only); CLI equivalents; private token files; user supplies client_secret.json (gc/setup_files.py:36-130, gc/oauth.py:269-430) — The chat command, its private files and the user's own `client_secret.json` are tested in packages/platforms/google_chat/loopback_tests.blood. The other way in upstream is a Python script that is started by its path, no command of `hermes`
 - [x] PLT-393 Env `GOOGLE_CHAT_{HOME_CHANNEL,ALLOWED_USERS,ALLOW_ALL_USERS,MAX_MESSAGES,MAX_BYTES,BOOTSTRAP_SPACES,DEBUG_RAW,HTTP_EVENTS_*}`; wizard walkthrough; logs redact subscription/topic/SA (gc/adapter.py:173-177, 1798-1880)
 - [x] PLT-394 Standalone send with SA; chat id `spaces|users/...`, thread `spaces/X/threads/Y` (gc/adapter.py:1882-1960)
 
@@ -545,7 +545,7 @@ Outbound
 
 - [x] PLT-395 Bot Framework webhook `POST /api/messages` (port 3978, `TEAMS_PORT`/`TEAMS_HOST`, dual-stack), `GET /health` -> `ok`, body <=1MiB (tm/adapter.py:93-98, 611-660) (loopback unless a host is set; a public one only with the channel's secret; IPv4 only, no dual-stack)
 - [x] PLT-396 Credentials `TEAMS_CLIENT_ID/CLIENT_SECRET/TENANT_ID` (extra wins); fatal `MISSING_CREDENTIALS`/`MISSING_SDK`/`CONNECT_FAILED` (tm/adapter.py:368-381, 611-662) (there is no SDK to miss)
-- [ ] PLT-397 Inbound JWT validated against Entra/Bot Framework keys with limits: 4 pending, 10s body, 3 key-miss lookups per 10s with retry-after (tm/adapter.py:142-286) (open: the limit on key lookups and its retry time are tested; the cap of 4 connections and the 10 s idle window are set but untested, and there is no deadline for a whole body)
+- [x] PLT-397 Inbound JWT validated against Entra/Bot Framework keys with limits: 4 pending, 10s body, 3 key-miss lookups per 10s with retry-after (tm/adapter.py:142-286) — test `Teams takes four callers at once and gives a whole request ten seconds, however its bytes trickle in`
 - [x] PLT-398 Outbound token `login.microsoftonline.com/{tenant}/oauth2/v2.0/token` scope `https://api.botframework.com/.default`, refreshed 300s early (tm/adapter.py:107-117, 675-700)
 - [x] PLT-399 Service URL allowlist smba.trafficmanager.net / smba.infra.gov.teams.microsoft.us (https); `TEAMS_SERVICE_URL`; conversation id charset check (tm/adapter.py:100-106, 135-140, 405-440)
 - [x] PLT-400 Drop self and duplicates; `TEAMS_REQUIRE_MENTION` (false) for non-personal chats (mention entity or reply to bot); strip `<at>` tags; user = AAD object id (tm/adapter.py:601-609, 722-778)
@@ -598,7 +598,7 @@ Setup and credentials
 - [ ] PLT-437 Secrets: `PHOTON_PROJECT_ID/SECRET` in `.env`; token and project record in `auth.json` `credential_pool.photon` / `photon_project` (ph/auth.py:54-218, ph/README.md) (open: the adapter reads `photon_project` from `auth.json`; writing the records belongs to `hermes photon setup`, not ported)
 
 Sidecar lifecycle
-- [ ] PLT-438 Node>=24 sidecar, deps installed with `npm ci` (600s cap), stale deps reinstalled under lock; `PHOTON_NODE_BIN`, `PHOTON_SIDECAR_DIR` (ph/adapter.py:77, 220-415) (open: `PHOTON_NODE_BIN` and `PHOTON_SIDECAR_DIR` work; installing the sidecar and its `npm ci` are not ported)
+- [ ] PLT-438 Node>=24 sidecar, deps installed with `npm ci` (600s cap), stale deps reinstalled under lock; `PHOTON_NODE_BIN`, `PHOTON_SIDECAR_DIR` (ph/adapter.py:77, 220-415) <!-- void: D17: `PHOTON_NODE_BIN` and `PHOTON_SIDECAR_DIR` work; this port installs no sidecar -->
 - [x] PLT-439 Spawned on loopback port 8789 with random `X-Hermes-Sidecar-Token`; exits when stdin closes; ready when `POST /healthz` within 15s; reaps stale sidecar on the port; `PHOTON_SIDECAR_AUTOSTART` (ph/adapter.py:61-62, 1138-1315) (a sidecar left on the port is asked to leave with the token in the runtime record; a listener that stays is reported, never signalled)
 - [x] PLT-440 Runtime record `<home>/photon-sidecar.json` (0600: port, token, pid) lets standalone senders reuse the live sidecar; no record = cannot send (ph/adapter.py:71, 109-175, 1816-1898)
 - [x] PLT-441 Periodic `/probe`, respawn after consecutive hung probes (`PHOTON_PROBE_{INTERVAL,TIMEOUT}_SECONDS`, `PHOTON_PROBE_MAX_FAILURES`, `PHOTON_PROBE_SPACE_ID`); degraded stream exits 75 for restart (`PHOTON_STREAM_*`) (ph/adapter.py:1372-1455, ph/sidecar/index.mjs:98-270, 782-828) (the exit-75 rule lives in upstream's sidecar; the port restarts it when the stream ends and `/healthz` fails)
@@ -625,7 +625,7 @@ Outbound
 - [x] PLT-455 CLI verbs: `users get [--pubkey]`, `channels list|get`, `messages send --channel --content - [--reply-to --mention --file]`, `messages edit|delete --event`, `messages get`, `reactions add --event --emoji`; send receipt `{accepted,event_id}` (bz/adapter.py:442-460, 616-700, 822-901)
 - [x] PLT-456 Key: `BUZZ_PRIVATE_KEY` (nsec or hex) or credentials file (`BUZZ_CREDENTIALS_FILE`, `~/.config/buzz`; fields nsec, private_key_hex, private_key); never from config.yaml (bz/adapter.py:153, 339-391)
 - [x] PLT-457 Connect errors `config_missing`, `cli_missing`, `config_invalid`, `connect_failed`, `ws_auth_failed`; identity lock relay:pubkey; `BUZZ_CHANNELS` else all joined (bz/adapter.py:616-704)
-- [ ] PLT-458 `transport` auto|websocket|poll; WebSocket NIP-42 AUTH (kind 22242, BIP340 Schnorr, optional auth tag), 20s; ping 20s, max 2MB, idle 300s; backoff 1-30s, marks degraded (bz/adapter.py:143-151, 976-1034, 1106-1183, bz/nostr_auth.py) (open: the WebSocket, its sign-in, limits and backoff are done and tested; the port keeps no health state, so nothing is marked degraded)
+- [x] PLT-458 `transport` auto|websocket|poll; WebSocket NIP-42 AUTH (kind 22242, BIP340 Schnorr, optional auth tag), 20s; ping 20s, max 2MB, idle 300s; backoff 1-30s, marks degraded (bz/adapter.py:143-151, 976-1034, 1106-1183, bz/nostr_auth.py) — A lost line is reported with the event `Line` and shown as `retrying` until it holds again: tests `the live connection: subscriptions, new chats, refused channels and broken lines` (packages/platforms/buzz/flow_tests.blood), `a channel that mends its own line is shown as trying until it holds again` (app/gateway_hub_tests.blood)
 - [x] PLT-459 REQ per channel `{kinds:[9,45001,45003],"#h":[id],since|limit:50}` + membership kind 44100 `#p` for live DM discovery; restricted channels dropped (bz/adapter.py:74-81, 1039-1104, 1185-1215)
 - [x] PLT-460 Poll mode every `BUZZ_POLL_INTERVAL` (4s, min 1), DM discovery every 5 sweeps (bz/adapter.py:99-102, 1217-1232)
 - [x] PLT-461 Per-channel cursors persisted to `channel-cursors.json` so restart replays missed messages; seen ids capped (bz/buzz_cursors.py, bz/adapter.py:1232-1333, 1588-1605)
@@ -670,7 +670,7 @@ The route surface and defaults are GWY-458 and GWY-459 in `gateway.md`; the gene
 - [x] PLT-489 Refuses to start without client_state, or on a network-reachable bind without a CIDR allowlist (msg/:139-168)
 - [x] PLT-490 `GET /health` returns `{status,platform,webhook_path,accepted,duplicates}`; resource filter is a path-prefix match with optional trailing `*` (msg/:185-190, 280-289)
 - [x] PLT-491 Prompt fallback "Microsoft Graph change notification:" JSON block; chat id `msgraph:<subscriptionId>` (msg/:302-319)
-- [ ] PLT-492 A registered plugin scheduler owns notifications; teams-pipeline selected but unloaded = acknowledged and dropped with one warning; else durably admitted to the session queue (msg/:321-391) (open: the port has no plugin scheduler for Graph notifications)
+- [x] PLT-492 A registered plugin scheduler owns notifications; teams-pipeline selected but unloaded = acknowledged and dropped with one warning; else durably admitted to the session queue (msg/:321-391) — Tests `Graph plugin ownership, single warning and retry before admission` (packages/platforms/teams/teams_tests.blood) and the queue in app/gateway_delivery_tests.blood. A scheduler would be a Python plugin (D3); the selected pipeline is acknowledged and dropped with one warning
 
 ### 3.21 Shared behaviours, continued
 
@@ -678,11 +678,11 @@ The adapter contract, default pipeline, media policy, delivery ledger, API serve
 
 - [x] PLT-493 Threads the bot joined persist in `<platform>_threads.json`, max 500 (gateway/platforms/helpers.py:456-542)
 - [x] PLT-494 Multi-chunk send reports partial overflow (delivered vs missing chunks) (gateway/platforms/helpers.py:544-565) (tests: telegram/rules_tests.blood (after a flood wait), kit_tests.blood)
-- [ ] PLT-495 Logs show ids as `h:`+10 hex HMAC with a per-install salt; phones redacted (gateway/platforms/helpers.py:616-640) (the helper is not ported; the adapters log almost no ids)
+- [x] PLT-495 Logs show ids as `h:`+10 hex HMAC with a per-install salt; phones redacted (gateway/platforms/helpers.py:616-640) — `hermes.platforms.kit.log_name`; packages/platforms/kit/log_name_tests.blood
 - [x] PLT-496 GFM tables rewritten to heading + `• header: value` bullets where unsupported (gateway/platforms/helpers.py:643-710)
 - [x] PLT-497 Replies over the chunk cap are sent as `reply-<hex8>.md` file(s), max `REPLY_FILE_MAX_BYTES` 8MiB, localised caption (gateway/platforms/helpers.py:1474-1600)
 - [x] PLT-498 Skipped or over-cap inbound attachments add a notice to the turn (gateway/platforms/helpers.py:262-279)
-- [ ] PLT-499 Per-platform config `enabled, token, api_key, home_channel, reply_to_mode (first; off|first|all), channel_overrides, gateway_restart_notification (true), typing_indicator (true), typing_status_text, extra`; unknown keys fold into extra (gateway/config.py:512-578) (read by the gateway, which has no test for the whole set)
+- [x] PLT-499 Per-platform config `enabled, token, api_key, home_channel, reply_to_mode (first; off|first|all), channel_overrides, gateway_restart_notification (true), typing_indicator (true), typing_status_text, extra`; unknown keys fold into extra (gateway/config.py:512-578) — test `every key of a platform has its place, and what is none of them belongs to the platform itself`
 
 ## 4. Wire and file formats
 

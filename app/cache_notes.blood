@@ -1,0 +1,134 @@
+/// Notes with every answer how long the provider keeps the conversation's prompt and whether the request found it, and
+/// reads the note back for `/usage` and `/context`.
+namespace hermes
+
+fn now_seconds() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1e9 }
+
+/// Kept with the session, so that the next program that opens it goes on counting. Bookkeeping never costs an answer.
+fn note_cache(target: hermes.llm.ResolvedRoute, req: hermes.core.ModelRequest, kept: Option<str>, sent: i64, reply: hermes.core.ModelReply)
+    needs { std.sys.Fs, std.sys.Stdio, hermes.core.Settings }
+{
+    let session = target.route.session
+    if target.home.is_empty() || session.is_empty() { return }
+    let db = hermes.store.open_existing(hermes.store.choose_path(target.home)) ?? return
+    defer bsqlite.Database.close(move db)
+    let before = hermes.store.cache_clock(mut db, session) ?? return
+    let state = hermes.compact.CacheState.parse(before.clock ?? "")
+    let url = target.route.base_url
+    let ceilings = hermes.core.Settings.value("prompt_caching.route_ttl_ceilings") ?? .Null
+    let ask = hermes.compact.CacheAsk {
+        provider: target.provider.clone(), base_url: hermes.llm.clean_url(url), model: target.model.clone(), ttl: kept.clone()
+        ceiling: if kept.is_some() { hermes.core.text_at(ceilings, target.provider) } else { .None }
+        all_day: target.mode == .CodexResponses && hermes.llm.wire.has_long_cache(url, target.model)
+        is_local: hermes.llm.waits_like_local(url), effort: req.effort.clone() ?? ""
+        pieces: hermes.compact.cache_pieces(req), at: sent.to_f64() / 1e9, generation: before.generation, is_replay: req.is_replay
+    }
+    let answer = hermes.compact.CacheAnswer { read: reply.usage.cache_read, write: reply.usage.cache_write, prompt: reply.usage.input, told: reply.cache.clone() }
+    if state.sample(ask, answer, session) is .Some(sample) { hermes.compact.learn_route(target.home, sample, ask.at) }
+    state.fold(ask, answer)
+    let _ = try hermes.store.save_cache_clock(mut db, session, state.encode(session))
+}
+
+/// What is known about a session's cache. `model` is the one the next request goes to, if that is known.
+struct CacheView {
+    state: hermes.compact.CacheState
+    generation: i64
+    model: str
+    /// What the answers of weeks say about this route.
+    learned: str = ""
+    is_ended: bool = false
+}
+
+fn cache_view(path: str, session: str, model: str) -> CacheView needs { std.sys.Fs, std.sys.Clock } {
+    let none = CacheView { state: hermes.compact.CacheState.new(), generation: 0, model: model.clone() }
+    let db = hermes.store.open_existing(path) ?? return none
+    defer bsqlite.Database.close(move db)
+    let found = hermes.store.cache_clock(mut db, session) ?? return none
+    let state = hermes.compact.CacheState.parse(found.clock ?? "")
+    let learned = state.learned(hermes.compact.RouteBook.load(std.path.parent(path) ?? "", now_seconds()), found.generation, model)
+    CacheView { state, generation: found.generation, model: model.clone(), learned, is_ended: found.is_ended }
+}
+
+/// An answer of the host with the fields its clients show the cache from.
+fn with_cache(reply: hermes.core.MethodReply, v: CacheView) -> hermes.core.MethodReply {
+    let .Done { result } = reply else { return reply.clone() }
+    let out = result.clone()
+    let window = v.state.window_json(v.generation, v.model, v.learned)
+    let missed = v.state.miss_json()
+    if !window.is_null() { out = hermes.config.with_field(out, "prompt_cache", window) }
+    if !missed.is_null() { out = hermes.config.with_field(out, "prompt_cache_miss", missed) }
+    if v.state.warm_until(v.generation, v.model) is .Some(at) { out = hermes.config.with_field(out, "prompt_cache_warm_until", std.json.Value.from_f64(at)) }
+    .Done { result: out }
+}
+
+test "an answer leaves a note about the cache with its session, which the next program and the clients read" {
+    provide { std.sys.Host, hermes.core.Settings.None } {
+        let t = std.r#test.TempDir.with_prefix("cache-notes")?
+        defer t.close_quiet()
+        let path = hermes.store.choose_path(t.path())
+        {
+            let db = hermes.store.open(path)?
+            defer bsqlite.Database.close(move db)
+            hermes.store.record_usage(mut db, "s1", hermes.store.Delta { tokens: .{}, calls: 0 }, false)?
+        }
+        let target = hermes.llm.ResolvedRoute {
+            model: "claude-sonnet-4-6", provider: "anthropic", home: t.path(), mode: .AnthropicMessages
+            route: hermes.llm.Route { base_url: "https://api.anthropic.com", session: "s1" }
+        }
+        let req = hermes.core.ModelRequest { model: target.model.clone(), messages: [hermes.core.Message.text(.System, "be kind"), hermes.core.Message.text(.User, "hi")] }
+        let answer = hermes.core.ModelReply {
+            message: hermes.core.Message.text(.Assistant, "ok"), finish: .Stop, usage: .{ input: 5_000, cache_write: 5_000 }, cache: .{ reads: true, writes: true }
+        }
+        let now = std.sys.Clock.wall().ns
+        note_cache(target, req, .Some("5m"), now, answer)
+        req.messages[0] = hermes.core.Message.text(.System, "be brief")
+        note_cache(target, req, .Some("5m"), now, answer)
+        // Nothing is made up for a session that is not stored.
+        target.route.session = "nobody"
+        note_cache(target, req, .Some("5m"), now, answer)
+        assert cache_view(path, "nobody", "").state.miss_json().is_null()
+        let v = cache_view(path, "s1", "claude-sonnet-4-6")
+        let lines = v.state.lines(v.generation, v.model, now_seconds())
+        assert lines[0].starts_with("Prompt cache: warm until ") && lines[1].contains(": system prompt changed (likely). Misses: 0 expected, 1 unexpected")
+        let .Done { result } = with_cache(.Done { result: std.json.Value.parse("{}")? }, v) else { assert false; return }
+        assert ((hermes.core.at(result, "prompt_cache_warm_until") ?? .Null).as_f64() ?? 0.0) > now_seconds()
+        assert hermes.core.text_or(hermes.core.at(hermes.core.at(result, "prompt_cache_miss") ?? .Null, "last") ?? .Null, "cause", "") == "system_changed"
+        // Another model has never seen this prompt.
+        assert cache_view(path, "s1", "claude-opus-4-8").state.warm_until(0, "claude-opus-4-8") == .Some(0.0)
+    }
+}
+
+test "a route that takes the money for its cache and never reads it gets no more markers, and the conversation hears why" {
+    provide { std.sys.Host, hermes.core.Settings.None } {
+        let t = std.r#test.TempDir.with_prefix("cache-routes")?
+        defer t.close_quiet()
+        let path = hermes.store.choose_path(t.path())
+        let target = hermes.llm.ResolvedRoute {
+            model: "anthropic/claude-sonnet-4.6", provider: "openrouter", home: t.path(), mode: .ChatCompletions
+            route: hermes.llm.Route { base_url: "https://openrouter.ai/api/v1/" }
+        }
+        let req = hermes.core.ModelRequest { model: target.model.clone(), messages: [hermes.core.Message.text(.System, "sei nett 👋"), hermes.core.Message.text(.User, "hi")] }
+        let answer = hermes.core.ModelReply {
+            message: hermes.core.Message.text(.Assistant, "ok"), finish: .Stop, usage: .{ input: 5_000, cache_write: 5_000 }, cache: .{ reads: true, writes: true }
+        }
+        let now = std.sys.Clock.wall().ns
+        for session in ["s1", "s2"] {
+            {
+                let db = hermes.store.open(path)?
+                defer bsqlite.Database.close(move db)
+                hermes.store.record_usage(mut db, session, hermes.store.Delta { tokens: .{}, calls: 0 }, false)?
+            }
+            target.route.session = session.clone()
+            assert cache_request(target, req).1 == .Some("5m") && cache_view(path, session, "").learned == ""
+            for back in [60_000_000_000i64, 20_000_000_000] { note_cache(target, req, .Some("5m"), now - back, answer) }
+        }
+        assert cache_request(target, req).1.is_none() && !cache_request(target, req).0.messages[0].to_json().encode().contains("cache_control")
+        let v = cache_view(path, "s2", "")
+        assert v.learned == "no-cache" && v.state.lines(v.generation, v.model, now_seconds(), v.learned)[0].ends_with(" Learned: no-cache.")
+        let .Done { result } = with_cache(.Done { result: std.json.Value.parse("{}")? }, v) else { assert false; return }
+        assert hermes.core.text_or(hermes.core.at(result, "prompt_cache") ?? .Null, "learned", "") == "no-cache"
+        // Another profile asks as before.
+        target.home = "${t.path()}/other"
+        assert cache_request(target, req).1 == .Some("5m")
+    }
+}

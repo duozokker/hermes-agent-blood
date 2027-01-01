@@ -1,17 +1,91 @@
 namespace hermes.monitor
 
-test "OTLP metrics and logs use separate requests and resolve headers at send time" {
-    provide { std.sys.Host, http.Client.Stub(.empty()) } {
-        let env = std.sys.EnvMap.empty().set("TEST_HEADER", "fixture")?
-        let export = Export { endpoint: "http://127.0.0.1:4318/v1/traces", instance: "sha256:example",
-            headers_env: std.json.Value.parse(r#"{"X-Test":"TEST_HEADER"}"#)? }
-        http.ClientStubCtrl.on_post("/v1/metrics", 200, "{}")
-        http.ClientStubCtrl.on_post("/v1/logs", 200, "{}")
+priv fn fixture() -> Export {
+    Export { endpoint: "http://127.0.0.1:4318/v1/traces", instance: "sha256:example", version: "1.2.3", mode: "systemd", labels: [("cloud.region", "north")]
+        headers_env: std.json.Value.parse(r#"{"X-Test":"TEST_HEADER","X-Gone":"NOT_SET"}"#) ?? .Null }
+}
+
+priv fn state(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+test "what a gateway reports are numbers, states and classes, and no word of an error" {
+    let now = state(r#"{"gateway_state":"running","active_agents":2,"exit_reason":null,"restart_requested":false,"platforms":{"slack":{"state":"connected"},"telegram":{"state":"fatal","error_message":"401 for bot of Jürgen"},"Mein Chat":{"state":"odd"}}}"#)
+    let sent = fixture().metrics_json(now, 7)
+    let all = std.json.Value.parse(sent)?
+    let group = hermes.core.items_at(hermes.core.items_at(all, "resourceMetrics")[0], "scopeMetrics")[0]
+    let told: Vec<str> = []
+    for m in hermes.core.items_at(group, "metrics") {
+        let point = hermes.core.items_at(hermes.core.at(m, "gauge") ?? .Null, "dataPoints")[0]
+        told.push("${hermes.core.text_or(m, "name", "")}=${hermes.core.text_or(point, "asInt", "")}")
+    }
+    for want in ["hermes.gateway.up=1", "hermes.gateway.active_agents=2", "hermes.gateway.busy=1", "hermes.gateway.drainable=1", "hermes.gateway.restart_requested=0", "hermes.gateway.state=1"] { assert told.contains(want) }
+    assert sent.contains("auth_failed") && sent.contains("\"cloud.region\"") && sent.contains("\"stringValue\":\"systemd\"") && sent.contains("gateway_health")
+    assert !sent.contains("Jürgen") && !sent.contains("Mein Chat") && !sent.contains("odd")
+    assert fixture().metrics_json(.Null, 7).contains("\"unknown\"")
+}
+
+test "a channel that breaks and a line in the log are told once by their class, and only what the gateway logs" {
+    let (before, after) = (state(r#"{"gateway_state":"running","platforms":{"slack":{"state":"connected"}}}"#), state(r#"{"gateway_state":"running","platforms":{"slack":{"state":"fatal","error_code":"timeout"}}}"#))
+    let change = events_between(before, after)
+    assert change.len() == 2 && change[0].name == "platform.state_change" && change[0].old_state == "connected" && change[0].new_state == "fatal" && change[0].severity == "ERROR"
+    assert change[1].name == "platform.fatal" && change[1].class == "timeout" && change[1].new_state == ""
+    // Broken is told in every report, the change only once.
+    assert events_between(after, after).len() == 1 && events_between(before, before).is_empty()
+    assert events_between(.Null, state(r#"{"gateway_state":"startup_failed","exit_reason":"config missing"}"#))[0].class == "invalid_config"
+    let lines = "2027-01-01 10:00:00,123 WARNING gateway.platforms.slack: connection to Müller lost\n2027-01-01 10:00:00,123 ERROR [s1] gateway.run: no\n2027-01-01 10:00:00,123 ERROR agent.loop: token\n  Traceback ö\n\n2027-01-01 10:00:00,123 INFO gateway.run: fine\n"
+    let told = events_in(lines)
+    assert told.len() == 2 && told[0].platform == "slack" && told[0].subsystem == "platform.slack" && told[0].class == "network_error" && told[0].name == "gateway.log.warning"
+    assert told[1].source == "gateway.run" && told[1].class == "unknown" && told[1].severity == "ERROR"
+    let sent = fixture().logs_json(told, 7)
+    assert sent.contains("\"severityNumber\":13") && sent.contains("\"severityNumber\":17") && !sent.contains("Müller") && std.json.Value.parse(sent)?.is_object()
+}
+
+test "the log is read from where the last look ended, whole lines only, and a new one from its start" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("lines")?
+        defer t.close_quiet()
+        let path = "${t.path()}/errors.log"
+        assert new_lines(path, 5) == ("", 0)
+        std.sys.write_text(path, "one\nzwö")?
+        let (first, at) = new_lines(path, 0)
+        assert first == "one\n" && at == 4
+        std.sys.write_text(path, "one\nzwölf\n")?
+        assert new_lines(path, at) == ("zwölf\n", 11) && new_lines(path, 11) == ("", 11)
+        std.sys.write_text(path, "neu\n")?
+        assert new_lines(path, 11) == ("neu\n", 4)
+    }
+}
+
+test "the export starts only when it is on and has a place to go, writes an install id and reads its headers when it sends" {
+    provide { std.sys.Host, std.Log.Null, http.Client.Stub(.empty()), Collector.Direct, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("export")?
+        defer t.close_quiet()
+        let home = t.path()
+        let env = std.sys.EnvMap.from([("HOME", home.clone()), ("TEST_HEADER", "fixture")])?
         provide { std.sys.Env.Fixed(env) } {
-            assert export.send_metrics(Health { up: true, active_agents: 0, busy: false, drainable: true, restart_requested: false })
-            assert export.send_logs(["network failure"], true)
+            for (rest, is_on) in [("", false), ("  export: {otlp: {enabled: true, endpoint: 'ftp://x'}}\n", false), ("  export: {otlp: {enabled: true, endpoint: 'http://example.com:4318'}}\n", false),
+                ("  export: {otlp: {enabled: true, endpoint: 'http://127.0.0.1:4318', headers_env: {X-Test: TEST_HEADER}}}\n", true)] {
+                std.sys.write_text("$home/config.yaml", "monitoring:\n  gateway_health_export: {enabled: true, export_interval_seconds: 1, resource_attributes: {cloud.region: nord, service.name: other, note: 'a b'}}\n$rest")?
+                let set = hermes.config.load_config(home, .None, false).values
+                provide { hermes.config.LoadedSettings(set) } { assert exporter(home).is_some() == is_on }
+            }
+            let set = hermes.config.load_config(home, .None, false).values
+            let id = hermes.config.value_at(set, "monitoring.install_id") ?? .Null
+            assert (id.as_str() ?? "").len() == 36
+            provide { hermes.config.LoadedSettings(set) } {
+                let .Some(e) = exporter(home) else { assert false; return }
+                assert e.metrics_interval == 5
+                let labels = e.labels.map({ l => "${l.0}=${l.1}" })
+                labels.sort()
+                assert labels == ["cloud.region=nord", "deployment.environment.name=production"]
+                assert e.instance.len() == 31 && !e.instance.contains(id.as_str() ?? "-")
+                http.ClientStubCtrl.on_post("/v1/metrics", 200, "{}")
+                http.ClientStubCtrl.on_post("/v1/logs", 200, "{}")
+                std.sys.write_text("$home/gateway_state.json", r#"{"gateway_state":"running","platforms":{"slack":{"state":"fatal"}}}"#)?
+                let looks = 0u64
+                keep_exporting(home, "1.2.3", "manual", || -> bool { looks += 1; looks > 2 })
+            }
             let sent = http.ClientStubCtrl.requests()
-            assert sent.len() == 2 && sent[1].headers.get("X-Test") == .Some("fixture")
+            assert sent.len() == 2 && sent[0].url.contains("/v1/metrics") && sent[1].url.contains("/v1/logs") && sent[1].headers.get("X-Test") == .Some("fixture")
         }
     }
 }

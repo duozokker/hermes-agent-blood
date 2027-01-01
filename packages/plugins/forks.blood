@@ -1,0 +1,134 @@
+/// What a plugin may ask of a turn that has just ended: `ctx.side_question`, a question without tools, and
+/// `ctx.fork_session`, a few steps in the background with the plugin's own tools. Both send the turn's own request with
+/// one more message, so the provider finds it in its cache. One of the two per turn, and only while the hook
+/// `post_llm_call` runs.
+namespace hermes.plugins
+
+priv const QUESTION_CHARS: u64 = 4096
+priv const FORK_CHARS: u64 = 8192
+priv const QUESTION_SECONDS: f64 = 15.0
+priv const MOST_QUESTION_SECONDS: f64 = 60.0
+priv const MOST_FORK_SECONDS: f64 = 1800.0
+priv const FORK_STEPS: u64 = 8
+priv const MOST_FORK_STEPS: u64 = 16
+/// So many may be at work or in line.
+const MAX_FORKS: u64 = 64
+
+/// A fork in line or at work.
+pub struct ForkJob {
+    pub id: str
+    pub request: hermes.core.TurnRequest
+    pub profile: Profile
+    pub plugin: Manifest
+    pub is_taken: bool = false
+    /// The next turn of the conversation has begun, or the program ends.
+    pub is_cancelled: bool = false
+}
+
+priv fn may(m: Manifest, capability: str) -> bool needs { hermes.core.Settings } {
+    capability_ids(m.data).contains(capability) && strings(entry_of(m), "granted_capabilities").contains(capability)
+}
+
+/// Whether the turn is offered to plugins: a person waits for it, and a plugin has the consent to ask.
+fn Runtime.offers_forks(rt: Runtime, turn: hermes.core.TurnRequest) -> bool needs { hermes.core.Settings } {
+    if !remembers(turn) || turn.platform == "cron" || turn.platform == "oneshot" { return false }
+    rt.plugins.any({ m => m.error.is_empty() && (may(m, "llm.side_question") || may(m, "llm.session_fork")) })
+}
+
+/// A number of seconds between 0 and `most`; anything else is `usual`.
+priv fn seconds_of(v: std.json.Value, usual: f64, most: f64) -> f64 {
+    let n = v.as_f64() ?? return usual
+    if !(n > 0.0) { usual } else if n > most { most } else { n }
+}
+
+/// The turn's request with another message behind what was said in it.
+priv fn beside_turn(turn: hermes.core.TurnRequest, said: str, name: str, prompt: str, aside: hermes.core.Aside) -> hermes.core.TurnRequest {
+    let history: Option<Vec<hermes.core.Message>> = .None
+    if turn.history is .Some(rows) {
+        // The caller keeps the conversation itself, so nobody else has this exchange yet.
+        let all = rows.clone()
+        all.push(hermes.core.Message.text(.User, turn.text))
+        all.push(hermes.core.Message.text(.Assistant, said))
+        history = .Some(all)
+    }
+    hermes.core.TurnRequest {
+        turn_id: "${turn.turn_id}:$name", background: "${hermes.core.ASIDE}$name", text: prompt.clone(), aside: aside.clone(), history
+        attachments: [], content: .None, note: "", facts: .Null, sent: 0.0, ..turn.clone()
+    }
+}
+
+/// Answers the two questions while `post_llm_call` runs. Everything else goes on as it was.
+priv layer AfterTurn(rt: Runtime, turn: hermes.core.TurnRequest, said: str): Processes needs { Processes, hermes.core.Turns, hermes.core.Settings, std.sys.Random } {
+    /// The one request of this turn is spent.
+    let spent: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn request(p: Profile, m: Manifest, method: str, params: std.json.Value, seconds: u64) -> std.json.Value fails { PluginError } {
+        if method != "hook" || hermes.core.text_or(params, "name", "") != "post_llm_call" || !rt.offers_forks(turn) { return Processes.request(p, m, method, params, seconds)? }
+        Processes.serve(p, m, method, params, seconds, { asked, args =>
+            if asked != "side_question" && asked != "fork_session" { return .Err("ctx.$asked is not available here") }
+            let capability = if asked == "side_question" { "llm.side_question" } else { "llm.session_fork" }
+            if !may(m, capability) { return .Err("ctx.$asked needs the capability $capability: name it in plugin.yaml, then `hermes plugins capabilities ${m.key}` asks the user for it") }
+            let tools: Vec<hermes.core.ToolSpec> = []
+            if asked == "fork_session" {
+                if !field(args, "task").is_null() { return .Err("ctx.fork_session: 'task' is not supported, a fork runs on the model of the conversation") }
+                tools = rt.fork_tools(m, args) catch { e => return .Err(e.message) }
+            }
+            if hermes.core.text_or(args, "token", "") != turn.turn_id { return .Ok(.Null) }
+            if (spent.with { mut s => { let before = s; s = true; before } }) { return .Ok(.Null) }
+            let prompt = hermes.core.text_or(args, "prompt", "")
+            let most = if asked == "side_question" { QUESTION_CHARS } else { FORK_CHARS }
+            if prompt.trim().is_empty() || prompt.char_count() > most { return .Ok(.Null) }
+            if asked == "side_question" {
+                let limit = seconds_of(field(args, "timeout"), QUESTION_SECONDS, MOST_QUESTION_SECONDS)
+                let aside = hermes.core.Aside { task: "plugin_side_question:${m.key}", most_calls: 1, most_ms: (limit * 1000.0).to_u64() + 1, is_strict: true }
+                let report = hermes.core.Turns.run(beside_turn(turn, said, "side_question", prompt, aside))
+                return .Ok(if report.ending == .Answered { .Str(report.text.clone()) } else { .Null })
+            }
+            let limit = seconds_of(field(args, "timeout"), 0.0, MOST_FORK_SECONDS)
+            let steps = std.num.min(MOST_FORK_STEPS, std.num.max(1, hermes.core.uint_at(args, "max_iterations") ?? FORK_STEPS))
+            let aside = hermes.core.Aside {
+                task: "plugin_fork:${m.key}", tools, is_fork: true, is_strict: true, most_calls: steps
+                most_ms: if limit > 0.0 { (limit * 1000.0).to_u64() + 1 } else { 0 }, most_input: hermes.core.uint_at(args, "input_budget") ?? 0
+            }
+            let id = "fork_${(std.Uuid.v4() catch { _ => return .Err("ctx.fork_session: no random number for its name") }).text()}"
+            let job = ForkJob { id: id.clone(), request: beside_turn(turn, said, id, prompt, aside), profile: rt.profile.clone(), plugin: m.clone() }
+            .Ok(if Processes.fork_add(job) { .Str(id) } else { .Null })
+        })?
+    }
+    ..
+}
+
+/// The tools a fork of this plugin may run: its own, and those the user granted it in `plugins.entries.<key>.fork_tools`.
+fn Runtime.fork_tools(rt: Runtime, m: Manifest, args: std.json.Value) -> Vec<hermes.core.ToolSpec> needs { hermes.core.Settings } fails { PluginError } {
+    let granted = strings(entry_of(m), "fork_tools")
+    let out: Vec<hermes.core.ToolSpec> = []
+    let wanted = field(args, "tools")
+    if wanted.is_null() { return out }
+    for v in items_of(wanted) {
+        let .Str(name) = v else { fail PluginError { message: "ctx.fork_session: 'tools' is a list of names" } }
+        if out.any({ t => t.name == name }) { continue }
+        let own = rt.tools.filter({ t => t.0.name == name && rt.plugins[t.1].key == m.key })
+        if !own.is_empty() { out.push(own[0].0.clone()) }
+        else if granted.contains(name) { out.push(hermes.core.ToolSpec { name: name.clone(), description: "", parameters: .Null }) }
+        else { fail PluginError { message: "ctx.fork_session: '$name' is no tool of ${m.key}, and plugins.entries.${m.key}.fork_tools does not name it" } }
+    }
+    out
+}
+
+/// Works off the forks, and tells each plugin with the method `fork_done` how its fork ended.
+fn fork_worker() needs { Processes, hermes.core.Turns, std.sys.Stdio, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        let .Some(job) = Processes.fork_next() else { std.tasks.sleep(std.time.millis(20)) ?? (); continue }
+        let report = if job.is_cancelled { hermes.core.TurnReport { ending: .Failed, reason: "cancelled" } } else { hermes.core.Turns.run(job.request) }
+        Processes.fork_over(job.id)
+        let o = hermes.core.Obj.new()
+        o.text("fork", job.id)
+        o.text("session_id", job.request.session_id)
+        o.text("outcome", if report.ending == .Answered { "ok" } else if report.reason.is_empty() { "error" } else { report.reason.clone() })
+        if report.text.is_empty() { o.null("result") } else { o.text("result", report.text) }
+        o.list("actions", report.actions.map({ a => std.json.Value.Str(a.clone()) }))
+        if (try Processes.request(job.profile, job.plugin, "fork_done", o.done(), 30)) is .Err(e) {
+            std.sys.Stdio.eprintln("Plugin '${job.plugin.key}' fork_done: ${scrubbed(job.profile.redactions, e.message)}")
+        }
+    }
+}

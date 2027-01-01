@@ -1,0 +1,174 @@
+/// The requests that keep a prompt cached cost money, so they are counted here through the real wire: only the server and
+/// the time are played.
+namespace hermes
+
+priv struct WarmCount { sent: Vec<(bool, u64, str)> = [], is_gone: bool = false }
+
+/// A provider with a cache: the first request writes it, every later one reads it.
+priv layer CachingServer(c: std.sync.Shared<std.sync.Mutex<WarmCount>>): LocalModels {
+    fn send(_target: hermes.llm.ResolvedRoute, req: hermes.core.ModelRequest, _on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        let hits = std.sync.Shared.with_mutex(c) { mut s =>
+            s.sent.push((req.is_replay, req.max_tokens ?? 0, req.messages[req.messages.len() - 1].to_json().encode()))
+            s.sent.len() > 1 && !s.is_gone
+        }
+        hermes.core.ModelReply {
+            message: hermes.core.Message.text(.Assistant, "ok"), finish: .Stop, cache: .{ reads: true, writes: true }
+            usage: if hits { .{ input: 50_020, cache_read: 50_000, output: 1 } } else { .{ input: 50_020, cache_write: 50_000, output: 1 } }
+        }
+    }
+}
+
+/// The time, moved on by the test.
+priv layer MovedClock(by: std.sync.Shared<std.sync.Mutex<i64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + std.sync.Shared.with_mutex(by) { mut n => n } * 1_000_000_000 } }
+    ..
+}
+
+/// A turn that asks the model once and, if it says so, lets a tool work for two hours.
+priv layer OneRequest(target: hermes.llm.ResolvedRoute, by: std.sync.Shared<std.sync.Mutex<i64>>): hermes.core.Turns needs { hermes.llm.Wire, Warmth } {
+    fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        let to = target.clone()
+        to.route.session = turn.session_id.clone()
+        let req = hermes.core.ModelRequest { model: to.model.clone(), platform: turn.platform.clone(), messages: [hermes.core.Message.text(.System, "sei nett 👋"), hermes.core.Message.text(.User, turn.text)] }
+        let sent = try hermes.llm.Wire.send(to, req, { _ => true })
+        if turn.text == "slow tool" { let_pass(by, 7_200) }
+        hermes.core.TurnReport { ending: if turn.text == "stop" { .Interrupted } else if sent.is_ok() { .Answered } else { .Failed } }
+    }
+}
+
+priv fn let_pass(by: std.sync.Shared<std.sync.Mutex<i64>>, seconds: i64) needs { Warmth } {
+    for _ in 0..seconds / 5 {
+        std.sync.Shared.with_mutex(by) { mut n => n += 5 }
+        let _ = Warmth.look(WarmBounds {}, { _ => true })
+    }
+}
+
+priv fn kept_for(by: std.sync.Shared<std.sync.Mutex<i64>>, c: std.sync.Shared<std.sync.Mutex<WarmCount>>, text: str, platform: str) -> u64 needs { Warmth, hermes.core.Turns } {
+    let session = "s"
+    std.sync.Shared.with_mutex(c) { mut s => s.sent = [] }
+    let _ = hermes.core.Turns.run(hermes.core.TurnRequest { turn_id: "t", session_id: session, text: text.clone(), platform: platform.clone() })
+    let_pass(by, 7_200)
+    std.sync.Shared.with_mutex(c) { mut s => s.sent.filter({ x => x.0 }).len() }
+}
+
+test "a chat's prompt is kept three times over a pause, a machine's never, and no request costs more than it saves" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), hermes.core.Settings.None } {
+        let t = std.r#test.TempDir.with_prefix("keep-warm")?
+        defer t.close_quiet()
+        let path = hermes.store.choose_path(t.path())
+        {
+            let db = hermes.store.open(path)?
+            defer bsqlite.Database.close(move db)
+            hermes.store.record_usage(mut db, "s", hermes.store.Delta { tokens: .{}, calls: 0 }, false)?
+        }
+        let target = hermes.llm.ResolvedRoute { model: "claude-sonnet-4-6", provider: "anthropic", home: t.path(), mode: .AnthropicMessages, route: hermes.llm.Route { base_url: "http://127.0.0.1:9/v1" } }
+        let by = std.sync.Shared.new_mutex(0i64)
+        defer std.sync.Shared.release_mutex(move by)
+        let c = std.sync.Shared.new_mutex(WarmCount {})
+        defer std.sync.Shared.release_mutex(move c)
+        provide { MovedClock(by), CachingServer(c), ModelWire, KeepWarm, OneRequest(target, by), WarmTurns } {
+            assert kept_for(by, c, "hallo", "telegram") == 3
+            // The same prompt with room for one word, booked under its own task.
+            let sent = std.sync.Shared.with_mutex(c) { mut s => s.sent.clone() }
+            assert sent.len() == 4 && sent[1].1 == 1 && sent[1].2 == sent[0].2 && sent[3].2 == sent[0].2 && sent[0].2.contains("cache_control")
+            let db = hermes.store.open(path)?
+            defer bsqlite.Database.close(move db)
+            let booked = db.query("SELECT api_call_count, estimated_cost_usd FROM session_model_usage WHERE session_id='s' AND task='cache_warm'")?
+            assert booked.rows.len() == 1 && booked.rows[0].vals[0].as_i64() == .Some(3) && (booked.rows[0].vals[1].as_f64() ?? 0.0) > 0.045
+            // A machine's chat and a turn the user stopped wait for nobody.
+            assert kept_for(by, c, "hallo", "cron") == 0 && kept_for(by, c, "stop", "telegram") == 0
+            // While a tool works the next request is certain: as often as it pays, and then the three of the pause.
+            let busy = kept_for(by, c, "slow tool", "cron")
+            std.test.assert_msg(busy > 3 && busy < 13, "$busy")
+            // Twice gone all the same: never again in this chat.
+            std.sync.Shared.with_mutex(c) { mut s => s.is_gone = true }
+            assert kept_for(by, c, "hallo", "telegram") == 2 && kept_for(by, c, "hallo", "telegram") == 0
+        }
+        // Nobody knows what this one costs.
+        std.sync.Shared.with_mutex(c) { mut s => s.is_gone = false }
+        target.model = "claude-of-my-own"
+        target.provider = "custom"
+        provide { MovedClock(by), CachingServer(c), ModelWire, KeepWarm, OneRequest(target, by), WarmTurns } { assert kept_for(by, c, "hallo", "telegram") == 0 }
+    }
+}
+
+test "a chat that was closed, left or put aside is not kept, and neither is any once the gateway drains" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), hermes.core.Settings.None } {
+        let t = std.r#test.TempDir.with_prefix("keep-warm")?
+        defer t.close_quiet()
+        let path = hermes.store.choose_path(t.path())
+        let db = hermes.store.open(path)?
+        defer bsqlite.Database.close(move db)
+        for id in ["s", "ü"] { hermes.store.record_usage(mut db, id, hermes.store.Delta { tokens: .{}, calls: 0 }, false)? }
+        let target = hermes.llm.ResolvedRoute { model: "claude-sonnet-4-6", provider: "anthropic", home: t.path(), mode: .AnthropicMessages, route: hermes.llm.Route { base_url: "http://127.0.0.1:9/v1" } }
+        let by = std.sync.Shared.new_mutex(0i64)
+        defer std.sync.Shared.release_mutex(move by)
+        let c = std.sync.Shared.new_mutex(WarmCount {})
+        defer std.sync.Shared.release_mutex(move c)
+        let any = WarmBounds {}
+        provide { MovedClock(by), CachingServer(c), ModelWire, KeepWarm, OneRequest(target, by), WarmTurns } {
+            let turn = hermes.core.TurnRequest { turn_id: "t", session_id: "s", text: "hallo", platform: "telegram" }
+            // 260 seconds later its entry is about to end.
+            for (how, kept) in [("open", true), ("closed", false), ("idle", false), ("drained", false), ("reset", false), ("open again", true)] {
+                if how == "open again" { hermes.store.reopen(mut db, "s")? }
+                let _ = hermes.core.Turns.run(turn)
+                if how == "reset" { assert hermes.store.end_session(mut db, "s", "session_reset")? }
+                if how == "drained" { Warmth.let_go() }
+                std.sync.Shared.with_mutex(by) { mut n => n += 260 }
+                let before = std.sync.Shared.with_mutex(c) { mut s => s.sent.len() }
+                let _ = Warmth.look(if how == "idle" { WarmBounds { idle: 200.0 } } else { any }, { _ => how != "closed" })
+                std.test.assert_msg((std.sync.Shared.with_mutex(c) { mut s => s.sent.len() } == before + 1) == kept, how)
+            }
+            // Of two chats the one that rests for longer gives way, and one look sends one request.
+            Warmth.let_go()
+            let _ = hermes.core.Turns.run(turn)
+            std.sync.Shared.with_mutex(by) { mut n => n += 5 }
+            let _ = hermes.core.Turns.run(hermes.core.TurnRequest { session_id: "ü", ..turn.clone() })
+            std.sync.Shared.with_mutex(by) { mut n => n += 255 }
+            assert Warmth.look(any, { _ => true }) && Warmth.look(any, { _ => true }) && !Warmth.look(any, { _ => true })
+            std.sync.Shared.with_mutex(by) { mut n => n += 255 }
+            assert Warmth.look(WarmBounds { most: 1 }, { _ => true }) && !Warmth.look(WarmBounds { most: 1 }, { _ => true })
+        }
+    }
+}
+
+priv struct Calls { looks: u64 = 0, gone: u64 = 0, bounds: WarmBounds = WarmBounds {} }
+
+priv layer CountedWarmth(c: std.sync.Shared<std.sync.Mutex<Calls>>): Warmth {
+    fn begin(_session: str, _person: bool) {}
+    fn finish(_session: str, _stopped: bool) {}
+    fn look(bounds: WarmBounds, _is_open: str -> bool) -> bool { std.sync.Shared.with_mutex(c) { mut s => s.looks += 1; s.bounds = bounds.clone() }; false }
+    fn let_go() { std.sync.Shared.with_mutex(c) { mut s => s.gone += 1 } }
+}
+
+/// Background work that lasts until the gateway has let go of its chats.
+priv layer UntilLetGo(state: std.sync.Shared<std.sync.Mutex<hermes.gateway.Gateway>>, c: std.sync.Shared<std.sync.Mutex<Calls>>): Background needs { std.sys.Clock } {
+    fn begin(_id: str) {}
+    fn review(_job: hermes.learn.Job, _profile: hermes.skills.Profile) {}
+    fn stop() {}
+    fn run() {
+        for _ in 0..3_000 {
+            let now = std.sync.Shared.with_mutex(c) { mut s => (s.looks, s.gone) }
+            if now.1 > 0 { return }
+            if now.0 > 0 { std.sync.Shared.with_mutex(state) { mut g => g.draining = true } }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+}
+
+test "a gateway looks after its chats beside its other work, within the bounds of its settings, until it drains" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hermes.core.Settings.Of([("agent.agent_cache.idle_ttl_secs", std.json.Value.from_u64(900))]) } {
+        let state = std.sync.Shared.new_mutex(hermes.gateway.Gateway { profile: hermes.gateway.Profile { name: "default", home: "" } })
+        defer std.sync.Shared.release_mutex(move state)
+        let c = std.sync.Shared.new_mutex(Calls {})
+        defer std.sync.Shared.release_mutex(move c)
+        provide { CountedWarmth(c), UntilLetGo(state, c), GatewayWarmth(state) } { Background.run() }
+        let seen = std.sync.Shared.with_mutex(c) { mut s => s.clone() }
+        assert seen.looks > 0 && seen.gone > 0 && seen.bounds.idle == 900.0 && seen.bounds.most == 128
+        // The program ends although the watch has no end of its own.
+        let h = hermes.rpc.Host.new("default")?
+        defer h.release()
+        provide { CountedWarmth(c) } { warmed(h, || { for _ in 0..3_000 { if std.sync.Shared.with_mutex(c, { mut s => s.looks > seen.looks }) { return }; std.sys.Clock.sleep(std.time.millis(20)) } }) }
+        assert std.sync.Shared.with_mutex(c, { mut s => s.looks }) > seen.looks
+    }
+}

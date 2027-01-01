@@ -1,0 +1,426 @@
+/// Mail from one bot to another: `bot_relay.deliver`, `settle` and `cancel`. A message becomes a turn in the Bot Chat of
+/// the profile it goes to, in the host that profile has here, and a receipt in that profile's home says what came of it.
+/// The receipt is written before the turn is queued: a program that dies between the two leaves an outcome nobody knows,
+/// never a second turn.
+namespace hermes.rpc
+
+priv const BOT_CHAT: str = "Bot Chat"
+/// The host's own word to its store side: a turn that answers a bot is over.
+priv const MAIL_OVER: str = "host.mail_over"
+/// A message of a bot, as the host's queue and its receipt name it.
+priv const MAIL: str = "bot:"
+priv const MAIL_AGAIN: str = ":retry"
+priv const MAIL_FOLDER: str = "runtime/bot_live_delivery"
+/// Without an answer wanted, silence is no mistake.
+priv const NO_REPLY: str = "[no reply needed]"
+priv const LAST_WORDS: str = "[no final reply; their last message this turn:] "
+priv const MAIL_METHODS: [str; 3] = ["bot_relay.cancel", "bot_relay.deliver", "bot_relay.settle"]
+/// Failures that pass by themselves. Such a message is tried once more, and no other one.
+priv const PASSING_FAILURES: [str; 5] = ["context_overflow", "delivery_timeout", "provider_rate_limit", "provider_server_error", "runtime_offline"]
+
+/// Where the mail of one profile goes.
+priv struct MailSite { host: Host, home: str, profile: str, cwd: str }
+
+priv struct BotLetter { id: str, message: str, author: std.json.Value = .Null, category: str = "result", presentation: str = "" }
+
+/// `params` name this host's own profile, if any: a request for another one goes to the host of that profile.
+fn mail_call(h: Host, home: str, env: std.sys.EnvMap, wide: bool, method: str, params: std.json.Value) -> std.json.Value
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal }
+{
+    let site = MailSite { host: h.share(), home: std.sys.Fs.resolve(home) ?? home.clone(), profile: mail_profile(home), cwd: env.get("HOME") ?? home.clone() }
+    defer site.leave()
+    site.answer(method, wide, params)?
+}
+
+priv fn MailSite.leave(move m: MailSite) { let MailSite { host, .. } = move m; host.release() }
+
+priv fn mail_profile(home: str) -> str needs { std.sys.Fs } { if hermes.config.layout_root(home) == home { "default" } else { std.path.file_name(home) ?? "default" } }
+
+priv fn MailSite.answer(m: MailSite, method: str, wide: bool, params: std.json.Value) -> std.json.Value
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal }
+{
+    let id = hermes.core.text_or(params, "id", "")
+    if !hermes.rooms.is_delivery_id(id) { fail refused("invalid_params") }
+    if method == "bot_relay.cancel" {
+        only_keys(params, ["id", "profile", "author_id"])?
+        return m.locked({ => try m.cancel(id, hermes.core.text_at(params, "author_id")) })?
+    }
+    only_keys(params, ["id", "profile", "message", "session_id", "author", "notification_category", "presentation"])?
+    let letter = letter_of(id, params, wide)?
+    if method == "bot_relay.settle" { return m.locked({ => try m.settle(letter) })? }
+    if change(m.host, { mut s => s.draining || s.closing }) { fail refused("runtime_draining") }
+    let sent = m.locked({ => try m.deliver(letter, hermes.core.text_at(params, "session_id")) })?
+    // Stale a second later, so it is not part of the receipt.
+    hermes.config.with_field(sent, "target_state", .Str(change(m.host, { mut s => s.chat_state(session_id_of(sent)) })))
+}
+
+priv fn letter_of(id: str, params: std.json.Value, wide: bool) -> BotLetter fails { Refusal } {
+    let message = hermes.core.text_or(params, "message", "")
+    let raw = hermes.core.at(params, "author") ?? .Null
+    // Only mail between bots is short; a report of this machine's own jobs is not.
+    let most: u64 = if raw.is_null() { 1_048_576 } else { 100_200 }
+    if message.trim().is_empty() || std.text.char_count(message) > most { fail refused("invalid_params") }
+    if !raw.is_null() && !raw.is_object() { fail refused("invalid_params") }
+    let author = if raw.is_null() { std.json.Value.Null } else { hermes.rooms.turn_author(raw) catch { _ => fail refused("invalid_params") } }
+    let (category, presentation) = (hermes.core.text_or(params, "notification_category", "result"), hermes.core.text_or(params, "presentation", ""))
+    if !is_listed(["result", "diagnostic"], category) || !is_listed(["", "user", "notice"], presentation) { fail refused("invalid_params") }
+    // What Hermes itself has to say may come from this machine only, and never in the name of a bot.
+    if presentation == "notice" && (!wide || !author.is_null()) { fail refused("invalid_params") }
+    BotLetter { id: id.clone(), message, author, category, presentation }
+}
+
+/// One delivery at a time in each profile.
+priv fn MailSite.locked(m: MailSite, body: || -> Result<std.json.Value, Refusal> from { body }) -> std.json.Value needs { std.sys.Fs } fails { Refusal } {
+    let folder = std.path.join(m.home, MAIL_FOLDER)
+    let gone = refused_field("storage_unavailable", "bot_mailbox", "")
+    std.sys.Fs.make_dir_all(folder) catch { _ => fail gone }
+    let lock = std.sys.Fs.lock_path("$folder/.lock") catch { _ => fail gone }
+    defer std.sys.Fs.Lock.release(move lock)
+    body()?
+}
+
+priv fn MailSite.path(m: MailSite, id: str) -> str { std.path.join(m.home, "$MAIL_FOLDER/$id.json") }
+
+/// The receipt of a delivery, null when there is none. One that cannot be read is no reason to send again.
+priv fn MailSite.receipt(m: MailSite, id: str) -> std.json.Value needs { std.sys.Fs } fails { Refusal } {
+    if !(std.sys.Fs.exists(m.path(id)) ?? true) { return .Null }
+    std.json.Value.parse(std.sys.Fs.read_text(m.path(id)) catch { _ => fail refused("unknown_execution") }) catch { _ => fail refused("unknown_execution") }
+}
+
+priv fn MailSite.keep(m: MailSite, record: std.json.Value) needs { std.sys.Fs } fails { Refusal } {
+    hermes.rooms.save_receipt(m.path(hermes.core.text_or(record, "delivery_id", "")), record) catch { _ => fail refused_field("storage_unavailable", "bot_mailbox", "") }
+}
+
+// ---- the chat
+
+/// The chat in which the bot hears other bots. A new profile gets one with its first mail, if `makes`.
+priv fn MailSite.chat(m: MailSite, makes: bool) -> Option<hermes.core.SessionCard> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
+    let open: Option<hermes.core.SessionCard> = change(m.host) { mut s =>
+        for x in s.sessions { if x.card.title == BOT_CHAT && !x.card.archived { return .Some(x.card.clone()) } }
+        .None
+    }
+    if open.is_some() { return open }
+    let kept: Option<hermes.core.SessionCard> = with_store(m.home, Option<hermes.core.SessionCard>.None) { mut db => stored_chat(mut db, m.profile)? } catch { _ => fail refused("storage_unavailable") }
+    if kept.is_some() || !makes { return kept }
+    let now = unix_now()
+    let card = hermes.core.SessionCard { id: new_session_id()?, title: BOT_CHAT.clone(), source: "gui", cwd: m.cwd.clone(), started_at: now, last_active_at: now }
+    with_store(m.home, ()) { mut db => hermes.store.save_card(mut db, m.profile, card)? } catch { _ => fail refused("storage_unavailable") }
+    .Some(card)
+}
+
+priv fn stored_chat(mut db: bsqlite.Database, profile: str) -> Option<hermes.core.SessionCard> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT id FROM sessions WHERE title=? AND archived=0 ORDER BY started_at DESC LIMIT 1", [bsqlite.OwnedVal.text(BOT_CHAT)])?
+    if rows.is_empty() { return .None }
+    let chain = hermes.store.lineage(mut db, rows.rows[0].vals[0].as_str() ?? "")?
+    let tip = if chain.is_empty() { return .None } else { chain[chain.len() - 1].clone() }
+    for card in hermes.store.cards(mut db, profile, .Some(tip.clone()), 1, true)? { if card.id == tip { return .Some(card.clone()) } }
+    .None
+}
+
+/// Brings the chat into the host with what the last program left in it, without anybody who watches.
+priv fn MailSite.open(m: MailSite, card: hermes.core.SessionCard) needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
+    load(m.host, card)?
+    change(m.host) { mut s =>
+        let i = s.session(card.id) ?? return
+        if s.sessions[i].recalling && !s.sessions[i].is_recalled { s.sessions[i].is_recalled = true; s.jobs.push(.Left { session_id: card.id.clone() }); s.ring.push(WORK_BELL) }
+    }
+}
+
+/// What the sender learns beside "queued": whether the other bot works, or waits for its user.
+fn State.chat_state(s: State, id: str) -> str {
+    if s.draining || s.closing { return "paused" }
+    let i = s.session(id) ?? return "idle"
+    if s.sessions[i].running is .None { return "idle" }
+    let asks = false
+    for q in s.sessions[i].questions {
+        if q.settled { continue }
+        if q.kind == .Approval { return "waiting_approval" }
+        if q.kind == .Clarify { asks = true }
+    }
+    if asks { "waiting_clarify" } else { "working" }
+}
+
+/// The message as the host has it: the second try before the first, and a turn that a crash cut off under its new name.
+fn State.mail_turn(s: State, session: str, id: str) -> Option<Admission> {
+    let i = s.session(session)?
+    let all = s.sessions[i].finished.clone()
+    for a in s.sessions[i].turn_messages() { all.push(a.clone()) }
+    for a in s.sessions[i].queue { all.push(a.clone()) }
+    let found: Option<Admission> = .None
+    for name in ["$MAIL$id", "$MAIL$id$MAIL_AGAIN"] { for a in all { if a.id == name || a.id.starts_with("$name-again") { found = .Some(a.clone()) } } }
+    found
+}
+
+/// The delivery behind the name of a message, empty for any other message.
+fn mail_id(admission: str) -> str {
+    if !admission.starts_with(MAIL) { return "" }
+    let id = admission[MAIL.len()..].clone()
+    for end in ["-again", MAIL_AGAIN] { if (try id.split_once(end)) is .Ok(cut) { id = cut.before.clone() } }
+    if hermes.rooms.is_delivery_id(id) { id } else { "" }
+}
+
+// ---- what became of it
+
+priv fn is_waiting(record: std.json.Value) -> bool { is_listed(["queued", "claimed"], hermes.core.text_or(record, "status", "")) }
+
+/// Brings a receipt up to what the host knows by now, tries a passing failure once more, and writes it down. A receipt
+/// that has its end keeps it.
+priv fn MailSite.refreshed(m: MailSite, record: std.json.Value) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
+    if !is_waiting(record) { return record.clone() }
+    let (session, id) = (session_id_of(record), hermes.core.text_or(record, "delivery_id", ""))
+    let (found, unsure) = change(m.host) { mut s =>
+        (s.mail_turn(session, id), match s.session(session) { .Some(i) => s.sessions[i].recalling, .None => false })
+    }
+    let now = record.clone()
+    match found {
+        // What the last program left is still being read.
+        .None => { if unsure { return now }; now = hermes.config.with_field(now, "status", .Str("ambiguous")) },
+        .Some(a) => {
+            if a.id.contains(MAIL_AGAIN) { now = hermes.config.with_field(now, "retry_admission_id", .Str("$MAIL$id$MAIL_AGAIN")) }
+            match a.status {
+                .Queued => { now = hermes.config.with_field(now, "status", .Str("queued")) },
+                .Started => { now = hermes.config.with_field(now, "status", .Str("claimed")) },
+                .Terminal => {
+                    if a.outcome == "failed" && m.tries_again(record, a) {
+                        now = hermes.config.with_field(hermes.config.with_field(now, "status", .Str("queued")), "retry", one("identity", .Str("$MAIL$id$MAIL_AGAIN")))
+                        now = hermes.config.with_field(now, "retry_admission_id", .Str("$MAIL$id$MAIL_AGAIN"))
+                        // Written first: whoever reads it after a crash knows that there was a second try.
+                        m.keep(now)?
+                        let text = hermes.core.text_or(record, "message", "")
+                        m.queue(session, mail_admission("$MAIL$id$MAIL_AGAIN", text, hermes.core.at(record, "author") ?? .Null, hermes.core.text_or(record, "presentation", "")))
+                    } else { now = m.ended(now, a) }
+                },
+            }
+        },
+    }
+    m.keep(now)?
+    now
+}
+
+priv fn MailSite.ended(m: MailSite, record: std.json.Value, a: Admission) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let withdrawn = hermes.core.text_or(hermes.core.at(record, "retry") ?? .Null, "refused", "") == "cancelled"
+    let status = match a.outcome { "completed" => "settled", "interrupted" | "cancelled" => "cancelled", _ => if withdrawn { "cancelled" } else { "failed" } }
+    let out = hermes.config.with_field(record, "status", .Str(status.clone()))
+    if status == "settled" {
+        let reply = hermes.cli.strip_silence(a.answer)
+        if hermes.cron.is_silent(reply) { reply = "" }
+        if reply.trim().is_empty() { reply = m.forgotten(record) }
+        out = hermes.config.with_field(out, "reply", .Str(reply))
+    }
+    if status == "failed" {
+        let error = if a.error.is_empty() { "Bot Chat delivery failed" } else { a.error.clone() }
+        out = hermes.config.with_field(hermes.config.with_field(out, "error", .Str(error)), "reason", .Str(failure_of(a)))
+    }
+    out
+}
+
+priv fn failure_of(a: Admission) -> str { hermes.rooms.reason("${a.error}\n${a.reason}") }
+
+/// A limit that passes or a server that stumbled, once, unless the sender took the message back.
+priv fn MailSite.tries_again(m: MailSite, record: std.json.Value, a: Admission) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if hermes.core.at(record, "retry") is .Some(_) || !is_listed(PASSING_FAILURES, failure_of(a)) { return false }
+    let session = session_id_of(record)
+    let fits = change(m.host) { mut s =>
+        if s.draining || s.closing { return false }
+        let i = s.session(session) ?? return false
+        let most = hermes.core.uint_at(s.sessions[i].facts, "context_length") ?? 0
+        // One that is larger than the model's window fails in an empty chat too.
+        most == 0 || hermes.core.text_or(record, "message", "").len() / 4 < most
+    }
+    // Behind a message without an answer the second one would grow into it.
+    fits && last_role(m.home, session) != "user"
+}
+
+priv fn last_role(home: str, session: str) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    with_store(home, "") { mut db =>
+        let rows = db.query_params("SELECT role FROM messages WHERE session_id=? ORDER BY id DESC LIMIT 1", [bsqlite.OwnedVal.text(session)])?
+        if rows.is_empty() { "" } else { rows.rows[0].vals[0].as_str() ?? "" }
+    } ?? ""
+}
+
+/// A bot that wrote its answer beside a tool call, or tried to send it back, ends with nothing. Its last words go to the
+/// one that asked, marked as such.
+priv fn MailSite.forgotten(m: MailSite, record: std.json.Value) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let author = hermes.core.at(record, "author") ?? .Null
+    if hermes.core.flag_at(author, "is_bot") != .Some(true) || hermes.core.text_or(record, "message", "").contains(NO_REPLY) { return "" }
+    let none: Vec<hermes.core.Message> = []
+    let rows = with_store(m.home, none) { mut db => hermes.store.transcript(mut db, session_id_of(record), .Active, 200)? } ?? none
+    let words = last_words(rows, std.text.lower(hermes.core.text_or(author, "name", "")))
+    if words.is_empty() { "" } else { "$LAST_WORDS$words" }
+}
+
+priv fn last_words(rows: [hermes.core.Message], sender: str) -> str {
+    let n = rows.len()
+    while n > 0 {
+        n -= 1
+        if rows[n].role == .User { return "" }
+        if rows[n].role != .Assistant { continue }
+        let c = rows[n].tool_calls.len()
+        while c > 0 {
+            c -= 1
+            let call = rows[n].tool_calls[c].clone()
+            if call.name != "message_agent" { continue }
+            let args = std.json.Value.parse(call.arguments) ?? .Null
+            let to = std.text.lower(hermes.core.text_or(args, "target", "").trim())
+            if to != sender && to != "@$sender" { continue }
+            let text = hermes.core.text_or(args, "message", "").trim()
+            if !text.is_empty() { return text }
+        }
+        let text = rows[n].plain().trim()
+        if !text.is_empty() && !hermes.cron.is_silent(text) { return text }
+    }
+    ""
+}
+
+// ---- the three calls
+
+priv fn mail_admission(name: str, text: str, author: std.json.Value, presentation: str) -> Admission {
+    Admission {
+        id: name.clone(), input_id: name.clone(), sequence: 0, text: text.clone()
+        facts: if author.is_null() { .Null } else { one("turn_author", author.clone()) }
+        origin: if presentation == "notice" { "bot_notice" } else { "" }
+    }
+}
+
+priv fn MailSite.queue(m: MailSite, session: str, a: Admission) needs { std.sys.Clock } {
+    let now = unix_now()
+    change(m.host) { mut s => if s.session(session) is .Some(i) { let _ = s.admit(i, a.clone(), now) } }
+}
+
+/// What the sender gets: its receipt without what only this side needs.
+priv fn mail_answer(record: std.json.Value) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    for key in ["status", "refused", "delivery_id", "profile_home", "session_id", "admission_id", "message", "reply", "retry_admission_id", "error", "reason"] {
+        if hermes.core.at(record, key) is .Some(v) && !v.is_null() { o.put(key, v.clone()) }
+    }
+    hermes.core.Obj.done(move o)
+}
+
+/// One id names one message: the same words of the same sender.
+priv fn same_mail(record: std.json.Value, letter: BotLetter) fails { Refusal } {
+    if hermes.core.text_or(record, "message", "") != letter.message || hermes.core.text_or(record, "principal_id", "") != OWNER
+        || (hermes.core.at(record, "author") ?? .Null) != letter.author || hermes.core.text_or(record, "notification_category", "result") != letter.category { fail refused("admission_conflict") }
+}
+
+priv fn MailSite.known(m: MailSite, record: std.json.Value, letter: BotLetter) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
+    same_mail(record, letter)?
+    if hermes.core.flag_at(record, "refused") == .Some(true) { return mail_answer(record) }
+    // Whoever wrote it died before the message was queued, or right after.
+    if hermes.core.text_at(record, "admission_id") is .None { fail refused("unknown_execution") }
+    mail_answer(m.refreshed(record)?)
+}
+
+priv fn MailSite.draft(m: MailSite, letter: BotLetter, session: str) -> hermes.core.Obj {
+    let o = hermes.core.Obj.new()
+    for (key, value) in [("delivery_id", letter.id.clone()), ("profile_home", m.home.clone()), ("session_id", session.clone()), ("principal_id", OWNER.clone()), ("message", letter.message.clone())] { o.text(key, value) }
+    if !letter.author.is_null() { o.put("author", letter.author.clone()) }
+    if letter.category != "result" { o.text("notification_category", letter.category) }
+    if !letter.presentation.is_empty() { o.text("presentation", letter.presentation) }
+    o
+}
+
+priv fn MailSite.deliver(m: MailSite, letter: BotLetter, pinned: Option<str>) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
+    let record = m.receipt(letter.id)?
+    let card = m.chat(true)? ?? fail refused("not_found")
+    // Before the receipt is looked at, for what the last program left of it comes back with the chat.
+    m.open(card)?
+    if !record.is_null() { return m.known(record, letter)? }
+    if pinned is .Some(id) && id != card.id { fail refused_field("admission_conflict", "session_id", "session_reset") }
+    let o = m.draft(letter, card.id)
+    o.text("status", "ambiguous")
+    let pin = hermes.core.Obj.done(move o)
+    m.keep(pin)?
+    let name = "$MAIL${letter.id}"
+    m.queue(card.id, mail_admission(name, letter.message, letter.author, letter.presentation))
+    mail_answer(m.refreshed(hermes.config.with_field(hermes.config.with_field(pin, "admission_id", .Str(name)), "status", .Str("queued")))?)
+}
+
+/// The sender asks before it says "not sent". An id without a message gets a receipt that it never will have one.
+priv fn MailSite.settle(m: MailSite, letter: BotLetter) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
+    let record = m.receipt(letter.id)?
+    if !record.is_null() {
+        if is_waiting(record) && m.chat(false)? is .Some(card) { m.open(card)? }
+        return m.known(record, letter)?
+    }
+    let card = m.chat(false)? ?? fail refused("unknown_execution")
+    if change(m.host, { mut s => s.mail_turn(card.id, letter.id).is_some() }) { fail refused("unknown_execution") }
+    let o = m.draft(letter, card.id)
+    o.text("status", "failed")
+    o.flag("refused", true)
+    for (key, value) in [("reply", ""), ("error", "Settled as not sent after a session-writer refusal"), ("reason", "runtime_coordination_required")] { o.text(key, value) }
+    let no = hermes.core.Obj.done(move o)
+    m.keep(no)?
+    mail_answer(no)
+}
+
+/// The sender takes its message back. Whatever this finds, it is not tried a second time.
+priv fn MailSite.cancel(m: MailSite, id: str, author: Option<str>) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
+    let record = m.receipt(id)?
+    if hermes.core.text_at(record, "admission_id") is .None { fail refused("not_found") }
+    if hermes.core.text_at(hermes.core.at(record, "author") ?? .Null, "id") != author { fail refused("permission_denied") }
+    if is_waiting(record) && hermes.core.at(record, "retry") is .None {
+        let no = one("identity", .Str("$MAIL$id$MAIL_AGAIN"))
+        record = hermes.config.with_field(record, "retry", hermes.config.with_field(no, "refused", .Str("cancelled")))
+    }
+    let session = session_id_of(record)
+    let status = change(m.host) { mut s =>
+        let a = s.mail_turn(session, id) ?? return "finished"
+        let i = s.session(session) ?? return "finished"
+        match a.status {
+            .Queued => if s.cancel_queued(i, a.id, "cancelled") is .Some(_) { "cancelled" } else { "finished" },
+            .Started => { let _ = s.stop(i, false); "stopping" },
+            .Terminal => "finished",
+        }
+    }
+    let now = m.refreshed(record)?
+    let o = hermes.core.Obj.new()
+    o.text("delivery_id", id)
+    o.text("status", status)
+    o.text("receipt_status", hermes.core.text_or(now, "status", ""))
+    hermes.core.Obj.done(move o)
+}
+
+// ---- without a caller
+
+/// The turn that answers a bot is over, in this host: its receipt says so, whether or not somebody asks.
+fn mail_over(h: Host, home: str, params: std.json.Value) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let m = MailSite { host: h.share(), home: std.sys.Fs.resolve(home) ?? home.clone(), profile: mail_profile(home), cwd: home.clone() }
+    defer m.leave()
+    let id = hermes.core.text_or(params, "id", "")
+    let _ = try m.locked({ => try m.look(id) })
+}
+
+priv fn MailSite.look(m: MailSite, id: str) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
+    let record = m.receipt(id)?
+    if record.is_null() { record } else { m.refreshed(record)? }
+}
+
+/// The receipts of a home whose message has no end yet.
+priv fn open_mail(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(std.path.join(home, MAIL_FOLDER)) ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let text = std.sys.Fs.read_text(std.path.join(home, "$MAIL_FOLDER/${e.name}")) ?? continue
+        let record = std.json.Value.parse(text) ?? continue
+        if is_waiting(record) && hermes.core.text_at(record, "admission_id") is .Some(_) { out.push(hermes.core.text_or(record, "delivery_id", "")) }
+    }
+    out
+}
+
+/// A program that begins: mail that waited in the last one goes on, without a client that opens the chat.
+fn go_on_with_mail(h: Host, home: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if open_mail(home).is_empty() { return }
+    let m = MailSite { host: h.share(), home: std.sys.Fs.resolve(home) ?? home.clone(), profile: mail_profile(home), cwd: home.clone() }
+    defer m.leave()
+    if (try m.chat(false)) is .Ok(.Some(card)) { let _ = try m.open(card) }
+}
+
+/// Whether the host of a home has something to do although nobody comes for it: an open group chat, or mail of a bot.
+pub fn has_work_alone(home: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !open_mail(home).is_empty() { return true }
+    let path = hermes.store.choose_path(home)
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let id = (std.sys.Fs.read_text(std.path.join(hermes.config.layout_root(home), "install_id")) ?? return false).trim()
+    let rooms = hermes.rooms.Config { path, gateway: "install:$id", profiles: [] }.moved(Map.new()) ?? return false
+    !rooms.is_empty()
+}

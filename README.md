@@ -7,7 +7,7 @@ A rewrite of [Hermes Agent](https://github.com/NousResearch/hermes-agent) in
 > affiliated with this project. For the real thing, with support, apps and docs, go to
 > [hermesagent.com](https://hermesagent.com/).
 
-**Status: work in progress.** 6,439 of 7,875 upstream behaviours are proven by a test or a recorded run
+**Status: work in progress.** 6,929 of 7,875 upstream behaviours are proven by a test or a recorded run
 against the original. What is missing says "not ported yet" instead of pretending. The lists are in
 [docs/port](docs/port).
 
@@ -21,12 +21,12 @@ Proven with the built program and fake servers on one machine. No channel or pro
 
 | | |
 |---|---|
-| **Chat** | Streaming answers, tools with approval, resume, `/rollback`, `/pause`, `/personality`, skills and plugin commands. One question with `-z`, full screen with `--tui` |
-| **Models** | OpenAI-compatible, Anthropic, Responses, Bedrock and Gemini formats, retries, fallbacks, several keys per provider |
-| **Tools** | Files, terminal, `execute_code`, web, MCP servers with optional spend limits, a browser if Chromium is installed, language server checks after edits (off by default, as in the original) |
+| **Chat** | Streaming answers, tools with approval, resume, `/rollback`, `/pause`, `/personality`, skills and plugin commands. One question with `-z`, full screen with `--tui`. Several windows can sit in the same conversation of a running gateway |
+| **Models** | OpenAI-compatible, Anthropic, Responses, Bedrock and Gemini formats, retries, fallbacks, several keys per provider. Codex and agents that speak ACP can be the model of a conversation |
+| **Tools** | Files, terminal, `execute_code`, web, MCP servers with optional spend limits, a browser if Chromium is installed, language server checks after edits (off by default, as in the original). Sandboxes can get tokens instead of real keys (`hermes egress`) |
 | **Gateway** | IRC, Telegram, Slack, Discord, Matrix, Buzz, WhatsApp, Photon, webhooks and Microsoft Graph run end to end. Signal, Teams, LINE, Mattermost, email, ntfy, BlueBubbles, Google Chat and WhatsApp Cloud are tested one by one |
-| **Dashboard** | `hermes dashboard` serves a small page with chat, conversations, settings and logs, and part of the original's dashboard API |
-| **Agents** | ACP server for editors with approval of each edit, A2A server, background review, cron, kanban board, memory plugins |
+| **Dashboard** | `hermes dashboard` and `hermes webapp` serve a small page with chat, conversations, settings and logs, and most of the original's dashboard API |
+| **Agents** | ACP server for editors with approval of each edit, A2A server, background review, cron, kanban board. Plugins for tools, memory, context and media, changed while the program runs |
 | **Safety** | Keys in tool output are hidden before a model, a log or the database sees them. Risky commands ask first |
 
 ## Build
@@ -66,7 +66,8 @@ HERMES_HOME=/tmp/hermes-try ./hermes
 - **Python stays optional.** Skills that ship Python scripts, `execute_code` and `browser_exec` use the Python on your
   machine, if there is one.
 - **The desktop app** is an early native window (`blood build packages/desktop`) that connects to a running session host.
-  It has the chat, approvals and sessions, not the rest. There is no mobile app.
+  It has the chat, approvals, sessions, the board, the library and a terminal, and is still less complete than the
+  original. There is no mobile app.
 - **The web interface** of the original is not ported. The dashboard here is a plain page of its own.
 - **Matrix** works in unencrypted rooms only. As in the original, somebody who may talk to the bot may also invite it to a room.
 - **Buzz** trusts the relay you configure, as the original does: signatures of incoming messages are not checked.

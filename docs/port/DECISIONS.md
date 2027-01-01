@@ -35,6 +35,7 @@ Settled by the orchestrator so that no worker has to guess. Reopen one only with
 | D29 | What `hermes sessions recover` saves of a damaged database | Every row of a table that can be read, by ranges of row numbers; where the low edge of a table is damaged the search starts at 1. The ledger of running work is never copied. Reading loose pages (`.recover` of the `sqlite3` program) is not ported. |
 | D30 | What a new or copied profile never gets | Bot tokens, allowlists, the sections and the saved identity of every channel, unless asked for with `--clone-channels`; and no login that renews itself, whatever provider, because its refresh token works once. Upstream drops those logins only for providers it knows to be like that. The profile reads the default profile's instead. |
 | D31 | Which formats a report of the dashboard is exported to | Markdown with its pictures. Word and PDF answer `documents_env_missing`: they are made by Python packages of the office skill. A picture counts as whole by its first and its last bytes; it is copied and never decoded. |
+| D32 | What of the extensions belongs to services of Nous Research or to Python plugins of theirs | Not in the port: the remote config backend (EXT-172 to 176), the achievements page (EXT-191 to 195), plugins that install themselves (EXT-143 to 145), the `chronos` scheduler (EXT-169), signing in to the dashboard with Nous (EXT-179) and the guides of its tool gateway (EXT-230). None of them is offered anywhere, so nobody is sent to something that answers an error. |
 
 ## Packages
 

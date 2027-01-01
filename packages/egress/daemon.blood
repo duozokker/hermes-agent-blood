@@ -1,0 +1,255 @@
+/// Starting, recognising and ending the proxy. It outlives the command that started it, so a later one finds it by its
+/// number in a file. A number alone proves nothing: it may belong to somebody else by now.
+namespace hermes.egress
+
+priv const NONCE_VAR: str = "HERMES_IRON_PROXY_NONCE"
+/// How long a started proxy may take until it listens.
+pub const GRACE_MS: u64 = 10_000
+
+/// What the system says about a process.
+priv struct Sight { parent: u64, start: str, names: Vec<str>, env: Vec<str> }
+
+priv fn look_at(pid: u64) -> Option<Sight> needs { std.sys.Fs, std.sys.Process } {
+    if pid == 0 || pid > std.sys.PID_MAX { return .None }
+    if is_linux() {
+        let stat = std.text.from_utf8_lossy((std.sys.Fs.read("/proc/$pid/stat") ?? return .None).view_of())
+        let close = stat.rfind(")") ?? return .None
+        let cells = stat[close + 1..].trim().split(" ")
+        if cells.len() < 20 || cells[0] == "Z" || cells[0] == "X" { return .None }
+        // A program with an interpreter stands second.
+        let names: Vec<str> = []
+        for arg in zero_ended("/proc/$pid/cmdline") { if names.len() < 2 { names.push(std.path.file_name(arg) ?? "") } }
+        return .Some(Sight { parent: std.num.parse_u64(cells[1]) ?? return .None, start: cells[19].clone(), names, env: zero_ended("/proc/$pid/environ") })
+    }
+    let cmd = std.sys.argv_command(["ps", "-p", "$pid", "-o", "ppid=,lstart=,comm="])
+    cmd.stdout = .Capture
+    cmd.timeout_ns = 5_000_000_000
+    let out = std.sys.Process.run_status(cmd) ?? return .None
+    let words = out.stdout.trim().split_whitespace()
+    if out.status != .Code(0) || words.len() < 7 { return .None }
+    .Some(Sight {
+        parent: std.num.parse_u64(words[0]) ?? return .None, start: std.text.join(words[1..6].to_vec(), " ")
+        names: [std.path.file_name(std.text.join(words[6..].to_vec(), " ")) ?? ""], env: []
+    })
+}
+
+priv fn zero_ended(path: str) -> Vec<str> needs { std.sys.Fs } {
+    std.text.from_utf8_lossy((std.sys.Fs.read(path) ?? return []).view_of()).split("\0")
+}
+
+/// Never 0, 1, this process or one above it.
+priv fn is_foreign(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if pid <= 1 || pid > std.sys.PID_MAX { return false }
+    let at = std.sys.Process.pid().to_u64()
+    for _ in 0..1000 {
+        if at == pid { return false }
+        if at <= 1 { return true }
+        at = match look_at(at) { .Some(s) => s.parent, .None => return false }
+    }
+    false
+}
+
+priv fn pid_file(home: str) -> str { "${folder(home)}/iron-proxy.pid" }
+priv fn nonce_file(home: str) -> str { "${folder(home)}/iron-proxy.nonce" }
+/// Number and start time, which no later process shares. Upstream has no such file and ignores it.
+priv fn start_file(home: str) -> str { "${folder(home)}/iron-proxy.start" }
+
+/// The running proxy this home started, as (number, start time): the process of that number, by that name, which either
+/// carries the word this home gave it or began when it was written down.
+pub fn running(home: str) -> Option<(u64, str)> needs { std.sys.Fs, std.sys.Process } {
+    let pid = std.num.parse_u64(read_line(pid_file(home))) ?? return .None
+    if !is_foreign(pid) { return .None }
+    let s = look_at(pid) ?? return .None
+    if !s.names.any({ n => n.starts_with("iron-proxy") }) { return .None }
+    let nonce = read_line(nonce_file(home))
+    let is_marked = nonce.len() >= 32 && s.env.contains("$NONCE_VAR=$nonce")
+    if is_marked || read_line(start_file(home)) == "$pid ${s.start}" { .Some((pid, s.start.clone())) } else { .None }
+}
+
+priv fn signal(home: str, pid: u64, start: str, number: i32) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !(running(home) is .Some((now, began)) && now == pid && began == start) { return false }
+    (try std.sys.Process.kill(pid, number)).is_ok()
+}
+
+priv fn forget(home: str) needs { std.sys.Fs } { for path in [pid_file(home), nonce_file(home), start_file(home)] { std.sys.Fs.remove(path) ?? () } }
+
+/// Ends the proxy of this home. `false` when none ran.
+pub fn stop(home: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let .Some((pid, start)) = running(home) else { forget(home); return false }
+    let _ = signal(home, pid, start, std.os.SIGTERM)
+    if !is_gone(pid, start, 5000) {
+        let _ = signal(home, pid, start, std.sys.SIGKILL)
+        if !is_gone(pid, start, 5000) { fail error("iron-proxy (pid $pid) does not end") }
+    }
+    forget(home)
+    true
+}
+
+/// The process itself, not `running`: one that is ending has no name any more and may still hold its address.
+priv fn is_gone(pid: u64, start: str, within_ms: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    loop {
+        if !(look_at(pid) is .Some(s) && s.start == start) { return true }
+        if timer.elapsed_ms() >= within_ms { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// Whether something takes connections there. Asked through `bash`, which every sandbox needs anyway: a network service
+/// of its own would have to be handed to every caller of a terminal.
+priv fn answers(host: str, port: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["bash", "-c", "exec 3<>\"/dev/tcp/$$1/$$2\"", "bash", host.clone(), "$port"])
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5_000_000_000
+    let out = (try std.sys.Process.run_status(cmd)).ok()
+    out is .Some(o) && o.status == .Code(0)
+}
+
+pub struct Status {
+    pub program: Option<str> = .None
+    pub config: Option<str> = .None
+    pub crt: Option<str> = .None
+    pub pid: Option<u64> = .None
+    pub is_listening: bool = false
+    pub port: u64 = DEFAULT_PORT
+}
+
+pub fn Status.is_configured(s: Status) -> bool { s.config is .Some(_) && s.crt is .Some(_) }
+
+/// How things stand, without the program itself: looking for that needs the environment.
+pub fn status(home: str) -> Status needs { std.sys.Fs, std.sys.Process } {
+    let (host, port) = listens_at(home)
+    let config = settings_file(home)
+    let crt = "${folder(home)}/ca.crt"
+    let s = Status { port, config: if is_there(config) { .Some(config) } else { .None }, crt: if is_there(crt) { .Some(crt) } else { .None } }
+    if running(home) is .Some((pid, _)) {
+        s.pid = .Some(pid)
+        s.is_listening = answers(host, port)
+    }
+    s
+}
+
+/// The last lines of the log, without any of `hidden` in them.
+priv fn log_tail(home: str, hidden: Vec<str>) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("${folder(home)}/iron-proxy.log") ?? return "(no log file)"
+    let from = if raw.len() > 8192 { raw.len() - 8192 } else { 0 }
+    let lines = hide(std.text.from_utf8_lossy(raw[from..]), hidden).lines()
+    std.text.join(lines[if lines.len() > 20 { lines.len() - 20 } else { 0 }..].to_vec(), "\n")
+}
+
+priv fn hide(text: str, hidden: Vec<str>) -> str {
+    let out = text.clone()
+    for h in hidden { if h.len() >= 8 { out = out.replace(h, "***") } }
+    out
+}
+
+/// The environment of the proxy: what it needs of the system, and of all keys only those its tokens stand for.
+/// `keys` has those.
+priv fn proxy_env(keys: Vec<(str, str)>, management: str, nonce: str) -> Vec<str> needs { std.sys.Env } {
+    let out = plain_env()
+    if !out.any({ v => v.starts_with("NO_COLOR=") }) { out.push("NO_COLOR=1") }
+    for (name, value) in keys { out.push("$name=$value") }
+    if !management.is_empty() { out.push("$KEY_VAR=$management") }
+    out.push("$NONCE_VAR=$nonce")
+    out
+}
+
+/// The keys the saved tokens stand for, out of `vars`. A key that lies under an alias goes under the name the rules have.
+pub fn keys_of(mappings: Vec<Mapping>, vars: Map<str, str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for m in mappings {
+        let names: Vec<str> = [m.env_name.clone()]
+        for a in m.aliases { names.push(a.clone()) }
+        for n in names {
+            let value = vars.get(n) ?? ""
+            if !value.is_empty() { out.push((m.env_name.clone(), value.clone())); break }
+        }
+    }
+    out
+}
+
+/// Starts the proxy and waits until it listens. One that runs already stays as it is.
+pub fn start(home: str, program: str, keys: Vec<(str, str)>, grace_ms: u64 = GRACE_MS) -> u64
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Error } {
+    prepare(home)?
+    let gate = "${folder(home)}/start.lock"
+    open_to_owner(gate) catch { e => fail error("cannot open $gate: $e") }
+    let fd = std.sys.Fs.open(gate, .ReadWriteNoFollow) catch { e => fail error("cannot open $gate: $e") }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive) catch { e => fail error("cannot lock $gate: $e") }
+    if running(home) is .Some((pid, _)) { return pid }
+    let config = settings_file(home)
+    if !is_there(config) { fail error("iron-proxy config not found at $config. Run `hermes egress setup` first.") }
+    let (host, port) = listens_at(home)
+    // Containers would send their requests to whoever sits there.
+    if answers(host, port) { fail error("another program already listens on $host:$port. End it, or choose another port with `hermes egress setup --tunnel-port`.") }
+    let management = if listener(home, "management", ["listen"]) is .Some(_) { management_key(home)? } else { "" }
+    let nonce = std.enc.hex_str(std.sys.Random.bytes(32) catch { _ => fail error("this system gives no random numbers") })
+    let log = "${folder(home)}/iron-proxy.log"
+    open_to_owner(log) catch { e => fail error("Refusing to write iron-proxy log $log: $e.  Remove that path manually and retry.") }
+    let cmd = std.sys.argv_command([program.clone(), "-config", config])
+    cmd.cwd = folder(home)
+    cmd.env = .Some(proxy_env(keys, management, nonce))
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log, append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true
+    }) catch { e => fail error("failed to spawn iron-proxy: $e") }
+    let pid = child.pid().to_u64()
+    let hidden: Vec<str> = [management, nonce.clone()]
+    for k in keys { hidden.push(k.1.clone()) }
+    for m in load_mappings(home) { hidden.push(m.token.clone()) }
+    match move (try settle(mut child, home, pid, nonce, host, port, grace_ms)) {
+        .Ok(_) => {
+            match child.detach() { .Ok(_) => (), .Err(std.sys.IoDetachError { child, error: _ }) => child.abort() }
+            pid
+        },
+        .Err(e) => {
+            child.abort()
+            forget(home)
+            fail error("${e.message}  Last log lines:\n${log_tail(home, hidden)}")
+        },
+    }
+}
+
+/// Writes down whose the new process is, before anything else can go wrong, and waits for it.
+priv fn settle(mut child: std.sys.IoChild, home: str, pid: u64, nonce: str, host: str, port: u64, grace_ms: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    write(home, pid_file(home), "$pid")?
+    write(home, nonce_file(home), nonce)?
+    if look_at(pid) is .Some(s) { write(home, start_file(home), "$pid ${s.start}")? }
+    let timer = std.time.Timer.start()
+    loop {
+        let is_up = answers(host, port)
+        if (child.try_wait() ?? .Some(.Unknown)) is .Some(exit) {
+            let code = match exit { .Code(n) => "$n", .Signal(n) => "-$n", _ => "unknown" }
+            fail error("iron-proxy exited immediately (code $code).")
+        }
+        if is_up { return }
+        if timer.elapsed_ms() >= grace_ms { fail error("iron-proxy did not bind $host:$port within ${grace_ms / 1000}s.  Process was killed.") }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Lets the running proxy read its rules again. Rules it refuses leave the old ones in force.
+pub fn reload(home: str) needs { std.sys.Fs, std.sys.Process, http.Client } fails { Error } {
+    if running(home) is .None { fail error("iron-proxy is not running — nothing to reload.  Run `hermes egress start`.") }
+    let (host, port) = listener(home, "management", ["listen"]) ??
+        fail error("The generated proxy.yaml has no management listener (written before reload support).  Re-run `hermes egress setup` and use `hermes egress restart` this one time.")
+    let key = read_line("${folder(home)}/management.token")
+    if key.is_empty() { fail error("management.token is missing — re-run `hermes egress setup`, then `hermes egress restart`.") }
+    // The key goes to this machine and nowhere else, whatever somebody wrote into the file.
+    if host != "127.0.0.1" { fail error("the management listener in proxy.yaml is not on 127.0.0.1. Re-run `hermes egress setup`.") }
+    let req = http.ClientRequest.post("http://$host:$port/v1/reload").with_timeout(http.ClientTimeout { total_ms: 15_000 })
+    let asked = req.with_header("Authorization", "Bearer $key") catch { _ => fail error("management.token is damaged — re-run `hermes egress setup`, then `hermes egress restart`.") }
+    let reply = http.Client.execute(asked) catch { _ =>
+        fail error("could not reach the management API at $host:$port.  If the daemon was started before reload support, run `hermes egress restart` once.")
+    }
+    if reply.status == 200 { return }
+    let hidden: Vec<str> = [key]
+    for m in load_mappings(home) { hidden.push(m.token.clone()) }
+    let body = hermes.core.clip(hide(reply.text() ?? "", hidden), 500)
+    match reply.status {
+        422 => fail error("iron-proxy rejected the new config (validation failed; the running ruleset is unchanged): $body"),
+        401 => fail error("management API rejected our key (401).  The running daemon was started with a different management.token — run `hermes egress restart`."),
+        _ => fail error("management reload failed (HTTP ${reply.status}): $body"),
+    }
+}

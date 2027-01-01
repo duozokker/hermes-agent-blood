@@ -1,0 +1,108 @@
+/// `hermes auth add|status|refresh|logout <plugin>:<id>`: the sign-in itself, in the user's browser and terminal.
+namespace hermes.plugins
+
+priv const PASTE_BACK: str = "Or paste the full callback URL here (the one with ?code=...&state=...). Type `cancel` to stop:"
+
+priv fn chance(bytes: u64) -> str needs { std.sys.Random } fails { OAuthTrouble } {
+    let .Ok(data) = try std.sys.Random.bytes(bytes) else { fail OAuthTrouble { code: "failed", message: "This machine gives no random numbers" } }
+    std.enc.base64_str(data.view_of(), .UrlNoPad)
+}
+
+priv fn link(base: str, fields: Vec<(str, str)>) -> str {
+    let out = "$base${if base.contains("?") { "&" } else { "?" }}"
+    for n in 0..fields.len() {
+        if n > 0 { out.push("&") }
+        std.url.encode_form(mut out, fields[n].0)
+        out.push("=")
+        std.url.encode_form(mut out, fields[n].1)
+    }
+    out
+}
+
+/// What the server did not grant although it was asked. A server that does not say is believed.
+priv fn missing_scopes(e: OAuthEntry, answer: std.json.Value) -> Vec<str> {
+    let said = hermes.core.text_or(answer, "scope", "").trim()
+    if said.is_empty() { return [] }
+    // A comma is a letter of a scope, except where the entry says it separates them.
+    let got = std.text.split_whitespace(if e.scope_separator == "," { said.replace(",", " ") } else { said })
+    e.scopes.filter({ s => !got.contains(s) })
+}
+
+/// Signs in with the browser. The new grant takes the place of the old one only when all went well.
+pub fn GrantPlace.sign_in(p: GrantPlace, opens: bool, timeout_ms: u64)
+    needs { http.Client, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, hermes.core.Front } fails { OAuthTrouble }
+{
+    let e = p.entry
+    let client = p.variable(e.client_id_env)?
+    if !e.client_secret_env.is_empty() { let _ = p.variable(e.client_secret_env)? }
+    let listener = match move (try hermes.mcp.listen_at(e.redirect_port)) {
+        .Ok(fd) => move fd,
+        .Err(_) => fail OAuthTrouble { code: "failed", message: "${p.key}: port ${e.redirect_port} is already in use. Close any other sign-in and try again." },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? e.redirect_port
+    let back = "http://${e.redirect_host}:$port${e.redirect_path}"
+    let state = chance(32)?
+    let verifier = chance(64)?
+    let fields: Vec<(str, str)> = []
+    let given: Vec<str> = ["response_type", "client_id", "redirect_uri", "scope", "state", "code_challenge", "code_challenge_method"]
+    for (k, v) in e.authorize_params { if !given.contains(k) { fields.push((k.clone(), v.clone())) } }
+    for (k, v) in [("response_type", "code"), ("client_id", client), ("redirect_uri", back.clone()), ("scope", std.text.join(e.scopes, e.scope_separator)), ("state", state.clone()),
+        ("code_challenge", std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)), ("code_challenge_method", "S256")] { fields.push((k.clone(), v.clone())) }
+    let url = link(e.authorize_url, fields)
+    let secret = if e.client_secret_env.is_empty() { "" } else { " and the client secret" }
+    hermes.core.Front.emit(.Notice("Plugin '${p.plugin}' signs in to ${e.id} at ${host_of(e.authorize_url)}. The sign-in code$secret go to ${host_of(e.token_url)}; the token is sent only to ${std.text.join(e.hosts, ", ")}."))
+    hermes.llm.show_page("Open this URL to sign in:\n  $url\n", url, e.id, hermes.llm.BrowserLogin { opens, timeout_ms })
+    let .Some(got) = hermes.mcp.wait_for_callback(listener, state, timeout_ms, PASTE_BACK) else { fail OAuthTrouble { code: "failed", message: "${p.key}: the sign-in timed out waiting for the browser." } }
+    if got.error == "access_denied" || got.code.is_empty() && got.error.starts_with("__") {
+        fail OAuthTrouble { code: "failed", message: "${p.key} sign-in was canceled. Existing accounts were kept unchanged. Run `hermes auth add ${p.key}` whenever you want to try again." }
+    }
+    if !got.error.is_empty() { fail OAuthTrouble { code: "failed", message: "${p.key}: authorization failed: ${hermes.core.clip(got.error, 200)}" } }
+    let answer = match p.ask([("grant_type", "authorization_code"), ("code", got.code.trim().clone()), ("redirect_uri", back), ("code_verifier", verifier)])? {
+        .Ok(v) => v.clone(),
+        .Err(why) => fail OAuthTrouble { code: "failed", message: "${p.key}: the token endpoint refused the request ($why)." },
+    }
+    let missing = missing_scopes(e, answer)
+    if !missing.is_empty() { fail OAuthTrouble { code: "failed", message: "${p.key}: not every permission was granted, so nothing was saved. Missing: ${std.text.join(missing, ", ")}" } }
+    p.keep_grant(p.granted(answer, .Null, e.scopes)?)?
+}
+
+/// Answers `hermes auth <action> <plugin>:<id>`, where a plugin of this profile declares that entry. `.None`: the name is
+/// none of a plugin's.
+pub fn oauth_command(all: Vec<Manifest>, home: str, action: str, name: str, opens: bool, timeout_ms: u64) -> Option<str>
+    needs { http.Client, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, hermes.core.Front } fails { OAuthTrouble }
+{
+    let parts = name.split(":")
+    // `custom:<name>` is a provider of the user's own.
+    if parts.len() < 2 || parts[0] == "custom" { return .None }
+    let id = parts[parts.len() - 1].clone()
+    let .Ok(m) = try lookup(all, owner_of(name)) else { return .None }
+    let entry = oauth_entry(m, id)? ?? return .None
+    let p = grant_place(m, home, entry)?
+    match action {
+        "add" => {
+            p.sign_in(opens, timeout_ms)?
+            .Some("Signed in to $id for plugin '${p.plugin}'; the grant is stored in this Hermes profile.")
+        },
+        "refresh" => {
+            let _ = p.token(.None) catch { OAuthTrouble { code, message } => fail OAuthTrouble { code, message: "Refresh failed: $message" } }
+            .Some("${p.key}: refreshed")
+        },
+        "logout" | "disconnect" => .Some(if p.forget()? { "Signed out of $id for plugin '${p.plugin}'; the grant was removed from this profile." }
+            else if object(p.row()?) { "Kept existing provider record '$id' for plugin '${p.plugin}'; it was not written by this plugin." }
+            else { "No stored grant for $id (plugin '${p.plugin}'); nothing to remove." }),
+        "status" => {
+            let row = p.row()?
+            let word = match p.state(row) { "signed_in" => "logged in", "signed_out" => "logged out", "revoked" => "revoked", _ => "sign-in needed" }
+            let more = match (try p.usable(row)) {
+                .Err(e) => e.message.clone(),
+                .Ok(_) => {
+                    let until = if hermes.core.uint_at(row, "expires_at_ms") is .Some(ms) { "\n  access token valid until ${std.time.format_rfc3339(std.time.Timestamp { ns: std.num.min(ms, 9_000_000_000_000).to_i64() * 1_000_000 })}" } else { "" }
+                    "hosts: ${std.text.join(p.entry.hosts, ", ")}$until"
+                },
+            }
+            .Some("${p.key}: $word\n  $more")
+        },
+        _ => .None,
+    }
+}
