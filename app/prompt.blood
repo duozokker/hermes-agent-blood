@@ -9,16 +9,19 @@ priv fn stored_prompt(mut db: bsqlite.Database, id: str) -> Option<str> needs { 
     rows.rows[0].vals[0].as_str()
 }
 
-/// Only build once. Another opener may have won the race while we read the workspace.
-pub fn session_prompt(path: str, inputs: hermes.prompt.Inputs, skills: hermes.skills.Profile, keys: [str], requested: str = "") -> str
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, hermes.core.Tools, std.sys.Env, hermes.core.Settings, hermes.skills.Runtime, hermes.core.Front } fails { bsqlite.Error } {
-    let db = hermes.store.open_existing(path)?
-    defer bsqlite.Database.close(move db)
+/// The prompt of a session, made once and kept in its row. Another opener may have won the race while we read the
+/// workspace. A store that stays locked or broken costs the prompt cache of the next turn, never this turn.
+pub fn session_prompt(path: str, inputs: hermes.prompt.Inputs, skills: hermes.skills.Profile, keys: [str], requested: str = "", patience: u64 = 20_000) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, hermes.core.Tools, std.sys.Env, hermes.core.Settings, hermes.skills.Runtime, hermes.core.Front, std.Log } {
     let id = inputs.session_id
     let old = ""
-    if stored_prompt(mut db, id)? is .Some(saved) {
-        if !outlived(inputs, saved) { return saved.clone() }
-        old = saved.clone()
+    match (try read_prompt(path, id)) {
+        .Ok(.Some(saved)) => {
+            if !outlived(inputs, saved) { return saved.clone() }
+            old = saved.clone()
+        },
+        .Ok(.None) => {},
+        .Err(e) => std.Log.log(.Warn, "agent.conversation_loop", "Session DB get_session failed for system-prompt restore (session=$id): ${bsqlite.error_text(e)}. Falling back to fresh build — prefix cache will miss for this turn."),
     }
     let i = inputs.clone()
     // The host's storage key is private unless --pass-session-id is requested.
@@ -33,18 +36,39 @@ pub fn session_prompt(path: str, inputs: hermes.prompt.Inputs, skills: hermes.sk
         if !preload.is_empty() { text.push("\n\n$preload") }
     }
     let built = hide_keys(text, keys)
-    let _ = db.exec_params("""
-        UPDATE sessions SET system_prompt=?1, system_prompt_hash=NULL WHERE id=?2 AND (system_prompt IS NULL AND system_prompt_hash IS NULL
-            OR ?3<>'' AND ?3=coalesce((SELECT prompt FROM system_prompts p WHERE p.hash=system_prompt_hash),system_prompt))
-        """, [bsqlite.OwnedVal.text(built), bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(old)])?
     // Keep the split point, never a second copy of the prompt. Only the winning writer
     // knows where its stable block ends, even if the workspace changed during startup.
     let length = std.text.char_count(hide_keys(parts.stable, keys))
-    let _ = db.exec_params("""
-        INSERT OR REPLACE INTO state_meta(key,value)
-        SELECT 'cache-prefix:'||id, ? FROM sessions WHERE id=? AND system_prompt=?
-        """, [bsqlite.OwnedVal.text("$length"), bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(built)])?
-    stored_prompt(mut db, id)? ?? fail bsqlite.Error.Io
+    match (try keep_prompt(path, id, old, built, length, patience)) {
+        .Ok(kept) => kept.clone() ?? built,
+        .Err(e) => {
+            std.Log.log(.Warn, "agent.conversation_loop", "Session DB update_system_prompt failed (session=$id): ${bsqlite.error_text(e)}. Subsequent turns will rebuild the system prompt and miss the prefix cache.")
+            built
+        },
+    }
+}
+
+priv fn read_prompt(path: str, id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = hermes.store.open_existing(path)?
+    defer bsqlite.Database.close(move db)
+    stored_prompt(mut db, id)?
+}
+
+/// Writes the prompt in the place of `old` and answers with the one that stands in the row then.
+priv fn keep_prompt(path: str, id: str, old: str, built: str, length: u64, patience: u64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = hermes.store.open_existing(path)?
+    defer bsqlite.Database.close(move db)
+    hermes.store.write_within(mut db, patience, |mut tx: bsqlite.Database| -> Option<str> {
+        let _ = tx.exec_params("""
+            UPDATE sessions SET system_prompt=?1, system_prompt_hash=NULL WHERE id=?2 AND (system_prompt IS NULL AND system_prompt_hash IS NULL
+                OR ?3<>'' AND ?3=coalesce((SELECT prompt FROM system_prompts p WHERE p.hash=system_prompt_hash),system_prompt))
+            """, [bsqlite.OwnedVal.text(built), bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(old)])?
+        let _ = tx.exec_params("""
+            INSERT OR REPLACE INTO state_meta(key,value)
+            SELECT 'cache-prefix:'||id, ? FROM sessions WHERE id=? AND system_prompt=?
+            """, [bsqlite.OwnedVal.text("$length"), bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(built)])?
+        stored_prompt(mut tx, id)?
+    })?
 }
 
 /// What subagents need from this program. `Tools` here is the registry before the bridge hides anything.
@@ -85,7 +109,7 @@ priv fn stable_prefix(home: str, id: str) -> str needs { std.sys.Fs, std.sys.Std
 }
 
 test "a session restores the same system prompt after the workspace or what plugins say changes" {
-    provide { std.sys.Host, hermes.core.Tools.None, hermes.core.Settings.None, hermes.skills.Runtime.Offline, hermes.core.Front.Silent } {
+    provide { std.sys.Host, hermes.core.Tools.None, hermes.core.Settings.None, hermes.skills.Runtime.Offline, hermes.core.Front.Silent, std.Log.Null } {
         let t = std.r#test.TempDir.new_in("/tmp", "hermes-prompt")?
         defer { t.close_quiet() }
         let path = t.join("state.db")?
@@ -96,7 +120,7 @@ test "a session restores the same system prompt after the workspace or what plug
         std.sys.write_text("$dir/SKILL.md", "---\nname: sample\ndescription: Test preload.\n---\n\nFrozen instructions.")?
         let first = provide { hermes.store.Live(path, hermes.store.Options {}) } {
             hermes.core.SessionBook.save(hermes.core.SessionCard { id: "s" })
-            session_prompt(path, inputs, skills, [], "sample,sample")?
+            session_prompt(path, inputs, skills, [], "sample,sample")
         }
         assert first.contains("Thursday") && first.contains("\n\nMind the house rule.\n\nActive Hermes profile: ")
         assert first.split("Frozen instructions.").len() == 2
@@ -104,12 +128,12 @@ test "a session restores the same system prompt after the workspace or what plug
         inputs.date = "Friday"
         inputs.plugin_sections = "Another rule."
         std.sys.write_text(t.join("SOUL.md")?, "Changed identity")?
-        assert session_prompt(path, inputs, skills, [])? == first
+        assert session_prompt(path, inputs, skills, []) == first
     }
 }
 
 test "the prompt of a Bot Chat is made anew when its mark no longer fits, once, and a branch of it has no part in it" {
-    provide { std.sys.Host, hermes.core.Tools.None, hermes.core.Settings.None, hermes.skills.Runtime.Offline, hermes.core.Front.Silent } {
+    provide { std.sys.Host, hermes.core.Tools.None, hermes.core.Settings.None, hermes.skills.Runtime.Offline, hermes.core.Front.Silent, std.Log.Null } {
         let t = std.r#test.TempDir.new_in("/tmp", "hermes-prompt")?
         defer { t.close_quiet() }
         let path = t.join("state.db")?
@@ -122,19 +146,19 @@ test "the prompt of a Bot Chat is made anew when its mark no longer fits, once, 
             hermes.core.SessionBook.save(hermes.core.SessionCard { id: "s", title: "Bot chat" })
             let i = hermes.prompt.Inputs { home: t.path(), cwd: t.path(), session_id: "b", date: "Thursday" }
             assert meet_team(mut i)
-            let first = session_prompt(path, i, skills, [])?
+            let first = session_prompt(path, i, skills, [])
             assert first.contains("- `@ada` — Bärin") && hermes.social.epoch_of(first) == i.bot_epoch && !first.contains("Thursday")
             i.cwd = "/"
-            assert session_prompt(path, i, skills, [])? == first
+            assert session_prompt(path, i, skills, []) == first
             std.sys.write_text("${t.path()}/profiles/ada/profile.yaml", "ui_meta:\n  hermes-bots:\n    title: Füchsin\n")?
             assert meet_team(mut i)
-            let second = session_prompt(path, i, skills, [])?
-            assert second.contains("Füchsin") && !second.contains("Bärin") && session_prompt(path, i, skills, [])? == second
+            let second = session_prompt(path, i, skills, [])
+            assert second.contains("Füchsin") && !second.contains("Bärin") && session_prompt(path, i, skills, []) == second
             // An ordinary conversation hears nothing of it, even with the same words copied into it.
             let plain = hermes.prompt.Inputs { home: t.path(), cwd: t.path(), session_id: "s", date: "Thursday" }
             assert !meet_team(mut plain) && !outlived(plain, "Ä prompt of its own")
             assert outlived(plain, second)
-            let own = session_prompt(path, plain, skills, [])?
+            let own = session_prompt(path, plain, skills, [])
             assert own.contains("Thursday") && !own.contains("Messaging other agents")
             // Switched off, the chat is one like any other.
             i.bot_mode_protocol = false

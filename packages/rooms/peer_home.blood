@@ -1,0 +1,477 @@
+/// The home of a room that has a member on another machine. The home keeps one grant for that member, which the gateway of
+/// the member gave it, sends the member its turns with it, asks how they go, and gives it back when the room ends. A grant
+/// goes to the address it was given for and to no other, and stands in no answer, event or log of this side either.
+namespace hermes.rooms
+
+priv const PEER_LINKS: str = """
+    CREATE TABLE IF NOT EXISTS hosted_room_links(
+        room_id TEXT NOT NULL, member_id TEXT NOT NULL, target_url TEXT NOT NULL, target_profile TEXT NOT NULL, grant TEXT NOT NULL,
+        catalog_json TEXT NOT NULL, cancellation_scope_id TEXT NOT NULL, trace_id TEXT NOT NULL, transport_security TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'ready', updated_at REAL NOT NULL, connection_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(room_id,member_id));
+    CREATE TABLE IF NOT EXISTS hosted_room_remote_runs(
+        room_id TEXT NOT NULL, home_install_id TEXT NOT NULL, authority_gateway_id TEXT NOT NULL, authority_epoch INTEGER NOT NULL,
+        member_id TEXT NOT NULL, target_install_id TEXT NOT NULL, target_profile TEXT NOT NULL, task_id TEXT NOT NULL,
+        execution_generation INTEGER NOT NULL, run_id TEXT NOT NULL, session_id TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+        PRIMARY KEY(room_id,home_install_id,authority_gateway_id,authority_epoch,member_id,target_install_id,target_profile,task_id,execution_generation));
+    CREATE TABLE IF NOT EXISTS hosted_room_owed_revokes(
+        room_id TEXT NOT NULL, member_id TEXT NOT NULL, grant_digest TEXT NOT NULL, target_url TEXT NOT NULL, grant TEXT NOT NULL,
+        expires_at REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL NOT NULL, created_at REAL NOT NULL,
+        held INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(room_id,member_id,grant_digest));
+    CREATE TABLE IF NOT EXISTS hosted_room_link_health(
+        room_id TEXT NOT NULL, member_id TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', since REAL NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL DEFAULT 0, PRIMARY KEY(room_id,member_id));
+    CREATE TABLE IF NOT EXISTS hosted_room_link_activity(
+        room_id TEXT NOT NULL, member_id TEXT NOT NULL, task_id TEXT NOT NULL, execution_generation INTEGER NOT NULL,
+        seen_json TEXT NOT NULL, PRIMARY KEY(room_id,member_id));
+    """
+priv const MOST_LINKS: i64 = 512
+priv const MOST_OWED: i64 = 512
+priv const MOST_OWED_EACH: i64 = 4
+priv const LONGEST_GRANT: f64 = 2_592_000.0
+priv const LONGEST_SENDING: f64 = 86_400.0
+/// A grant this close to the end of its sending life is renewed first.
+priv const RENEW_BEFORE: f64 = 300.0
+/// A member that answered is not asked for a new grant again at once: this long, then twice as long, until a turn starts.
+priv const RESEAT_SECONDS: f64 = 30.0
+priv const MOST_RESEAT_SECONDS: f64 = 3600.0
+/// What a room may see of a member that did not answer, and whether only a person can change it.
+priv const ATTENTION: str = "access_lapsed access_revoked access_unverified local_connection machine_removed member_update_required peer_target_mismatch peer_target_unsupported profile_unknown sign_in_required ssh_auth_failed ssh_host_key_changed ssh_interactive_auth ssh_unsupported_platform room_execution_policy_changed room_capability_catalog_changed room_reauthorization_required invalid_room_grant"
+priv const GRANT_FAULTS: [str; 4] = ["invalid_room_grant", "room_reauthorization_required", "room_execution_policy_changed", "room_capability_catalog_changed"]
+
+/// Why the gateway of a member was not asked, or what it refused.
+pub struct LinkRefused { pub reason: str, pub answered: bool = true }
+
+priv fn link_refused(reason: str, answered: bool = true) -> LinkRefused { LinkRefused { reason: reason.clone(), answered } }
+
+/// What became of a request to the gateway of a member.
+pub enum WireReply {
+    Said(LinkAnswer)
+    /// Nothing of it left this machine.
+    Unsent { why: str }
+    /// It may have arrived.
+    Lost
+}
+
+/// The way to other gateways. `url` is an address of a route, of a saved machine too. Whoever implements this sends the
+/// grant there and nowhere else, and follows no redirect.
+pub shareable service PeerWire {
+    fn send(url: str, ask: LinkAsk) -> WireReply;
+    /// One call of the gateway of a saved machine, as the person who is signed in there.
+    fn call(connection: str, method: str, params: std.json.Value) -> Result<std.json.Value, LinkRefused>;
+    /// `false` once the program of this home ends: nobody waits for a member any more.
+    fn stays() -> bool { true }
+}
+
+/// A home without members elsewhere.
+pub layer PeerWire.None: PeerWire {
+    fn send(_url: str, _ask: LinkAsk) -> WireReply { .Unsent { why: "unreachable" } }
+    fn call(_connection: str, _method: str, _params: std.json.Value) -> Result<std.json.Value, LinkRefused> { .Err(link_refused("unreachable", false)) }
+}
+
+/// The member's seat as this home keeps it.
+priv struct PeerRoute { room: str, member: str, url: str, profile: str, grant: str, catalog: std.json.Value, scope: str, trace: str }
+
+@derive(Copy, Eq)
+enum Arrived { No, Refused, Maybe }
+
+struct PeerFault { arrived: Arrived, status: u16 = 0, code: str = "", why: str = "" }
+
+fn PeerFault.wants_grant(f: PeerFault) -> bool { (f.status == 401 || f.status == 403) && GRANT_FAULTS.to_vec().contains(f.code) }
+/// What the room is told.
+fn PeerFault.reason(f: PeerFault) -> str { if !f.why.is_empty() { f.why.clone() } else if f.wants_grant() { f.code.clone() } else { "unreachable" } }
+
+priv fn needs_person(reason: str) -> bool { ATTENTION.split(" ").contains(reason) }
+
+priv fn code_of(body: std.json.Value) -> str {
+    let code = field(hermes.core.at(body, "error") ?? .Null, "code")
+    if code.len() > 64 { return "" }
+    for i in 0..code.len() { let b = code.byte(i); if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') { return "" } }
+    code
+}
+
+/// Asks a member's gateway. Only what proves that a turn never started there counts as not arrived.
+priv fn ask_member(url: str, ask: LinkAsk) -> std.json.Value needs { PeerWire } fails { PeerFault } {
+    let a = match PeerWire.send(url, ask) {
+        .Said(a) => a,
+        .Unsent { why } => fail PeerFault { arrived: .No, why },
+        .Lost => fail PeerFault { arrived: if ask.method == "POST" { .Maybe } else { .No } },
+    }
+    if a.status >= 200 && a.status < 300 && a.body.is_object() { return a.body.clone() }
+    let code = code_of(a.body)
+    // Its web server answers, but nobody behind it: nothing was passed on.
+    if a.status == 503 && code == "gateway_unavailable" { fail PeerFault { arrived: .No, status: 503, code, why: "gateway_unavailable" } }
+    let is_sure = a.status >= 400 && a.status < 500 && !(a.status == 409 && ask.route == "/v1/runs" && (code.is_empty() || code == "idempotency_key_conflict"))
+    let why = if code == "profile_unknown" { code.clone() } else if (a.status == 404 || a.status == 405) && code.is_empty() { "member_update_required" } else { "" }
+    fail PeerFault { arrived: if ask.method != "POST" { .No } else if is_sure { .Refused } else { .Maybe }, status: a.status, code, why }
+}
+
+priv fn with_grant(r: PeerRoute, method: str, route: str, body: std.json.Value = .Null, key: str = "") -> LinkAsk {
+    LinkAsk { method: method.clone(), route: route.clone(), grant: r.grant.clone(), key: key.clone(), body: body.clone() }
+}
+
+// ---- what a grant says of itself
+
+/// Read without the key that signed it: only times and names, to plan by. Whether it is good knows only who gave it.
+priv fn claims_of(grant: str) -> std.json.Value {
+    let end = grant.find(".") ?? return .Null
+    let raw = std.enc.base64_decode_vec(grant[..end], .UrlNoPad) ?? return .Null
+    std.json.Value.parse(std.bytes.to_str(raw) ?? return .Null) ?? .Null
+}
+
+/// When the grant and everything renewed from it is dead.
+priv fn hard_end(grant: str, now: f64) -> f64 {
+    let v = claims_of(grant)
+    let end = amount(v, "status_expires_at", amount(v, "expires_at", -1.0))
+    if end < 0.0 || end > now + LONGEST_GRANT { now + LONGEST_GRANT } else { end }
+}
+
+priv fn needs_renewal(grant: str, now: f64, before: f64) -> bool { now + before >= amount(claims_of(grant), "expires_at", 0.0) }
+
+// ---- what is kept
+
+priv fn has_links(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } { !db.query("SELECT 1 FROM sqlite_master WHERE name='hosted_room_links'")?.is_empty() }
+
+priv fn routes_where(mut db: bsqlite.Database, filter: str, args: Vec<bsqlite.OwnedVal>) -> Vec<PeerRoute> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !has_links(mut db)? { return [] }
+    let rows = db.query_params("SELECT room_id,member_id,target_url,target_profile,grant,catalog_json,cancellation_scope_id,trace_id FROM hosted_room_links $filter ORDER BY room_id,member_id", args)?
+    let out: Vec<PeerRoute> = []
+    for row in rows.rows {
+        let v = [x.as_str() ?? "" for x in row.vals]
+        out.push(PeerRoute { room: v[0].clone(), member: v[1].clone(), url: v[2].clone(), profile: v[3].clone(), grant: v[4].clone(), catalog: std.json.Value.parse(v[5]) ?? .Null, scope: v[6].clone(), trace: v[7].clone() })
+    }
+    out
+}
+
+priv fn route_of(mut db: bsqlite.Database, room: str, member: str) -> Option<PeerRoute> needs { std.sys.Fs } fails { bsqlite.Error } {
+    for r in routes_where(mut db, "WHERE room_id=? AND member_id=?", [bsqlite.OwnedVal.text(room), bsqlite.OwnedVal.text(member)])? { return .Some(r.clone()) }
+    .None
+}
+
+/// The same for whoever has nothing else to say when the file does not open.
+priv fn kept_route(mut db: bsqlite.Database, room: str, member: str) -> Option<PeerRoute> needs { std.sys.Fs } {
+    match (try route_of(mut db, room, member)) { .Ok(r) => r.clone(), .Err(_) => .None }
+}
+
+/// Notes that this home still has to give a grant back. A held one waits for the end of its room.
+priv fn owe(mut tx: bsqlite.Database, r: PeerRoute, held: bool, now: f64) needs { std.sys.Fs } fails { bsqlite.Error, hermes.store.Error } {
+    let mark = digest(r.grant)
+    if !tx.query_params("SELECT 1 FROM hosted_room_owed_revokes WHERE room_id=? AND member_id=? AND grant_digest=?", [bsqlite.OwnedVal.text(r.room), bsqlite.OwnedVal.text(r.member), bsqlite.OwnedVal.text(mark)])?.is_empty() { return }
+    let _ = tx.exec_params("DELETE FROM hosted_room_owed_revokes WHERE expires_at<=?", [bsqlite.OwnedVal.Real(now)])?
+    let counts = tx.query_params("SELECT COUNT(*),COALESCE(SUM(room_id=? AND member_id=?),0) FROM hosted_room_owed_revokes", [bsqlite.OwnedVal.text(r.room), bsqlite.OwnedVal.text(r.member)])?.rows[0].vals
+    if (counts[1].as_i64() ?? 0) >= MOST_OWED_EACH || (counts[0].as_i64() ?? 0) >= MOST_OWED { fail hermes.store.Error.Invalid("too many owed room grant revokes") }
+    let _ = tx.exec_params("""
+        INSERT INTO hosted_room_owed_revokes(room_id,member_id,grant_digest,target_url,grant,expires_at,next_attempt_at,created_at,held) VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8)
+        """, [bsqlite.OwnedVal.text(r.room), bsqlite.OwnedVal.text(r.member), bsqlite.OwnedVal.text(mark), bsqlite.OwnedVal.text(r.url), bsqlite.OwnedVal.text(r.grant), .Real(hard_end(r.grant, now)), .Real(now), bsqlite.OwnedVal.bool(held)])?
+}
+
+/// Takes the route for the member when the room is still the one it was made for, and points its seat to the catalog.
+priv fn keep_route(mut db: bsqlite.Database, c: Config, r: PeerRoute, l: Lending, epoch: u64, repins: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, hermes.store.Error } {
+    let now = hermes.store.now()
+    let safe = if saved_machine(r.url).is_some() { "tls" } else { (link_address(r.url) ?? ("", "tls")).1 }
+    let connection = (saved_machine(r.url) ?? ("", "")).0
+    let _ = db.exec(PEER_LINKS)?
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let room = state(mut tx, r.room)?
+        if field(room, "authority_gateway_id") != c.gateway || number(room, "authority_epoch") != epoch { fail hermes.store.Error.Invalid("peer_target_mismatch") }
+        let old = route_of(mut tx, r.room, r.member)?
+        if old is .None && (tx.query("SELECT COUNT(*) FROM hosted_room_links")?.rows[0].vals[0].as_i64() ?? 0) >= MOST_LINKS { fail hermes.store.Error.Invalid("too many stored room links") }
+        if old is .Some(o) && o.grant != r.grant && hard_end(o.grant, now) > hard_end(r.grant, now) { owe(mut tx, o, true, now)? }
+        let _ = tx.exec_params("""
+            INSERT INTO hosted_room_links(room_id,member_id,target_url,target_profile,grant,catalog_json,cancellation_scope_id,trace_id,transport_security,status,updated_at,connection_id)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'ready',?10,?11) ON CONFLICT(room_id,member_id) DO UPDATE SET target_url=?3,target_profile=?4,grant=?5,
+                catalog_json=?6,cancellation_scope_id=?7,trace_id=?8,transport_security=?9,status='ready',updated_at=?10,connection_id=?11
+            """, [bsqlite.OwnedVal.text(r.room), bsqlite.OwnedVal.text(r.member), bsqlite.OwnedVal.text(r.url), bsqlite.OwnedVal.text(r.profile), bsqlite.OwnedVal.text(r.grant), bsqlite.OwnedVal.text(r.catalog.encode())
+                bsqlite.OwnedVal.text(r.scope), bsqlite.OwnedVal.text(r.trace), bsqlite.OwnedVal.text(safe), .Real(now), bsqlite.OwnedVal.text(connection)])?
+        let _ = tx.exec_params("DELETE FROM hosted_room_owed_revokes WHERE room_id=? AND member_id=? AND grant_digest=?", [bsqlite.OwnedVal.text(r.room), bsqlite.OwnedVal.text(r.member), bsqlite.OwnedVal.text(digest(r.grant))])?
+        let _ = tx.exec_params("DELETE FROM hosted_room_link_health WHERE room_id=? AND member_id=?", [bsqlite.OwnedVal.text(r.room), bsqlite.OwnedVal.text(r.member)])?
+        if repins {
+            let (members, moved): (Vec<std.json.Value>, bool) = ([], false)
+            for m in hermes.core.items_at(room, "members") {
+                let target = hermes.core.at(m, "target") ?? .Null
+                if field(m, "member_id") != r.member || field(target, "capability_digest") == l.digest { members.push(m.clone()); continue }
+                members.push(hermes.store.replace_field(m, "target", .Some(hermes.store.replace_field(target, "capability_digest", .Some(.Str(l.digest.clone()))))))
+                moved = true
+            }
+            if moved { let _ = tx.exec_params("UPDATE hosted_rooms SET members_json=?,revision=revision+1 WHERE room_id=?", [bsqlite.OwnedVal.text(hermes.store.ascii_json(hermes.core.list(members))), bsqlite.OwnedVal.text(r.room)])? }
+        }
+    })?
+}
+
+/// How a member is reached: `ready`, `offline` or, when a person has to do something, `needs_attention`.
+priv fn note_health(mut db: bsqlite.Database, room: str, member: str, reason: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db.exec(PEER_LINKS)?
+    if reason.is_empty() {
+        let _ = db.exec_params("DELETE FROM hosted_room_link_health WHERE room_id=? AND member_id=? AND next_at=0", [bsqlite.OwnedVal.text(room), bsqlite.OwnedVal.text(member)])?
+        let _ = db.exec_params("UPDATE hosted_room_link_health SET status='ready',reason='' WHERE room_id=? AND member_id=?", [bsqlite.OwnedVal.text(room), bsqlite.OwnedVal.text(member)])?
+        return
+    }
+    // The refusal that began the wait already says why.
+    if reason == "reseat_backoff" { return }
+    let _ = db.exec_params("""
+        INSERT INTO hosted_room_link_health(room_id,member_id,status,reason,since) VALUES(?1,?2,?3,?4,?5)
+        ON CONFLICT(room_id,member_id) DO UPDATE SET since=CASE WHEN status='ready' THEN ?5 ELSE since END,status=?3,reason=?4
+        """, [bsqlite.OwnedVal.text(room), bsqlite.OwnedVal.text(member), bsqlite.OwnedVal.text(if needs_person(reason) { "needs_attention" } else { "offline" }), bsqlite.OwnedVal.text(reason), .Real(hermes.store.now())])?
+}
+
+/// `driver_status.peer_routes` of a room.
+pub fn peer_states(mut db: bsqlite.Database, room: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !has_links(mut db)? || db.query("SELECT 1 FROM sqlite_master WHERE name='hosted_room_link_health'")?.is_empty() { return [] }
+    let rows = db.query_params("""
+        SELECT l.member_id,l.connection_id,COALESCE(h.status,'ready'),COALESCE(h.reason,''),h.since FROM hosted_room_links l
+        LEFT JOIN hosted_room_link_health h ON h.room_id=l.room_id AND h.member_id=l.member_id WHERE l.room_id=? ORDER BY l.member_id
+        """, [bsqlite.OwnedVal.text(room)])?
+    let out: Vec<std.json.Value> = []
+    for row in rows.rows {
+        let v = row.vals
+        let status = v[2].as_str() ?? "ready"
+        let o = hermes.core.Obj.new()
+        o.text("room_id", room)
+        o.text("member_id", v[0].as_str() ?? "")
+        o.text("status", status)
+        if !(v[3].as_str() ?? "").is_empty() { o.text("reason", v[3].as_str() ?? "") }
+        if !(v[1].as_str() ?? "").is_empty() { o.text("connection_id", v[1].as_str() ?? "") }
+        if status == "offline" { o.float("since", hermes.store.real(v[4])) }
+        out.push(o.done())
+    }
+    out
+}
+
+// ---- seating
+
+priv struct PeerSeat { room: str, member: str, profile: str, installation: str, digest: str, epoch: u64 }
+
+/// The seat of a member on another machine in a room of this gateway.
+priv fn peer_seat(mut db: bsqlite.Database, c: Config, room: str, member: str) -> PeerSeat needs { std.sys.Fs } fails { LinkRefused } {
+    let found = state(mut db, room) catch { hermes.store.Error.Invalid(why) => fail link_refused(why), _ => fail link_refused("storage_unavailable") }
+    if field(found, "authority_gateway_id") != c.gateway { fail link_refused("stale hosted room authority") }
+    for m in hermes.core.items_at(found, "members") {
+        let target = hermes.core.at(m, "target") ?? .Null
+        if field(m, "member_id") != member || field(target, "kind") != "peer" { continue }
+        return PeerSeat { room: room.clone(), member: member.clone(), profile: field(target, "profile"), installation: field(target, "installation_id"), digest: field(target, "capability_digest"), epoch: number(found, "authority_epoch") }
+    }
+    fail link_refused("peer_target_mismatch")
+}
+
+/// Shows the grant at the member's gateway: it answers, lends what its catalog says, and lends it to this seat.
+priv fn prove(c: Config, url: str, grant: str, seat: PeerSeat, l: Lending) needs { PeerWire } fails { LinkRefused } {
+    let told = match (try ask_member(url, LinkAsk { method: "GET", route: "/v1/room-members/capabilities", grant: grant.clone() })) {
+        .Ok(v) => v.clone(),
+        .Err(f) => fail link_refused(if f.code == "invalid_room_grant" || f.code == TAKEN_BACK { f.code.clone() } else { "peer_unreachable" }, f.status > 0),
+    }
+    let live = Lending.of(hermes.core.at(told, "catalog") ?? .Null) ?? fail link_refused("peer_target_mismatch")
+    let fits = live.digest == l.digest && number(told, "authority_epoch") == seat.epoch
+    for (key, value) in [("room_id", seat.room.clone()), ("home_install_id", c.gateway.clone()), ("authority_gateway_id", c.gateway.clone()), ("member_id", seat.member.clone()), ("target_profile", seat.profile.clone())] { if field(told, key) != value { fits = false } }
+    if !fits { fail link_refused("peer_target_mismatch") }
+}
+
+/// Keeps a proven grant as the way to the member. When the room is gone or another one by now, the grant is given back.
+priv fn publish_route(mut db: bsqlite.Database, c: Config, seat: PeerSeat, url: str, grant: str, catalog: std.json.Value, l: Lending, repins: bool) needs { PeerWire, std.sys.Fs, std.sys.Clock } fails { LinkRefused } {
+    // The names stay those of the first grant: they are in every turn, and a turn sent again has to be the same one.
+    let old = kept_route(mut db, seat.room, seat.member)
+    let r = PeerRoute {
+        room: seat.room.clone(), member: seat.member.clone(), url: url.clone(), profile: seat.profile.clone(), grant: grant.clone(), catalog: catalog.clone()
+        scope: match old { .Some(o) => o.scope.clone(), .None => "cancel-${seat.room}" }
+        trace: match old { .Some(o) => o.trace.clone(), .None => "trace-${digest("${c.gateway}\u{0}${seat.room}\u{0}${seat.member}")[..32]}" }
+    }
+    let why = ""
+    keep_route(mut db, c, r, l, seat.epoch, repins) catch { hermes.store.Error.Invalid(w) => { why = w.clone() }, _ => { why = "storage_unavailable" } }
+    if why.is_empty() { return }
+    give_back(mut db, r)
+    fail link_refused(why)
+}
+
+/// Gives a grant back that no room keeps: noted first, so that it is given back later if nobody answers now.
+priv fn give_back(mut db: bsqlite.Database, r: PeerRoute) needs { PeerWire, std.sys.Fs, std.sys.Clock } {
+    let now = hermes.store.now()
+    let _ = try db.exec(PEER_LINKS)
+    db.transaction_immediate(|mut tx: bsqlite.Database| { owe(mut tx, r, false, now)? }) catch { _ => {} }
+    if is_given_back(try ask_member(r.url, with_grant(r, "POST", "/v1/room-members/grants/revoke"))) { let _ = try forget_owed(mut db, r) }
+}
+
+priv fn forget_owed(mut db: bsqlite.Database, r: PeerRoute) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM hosted_room_owed_revokes WHERE room_id=? AND member_id=? AND grant_digest=?", [bsqlite.OwnedVal.text(r.room), bsqlite.OwnedVal.text(r.member), bsqlite.OwnedVal.text(digest(r.grant))])?
+}
+
+/// Whether the grant opens nothing there any more: taken back, or never good.
+priv fn is_given_back(answer: Result<std.json.Value, PeerFault>) -> bool {
+    match answer { .Ok(v) => hermes.core.flag_at(v, "revoked") == .Some(true), .Err(f) => (f.status == 401 || f.status == 403) && (f.code == "invalid_room_grant" || f.code == TAKEN_BACK) }
+}
+
+priv fn seated(connection: str, safe: str, l: Lending) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.flag("registered", true)
+    o.text("mode", if connection.is_empty() { "direct" } else { "relay" })
+    o.text("transport_security", safe)
+    o.text("target_install_id", l.installation)
+    o.text("target_profile", l.profile)
+    o.done()
+}
+
+/// `groups.peer.register`: takes a grant a person brought for a member, once its gateway has shown that it is good.
+priv fn Config.register_peer(c: Config, p: std.json.Value) -> std.json.Value needs { PeerWire, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LinkRefused } {
+    let bad = link_refused("invalid_params")
+    let (room, member, profile, grant) = (field(p, "room_id"), field(p, "member_id"), field(p, "target_profile"), field(p, "grant"))
+    let connection = field(p, "connection_id")
+    let names_both = !(hermes.core.at(p, "connection_id") ?? .Null).is_null() && (connection.is_empty() || !(hermes.core.at(p, "target_url") ?? .Null).is_null())
+    if room.is_empty() || member.is_empty() || profile.is_empty() || grant.is_empty() || grant.len() > MOST_GRANT || names_both { fail bad }
+    let catalog = hermes.core.at(p, "catalog") ?? .Null
+    let l = Lending.of(catalog) ?? fail bad
+    let (url, safe) = if connection.is_empty() { link_address(field(p, "target_url")) ?? fail bad } else { (saved_address(connection, profile) ?? fail bad, "saved_machine") }
+    let db = hermes.store.open(c.path) ?? fail link_refused("storage_unavailable")
+    defer bsqlite.Database.close(move db)
+    let seat = peer_seat(mut db, c, room, member)?
+    // The room names one gateway and what it lends. Its grant goes to the address that gateway itself gives, so that no
+    // other can read it or answer in its place. A saved machine is the operator's own choice.
+    if seat.installation != l.installation || seat.digest != l.digest || seat.profile != profile || l.profile != profile || (connection.is_empty() && url != l.url) { fail link_refused("peer_target_mismatch") }
+    if !l.is_usable || (connection.is_empty() && !l.modes.contains("direct")) { fail link_refused("peer_target_unsupported") }
+    prove(c, url, grant, seat, l)?
+    publish_route(mut db, c, seat, url, grant, catalog, l, false)?
+    seated(connection, safe, l)
+}
+
+/// What a saved machine lends as `profile` now.
+priv fn live_lending(connection: str, profile: str) -> (Lending, std.json.Value) needs { PeerWire } fails { LinkRefused } {
+    let told = match PeerWire.call(connection, "groups.capabilities", hermes.store.replace_field(.Null, "profile", .Some(.Str(profile.clone())))) { .Ok(v) => v, .Err(e) => fail e }
+    if !hermes.core.items_at(told, "features").any({ f => f.as_str() == .Some("saved_machine_link") }) { fail link_refused("member_update_required") }
+    let link = hermes.core.at(told, "room_link") ?? .Null
+    if hermes.core.flag_at(link, "enabled") != .Some(true) { fail link_refused(hermes.core.text_or(link, "reason", "room_link_unavailable")) }
+    let catalog = hermes.core.at(link, "catalog") ?? .Null
+    let l = Lending.of(catalog) ?? fail link_refused("peer_target_mismatch")
+    if l.profile != profile { fail link_refused("peer_target_mismatch") }
+    if !l.is_usable { fail link_refused("peer_target_unsupported") }
+    (l, catalog)
+}
+
+/// Asks the saved machine for a grant for this seat, proves it and keeps it. `standing` is the grant it replaces.
+priv fn invite_over(mut db: bsqlite.Database, c: Config, connection: str, seat: PeerSeat, standing: Option<PeerRoute>) -> Lending needs { PeerWire, std.sys.Fs, std.sys.Clock } fails { LinkRefused } {
+    if live_lending(connection, seat.profile)?.0.installation != seat.installation { fail link_refused("peer_target_mismatch") }
+    let o = hermes.core.Obj.new()
+    for (key, value) in [("room_id", seat.room.clone()), ("home_install_id", c.gateway.clone()), ("authority_gateway_id", c.gateway.clone()), ("member_id", seat.member.clone()), ("profile", seat.profile.clone())] { o.text(key, value) }
+    o.uint("authority_epoch", seat.epoch)
+    o.float("ttl_seconds", LONGEST_SENDING)
+    o.float("status_ttl_seconds", LONGEST_GRANT)
+    let made = match PeerWire.call(connection, "groups.peer.invite", o.done()) { .Ok(v) => v, .Err(e) => fail e }
+    let (grant, catalog) = (field(made, "grant"), hermes.core.at(made, "catalog") ?? .Null)
+    let l = Lending.of(catalog) ?? fail link_refused("peer_target_mismatch")
+    if grant.is_empty() || grant.len() > MOST_GRANT || l.installation != seat.installation || l.profile != seat.profile { fail link_refused("peer_target_mismatch") }
+    let url = saved_address(connection, seat.profile) ?? fail link_refused("invalid_params")
+    if standing is .Some(old) {
+        // Somebody may have taken the access away while the new grant was made. Then the new one goes, too.
+        if (try stands(old)) is .Err(e) {
+            if e.reason == "access_revoked" { give_back(mut db, PeerRoute { grant: grant.clone(), url: url.clone(), ..old.clone() }) }
+            fail e.clone()
+        }
+    }
+    prove(c, url, grant, seat, l)?
+    publish_route(mut db, c, seat, url, grant, catalog, l, true)?
+    l
+}
+
+/// `groups.peer.seat`: a person seats a member from a machine this home has saved, or seats it again.
+priv fn Config.seat_peer(c: Config, p: std.json.Value) -> std.json.Value needs { PeerWire, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LinkRefused } {
+    let (room, member, connection) = (field(p, "room_id"), field(p, "member_id"), field(p, "connection_id"))
+    if room.is_empty() || member.is_empty() || connection.is_empty() { fail link_refused("invalid_params") }
+    let db = hermes.store.open(c.path) ?? fail link_refused("storage_unavailable")
+    defer bsqlite.Database.close(move db)
+    let l = invite_over(mut db, c, connection, peer_seat(mut db, c, room, member)?, .None)?
+    seated(connection, "saved_machine", l)
+}
+
+/// `groups.peer.reachable`: which saved machines can lend a bot now.
+priv fn reachable_peers(p: std.json.Value) -> std.json.Value needs { PeerWire } fails { LinkRefused } {
+    let bad = link_refused("invalid_params")
+    let ids: Vec<str> = []
+    let all = hermes.core.items_at(p, "connection_ids")
+    for id in all { let name = id.as_str() ?? ""; if name.is_empty() { fail bad }; if !ids.contains(name) { ids.push(name) } }
+    if all.is_empty() || all.len() > 32 { fail bad }
+    let wanted = hermes.core.at(p, "profiles") ?? .Null
+    if !wanted.is_null() && !wanted.is_object() { fail bad }
+    let out = hermes.core.Obj.new()
+    for id in ids {
+        let names = [n.as_str() ?? "" for n in hermes.core.items_at(wanted, id)]
+        if names.len() > 32 || names.contains("") { fail bad }
+        if names.is_empty() { names.push("default") }
+        let (why, installation) = ("", "")
+        let catalogs = hermes.core.Obj.new()
+        for name in names {
+            match (try live_lending(id, name)) {
+                .Ok((l, catalog)) => { installation = l.installation.clone(); catalogs.put(name, catalog.clone()) },
+                .Err(e) => { if why.is_empty() { why = e.reason.clone() }; if !e.answered { break } },
+            }
+        }
+        let row = hermes.core.Obj.new()
+        row.flag("ready", why.is_empty())
+        if why.is_empty() { row.null("reason") } else { row.text("reason", why) }
+        if installation.is_empty() { row.null("installation_id") } else { row.text("installation_id", installation) }
+        row.put("catalogs", catalogs.done())
+        out.put(id, row.done())
+    }
+    out.done()
+}
+
+/// The calls about members on other machines that this side answers as the home of the room.
+pub fn Config.peer_call(c: Config, method: str, p: std.json.Value) -> hermes.core.MethodReply needs { PeerWire, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let answer = match method {
+        "groups.peer.register" => try c.register_peer(p),
+        "groups.peer.seat" => try c.seat_peer(p),
+        _ => try reachable_peers(p),
+    }
+    match answer { .Ok(result) => .Done { result }, .Err(why) => refused(method, why.reason) }
+}
+
+// ---- a grant that ran out
+
+/// What the member's gateway says to the grant this home has. It may be replaced only when that gateway still knows it:
+/// whoever took the access away is not asked again by a machine.
+priv fn stands(r: PeerRoute) needs { PeerWire } fails { LinkRefused } {
+    let f = match (try ask_member(r.url, with_grant(r, "GET", "/v1/room-members/capabilities"))) { .Ok(_) => return, .Err(f) => f.clone() }
+    if !f.why.is_empty() { fail link_refused(f.why, false) }
+    if !f.wants_grant() { fail link_refused("unreachable", false) }
+    if f.status == 403 { fail link_refused("access_revoked") }
+    fail link_refused("access_unverified")
+}
+
+/// A new grant for a member on a saved machine, without a person.
+priv fn reseat(mut db: bsqlite.Database, c: Config, r: PeerRoute) -> PeerRoute needs { PeerWire, std.sys.Fs, std.sys.Clock } fails { LinkRefused } {
+    let (connection, _) = saved_machine(r.url) ?? fail link_refused("room_reauthorization_required")
+    let now = hermes.store.now()
+    // Another turn may have brought one meanwhile.
+    let kept = kept_route(mut db, r.room, r.member)
+    if kept is .Some(k) && k.grant != r.grant { return k.clone() }
+    let _ = try db.exec(PEER_LINKS)
+    let rows = (try db.query_params("SELECT attempts,next_at FROM hosted_room_link_health WHERE room_id=? AND member_id=?", [bsqlite.OwnedVal.text(r.room), bsqlite.OwnedVal.text(r.member)])).ok()
+    let tries: i64 = 0
+    if rows is .Some(found) && !found.is_empty() {
+        tries = found.rows[0].vals[0].as_i64() ?? 0
+        if now < hermes.store.real(found.rows[0].vals[1]) { fail link_refused("reseat_backoff") }
+    }
+    let seat = peer_seat(mut db, c, r.room, r.member)?
+    let made: Result<Lending, LinkRefused> = match (try stands(r)) { .Ok(_) => try invite_over(mut db, c, connection, seat, .Some(r.clone())), .Err(e) => .Err(if e.reason == "access_unverified" && hard_end(r.grant, now) <= now { link_refused("access_lapsed") } else { e.clone() }) }
+    if made is .Err(e) {
+        if e.answered {
+            let wait = RESEAT_SECONDS
+            for _ in 0..std.num.min(tries, 10) { wait = std.num.min(wait * 2.0, MOST_RESEAT_SECONDS) }
+            let _ = try db.exec_params("""
+                INSERT INTO hosted_room_link_health(room_id,member_id,status,reason,since,attempts,next_at) VALUES(?1,?2,'needs_attention',?3,?4,1,?5)
+                ON CONFLICT(room_id,member_id) DO UPDATE SET attempts=attempts+1,next_at=?5,reason=?3
+                """, [bsqlite.OwnedVal.text(r.room), bsqlite.OwnedVal.text(r.member), bsqlite.OwnedVal.text(e.reason), .Real(now), .Real(hermes.store.now() + wait)])
+        }
+        fail e.clone()
+    }
+    kept_route(mut db, r.room, r.member) ?? fail link_refused("storage_unavailable")
+}
+
+/// A grant reached at an address renews itself as long as nothing else would change.
+priv fn refresh(mut db: bsqlite.Database, r: PeerRoute) -> PeerRoute needs { PeerWire, std.sys.Fs, std.sys.Clock } fails { PeerFault } {
+    let l = Lending.of(r.catalog) ?? fail PeerFault { arrived: .No, why: "peer_target_mismatch" }
+    let made = ask_member(r.url, with_grant(r, "POST", "/v1/room-members/grants/refresh", hermes.store.replace_field(.Null, "ttl_seconds", .Some(std.json.Value.from_f64(LONGEST_SENDING)))))?
+    let fresh = PeerRoute { grant: field(made, "grant"), ..r.clone() }
+    if fresh.grant.is_empty() || fresh.grant.len() > MOST_GRANT { fail PeerFault { arrived: .No, why: "unreachable" } }
+    let told = ask_member(r.url, with_grant(fresh, "GET", "/v1/room-members/capabilities"))?
+    let now_lends = Lending.of(hermes.core.at(told, "catalog") ?? .Null) ?? fail PeerFault { arrived: .No, why: "peer_target_mismatch" }
+    if now_lends.policy_digest != l.policy_digest { fail PeerFault { arrived: .No, status: 403, code: "room_execution_policy_changed" } }
+    if now_lends.digest != l.digest { fail PeerFault { arrived: .No, status: 403, code: "room_capability_catalog_changed" } }
+    let _ = try db.exec_params("UPDATE hosted_room_links SET grant=?,updated_at=? WHERE room_id=? AND member_id=? AND grant=?",
+        [bsqlite.OwnedVal.text(fresh.grant), .Real(hermes.store.now()), bsqlite.OwnedVal.text(r.room), bsqlite.OwnedVal.text(r.member), bsqlite.OwnedVal.text(r.grant)])
+    fresh
+}

@@ -1,0 +1,529 @@
+/// The turns of members on other machines. One that was surely never sent waits until the member's computer is back; one
+/// that may have been sent is asked for and never sent a second time under another name.
+namespace hermes.rooms
+
+/// `TurnReport.reason` of a member whose computer does not answer, or whose access somebody has to renew. Its turn was
+/// never sent: the room goes on without it, and it is sent later.
+pub const AWAY: str = "member_offline"
+priv const BACK: str = "member_back"
+/// A member that says nothing for this long, while it works, is looked for later.
+priv const SILENT_SECONDS: f64 = 60.0
+priv const LONGEST_LOOK_MS: i64 = 2000
+/// Grants are renewed this long before they end, when nothing else goes on.
+priv const IDLE_RENEWAL: f64 = 21_600.0
+priv const IDLE_HORIZON: f64 = 604_800.0
+
+priv fn is_peer(mut db: bsqlite.Database, room: str, member: str) -> bool needs { std.sys.Fs } {
+    let found = state(mut db, room, true) ?? return false
+    hermes.core.items_at(found, "members").any({ m => field(m, "member_id") == member && is_elsewhere(m) })
+}
+
+/// A member on another machine.
+priv fn is_elsewhere(member: std.json.Value) -> bool { field(hermes.core.at(member, "target") ?? .Null, "kind") == "peer" }
+
+// ---- what was sent
+
+/// What this home knows of one attempt: nothing was sent, or it was, as this run, or as one it does not know (empty).
+priv fn sent_as(mut db: bsqlite.Database, t: MemberTask) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !has_links(mut db)? { return .None }
+    let rows = db.query_params("SELECT run_id FROM hosted_room_remote_runs WHERE room_id=? AND member_id=? AND task_id=? AND execution_generation=?",
+        [bsqlite.OwnedVal.text(t.room), bsqlite.OwnedVal.text(t.member), bsqlite.OwnedVal.text(t.task), .Int(t.generation)])?
+    if rows.is_empty() { .None } else { .Some(rows.rows[0].vals[0].as_str() ?? "") }
+}
+
+priv fn note_sent(mut db: bsqlite.Database, c: Config, t: MemberTask, r: PeerRoute, epoch: u64, run: str, session: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db.exec_params("""
+        INSERT INTO hosted_room_remote_runs(room_id,home_install_id,authority_gateway_id,authority_epoch,member_id,target_install_id,target_profile,
+            task_id,execution_generation,run_id,session_id,created_at,updated_at) VALUES(?1,?2,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11)
+        ON CONFLICT DO UPDATE SET run_id=?9,session_id=?10,updated_at=?11
+        """, [bsqlite.OwnedVal.text(t.room), bsqlite.OwnedVal.text(c.gateway), .Int(epoch.to_i64()), bsqlite.OwnedVal.text(t.member), bsqlite.OwnedVal.text(field(r.catalog, "installation_id"))
+            bsqlite.OwnedVal.text(r.profile), bsqlite.OwnedVal.text(t.task), .Int(t.generation), bsqlite.OwnedVal.text(run), bsqlite.OwnedVal.text(session), .Real(hermes.store.now())])?
+}
+
+priv fn forget_sent(mut db: bsqlite.Database, t: MemberTask) needs { std.sys.Fs } {
+    let _ = try db.exec_params("DELETE FROM hosted_room_remote_runs WHERE room_id=? AND member_id=? AND task_id=? AND execution_generation=?",
+        [bsqlite.OwnedVal.text(t.room), bsqlite.OwnedVal.text(t.member), bsqlite.OwnedVal.text(t.task), .Int(t.generation)])
+}
+
+/// The turn as the member's gateway gets it. All of it comes from the kept task, so it is the same one each time.
+priv fn dispatched(mut db: bsqlite.Database, c: Config, t: MemberTask, r: PeerRoute, epoch: u64) -> std.json.Value needs { std.sys.Fs } fails { PeerFault } {
+    let gone = PeerFault { arrived: .No, why: "storage_unavailable" }
+    let rows = db.query_params("SELECT payload_json,source_event_seq FROM hosted_room_driver_tasks WHERE room_id=? AND task_id=?", [bsqlite.OwnedVal.text(t.room), bsqlite.OwnedVal.text(t.task)]) ?? fail gone
+    if rows.is_empty() { fail gone }
+    let prompt = field(std.json.Value.parse(rows.rows[0].vals[0].as_str() ?? "") ?? .Null, "prompt")
+    let policy = hermes.core.at(r.catalog, "execution_policy") ?? .Null
+    let o = hermes.core.Obj.new()
+    o.int("protocol_version", hermes.store.ROOM_PROTOCOL)
+    for (key, value) in [
+        ("room_id", t.room.clone()), ("home_install_id", c.gateway.clone()), ("authority_gateway_id", c.gateway.clone()), ("member_id", t.member.clone())
+        ("target_install_id", field(r.catalog, "installation_id")), ("target_profile", r.profile.clone()), ("task_id", t.task.clone()), ("cancellation_scope_id", r.scope.clone())
+        ("trace_id", r.trace.clone()), ("prompt", prompt.clone()), ("prompt_digest", digest(prompt)), ("capability_digest", field(r.catalog, "catalog_digest")), ("execution_policy_digest", field(policy, "policy_digest"))
+    ] { o.text(key, value) }
+    o.uint("authority_epoch", epoch)
+    o.int("execution_generation", t.generation)
+    o.int("source_event_seq", rows.rows[0].vals[1].as_i64() ?? 0)
+    let body = hermes.core.Obj.new()
+    body.text("input", prompt)
+    body.put("hosted_room_dispatch", o.done())
+    body.done()
+}
+
+/// The way to a member with a grant that is good for a while. Without one a person has to seat the member first.
+priv fn usable_route(mut db: bsqlite.Database, c: Config, t: MemberTask) -> PeerRoute needs { PeerWire, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { PeerFault } {
+    let r = kept_route(mut db, t.room, t.member) ?? fail PeerFault { arrived: .No, why: "room_reauthorization_required" }
+    let now = hermes.store.now()
+    if !needs_renewal(r.grant, now, RENEW_BEFORE) { return r }
+    match (try renewed_route(mut db, c, r)) {
+        .Ok(fresh) => fresh.clone(),
+        .Err(f) => { if needs_renewal(r.grant, now, 0.0) || f.wants_grant() { fail f.clone() }; r },
+    }
+}
+
+/// A direct way renews its grant with the grant itself, a saved machine is asked for a new one.
+priv fn renewed_route(mut db: bsqlite.Database, c: Config, r: PeerRoute) -> PeerRoute needs { PeerWire, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { PeerFault } {
+    if saved_machine(r.url) is .None { return refresh(mut db, r)? }
+    match (try reseat(mut db, c, r)) { .Ok(fresh) => fresh.clone(), .Err(e) => fail PeerFault { arrived: .No, why: e.reason.clone() } }
+}
+
+/// Sends one attempt and says as which run it goes. An answer that got lost is asked for once more under the same key.
+priv fn send_turn(mut db: bsqlite.Database, c: Config, t: MemberTask, epoch: u64) -> str needs { PeerWire, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { PeerFault } {
+    let r = usable_route(mut db, c, t)?
+    let has_renewed = false
+    loop {
+        // A question first: no answer to it proves that the turn was never sent, so it can wait.
+        if (try ask_member(r.url, with_grant(r, "GET", "/v1/room-members/capabilities"))) is .Err(f) {
+            if has_renewed || !f.wants_grant() || saved_machine(r.url) is .None { fail f }
+            has_renewed = true
+            r = renewed_route(mut db, c, r)?
+        }
+        let ask = with_grant(r, "POST", "/v1/runs", dispatched(mut db, c, t, r, epoch)?, "room:${t.task}:${t.generation}")
+        // Noted before it leaves: whoever finds the note later asks there before anything is sent again.
+        if (try note_sent(mut db, c, t, r, epoch, "", "")).is_err() { fail PeerFault { arrived: .No, why: "storage_unavailable" } }
+        let answer = try ask_member(r.url, ask)
+        let is_unsure = match answer { .Ok(v) => field(v, "run_id").is_empty(), .Err(f) => f.arrived == .Maybe }
+        if is_unsure { answer = try ask_member(r.url, ask) }
+        let f = match answer {
+            .Ok(v) => {
+                let run = field(v, "run_id")
+                if run.is_empty() { fail PeerFault { arrived: .Maybe } }
+                let _ = try note_sent(mut db, c, t, r, epoch, run, field(v, "session_id"))
+                return run
+            },
+            .Err(f) => f.clone(),
+        }
+        if is_unsure || f.arrived == .Maybe { fail PeerFault { arrived: .Maybe, ..f } }
+        forget_sent(mut db, t)
+        if has_renewed || !f.wants_grant() || saved_machine(r.url) is .None { fail f }
+        has_renewed = true
+        r = renewed_route(mut db, c, r)?
+    }
+}
+
+// ---- what became of it
+
+priv fn run_route(run: str, rest: str = "") -> str { "/v1/runs/$run$rest" }
+
+/// The run of an attempt whose answer got lost. `.Ok(.None)`: it never started, and its key starts nothing any more.
+priv fn find_run(mut db: bsqlite.Database, c: Config, t: MemberTask, r: PeerRoute) -> Option<str> needs { PeerWire, std.sys.Fs, std.sys.Clock } fails { PeerFault } {
+    let o = hermes.core.Obj.new()
+    o.text("task_id", t.task)
+    o.int("execution_generation", t.generation)
+    let v = ask_member(r.url, with_grant(r, "POST", "/v1/room-members/runs/close", o.done()))?
+    if hermes.core.flag_at(v, "closed") == .Some(true) { forget_sent(mut db, t); return .None }
+    let run = field(v, "run_id")
+    if run.is_empty() { fail PeerFault { arrived: .Maybe } }
+    let _ = try db.exec_params("UPDATE hosted_room_remote_runs SET run_id=? WHERE room_id=? AND member_id=? AND task_id=? AND execution_generation=?",
+        [bsqlite.OwnedVal.text(run), bsqlite.OwnedVal.text(t.room), bsqlite.OwnedVal.text(t.member), bsqlite.OwnedVal.text(t.task), .Int(t.generation)])
+    .Some(run)
+}
+
+/// Asks how a run goes. What a member is at is kept, so that a window of the room does not ask over the network.
+priv fn look_at(mut db: bsqlite.Database, t: MemberTask, r: PeerRoute, run: str) -> Inspection needs { PeerWire, std.sys.Fs, std.sys.Clock } fails { PeerFault } {
+    let v = match (try ask_member(r.url, with_grant(r, "GET", run_route(run)))) {
+        .Ok(v) => v.clone(),
+        .Err(f) => {
+            if f.status == 404 && f.code == "run_not_found" { return .Terminal(hermes.core.TurnReport { ending: .Failed, error: "The member's gateway does not know this turn any more." }) }
+            fail f.clone()
+        },
+    }
+    if field(v, "run_id") != run { fail PeerFault { arrived: .No } }
+    if field(v, "status") == "unknown" {
+        // Its gateway started anew while the member worked. Nobody there finishes the turn.
+        let o = hermes.core.Obj.new()
+        o.text("admission_id", field(v, "admission_id"))
+        o.uint("execution_generation", number(v, "execution_generation"))
+        v = ask_member(r.url, with_grant(r, "POST", run_route(run, "/resolve-unknown"), o.done()))?
+    }
+    let status = field(v, "status")
+    match status {
+        "completed" | "failed" | "interrupted" | "cancelled" => {
+            let _ = try db.exec_params("DELETE FROM hosted_room_link_activity WHERE room_id=? AND member_id=?", [bsqlite.OwnedVal.text(t.room), bsqlite.OwnedVal.text(t.member)])
+            .Terminal(hermes.core.TurnReport {
+                ending: if status == "completed" { .Answered } else if status == "failed" { .Failed } else { .Interrupted }
+                text: field(v, "output"), error: if status == "completed" { "" } else { hermes.core.text_or(v, "error", "The turn was stopped before it was done.") }
+            })
+        },
+        "running" | "started" | "queued" | "stopping" | "waiting_for_approval" => { keep_activity(mut db, t, run, v); .Active },
+        _ => fail PeerFault { arrived: .No },
+    }
+}
+
+/// Keeps what `MemberControl.activity` tells, and of a question only what a room may see.
+priv fn keep_activity(mut db: bsqlite.Database, t: MemberTask, run: str, v: std.json.Value) needs { std.sys.Fs } {
+    let o = hermes.core.Obj.new()
+    if !field(v, "tool").is_empty() { o.text("tool", hermes.core.clip(field(v, "tool"), 128)) }
+    if amount(v, "progress_at", 0.0) > 0.0 { o.float("progress_at", amount(v, "progress_at", 0.0)) }
+    let card = hermes.core.at(v, "approval") ?? .Null
+    if field(v, "status") == "waiting_for_approval" && !field(card, "request_id").is_empty() {
+        let asks = hermes.core.Obj.new()
+        asks.text("run_id", run)
+        asks.text("session_id", field(v, "session_id"))
+        asks.text("request_id", field(card, "request_id"))
+        asks.put("approval", card)
+        o.put("approval", asks.done())
+    }
+    let seen = hermes.store.ascii_json(o.done())
+    let _ = try db.exec_params("""
+        INSERT INTO hosted_room_link_activity(room_id,member_id,task_id,execution_generation,seen_json) VALUES(?1,?2,?3,?4,?5)
+        ON CONFLICT(room_id,member_id) DO UPDATE SET task_id=?3,execution_generation=?4,seen_json=?5 WHERE seen_json!=?5 OR task_id!=?3 OR execution_generation!=?4
+        """, [bsqlite.OwnedVal.text(t.room), bsqlite.OwnedVal.text(t.member), bsqlite.OwnedVal.text(t.task), .Int(t.generation), bsqlite.OwnedVal.text(seen)])
+}
+
+priv fn kept_activity(mut db: bsqlite.Database, t: MemberTask) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db.query("SELECT 1 FROM sqlite_master WHERE name='hosted_room_link_activity'")?.is_empty() { return .Null }
+    let rows = db.query_params("SELECT seen_json FROM hosted_room_link_activity WHERE room_id=? AND member_id=? AND task_id=? AND execution_generation=?",
+        [bsqlite.OwnedVal.text(t.room), bsqlite.OwnedVal.text(t.member), bsqlite.OwnedVal.text(t.task), .Int(t.generation)])?
+    if rows.is_empty() { .Null } else { std.json.Value.parse(rows.rows[0].vals[0].as_str() ?? "") ?? .Null }
+}
+
+// ---- one turn
+
+priv fn no_answer(reason: str, error: str) -> hermes.core.TurnReport { hermes.core.TurnReport { ending: .Failed, reason: reason.clone(), error: error.clone() } }
+
+priv fn seconds(since: std.time.Timer) -> f64 needs { std.sys.Clock } { since.elapsed_ms().to_f64() / 1000.0 }
+
+/// Sends a member on another machine its turn and waits for what comes of it. A gateway that starts anew is back soon, so
+/// the turn keeps its place for `Config.peer_seconds`; then the room goes on, see `AWAY`.
+priv fn take_peer_turn(mut db: bsqlite.Database, c: Config, hold: Hold, turn: hermes.core.TurnRequest, minutes: f64) -> hermes.core.TurnReport
+    needs { PeerWire, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !turn.attachments.is_empty() { return no_answer("", "attachments_unsupported_on_route: this member's route cannot carry attached files") }
+    let t = hold.attempt()
+    let since = std.time.Timer.start()
+    let was_away = peer_states(mut db, t.room) ?? []
+    let grace = if was_away.any({ s => field(s, "member_id") == t.member && field(s, "status") != "ready" }) { 0.0 } else { c.peer_seconds }
+    let kept_at = 0.0
+    let run = ""
+    loop {
+        let f = match (try send_turn(mut db, c, t, hold.epoch.to_u64())) { .Ok(id) => { run = id.clone(); break }, .Err(f) => f.clone() }
+        if f.arrived == .Maybe { return no_answer(LEFT, "") }
+        if f.arrived == .Refused && !f.wants_grant() && f.why.is_empty() && f.status != 408 && f.status != 425 && f.status != 429 {
+            return no_answer("", "The member's gateway refused the turn (${if f.code.is_empty() { "HTTP ${f.status}" } else { f.code.clone() }}).")
+        }
+        // A gateway that is busy is there.
+        let why = if f.status == 429 { "" } else { f.reason() }
+        if !why.is_empty() { let _ = try note_health(mut db, t.room, t.member, why) }
+        if !PeerWire.stays() { return no_answer(LEFT, "") }
+        if needs_person(why) || why == "reseat_backoff" || seconds(since) >= grace { return no_answer(AWAY, why) }
+        if seconds(since) - kept_at > hold.seconds / 4.0 { kept_at = seconds(since); let _ = hold.renew(c.path) }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(1000, (grace * 250.0).to_i64() + 1)))
+    }
+    let _ = try note_health(mut db, t.room, t.member, "")
+    let (look_ms, heard_at, is_late) = (100i64, seconds(since), false)
+    loop {
+        if !PeerWire.stays() { return no_answer(LEFT, "") }
+        let r = kept_route(mut db, t.room, t.member) ?? return no_answer(LEFT, "")
+        match (try look_at(mut db, t, r, run)) {
+            .Ok(.Terminal(report)) => return if is_late { overdue() } else { report.clone() },
+            .Ok(_) => { heard_at = seconds(since) },
+            .Err(f) => {
+                if f.wants_grant() && saved_machine(r.url).is_some() { let _ = try reseat(mut db, c, r) }
+                if seconds(since) - heard_at >= SILENT_SECONDS { let _ = try note_health(mut db, t.room, t.member, f.reason()); return no_answer(LEFT, "") }
+            },
+        }
+        if seconds(since) - kept_at > hold.seconds / 4.0 { kept_at = seconds(since); let _ = hold.renew(c.path) }
+        if !is_late && seconds(since) > minutes * 60.0 { is_late = true; let _ = try ask_member(r.url, with_grant(r, "POST", run_route(run, "/stop"))) }
+        if is_late && seconds(since) > (minutes + 0.5) * 60.0 { return overdue() }
+        std.sys.Clock.sleep(std.time.millis(look_ms))
+        look_ms = std.num.min(look_ms * 2, LONGEST_LOOK_MS)
+    }
+}
+
+/// What a room says of a turn that took too long.
+pub fn overdue() -> hermes.core.TurnReport { no_answer(OVERDUE, "This Group Chat turn exceeded its configured time limit and was stopped.") }
+
+// ---- the layers a program that drives rooms adds
+
+/// The turns of members on other machines; all others go on to the layer below.
+pub layer PeerTurns(c: Config, minutes: f64): hermes.core.Turns needs { hermes.core.Turns, PeerWire, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn run(turn: hermes.core.TurnRequest) -> hermes.core.TurnReport {
+        let hold = Hold.of(turn.facts) ?? return hermes.core.Turns.run(turn)
+        let db = hermes.store.open(c.path) ?? return hermes.core.TurnReport { ending: .Interrupted, reason: LEFT }
+        if !is_peer(mut db, hold.room, hold.member) { bsqlite.Database.close(move db); return hermes.core.Turns.run(turn) }
+        defer bsqlite.Database.close(move db)
+        take_peer_turn(mut db, c, hold, turn, minutes)
+    }
+}
+
+/// A member on another machine, with the way to it. `.None` for all others.
+priv struct Elsewhere { route: Option<PeerRoute>, sent: Option<str> }
+
+priv fn elsewhere(mut db: bsqlite.Database, t: MemberTask) -> Option<Elsewhere> needs { std.sys.Fs } {
+    if !is_peer(mut db, t.room, t.member) { return .None }
+    .Some(Elsewhere { route: kept_route(mut db, t.room, t.member), sent: match (try sent_as(mut db, t)) { .Ok(run) => run.clone(), .Err(_) => .Some("") } })
+}
+
+/// The run of an attempt: `.Some("")` when nobody knows, `.None` when it surely never ran.
+priv fn known_run(mut db: bsqlite.Database, c: Config, t: MemberTask, e: Elsewhere) -> Option<str> needs { PeerWire, std.sys.Fs, std.sys.Clock } {
+    let run = e.sent.clone() ?? return .None
+    if !run.is_empty() { return .Some(run) }
+    let r = e.route ?? return .Some("")
+    match (try find_run(mut db, c, t, r)) { .Ok(found) => found.clone(), .Err(_) => .Some("") }
+}
+
+/// What a room may ask about members on other machines; all others go on to the layer below.
+pub layer PeerSeats(c: Config): MemberControl needs { MemberControl, PeerWire, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn inspect(t: MemberTask) -> Inspection {
+        let db = hermes.store.open(c.path) ?? return .Unknown
+        defer bsqlite.Database.close(move db)
+        let e = elsewhere(mut db, t) ?? return MemberControl.inspect(t)
+        let run = known_run(mut db, c, t, e) ?? return .Unknown
+        if run.is_empty() { return .Unknown }
+        let r = e.route ?? return .Unknown
+        look_at(mut db, t, r, run) ?? .Unknown
+    }
+
+    fn approve(t: MemberTask, request: str, choice: str) -> Option<std.json.Value> {
+        let db = hermes.store.open(c.path) ?? return .None
+        defer bsqlite.Database.close(move db)
+        let e = elsewhere(mut db, t) ?? return MemberControl.approve(t, request, choice)
+        let (r, run) = (e.route ?? return .None, e.sent ?? return .None)
+        if run.is_empty() || (choice != "once" && choice != "deny") { return .None }
+        let o = hermes.core.Obj.new()
+        o.text("choice", choice)
+        o.text("request_id", request)
+        let _ = ask_member(r.url, with_grant(r, "POST", run_route(run, "/approval"), o.done())) ?? return .None
+        // The question is answered: no window offers it again until the member is asked anew.
+        let _ = try db.exec_params("DELETE FROM hosted_room_link_activity WHERE room_id=? AND member_id=?", [bsqlite.OwnedVal.text(t.room), bsqlite.OwnedVal.text(t.member)])
+        let told = hermes.core.Obj.new()
+        told.text("status", "resolved")
+        told.text("prompt_id", request)
+        .Some(told.done())
+    }
+
+    /// Only what is over or never ran is thrown away.
+    fn discard(t: MemberTask) -> bool {
+        let db = hermes.store.open(c.path) ?? return false
+        defer bsqlite.Database.close(move db)
+        let e = elsewhere(mut db, t) ?? return MemberControl.discard(t)
+        let run = known_run(mut db, c, t, e) ?? return true
+        let r = e.route ?? return false
+        !run.is_empty() && (try look_at(mut db, t, r, run)) is .Ok(.Terminal(_))
+    }
+
+    fn retryable(t: MemberTask) -> bool {
+        let db = hermes.store.open(c.path) ?? return false
+        defer bsqlite.Database.close(move db)
+        let e = elsewhere(mut db, t) ?? return MemberControl.retryable(t)
+        known_run(mut db, c, t, e) is .None
+    }
+
+    fn interrupt(t: MemberTask) -> bool {
+        let db = hermes.store.open(c.path) ?? return false
+        defer bsqlite.Database.close(move db)
+        let e = elsewhere(mut db, t) ?? return MemberControl.interrupt(t)
+        let run = known_run(mut db, c, t, e) ?? return true
+        let r = e.route ?? return false
+        !run.is_empty() && (try ask_member(r.url, with_grant(r, "POST", run_route(run, "/stop")))).is_ok()
+    }
+
+    fn activity(t: MemberTask) -> std.json.Value {
+        let db = hermes.store.open(c.path) ?? return .Null
+        defer bsqlite.Database.close(move db)
+        if !is_peer(mut db, t.room, t.member) { return MemberControl.activity(t) }
+        kept_activity(mut db, t) ?? .Null
+    }
+
+    fn leave(room: str) -> str {
+        let db = hermes.store.open(c.path) ?? return "storage_unavailable"
+        defer bsqlite.Database.close(move db)
+        let why = leave_peers(mut db, room) ?? "storage_unavailable"
+        if why.is_empty() { MemberControl.leave(room) } else { why }
+    }
+}
+
+// ---- the end of a room
+
+/// Gives back every grant a room holds. Empty when that is done, otherwise why the room has to stay for now.
+priv fn leave_peers(mut db: bsqlite.Database, room: str) -> str needs { PeerWire, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, hermes.store.Error } {
+    for r in routes_where(mut db, "WHERE room_id=?", [bsqlite.OwnedVal.text(room)])? {
+        let answer = try ask_member(r.url, with_grant(r, "POST", "/v1/room-members/grants/revoke"))
+        if !is_given_back(answer) {
+            let why = match answer { .Ok(_) => "", .Err(f) => f.reason() }
+            // A machine this home forgot cannot be waited for. Its grant is given back if it ever comes back, or it ends by itself.
+            if why != "machine_removed" && hard_end(r.grant, hermes.store.now()) > hermes.store.now() { return "The member could not be reached; retry Disband when it is available." }
+            if why == "machine_removed" { db.transaction_immediate(|mut tx: bsqlite.Database| { owe(mut tx, r, false, hermes.store.now())? })? }
+        }
+        for table in ["hosted_room_links", "hosted_room_link_health", "hosted_room_link_activity"] {
+            let _ = db.exec_params("DELETE FROM $table WHERE room_id=? AND member_id=?", [bsqlite.OwnedVal.text(r.room), bsqlite.OwnedVal.text(r.member)])?
+        }
+    }
+    if has_links(mut db)? { let _ = db.exec_params("UPDATE hosted_room_owed_revokes SET held=0 WHERE room_id=?", [bsqlite.OwnedVal.text(room)])? }
+    ""
+}
+
+priv fn pay_owed(mut db: bsqlite.Database) needs { PeerWire, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = hermes.store.now()
+    let _ = db.exec_params("DELETE FROM hosted_room_owed_revokes WHERE expires_at<=?", [bsqlite.OwnedVal.Real(now)])?
+    let rows = db.query_params("SELECT room_id,member_id,target_url,grant,attempts FROM hosted_room_owed_revokes WHERE held=0 AND next_attempt_at<=? ORDER BY next_attempt_at LIMIT 16", [bsqlite.OwnedVal.Real(now)])?
+    for row in rows.rows {
+        let v = row.vals
+        let r = PeerRoute { room: v[0].as_str() ?? "", member: v[1].as_str() ?? "", url: v[2].as_str() ?? "", grant: v[3].as_str() ?? "", profile: "", catalog: .Null, scope: "", trace: "" }
+        if is_given_back(try ask_member(r.url, with_grant(r, "POST", "/v1/room-members/grants/revoke"))) { forget_owed(mut db, r)?; continue }
+        let wait = RESEAT_SECONDS
+        for _ in 0..std.num.min(v[4].as_i64() ?? 0, 10) { wait = std.num.min(wait * 2.0, MOST_RESEAT_SECONDS) }
+        let _ = db.exec_params("UPDATE hosted_room_owed_revokes SET attempts=attempts+1,next_attempt_at=? WHERE room_id=? AND member_id=? AND grant_digest=?",
+            [bsqlite.OwnedVal.Real(now + wait), bsqlite.OwnedVal.text(r.room), bsqlite.OwnedVal.text(r.member), bsqlite.OwnedVal.text(digest(r.grant))])?
+    }
+}
+
+// ---- turns that wait
+
+/// Goes on with what waits for other machines: turns that were laid aside, stops nobody confirmed, grants that end and
+/// grants to give back. Answers with the rooms that have something to do again. To be called every few seconds.
+pub fn Config.tend_peers(c: Config) -> Vec<str> needs { MemberControl, PeerWire, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !(std.sys.Fs.exists(c.path) ?? false) { return [] }
+    let db = hermes.store.open(c.path) ?? return []
+    defer bsqlite.Database.close(move db)
+    if !(has_links(mut db) ?? false) { return [] }
+    let _ = try pay_owed(mut db)
+    let moved = go_on(mut db, c) ?? []
+    let _ = try renew_idle(mut db, c)
+    moved
+}
+
+/// Whether a gateway without clients still has something to do for members on other machines: a turn that waits for one, or
+/// a grant to give back.
+pub fn Config.waits_for_peers(c: Config) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !(std.sys.Fs.exists(c.path) ?? false) { return false }
+    let db = hermes.store.open(c.path, .Reader) ?? return false
+    defer bsqlite.Database.close(move db)
+    if !(has_links(mut db) ?? false) { return false }
+    let owed = db.query_params("SELECT 1 FROM hosted_room_owed_revokes WHERE held=0 AND expires_at>? LIMIT 1", [bsqlite.OwnedVal.Real(hermes.store.now())]) ?? return false
+    !owed.is_empty() || !(waiting(mut db, c) ?? []).is_empty()
+}
+
+/// A laid aside turn of a member elsewhere.
+priv struct PendingTurn { task: MemberTask, cancel: i64, is_stopped: bool, epoch: i64 }
+
+priv fn waiting(mut db: bsqlite.Database, c: Config) -> Vec<PendingTurn> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db.query("SELECT 1 FROM sqlite_master WHERE name='hosted_room_driver_tasks'")?.is_empty() { return [] }
+    let rows = db.query_params("""
+        SELECT t.room_id,t.task_id,t.payload_json,t.execution_generation,t.cancel_generation,t.cancel_id,r.authority_epoch FROM hosted_room_driver_tasks t
+        JOIN hosted_rooms r ON r.room_id=t.room_id WHERE t.status='deferred' AND r.disbanded_at IS NULL AND r.authority_gateway_id=?
+        ORDER BY t.room_id,t.source_event_seq,t.created_at,t.task_id LIMIT 256
+        """, [bsqlite.OwnedVal.text(c.gateway)])?
+    let out: Vec<PendingTurn> = []
+    for row in rows.rows {
+        let v = row.vals
+        let task = identity(v[0].as_str() ?? "", v[1].as_str() ?? "", v[2].as_str() ?? "", v[3].as_i64() ?? 0)
+        if is_peer(mut db, task.room, task.member) { out.push(PendingTurn { task, cancel: v[4].as_i64() ?? 0, is_stopped: !v[5].is_null(), epoch: v[6].as_i64() ?? 0 }) }
+    }
+    out
+}
+
+priv fn go_on(mut db: bsqlite.Database, c: Config) -> Vec<str> needs { MemberControl, PeerWire, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, hermes.store.Error } {
+    let moved: Vec<str> = []
+    // One look at each machine, however many turns wait for it.
+    let silent: Vec<str> = []
+    for w in waiting(mut db, c)? {
+        let t = w.task
+        let r = route_of(mut db, t.room, t.member)? ?? continue
+        let place = match saved_machine(r.url) { .Some((connection, _)) => connection, .None => r.url.clone() }
+        if silent.contains(place) { continue }
+        let why = match (try stands(r)) {
+            .Ok(_) => "",
+            .Err(e) => if e.reason != "access_unverified" { e.reason.clone() } else { match (try reseat(mut db, c, r)) { .Ok(_) => "", .Err(x) => x.reason.clone() } },
+        }
+        note_health(mut db, t.room, t.member, why)?
+        if !why.is_empty() { if !needs_person(why) && why != "reseat_backoff" { silent.push(place); tell(mut db, c, t, w.epoch, false)? }; continue }
+        tell(mut db, c, t, w.epoch, true)?
+        let (status, result) = ("", bsqlite.OwnedVal.Null)
+        if w.is_stopped { if MemberControl.interrupt(t) { status = "cancelled" } }
+        else {
+            match MemberControl.inspect(t) {
+                .Terminal(report) => {
+                    status = if report.ending == .Answered { "settled" } else { "failed" }
+                    result = bsqlite.OwnedVal.text(hermes.store.ascii_json(turn_outcome(report)))
+                },
+                .Active => {},
+                // It never ran there: now it is sent.
+                .Unknown => if MemberControl.retryable(t) { status = "queued" },
+            }
+        }
+        if status.is_empty() { continue }
+        let n = db.exec_params("""
+            UPDATE hosted_room_driver_tasks SET status=?1,result_json=?2,updated_at=?3,settlement_id=CASE WHEN ?2 IS NOT NULL THEN task_id END,
+                settlement_status=CASE WHEN ?2 IS NOT NULL THEN ?1 END,terminal_at=CASE WHEN ?1!='queued' THEN ?3 END,
+                run_gateway_id=NULL,run_process_generation=NULL,run_lease_generation=NULL,started_at=NULL,indeterminate_at=NULL
+            WHERE room_id=?4 AND task_id=?5 AND execution_generation=?6 AND cancel_generation=?7 AND status='deferred'
+              AND EXISTS(SELECT 1 FROM hosted_rooms WHERE room_id=?4 AND authority_gateway_id=?8 AND authority_epoch=?9 AND disbanded_at IS NULL)
+            """, [bsqlite.OwnedVal.text(status), result, .Real(hermes.store.now()), bsqlite.OwnedVal.text(t.room), bsqlite.OwnedVal.text(t.task), .Int(t.generation), .Int(w.cancel), bsqlite.OwnedVal.text(c.gateway), .Int(w.epoch)])?
+        if n == 1 && !moved.contains(t.room) { moved.push(t.room.clone()) }
+    }
+    say_who_is_back(mut db, c, silent)?
+    moved
+}
+
+/// A room that was told that a computer is away hears of its return, also when its waiting turns were stopped meanwhile.
+priv fn say_who_is_back(mut db: bsqlite.Database, c: Config, silent: Vec<str>) needs { PeerWire, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, hermes.store.Error } {
+    let asked = silent.clone()
+    for r in routes_where(mut db, "WHERE room_id IN (SELECT room_id FROM hosted_rooms WHERE disbanded_at IS NULL)", [])? {
+        let place = match saved_machine(r.url) { .Some((connection, _)) => connection, .None => r.url.clone() }
+        if asked.contains(place) || last_word(mut db, r.room, r.member)? != AWAY { continue }
+        if (try stands(r)) is .Err(e) {
+            if !needs_person(e.reason) { asked.push(place) }
+            continue
+        }
+        note_health(mut db, r.room, r.member, "")?
+        let epoch = number(state(mut db, r.room)?, "authority_epoch").to_i64()
+        tell(mut db, c, MemberTask { room: r.room.clone(), member: r.member.clone(), profile: r.profile.clone(), task: "", generation: 0 }, epoch, true)?
+    }
+}
+
+/// The last thing the room was told about a member's computer: away, back, or nothing.
+priv fn last_word(mut db: bsqlite.Database, room: str, member: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT payload_json FROM hosted_room_events WHERE room_id=? AND kind='member.unavailable' ORDER BY seq DESC LIMIT 200", [bsqlite.OwnedVal.text(room)])?
+    for row in rows.rows {
+        let v = std.json.Value.parse(row.vals[0].as_str() ?? "") ?? .Null
+        if field(v, "member_id") == member { return field(v, "reason_code") }
+    }
+    ""
+}
+
+/// Says in the room that a member's computer is away or back, once each time.
+priv fn tell(mut db: bsqlite.Database, c: Config, t: MemberTask, epoch: i64, is_back: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, hermes.store.Error } {
+    if is_back != (last_word(mut db, t.room, t.member)? == AWAY) { return }
+    let room = state(mut db, t.room)?
+    let name = t.member.clone()
+    for m in hermes.core.items_at(room, "members") { if field(m, "member_id") == t.member { name = if field(m, "display_name").is_empty() { hermes.core.text_or(m, "handle", t.member) } else { field(m, "display_name") } } }
+    let o = hermes.core.Obj.new()
+    o.text("member_id", t.member)
+    o.text("reason_code", if is_back { BACK } else { AWAY })
+    o.text("error", if is_back { "$name's computer is back. Its waiting turns continue." } else { "$name's computer is offline. Its turns wait and continue when it is back." })
+    let _ = hermes.store.append_event(mut db, t.room, hermes.store.RoomEvent {
+        gateway: c.gateway.clone(), epoch, id: "${if is_back { "back" } else { "offline" }}:${digest(t.member)[..16]}:${number(room, "latest_seq")}"
+        kind: "member.unavailable", actor: actor("gateway", c.gateway), payload: o.done()
+    })?
+}
+
+priv fn renew_idle(mut db: bsqlite.Database, c: Config) needs { PeerWire, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let now = hermes.store.now()
+    let left: u64 = 4
+    for r in routes_where(mut db, "WHERE room_id IN (SELECT room_id FROM hosted_rooms WHERE disbanded_at IS NULL)", [])? {
+        let is_saved = saved_machine(r.url).is_some()
+        if left == 0 { return }
+        if !needs_renewal(r.grant, now, IDLE_RENEWAL) && !(is_saved && hard_end(r.grant, now) < now + IDLE_HORIZON) { continue }
+        left -= 1
+        if (try renewed_route(mut db, c, r)) is .Err(f) { note_health(mut db, r.room, r.member, f.reason())? }
+    }
+}

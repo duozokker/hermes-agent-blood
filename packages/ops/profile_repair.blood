@@ -1,0 +1,482 @@
+/// `hermes sessions repair-profiles`: finds what an older release filed under the wrong profile, in every store of this
+/// installation, and settles it on `--apply`. Each repair looks again before it changes anything, so a run that broke off
+/// is finished by the next one.
+namespace hermes.ops
+
+/// The store of one profile. The first one, the root's, also keeps the routing index of a gateway for all.
+priv struct Shelf {
+    profile: str
+    home: str
+    path: str
+    /// It runs a gateway of its own: its `agent:main` is its own, and so is its index.
+    is_island: bool = false
+}
+
+/// What settles a finding.
+priv enum Mend {
+    Nothing
+    Relabel
+    Sever
+    Move { to: u64 }
+    Rekey
+    Receipt
+    Topic { chat: str, thread: str, key: str }
+    DropRoute { scope: str, key: str }
+    MoveRoute { scope: str, key: str }
+    Voice { key: str, owner: str }
+    Mirror { key: str }
+}
+
+priv struct Crossing {
+    kind: str
+    /// Whose store, as a place in the list.
+    at: u64
+    subject: str
+    detail: str
+    /// What `--apply` does, or else why it does nothing.
+    action: str = ""
+    reason: str = ""
+    mend: Mend = .Nothing
+}
+
+priv fn kind_label(kind: str) -> str {
+    match kind {
+        "mislabelled" => "profile_name disagrees with the row's own session key"
+        "wrong_store" => "rows in another profile's store"
+        "legacy_main" => "legacy agent:main rows inside a named profile's store"
+        "stale_receipt" => "local/API receipts an older repair left on agent:main"
+        "unclaimed_namespace" => "rows keyed to a profile that does not exist"
+        "crossed_parent" => "parent_session_id crossing profile namespaces"
+        "routing_stray" => "routing rows outside the default store"
+        "routing_unclaimed" => "routing rows for a profile that does not exist"
+        "topic_profile_less" => "Telegram topic bindings without their bot's profile"
+        "voice_profile_less" => "voice-mode entries without their bot's profile"
+        "sessions_json_unclaimed" => "sessions.json entries for a profile that does not exist"
+        other => other.clone()
+    }
+}
+
+priv fn named_text(text: str) -> str { if text.contains("'") && !text.contains("\"") { "\"$text\"" } else { "'${text.replace("'", "\\'")}'" } }
+
+priv fn shelves(root: str) -> Vec<Shelf> needs { std.sys.Fs, std.sys.Stdio } {
+    hermes.gateway.served_homes(root).map({ it => Shelf { profile: it.0.clone(), home: it.1.clone(), path: hermes.store.choose_path(it.1), is_island: it.0 != "default" && is_standalone(it.1) } })
+}
+
+/// Whether the gateway of the root serves every profile: what the one that runs wrote down, else what somebody chose. The
+/// retired `false` counts as chosen. Nobody chose: only the gateway could say, and a guess would empty an index in use.
+priv fn serves_all(root: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if gateway_pid(root).is_some() {
+        let served = hermes.core.at(hermes.config.read_json("$root/gateway_state.json"), "served_profiles")
+        if served is .Some(v) { return v.len() > 0 }
+    }
+    if ["true", "1", "yes", "on", "false", "0", "no", "off"].to_vec().contains(std.text.ascii_lower_str((std.sys.Env.var("GATEWAY_MULTIPLEX_PROFILES") ?? "").trim())) { return true }
+    let cfg = yaml_file("$root/config.yaml") ?? return false
+    let chosen = hermes.core.at(cfg, "multiplex_profiles") ?? hermes.core.at(hermes.core.at(cfg, "gateway") ?? .Null, "multiplex_profiles") ?? .Null
+    hermes.gateway.switched(chosen).is_some()
+}
+
+/// What one store says, read once.
+priv struct Shown {
+    rows: Vec<hermes.store.KeyedSession> = []
+    stale: Vec<str> = []
+    topics: Vec<(str, str, str)> = []
+    routes: Vec<(str, str)> = []
+}
+
+priv fn read_shelf(shelf: Shelf) -> Shown needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hermes.config.ConfigError } {
+    if !exists(shelf.path) { return Shown {} }
+    let db = opened(shelf.path, .Reader)?
+    defer bsqlite.Database.close(move db)
+    Shown {
+        rows: answered(try hermes.store.keyed_sessions(mut db))?
+        stale: if shelf.profile == "default" || shelf.is_island { [] } else { answered(try hermes.store.stale_receipts(mut db, shelf.profile))? }
+        topics: answered(try hermes.store.unlabelled_topics(mut db))?, routes: answered(try hermes.store.routing_keys(mut db))?
+    }
+}
+
+/// Strays that must stay, each with the reason: one the gateway's ledger names cannot leave its store, and what hangs
+/// together with it as parent or child would lose that link.
+priv fn held_lineages(strays: Vec<hermes.store.KeyedSession>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let group: Map<str, str> = Map.new()
+    for row in strays { group.insert(row.id.clone(), row.id.clone()) }
+    for row in strays {
+        let (mine, theirs) = (group.get(row.id) ?? "", group.get(row.parent) ?? continue)
+        if mine == theirs { continue }
+        for other in strays { if (group.get(other.id) ?? "") == mine { group.insert(other.id.clone(), theirs.clone()) } }
+    }
+    let anchors: Map<str, str> = Map.new()
+    for row in strays {
+        let name = group.get(row.id) ?? ""
+        if row.is_ledgered && (anchors.get(name) ?? "~") > row.id { anchors.insert(name.clone(), row.id.clone()) }
+    }
+    for row in strays {
+        if row.is_ledgered { out.insert(row.id.clone(), "has gateway admission/worker history, which a move cannot carry") }
+        else if (try anchors.get(group.get(row.id) ?? "")) is .Ok(first) { out.insert(row.id.clone(), "its lineage holds $first, which has gateway admission/worker history") }
+    }
+    out
+}
+
+priv fn all_crossings(all: Vec<Shelf>, legacy: str) -> Vec<Crossing> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { hermes.config.ConfigError } {
+    let out: Vec<Crossing> = []
+    let seen: Vec<Shown> = []
+    for shelf in all { seen.push(read_shelf(shelf)?) }
+    for at in 0..all.len() {
+        let shelf = all[at].clone()
+        let is_named = shelf.profile != "default"
+        let strays = seen[at].rows.filter({ r => r.owner != shelf.profile && (if r.owner == "default" && is_named { !shelf.is_island && legacy == "move" } else { shelf_at(all, r.owner).is_some() }) })
+        let held = held_lineages(strays)
+        let moving: Set<str> = Set.new()
+        for row in strays { moving.insert(row.id.clone()) }
+        for row in seen[at].rows {
+            if row.owner == shelf.profile { continue }
+            let found = Crossing { kind: "wrong_store", at, subject: row.id.clone(), detail: "key ${named_text(row.key)} (${row.messages} messages) sits in the ${shelf.profile} store" }
+            if (try held.get(row.id)) is .Ok(why) { found.reason = why.clone() }
+            else if row.owner == "default" && is_named {
+                if shelf.is_island { continue }
+                found.kind = "legacy_main"
+                found.detail = "legacy default-namespace key ${named_text(row.key)} (${row.messages} messages) in the ${shelf.profile} store"
+                match legacy {
+                    "rekey" => { found.action = "rekey to agent:${shelf.profile}:"; found.mend = .Rekey }
+                    "move" => { found.action = "move to the default store"; found.mend = .Move { to: 0 } }
+                    _ => found.reason = "either a standalone gateway's own history (--legacy-main rekey) or a default chat that leaked in (--legacy-main move); the row cannot say which"
+                }
+            } else if shelf_at(all, row.owner) is .Some(to) {
+                found.action = "move to the ${row.owner} store"
+                found.mend = .Move { to }
+            } else {
+                found.kind = "unclaimed_namespace"
+                found.reason = "no live profile named ${named_text(row.owner)}; create it, then rerun, or `hermes profile migrate-identity ${row.owner} <target>`"
+            }
+            out.push(found)
+        }
+        for id in seen[at].stale {
+            out.push(Crossing { kind: "stale_receipt", at, subject: id.clone(), detail: "session row is on agent:${shelf.profile}: but its receipt still routes agent:main:", action: "rekey the receipt to agent:${shelf.profile}:", mend: .Receipt })
+        }
+        for row in seen[at].rows {
+            // A named profile may own such a chat itself: nobody is named on it before that was said.
+            if moving.contains(row.id) || row.label.is_empty() || row.label == row.owner || (is_named && row.key.starts_with("agent:main:")) { continue }
+            out.push(Crossing { kind: "mislabelled", at, subject: row.id.clone(), detail: "profile_name=${named_text(row.label)} but key ${named_text(row.key)} belongs to ${named_text(row.owner)}", action: "relabel to ${named_text(row.owner)}", mend: .Relabel })
+        }
+        for row in seen[at].rows {
+            if moving.contains(row.id) || row.parent_owner.is_empty() || row.parent_owner == row.owner { continue }
+            out.push(Crossing { kind: "crossed_parent", at, subject: row.id.clone(), detail: "${named_text(row.owner)} row inherits from parent ${row.parent} keyed under ${named_text(row.parent_owner)}", action: "sever parent_session_id", mend: .Sever })
+        }
+        for (chat, thread, key) in seen[at].topics {
+            out.push(Crossing { kind: "topic_profile_less", at, subject: "chat $chat thread $thread", detail: "telegram topic binding labelled 'default' but keyed ${named_text(key)}", action: "relabel to ${named_text(hermes.store.key_profile(key) ?? "")}", mend: .Topic { chat: chat.clone(), thread: thread.clone(), key: key.clone() } })
+        }
+    }
+    let for_all = serves_all(all[0].home)
+    for at in 0..all.len() {
+        if all[at].is_island { continue }
+        for (scope, key) in seen[at].routes {
+            let owner = hermes.store.key_profile(key) ?? continue
+            let found = Crossing { kind: "routing_stray", at, subject: "$key (scope ${named_text(scope)})", detail: "routing row in the ${all[at].profile} store; the index lives in the default store", action: "move to the default store (existing row there wins)", mend: .MoveRoute { scope: scope.clone(), key: key.clone() } }
+            if at == 0 {
+                if shelf_at(all, owner).is_some() { continue }
+                found.kind = "routing_unclaimed"
+                found.detail = "routing row for a namespace no live profile claims (${named_text(owner)}); every inbound event on it logs a missing-profile error"
+                found.action = "delete"
+                found.mend = .DropRoute { scope: scope.clone(), key: key.clone() }
+            } else if (scope.is_empty() && !(owner == "default" && legacy == "move")) || (owner == all[at].profile && !for_all) { continue }
+            out.push(found)
+        }
+    }
+    voice_crossings(all, mut out)?
+    for key in sorted_names(hermes.config.read_json("${all[0].home}/sessions/sessions.json")) {
+        let owner = hermes.store.key_profile(key) ?? continue
+        if key.starts_with("_") || shelf_at(all, owner).is_some() { continue }
+        out.push(Crossing { kind: "sessions_json_unclaimed", at: 0, subject: key.clone(), detail: "sessions.json mirror entry for a namespace no live profile claims (${named_text(owner)}); the legacy import re-injects it into routing on every boot", action: "delete entry", mend: .Mirror { key: key.clone() } })
+    }
+    out
+}
+
+priv fn shelf_at(all: Vec<Shelf>, name: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i].profile == name { return .Some(i) } }
+    .None
+}
+
+priv fn has_failed(trips: Map<str, Trip>, id: str) -> bool { match (try trips.get(id)) { .Ok(t) => !t.error.is_empty(), .Err(_) => false } }
+
+priv fn sorted_names(v: std.json.Value) -> Vec<str> {
+    let names = hermes.config.key_names(v)
+    names.sort()
+    names
+}
+
+/// A chat's voice mode without a profile is the default's. Where only another profile holds that chat, it is that one's.
+priv fn voice_crossings(all: Vec<Shelf>, mut out: Vec<Crossing>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hermes.config.ConfigError } {
+    let modes = hermes.config.read_json("${all[0].home}/$VOICE_MODES")
+    for key in sorted_names(modes) {
+        let parts = key.split(":")
+        if parts.len() != 2 { continue }
+        let owners: Vec<str> = []
+        for shelf in all {
+            if !exists(shelf.path) { continue }
+            let db = opened(shelf.path, .Reader)?
+            defer bsqlite.Database.close(move db)
+            for name in answered(try hermes.store.chat_owners(mut db, parts[0], parts[1]))? { if !owners.contains(name) { owners.push(name.clone()) } }
+        }
+        if owners.is_empty() || owners.contains("default") { continue }
+        owners.sort()
+        if owners.len() > 1 {
+            out.push(Crossing { kind: "voice_profile_less", at: 0, subject: key.clone(), detail: "voice mode entry without a profile; chat is held by [${std.text.join(owners.map({ n => named_text(n) }), ", ")}]", reason: "more than one non-default bot speaks in this chat" })
+            continue
+        }
+        let mode = hermes.core.at(modes, key) ?? std.json.Value.Null
+        out.push(Crossing { kind: "voice_profile_less", at: 0, subject: key.clone(), detail: "voice mode ${if mode.as_str() is .Some(word) { named_text(word) } else { mode.encode() }} without a profile; chat is held only by ${named_text(owners[0])}"
+            action: "rekey to ${owners[0]}:$key", mend: .Voice { key: key.clone(), owner: owners[0].clone() } })
+    }
+}
+
+priv const VOICE_MODES: str = "gateway_voice_mode.json"
+
+/// What came of one session that was to move: the counts, or why it stayed.
+priv struct Trip { counts: Vec<str> = [], error: str = "" }
+
+/// Moves sessions together: all of them packed, all unpacked with parents first, then removed here. A run that breaks off
+/// leaves doubles, never a gap. What fails stays alone with what hangs on it.
+priv fn move_all(from: Shelf, to: Shelf, ids: Vec<str>) -> Map<str, Trip> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hermes.config.ConfigError } {
+    let out: Map<str, Trip> = Map.new()
+    let source = opened(from.path, .Writer)?
+    defer bsqlite.Database.close(move source)
+    let target = opened(to.path, .Writer)?
+    defer bsqlite.Database.close(move target)
+    let waiting: Vec<hermes.store.Parcel> = []
+    for id in ids {
+        match (try answered(try hermes.store.pack_session(mut source, id))) {
+            .Ok(.Some(parcel)) => if parcel.is_ledgered { out.insert(id.clone(), Trip { error: "session $id has gateway admission/worker history, which a move cannot carry" }) } else { waiting.push(parcel.clone()) }
+            .Ok(.None) => out.insert(id.clone(), Trip { counts: ["missing"] })
+            .Err(e) => out.insert(id.clone(), Trip { error: e.message.clone() })
+        }
+    }
+    let ordered: Vec<hermes.store.Parcel> = []
+    while !waiting.is_empty() {
+        let names = waiting.map({ p => p.id.clone() })
+        let ready = waiting.filter({ p => !names.contains(p.parent) })
+        if ready.is_empty() { ready = waiting.clone() }
+        let gone = ready.map({ p => p.id.clone() })
+        ordered.append_move(move ready)
+        waiting = waiting.filter({ p => !gone.contains(p.id) })
+    }
+    for p in ordered {
+        if !p.parent.is_empty() && has_failed(out, p.parent) {
+            out.insert(p.id.clone(), Trip { error: "RuntimeError: its parent ${p.parent} did not move; kept in the ${from.profile} store with it" })
+            continue
+        }
+        let is_new = match (try answered(try hermes.store.unpack_session(mut target, p, to.profile))) {
+            .Ok(new) => new
+            .Err(e) => { out.insert(p.id.clone(), Trip { error: e.message.clone() }); continue }
+        }
+        let is_whole = answered(try hermes.store.message_total(mut target, p.id))? >= p.size()
+        out.insert(p.id.clone(), Trip { counts: [if !is_whole { "copied_incomplete" } else if is_new { "imported" } else { "present" }] })
+    }
+    // A child that did not move has to find its parent here on the next run.
+    let awaited = ordered.filter({ p => has_failed(out, p.id) }).map({ p => p.parent.clone() })
+    for p in ordered {
+        let trip = (out.get(p.id) ?? continue).clone()
+        if !trip.error.is_empty() || awaited.contains(p.id) || trip.counts.contains("copied_incomplete") { continue }
+        match (try answered(try hermes.store.drop_moved(mut source, p.id))) {
+            .Ok(true) => trip.counts.push("moved")
+            .Ok(false) => ()
+            .Err(e) => trip.error = e.message.clone()
+        }
+        out.insert(p.id.clone(), trip)
+    }
+    out
+}
+
+/// What a store answered, its trouble as one text.
+priv fn answered<T>(move r: Result<T, bsqlite.Error>) -> T fails { hermes.config.ConfigError } {
+    match move r { .Ok(x) => x, .Err(e) => fail hermes.config.ConfigError.of(bsqlite.error_text(e)) }
+}
+
+priv fn opened(path: str, access: hermes.store.Access) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hermes.config.ConfigError } {
+    hermes.store.open(path, access) catch {
+        hermes.store.Error.Invalid(why) => fail hermes.config.ConfigError.of(why)
+        hermes.store.Error.Conflict { .. } => fail hermes.config.ConfigError.of("Session title already in use")
+        hermes.store.Error.Version(n) => fail hermes.config.ConfigError.of(hermes.store.Error.Version(n).message())
+        hermes.store.Error.TooLarge(n) => fail hermes.config.ConfigError.of(hermes.store.Error.TooLarge(n).message())
+        e => fail hermes.config.ConfigError.of(bsqlite.error_text(e))
+    }
+}
+
+priv fn without_entry(path: str, change: |mut hermes.core.Obj, str, std.json.Value| -> () from { change }, key: str, mode: Option<u32>) -> bool needs { std.sys.Fs, std.sys.Env } fails { hermes.config.ConfigError } {
+    let now = hermes.config.read_json(path)
+    if hermes.core.at(now, key).is_none() { return false }
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(now) { k, v => if k == key { change(mut o, k, v) } else { o.put(k, v.clone()) } }
+    hermes.config.write_json(path, o.done(), mode)?
+    true
+}
+
+priv fn add_to(mut totals: Map<str, i64>, name: str, n: i64) { totals.insert(name.clone(), (totals.get(name) ?? 0) + n) }
+
+/// One repair, its counts added to `totals`.
+priv fn mended(all: Vec<Shelf>, c: Crossing, trips: Map<str, Trip>, mut totals: Map<str, i64>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { hermes.config.ConfigError } {
+    let shelf = all[c.at].clone()
+    match c.mend {
+        .Nothing => return
+        .Move(_) => {
+            let trip = trips.get("${c.at} ${c.subject}") ?? return
+            if !trip.error.is_empty() { fail hermes.config.ConfigError.of(trip.error) }
+            for name in trip.counts { add_to(mut totals, name, 1) }
+            return
+        }
+        .Voice { key, owner } => {
+            let name = "$owner:$key"
+            let path = "${all[0].home}/$VOICE_MODES"
+            let has_own = hermes.core.at(hermes.config.read_json(path), name).is_some()
+            if without_entry(path, |mut o: hermes.core.Obj, _k: str, v: std.json.Value| { if !has_own { o.put(name, v.clone()) } }, key, .None)? { add_to(mut totals, "voice_rekeyed", 1) }
+            return
+        }
+        .Mirror(key) => {
+            if without_entry("${all[0].home}/sessions/sessions.json", |mut _o: hermes.core.Obj, _k: str, _v: std.json.Value| { }, key, .Some(0o600u32))? { add_to(mut totals, "sessions_json_dropped", 1) }
+            return
+        }
+        _ => ()
+    }
+    let db = opened(shelf.path, .Writer)?
+    defer bsqlite.Database.close(move db)
+    match c.mend {
+        .Relabel => add_to(mut totals, "relabelled", answered(try hermes.store.relabel_session(mut db, c.subject))?)
+        .Sever => add_to(mut totals, "severed", answered(try hermes.store.sever_parent(mut db, c.subject))?)
+        .Rekey => add_to(mut totals, "rekeyed", answered(try hermes.store.adopt_legacy(mut db, c.subject, shelf.profile))?)
+        .Receipt => {
+            let _ = answered(try hermes.store.adopt_legacy(mut db, c.subject, shelf.profile))?
+            add_to(mut totals, "receipts_rekeyed", 1)
+        }
+        .Topic { chat, thread, key } => {
+            let (named, doubles, chats) = answered(try hermes.store.relabel_topic(mut db, chat, thread, key))?
+            add_to(mut totals, "bindings_relabelled", named)
+            add_to(mut totals, "bindings_duplicates_removed", doubles)
+            add_to(mut totals, "mode_rows_relabelled", chats)
+        }
+        .DropRoute { scope, key } => add_to(mut totals, "routing_deleted", answered(try hermes.store.drop_route(mut db, scope, key))?)
+        .MoveRoute { scope, key } => {
+            let index = opened(all[0].path, .Writer)?
+            defer bsqlite.Database.close(move index)
+            let (taken, gone) = answered(try hermes.store.move_route(mut db, mut index, scope, key, shelf.profile))?
+            add_to(mut totals, "routing_adopted", taken)
+            add_to(mut totals, "routing_deleted", gone)
+        }
+        _ => ()
+    }
+}
+
+priv fn Crossing.to_json(c: Crossing, all: Vec<Shelf>) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("kind", c.kind)
+    o.text("store", all[c.at].profile)
+    o.text("subject", c.subject)
+    o.text("detail", c.detail)
+    if c.action.is_empty() { o.null("action") } else { o.text("action", c.action) }
+    if c.reason.is_empty() { o.null("reason") } else { o.text("reason", c.reason) }
+    o.done()
+}
+
+priv fn report_lines(found: Vec<Crossing>, all: Vec<Shelf>) -> str {
+    let kinds: Vec<str> = []
+    for c in found { if !kinds.contains(c.kind) { kinds.push(c.kind.clone()) } }
+    let out = ""
+    for kind in kinds {
+        let rows = found.filter({ c => c.kind == kind })
+        out.push("\n${kind_label(kind)} (${rows.len()}):\n")
+        for c in rows {
+            out.push("  [${all[c.at].profile}] ${c.subject}\n      ${c.detail}\n")
+            out.push(if c.action.is_empty() { "      ✗ not repaired — ${c.reason}\n" } else { "      → ${c.action}\n" })
+        }
+    }
+    out
+}
+
+pub fn repair_profiles_command(home: str, args: hermes.cli.Invocation) -> hermes.cli.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    let all = shelves(hermes.config.layout_root(home))
+    let (apply, json) = (args.has("apply"), args.has("json"))
+    if apply {
+        let live: Vec<str> = []
+        for shelf in all { if gateway_pid(shelf.home) is .Some(pid) { live.push("${shelf.profile} (pid $pid)") } }
+        if !live.is_empty() {
+            return hermes.cli.Outcome { code: 1, error: "A gateway is running for: ${std.text.join(live, ", ")}. It holds the routing index in memory and would write it back over this repair. Stop it (`hermes gateway stop`), then re-run --apply." }
+        }
+    }
+    let legacy = args.value("legacy_main")
+    let found = all_crossings(all, if legacy.is_empty() { "report" } else { legacy }) catch { e => return hermes.cli.Outcome { code: 1, error: "Error: ${e.message}" } }
+    let able = found.filter({ c => !c.action.is_empty() })
+    let report = hermes.core.Obj.new()
+    if json {
+        if !apply { report.list("stores", all.map({ s => std.json.Value.Str(s.profile.clone()) })) }
+        report.list("findings", found.map({ c => c.to_json(all) }))
+        if !apply { report.uint("repairable", able.len()) }
+    }
+    if json && !apply { return hermes.cli.Outcome { text: std.json.format_pretty(report.done().encode()) ?? "" } }
+    let text = ""
+    if !json {
+        text = "Scanned ${all.len()} profile store(s): ${std.text.join(all.map({ s => s.profile.clone() }), ", ")}"
+        if found.is_empty() { return hermes.cli.Outcome { text: "$text\n✓ No crossed-profile state found." } }
+        text.push("\n${hermes.cli.clean(report_lines(found, all))}")
+        if !apply { return hermes.cli.Outcome { text: "$text\n${able.len()} of ${found.len()} finding(s) can be repaired. Re-run with --apply to perform them." } }
+        if able.is_empty() { return hermes.cli.Outcome { text: "$text\nNothing to repair." } }
+        std.sys.Stdio.write_out("$text\n") ?? ()
+        if !args.has("yes") {
+            let answer = hermes.cli.console_line("Apply ${able.len()} repair(s)? A snapshot of every store is taken first. [y/N] ", false) ?? return hermes.cli.Outcome { code: 1, text: "No answer on a non-interactive stdin; nothing was changed. Pass --yes to run it unattended." }
+            let word = std.text.ascii_lower_str(answer.trim())
+            if word != "y" && word != "yes" { return hermes.cli.Outcome { text: "Aborted — nothing was changed." } }
+        }
+    } else if able.is_empty() {
+        report.put("applied", hermes.core.Obj.new().done())
+        return hermes.cli.Outcome { text: std.json.format_pretty(report.done().encode()) ?? "" }
+    }
+    repaired(all, able, json, move report)
+}
+
+/// Every store is copied first. One repair that fails does not stop the others.
+priv fn repaired(all: Vec<Shelf>, able: Vec<Crossing>, json: bool, move report: hermes.core.Obj) -> hermes.cli.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    let lines: Vec<str> = []
+    let copies = hermes.core.Obj.new()
+    for shelf in all {
+        if !exists(shelf.path) { continue }
+        let copy: Option<str> = take_snapshot(shelf.home, "repair-profiles") catch { _ => .None }
+        lines.push("  snapshot [${shelf.profile}]: ${copy ?? "FAILED"}")
+        if copy is .Some(id) { copies.text(shelf.profile, id) } else { copies.null(shelf.profile) }
+    }
+    let trips: Map<str, Trip> = Map.new()
+    for from in 0..all.len() { for to in 0..all.len() {
+        let ids: Vec<str> = []
+        for c in able { if c.at == from && c.mend is .Move(at) { if at == to { ids.push(c.subject.clone()) } } }
+        if ids.is_empty() { continue }
+        let why = ""
+        let done = move_all(all[from], all[to], ids) catch { e => { why = e.message.clone(); Map.new() } }
+        for id in ids { trips.insert("$from $id", match (try done.get(id)) { .Ok(trip) => trip.clone(), .Err(_) => Trip { error: why.clone() } }) }
+    } }
+    let totals: Map<str, i64> = Map.new()
+    let failures: Vec<std.json.Value> = []
+    let failed: Vec<str> = []
+    for c in able {
+        if (try mended(all, c, trips, mut totals)) is .Err(e) {
+            let o = hermes.core.Obj.new()
+            o.text("kind", c.kind)
+            o.text("subject", c.subject)
+            o.text("error", e.message)
+            failures.push(o.done())
+            failed.push("  ✗ ${c.kind} ${c.subject}: ${e.message}")
+        }
+    }
+    let names = totals.keys()
+    names.sort()
+    let code: u8 = if failures.is_empty() { 0 } else { 1 }
+    if json {
+        let sums = hermes.core.Obj.new()
+        for name in names { sums.int(name, totals.get(name) ?? 0) }
+        let applied = hermes.core.Obj.new()
+        applied.put("snapshots", copies.done())
+        applied.put("totals", sums.done())
+        applied.list("failures", failures)
+        report.put("applied", applied.done())
+        return hermes.cli.Outcome { code, text: std.json.format_pretty(report.done().encode()) ?? "" }
+    }
+    lines.push("\nApplied: ${if names.is_empty() { "nothing" } else { std.text.join(names.map({ n => "$n=${totals.get(n) ?? 0}" }), ", ") }}")
+    lines.append_move(move failed)
+    lines.push("Re-run without --apply to confirm the stores are clean.")
+    hermes.cli.Outcome { code, text: hermes.cli.clean(std.text.join(lines, "\n")) }
+}

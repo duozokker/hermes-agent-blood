@@ -1,0 +1,212 @@
+/// A person's window onto the screen: the X server's socket and a WebSocket, joined. Whoever connects sees the screen; keys, clicks and
+/// the clipboard of somebody who does not hold it stay here, see [[Filter]].
+namespace hermes.screen
+
+pub const CONTROL_TAKEN: u16 = 4000
+pub const SCREEN_GONE: u16 = 4001
+priv const NOT_RFB: u16 = 1003
+
+/// How often the lease is looked at while nothing is typed: another program may have changed it.
+priv const LEASE_LOOK_MS: u64 = 250
+/// A picture somebody looks at is a use of the screen.
+priv const STAMP_MS: i64 = 60_000
+priv const PIECE: u64 = 65_536
+/// A clipboard of the largest size and its head.
+priv const MAX_FRAME: u64 = MAX_CUT_TEXT + 65_536
+
+pub struct Viewing {
+    pub home: str
+    /// The name the gateway gave this viewer.
+    pub viewer: str
+    /// A viewer that does not take a frame for so long is gone.
+    pub send_ms: u64 = 30_000
+    /// After so much silence the viewer is asked whether it is still there, and after twice as much it is gone. 0 never asks.
+    pub ping_ms: u64 = 20_000
+    /// [[client_vars]], for a screen in a sandbox.
+    pub vars: Vec<str> = []
+}
+
+/// Why it ends: the code and the words of the closing frame, or that the viewer left.
+priv enum Ending {
+    Said { code: u16, why: str },
+    /// Closed by the person, which hands the screen back.
+    Closed,
+    /// The line broke. They may be signing in somewhere on that screen, so the agent stays out.
+    Lost,
+}
+
+priv struct ViewState {
+    ending: Option<Ending> = .None
+    /// When the viewer was last heard, in milliseconds.
+    heard: i64
+    /// Whether it held the screen, see [[is_evicted]].
+    held: bool
+}
+
+/// Whether a viewer has to go: only one that held the screen and lost it to somebody else. After a hand-back it watches like all others.
+priv fn is_evicted(mut held: bool, now: Lease, viewer: str) -> bool {
+    if !now.is_human { held = false; return false }
+    if now.viewer == viewer { held = true; return false }
+    held
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+priv fn closing(code: u16, why: str) -> Vec<u8> {
+    let end = std.num.min(why.len(), 123)
+    while !why.is_char_boundary(end) { end -= 1 }
+    let out: Vec<u8> = [(code >> 8).to_u8(), (code & 255).to_u8()]
+    for b in std.bytes.of_str(why[..end]) { out.push(b) }
+    out
+}
+
+/// `false` when the viewer does not take it in time.
+priv fn to_viewer(fd: std.os.Fd, turn: std.sync.Semaphore, opcode: u8, payload: [u8], ms: u64) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    turn.acquire(1)
+    defer turn.release(1)
+    let frame = http.ws_encode_frame(true, opcode, payload, .None)
+    let sent = try { with_timeout(std.time.millis(ms.to_i64())) { (try std.sys.Net.send(fd, frame.view_of())) is .Ok(_) } }
+    sent == .Ok(true)
+}
+
+/// Serves one viewer until it leaves, the screen goes, somebody else takes over or `stop` names a reason. `fd` has done the WebSocket
+/// handshake and `early` is what came right behind it. The caller closes `fd`.
+pub fn serve_viewer(v: Viewing, fd: std.os.Fd, early: [u8], stop: || -> Option<(u16, str)>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let turn = std.sync.Semaphore.new(1)
+    let gone = closing(SCREEN_GONE, "Bot Desktop is not running")
+    let .Some(noted) = far_screen(v.home) else {
+        let screen = open_picture(v.home) catch { _ => { let _ = to_viewer(fd, turn, http.WS_OPCODE_CLOSE, gone.view_of(), v.send_ms); return } }
+        defer std.sys.Net.close_quiet(move screen)
+        join_viewer(v, screen, fd, turn, early, stop)
+        return
+    }
+    let f = Far { vars: v.vars.clone(), ..noted }
+    let pair = if display_in(f.published()).is_empty() { Option<(std.os.Fd, std.os.Fd)>.None } else { (try std.sys.Unix.pair()).ok() }
+    let .Some((screen, near)) = pair else { let _ = to_viewer(fd, turn, http.WS_OPCODE_CLOSE, gone.view_of(), v.send_ms); return }
+    defer std.sys.Net.close_quiet(move near)
+    let is_over = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move is_over)
+    scope {
+        let pump = fork { f.pump(near, is_over) }
+        defer pump.join_ok()
+        defer { is_over.with_mutex { mut o => o = true }; std.sys.Net.close_quiet(move screen) }
+        join_viewer(v, screen, fd, turn, early, stop)
+    }
+}
+
+priv fn join_viewer(v: Viewing, screen: std.os.Fd, fd: std.os.Fd, turn: std.sync.Semaphore, early: [u8], stop: || -> Option<(u16, str)>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let state = std.sync.Shared.new_mutex(ViewState { heard: now_ms(), held: may_type(v.home, v.viewer) })
+    defer std.sync.Shared.release_mutex(move state)
+    let over = std.sync.Channel.new<bool>(4)
+    defer std.sync.Channel.release(move over)
+    scope {
+        let pictures = fork {
+            show_screen(v, screen, fd, turn, state)
+            let _ = over.try_send(true)
+        }
+        let hands = fork {
+            hear_viewer(v, screen, fd, turn, early, state)
+            let _ = over.try_send(true)
+        }
+        let asked = now_ms()
+        while over.recv_timeout(LEASE_LOOK_MS * 1_000_000) is .Err(_) {
+            let now_held = lease(v.home)
+            if state.with_mutex({ mut s => is_evicted(mut s.held, now_held, v.viewer) }) { end_view(state, .Said { code: CONTROL_TAKEN, why: "control-taken" }); break }
+            if stop() is .Some((code, why)) { end_view(state, .Said { code, why }); break }
+            if v.ping_ms == 0 { continue }
+            let (now, pause) = (now_ms(), v.ping_ms.to_i64())
+            let heard = state.with_mutex { mut s => s.heard }
+            if now - heard > 2 * pause { end_view(state, .Lost); break }
+            if now - heard > pause && now - asked > pause {
+                asked = now
+                if !to_viewer(fd, turn, http.WS_OPCODE_PING, [], v.send_ms) { end_view(state, .Lost); break }
+            }
+        }
+        pictures.cancel()
+        hands.cancel()
+    }
+    let ending = state.with_mutex { mut s => s.ending.clone() } ?? .Lost
+    match ending {
+        .Said { code, why } => { let _ = to_viewer(fd, turn, http.WS_OPCODE_CLOSE, closing(code, why).view_of(), v.send_ms) },
+        .Closed => {
+            let _ = to_viewer(fd, turn, http.WS_OPCODE_CLOSE, closing(1000, "").view_of(), v.send_ms)
+            // Only its own: a window closed late takes nothing from who came after.
+            if may_type(v.home, v.viewer) { let _ = try hand_back(v.home, HandBack { viewer: .Some(v.viewer.clone()) }) }
+        },
+        .Lost => (),
+    }
+}
+
+/// Whether the viewer holds the screen now. That it did is kept: one that took the screen and lost it between two looks goes as well.
+priv fn types(v: Viewing, state: std.sync.Shared<std.sync.Mutex<ViewState>>) -> bool needs { std.sys.Fs } {
+    let yes = may_type(v.home, v.viewer)
+    if yes { state.with_mutex { mut s => s.held = true } }
+    yes
+}
+
+/// The first reason counts.
+priv fn end_view(state: std.sync.Shared<std.sync.Mutex<ViewState>>, why: Ending) { state.with_mutex { mut s => if s.ending is .None { s.ending = .Some(why.clone()) } } }
+
+/// What the X server paints, as it comes. The next piece is read once the viewer took this one.
+priv fn show_screen(v: Viewing, screen: std.os.Fd, fd: std.os.Fd, turn: std.sync.Semaphore, state: std.sync.Shared<std.sync.Mutex<ViewState>>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let stamped: Option<i64> = .None
+    let piece = std.bytes.Bytes.with_capacity(PIECE)
+    loop {
+        piece.clear()
+        if (std.sys.Net.recv_upto(screen, mut piece, PIECE) ?? 0) == 0 {
+            end_view(state, .Said { code: 1000, why: "" })
+            return
+        }
+        let now = now_ms()
+        if now - (stamped ?? now - STAMP_MS) >= STAMP_MS { stamped = .Some(now); touch(v.home) }
+        if !to_viewer(fd, turn, http.WS_OPCODE_BINARY, piece.view_of(), v.send_ms) { end_view(state, .Lost); return }
+    }
+}
+
+/// What the person does there, as far as it may reach the screen.
+priv fn hear_viewer(v: Viewing, screen: std.os.Fd, fd: std.os.Fd, turn: std.sync.Semaphore, early: [u8], state: std.sync.Shared<std.sync.Mutex<ViewState>>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let filter = Filter {}
+    let buf = std.bytes.Bytes.with_capacity(PIECE)
+    buf.push_bytes(early)
+    let is_text = false
+    loop {
+        match http.ws_decode_frame(buf.view_of(), MAX_FRAME) {
+            .Incomplete => {
+                if (std.sys.Net.recv_upto(fd, mut buf, PIECE) ?? 0) == 0 { end_view(state, .Lost); return }
+                let now = now_ms()
+                state.with_mutex { mut s => s.heard = now }
+            },
+            .TooLarge { .. } | .Malformed => { end_view(state, .Said { code: NOT_RFB, why: "frame too large or malformed" }); return },
+            .Frame { frame, consumed } => {
+                buf.consume(consumed)
+                if !frame.masked { end_view(state, .Said { code: 1002, why: "" }); return }
+                match frame.opcode {
+                    http.WS_OPCODE_PING => if !to_viewer(fd, turn, http.WS_OPCODE_PONG, frame.payload, v.send_ms) { end_view(state, .Lost); return },
+                    http.WS_OPCODE_PONG => (),
+                    http.WS_OPCODE_CLOSE => {
+                        // 1000 and 1001 say that somebody closed the window.
+                        let code = if frame.payload.len() >= 2 { big(frame.payload[0..2]) } else { 0 }
+                        end_view(state, if code == 1000 || code == 1001 { .Closed } else { .Lost })
+                        return
+                    },
+                    code => {
+                        // The filter puts messages together itself, so a part of one goes straight into it.
+                        if code != http.WS_OPCODE_CONTINUATION { is_text = code == http.WS_OPCODE_TEXT }
+                        if is_text { end_view(state, .Said { code: NOT_RFB, why: "RFB is binary" }); return }
+                        // The lease is read for each key: no other program's take-over goes unnoticed.
+                        let on = filter.feed(frame.payload, { => types(v, state) }) catch { e => { end_view(state, .Said { code: NOT_RFB, why: e.message }); return } }
+                        if !on.is_empty() && (try std.sys.Net.send(screen, on.view_of())).is_err() { end_view(state, .Said { code: 1000, why: "" }); return }
+                    },
+                }
+            },
+        }
+    }
+}

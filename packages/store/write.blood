@@ -11,36 +11,49 @@ pub fn retry_delay_ms(elapsed: u64, jitter: u64) -> u64 {
     if elapsed<2000 { 20+jitter%131 } else { 250+jitter%751 }
 }
 
-/// Retry acquisition only. A busy result from a lease check inside the body must escape immediately.
-@inline
-pub fn write_tx<T>(mut db: bsqlite.Database, kind: WriteKind, body: |mut bsqlite.Database| -> T from { body } fails E)
-    -> T needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,E } {
-    let budget=patience_ms(kind)
-    let timer=std.time.Timer.start()
-    loop {
-        let spent=timer.elapsed_ms()
-        if spent>=budget { fail bsqlite.Error.Busy }
-        let left=budget-spent
-        if left<1000 { db.set_busy_timeout(std.time.millis(left.to_i64())) }
-        defer { if left<1000 { db.set_busy_timeout(std.time.seconds(1)) } }
-        match (try db.exec("BEGIN IMMEDIATE")) {
-            .Ok(_) => break,
+/// The milliseconds the connection itself waits for a lock before it says `Busy`.
+pub fn lock_wait_ms(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } {
+    let rows = db.query("PRAGMA busy_timeout") ?? return 1000
+    if rows.is_empty() { 1000 } else { rows.rows[0].vals[0].as_i64() ?? 1000 }
+}
+
+/// Rests before the next try. Like the wait inside `bsqlite` it asks for no clock and no task service.
+pub fn rest_ms(ms: u64) {
+    let flag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move flag)
+    let _ = flag.wait_timeout(ms * 1_000_000)
+}
+
+/// Runs one statement that needs the lock until it is not refused any more, for `patience` milliseconds of real time
+/// whatever the connection's own wait is: that is cut to a second a try, with a random rest between two tries, so that
+/// many programs do not ask in step.
+priv fn insist(mut db: bsqlite.Database, patience: u64, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let before = lock_wait_ms(mut db)
+    defer db.set_busy_timeout(std.time.millis(before))
+    let start = std.perf.now_ns()
+    let spent = 0u64
+    while true {
+        db.set_busy_timeout(std.time.millis(std.num.min(patience - spent, 1000).to_i64()))
+        match (try db.exec(sql)) {
+            .Ok(_) => return,
             .Err(e) => {
-                let elapsed=timer.elapsed_ms()
-                if !(e is .Busy) || elapsed>=budget { fail e }
-                let wait=retry_delay_ms(elapsed,timer.elapsed_ns())
-                std.sys.Clock.sleep(std.time.millis(std.num.min(wait,budget-elapsed).to_i64()))
+                let now = std.perf.now_ns()
+                spent = (now - start) / 1_000_000
+                if !(e is .Busy) || spent >= patience { fail e }
+                rest_ms(std.num.min(retry_delay_ms(spent, now), patience - spent))
+                spent = std.num.min((std.perf.now_ns() - start) / 1_000_000, patience)
             },
         }
     }
-    defer { if db.is_in_transaction() { let _=try db.exec("ROLLBACK") } }
-    let result=body(mut db)?
-    let _=db.exec("COMMIT")?
-    result
 }
 
-/// An immediate write with the routine patience, for callers that keep no clock: the connection's own busy wait
-/// (1 s on a writer) paces the attempts, one for each second of patience. A busy result from inside the body escapes.
+/// Retry acquisition only. A busy result from a lease check inside the body must escape immediately.
+pub fn write_tx<T>(mut db: bsqlite.Database, kind: WriteKind, body: |mut bsqlite.Database| -> T from { body } fails E)
+    -> T needs { std.sys.Fs } fails { bsqlite.Error,E } {
+    write_within(mut db, patience_ms(kind), body)?
+}
+
+/// An immediate write with the routine patience. A busy result from inside the body escapes.
 pub fn write_now<T>(mut db: bsqlite.Database, body: |mut bsqlite.Database| -> T from { body } fails E)
     -> T needs { std.sys.Fs } fails { bsqlite.Error,E } {
     write_within(mut db, patience_ms(.Routine), body)?
@@ -49,20 +62,7 @@ pub fn write_now<T>(mut db: bsqlite.Database, body: |mut bsqlite.Database| -> T 
 /// `write_now` for a caller that must be done within `patience` milliseconds.
 pub fn write_within<T>(mut db: bsqlite.Database, patience: u64, body: |mut bsqlite.Database| -> T from { body } fails E)
     -> T needs { std.sys.Fs } fails { bsqlite.Error,E } {
-    let left = patience
-    while true {
-        let slice = std.num.min(left, 1000)
-        if slice < 1000 { db.set_busy_timeout(std.time.millis(slice.to_i64())) }
-        let begun = try db.exec("BEGIN IMMEDIATE")
-        if slice < 1000 { db.set_busy_timeout(std.time.seconds(1)) }
-        match (begun) {
-            .Ok(_) => break,
-            .Err(e) => {
-                if !(e is .Busy) || left <= slice { fail e }
-                left -= slice
-            },
-        }
-    }
+    insist(mut db, patience, "BEGIN IMMEDIATE")?
     defer { if db.is_in_transaction() { let _=try db.exec("ROLLBACK") } }
     let result=body(mut db)?
     let _=db.exec("COMMIT")?
@@ -72,12 +72,6 @@ pub fn write_within<T>(mut db: bsqlite.Database, patience: u64, body: |mut bsqli
 /// One writing statement with the patience of `write_now`. Inside a transaction of the caller it runs once,
 /// because that transaction already holds the writer lock.
 pub fn exec_now(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let attempts=if db.is_in_transaction() { 1 } else { patience_ms(.Routine)/1000 }
-    for attempt in 1..attempts {
-        match (try db.exec_params(sql,params)) {
-            .Ok(changed) => return changed,
-            .Err(e) => if !(e is .Busy) { fail e },
-        }
-    }
-    db.exec_params(sql,params)?
+    if db.is_in_transaction() { return db.exec_params(sql,params)? }
+    write_now(mut db, |mut tx: bsqlite.Database| -> i64 { tx.exec_params(sql,params)? })?
 }

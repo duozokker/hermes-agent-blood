@@ -220,6 +220,8 @@ priv fn task(a:Plan,room:std.json.Value,log:Vec<Entry>) -> hermes.store.DriverTa
         prompt.push("- Mention a teammate by handle to pull them into the next round; do not repeat points already made.\n- Never reveal content from private conversations. Your reply is published verbatim.")
     }
     let target=hermes.core.at(member,"target") ?? .Null
+    // What a member elsewhere may do can change while its turn waits. The turn stays the same one.
+    if is_elsewhere(member) {target=without_field(target,"capability_digest")}
     let hash=digest("$id\u{0}$profile\u{0}$handle\u{0}${target.encode()}")
     let turn="d${a.source.seq}.r${a.round}.p${a.position}.s$seen.m${hermes.core.clip(hash,24)}"
     let seed=hermes.core.Obj.new()
@@ -380,8 +382,9 @@ priv fn step(mut db:bsqlite.Database,c:Config,d:hermes.store.Driver,room:std.jso
     let member=a.members[a.chosen]
     let id=field(member,"member_id")
     let suffix=if t.id.starts_with("dtask:") {t.id[6..t.id.len()].clone()} else {hermes.core.clip(digest(t.id),48)}
-    let rows=db.query_params("SELECT result_json,status FROM hosted_room_driver_tasks WHERE room_id=? AND task_id=?",[bsqlite.OwnedVal.text(d.room),bsqlite.OwnedVal.text(t.id)])?
-    if !rows.is_empty() && rows.rows[0].vals[1].as_str()==.Some("cancelled") {
+    let rows=db.query_params("SELECT result_json,status,cancel_id FROM hosted_room_driver_tasks WHERE room_id=? AND task_id=?",[bsqlite.OwnedVal.text(d.room),bsqlite.OwnedVal.text(t.id)])?
+    // A stop that a member elsewhere has not confirmed yet does not hold up the room.
+    if !rows.is_empty() && (rows.rows[0].vals[1].as_str()==.Some("cancelled") || (rows.rows[0].vals[1].as_str()==.Some("deferred") && !rows.rows[0].vals[2].is_null())) {
         let _=publish(mut db,d,seq,"dterminal:$suffix","turn.cancelled",coordinates(a,t))?
         return
     }
@@ -410,11 +413,15 @@ priv fn step(mut db:bsqlite.Database,c:Config,d:hermes.store.Driver,room:std.jso
         hermes.store.queue_task(mut db,d.room,t)?
         let attempt=hermes.store.start_task(mut db,d)? ?? fail hermes.store.Error.Invalid("no runnable task")
         if attempt.id!=t.id { fail hermes.store.Error.Invalid("task changed") }
-        let peer=field(hermes.core.at(member,"target") ?? .Null,"kind")=="peer"
-        let report=if peer {
+        // Without the way there, the turn must never end up with the bot of the same name on this machine.
+        let report=if is_elsewhere(member) && !c.reaches {
             hermes.core.TurnReport {ending:.Failed,error:"peer_unreachable"}
         } else {hermes.core.Turns.run(hermes.core.TurnRequest {attachments:move files,workdir:if cwd.is_empty() {"."} else {cwd.clone()},turn_id:t.id.clone(),session_id:"room:${d.room}:$id:${t.profile}",platform:"group_chat",text:t.prompt.clone(),facts:Hold {room:d.room.clone(),member:id.clone(),profile:t.profile.clone(),task:t.id.clone(),generation:attempt.execution,
             gateway:d.gateway.clone(),epoch:d.epoch,process:d.process.clone(),seconds:c.lease_seconds}.written()})}
+        if report.reason==AWAY {
+            lay_aside(mut db,c,a,t,attempt)?
+            return
+        }
         if report.reason==LEFT {
             // Nobody knows yet how the turn ends: the next driver, at once, looks and decides.
             let _=db.exec_params("UPDATE hosted_room_driver_leases SET expires_at=? WHERE room_id=? AND process_generation=? AND released_at IS NULL",
@@ -506,7 +513,11 @@ priv fn recover(mut db:bsqlite.Database,c:Config,room:std.json.Value,attempt:her
             if hermes.store.now()<hermes.store.real(v[1])+1830.0 || !MemberControl.interrupt(who) {return false}
             status="cancelled"
         },
-        .Unknown=>{if hermes.store.now()<hermes.store.real(v[0])+60.0 {return false}},
+        .Unknown=>{
+            // One for another machine that surely never left this one is sent now.
+            if is_peer(mut db,d.room,who.member) && MemberControl.retryable(who) && hermes.store.requeue_unseen(mut db,attempt)? {return true}
+            if hermes.store.now()<hermes.store.real(v[0])+60.0 {return false}
+        },
         .Terminal(report)=>{
             status=if report.ending==.Answered {"settled"} else {"failed"}
             let raw=hermes.store.ascii_json(turn_outcome(report))
@@ -540,16 +551,34 @@ priv fn recover(mut db:bsqlite.Database,c:Config,room:std.json.Value,attempt:her
             let t=task(a,room,log)
             t.id=attempt.id.clone()
             t.turn=v[3].as_str() ?? ""
-            let body=coordinates(a,t)
-            body.int("seen_through_seq",std.num.max(source,t.watermark))
-            body.int("execution_generation",attempt.execution)
-            body.text("reason","member_unavailable")
-            let _=record(mut tx,d.room,hermes.store.RoomEvent {gateway:d.gateway.clone(),epoch:d.epoch,
-                id:"ddefer:${hermes.core.clip(digest(t.id),48)}:${attempt.execution}",kind:"turn.deferred",
-                actor:actor("gateway",d.gateway),payload:hermes.core.Obj.done(move body)})?
+            let _=record(mut tx,d.room,laid_aside(d,a,t,attempt.execution))?
         }
         true
     })?
+}
+
+priv fn laid_aside(d:hermes.store.Driver,a:Plan,t:hermes.store.DriverTask,generation:i64) -> hermes.store.RoomEvent {
+    let body=coordinates(a,t)
+    body.int("seen_through_seq",std.num.max(t.source,t.watermark))
+    body.int("execution_generation",generation)
+    body.text("reason","member_unavailable")
+    hermes.store.RoomEvent {gateway:d.gateway.clone(),epoch:d.epoch,id:"ddefer:${hermes.core.clip(digest(t.id),48)}:$generation",kind:"turn.deferred",
+        actor:actor("gateway",d.gateway),payload:hermes.core.Obj.done(move body)}
+}
+
+/// The turn of a member that cannot be reached now was never sent. It waits, and the room goes on.
+priv fn lay_aside(mut db:bsqlite.Database,c:Config,a:Plan,t:hermes.store.DriverTask,attempt:hermes.store.Attempt) needs {std.sys.Fs,std.sys.Clock} fails {bsqlite.Error,hermes.store.Error} {
+    let d=attempt.driver
+    db.transaction_immediate(|mut tx:bsqlite.Database| {
+        let n=tx.exec_params("UPDATE hosted_room_driver_tasks SET status='deferred',updated_at=? WHERE room_id=? AND task_id=? AND status='running' AND execution_generation=? AND cancel_generation=? AND run_process_generation=?",
+            [bsqlite.OwnedVal.Real(hermes.store.now()),bsqlite.OwnedVal.text(d.room),bsqlite.OwnedVal.text(t.id),.Int(attempt.execution),.Int(attempt.cancellation),bsqlite.OwnedVal.text(d.process)])?
+        if n!=1 {fail hermes.store.Error.Invalid("task changed during settlement")}
+        let _=record(mut tx,d.room,laid_aside(d,a,t,attempt.execution))?
+    })?
+    // One nobody has seated yet, or whose access ended, is not offline: a person has to do something.
+    let is_off=peer_states(mut db,d.room)?.any({s=>field(s,"member_id")==(t.member ?? "") && field(s,"status")=="offline"})
+    if !is_off {return}
+    tell(mut db,c,MemberTask {room:d.room.clone(),member:(t.member ?? "").clone(),profile:t.profile.clone(),task:t.id.clone(),generation:attempt.execution},d.epoch,false)?
 }
 
 /// A deferred discussion may already have ended. Its explicit retry must use

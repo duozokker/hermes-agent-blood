@@ -39,6 +39,12 @@ struct GatewayBus {
     /// Messages of a relay that the run loop has now; they are settled once it asks for the next.
     relayed: Vec<str> = []
     halted: Vec<str> = []
+    /// The home and profile the process was started with, and whether it may end another gateway for an account.
+    launch_home: str = ""
+    launch: str = ""
+    replaces: bool = false
+    /// The accounts of the channels, as the files of all gateways name them.
+    accounts: Map<str, AccountFile> = Map.new()
 }
 
 /// One channel to connect, with the settings as they are now.
@@ -302,8 +308,9 @@ fn waits_to_retry(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, lost: hermes
 
 /// Runs one platform until the gateway stops. A failure that may pass is tried again for as long as it takes.
 priv fn listen_platform(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>)
-    needs { hermes.platforms.kit.InboxReader, hermes.platforms.kit.Adapter, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    needs { hermes.platforms.kit.InboxReader, hermes.platforms.kit.Adapter, std.Log, std.tasks.Tasks, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let platform = hermes.platforms.kit.Adapter.info().name
+    let (mine, may_replace) = std.sync.Shared.with_mutex(bus) { mut b => ((try b.accounts.get(platform)).ok(), b.replaces) }
     let attempt: u64 = 0
     let is_first = true
     let fight = hermes.gateway.TokenFight {}
@@ -317,7 +324,14 @@ priv fn listen_platform(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync
             return
         }
         loop {
-            let .Err(e) = pump(bus, platform, limits) else { return }
+            let taken: Option<hermes.gateway.AccountTaken> = if mine is .Some(f) { takes_account(f, may_replace) } else { Option.None }
+            may_replace = false
+            let end: Result<(), hermes.platforms.kit.Fatal> = .Ok(())
+            if taken is .Some(t) { end = .Err(hermes.platforms.kit.Fatal { code: if mine is .Some(f) { "${f.account.scope}_lock" } else { "" }, message: t.message.clone(), retryable: true }) } else {
+                end = pump(bus, platform, limits)
+                if mine is .Some(f) { hermes.gateway.free_account_file(f.folder, f.account) }
+            }
+            let .Err(e) = end else { return }
             // What fails after the stop is no news and no reason to try again.
             if is_halted(bus, platform) { return }
             let greeted = std.sync.Shared.with_mutex(bus) { mut b =>
@@ -327,7 +341,7 @@ priv fn listen_platform(p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync
             }
             let failure = hermes.gateway.Failure { platform: platform.clone(), code: e.code.clone(), message: e.message.clone(), retryable: true }
             // Another gateway had the account before this one started: two of them would answer the same people.
-            let is_taken = is_first && !greeted && failure.is_conflict()
+            let is_taken = is_first && !greeted && failure.is_conflict() && !(taken is .Some(t) && t.is_own_home)
             is_first = false
             if !e.retryable || is_taken { give_up(bus, platform, e.code, e.message); return }
             let step = fight.next(e.code, gateway_ms())
@@ -443,6 +457,14 @@ priv fn channel(name: str, p: hermes.gateway.Profile, bus: std.sync.Shared<std.s
     if owner is .Some(other) {
         return give_up(bus, name, "duplicate_credential", "Profile '$other' and '${p.name}' both configure $name with the same credential. Give each profile its own $name credential.")
     }
+    let account = provide { std.sys.Env.Fixed(env.clone()) } { account_of(name) }
+    if account is .Some(a) {
+        let folder = provide { std.sys.Env.Fixed(env.clone()) } { hermes.platforms.kit.lock_folder() }
+        std.sync.Shared.with_mutex(bus) { mut b =>
+            let (home, profile) = (b.launch_home.clone(), b.launch.clone())
+            b.accounts.insert(name.clone(), AccountFile { folder: folder.clone(), account: a.clone(), home: if home.is_empty() { p.home.clone() } else { home.clone() }, profile: if home.is_empty() { p.name.clone() } else { profile.clone() } })
+        }
+    }
     let api = hermes.core.text_or(p.extra(name), "api", "")
     let loopback = api.strip_prefix("http://127.0.0.1:") ?? ""
     let is_local = (name == "slack" || name == "discord") && (loopback.parse_u64() ?? 0) > 0 && (loopback.parse_u64() ?? 0) <= 65535
@@ -451,7 +473,8 @@ priv fn channel(name: str, p: hermes.gateway.Profile, bus: std.sync.Shared<std.s
     }
     let private = endpoint.base.is_some()
     // A proxy that is set and cannot be read stops the channel: going around it would show this machine's address.
-    let picked = provide { std.sys.Env.Fixed(env.clone()) } { try channel_proxy(name, endpoint) }
+    let reached = hermes.gateway.profile_env(system_proxied(p.env, printed_proxy())) ?? return
+    let picked = provide { std.sys.Env.Fixed(move reached) } { try channel_proxy(name, endpoint) }
     let .Ok(via) = picked else {
         give_up(bus, name, "proxy_unreadable", "the proxy setting cannot be read (http:// and socks5:// work). Not connecting.")
         return
@@ -577,11 +600,17 @@ priv fn channel(name: str, p: hermes.gateway.Profile, bus: std.sync.Shared<std.s
 }
 
 /// Closes the channels once those who work beside the chats are done. They know themselves how long they may take; who
-/// takes longer is not waited for.
-priv fn close_late(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, budget: f64) needs { std.sys.Clock } {
+/// takes longer is not waited for. Turns behind the door have what the chats have: their sessions are in the store that this
+/// gateway gives back at its end.
+priv fn close_late(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>, budget: f64, chats: f64) needs { std.sys.Clock } {
     std.sync.Shared.with_mutex(bus) { mut b => b.shutdown = true; b.leaving = true }
     let timer = std.time.Timer.start()
-    while std.sync.Shared.with_mutex(bus, { mut b => b.beside > 0 }) && timer.elapsed_ms().to_f64() < (budget + 5.0) * 1000.0 { std.sys.Clock.sleep(std.time.millis(20)) }
+    while true {
+        let took = timer.elapsed_ms().to_f64() / 1000.0
+        let is_busy = std.sync.Shared.with_mutex(bus) { mut b => b.beside > 0 }
+        if !(is_busy && took < budget + 5.0) && !(took < chats + 5.0 && hermes.gateway.leaves_guests(board)) { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
     std.sync.Shared.with_mutex(bus) { mut b => b.stopped = true }
 }
 
@@ -598,6 +627,34 @@ priv fn carry(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, what: hermes.gat
     }
 }
 
+/// What a task of `listen` is there for.
+priv enum HubErrand {
+    Channel(Connect)
+    /// Another profile asks something of the bots of this one.
+    Lend
+}
+
+/// Does the errand that waits first. A channel it keeps until that ends, and then says which one it was; lending is "".
+/// One function for both, because a second `fork` in that loop is refused when the program is built (BLOOD-NOTES.md, forks).
+priv fn next_errand(pending: std.sync.Channel<HubErrand>, name: str, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, plugins: [(str, str)], board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>) -> str needs {
+    std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll,
+    hermes.core.Settings, hermes.core.Front, std.sys.Dns, std.sys.TlsRoots, tls.Tls, hermes.platforms.stream.Streams, hermes.platforms.webhook.Rsa, hermes.platforms.google_chat.Credentials,
+    hermes.platforms.mattermost.Downloads, hermes.platforms.teams.GraphPeer, hermes.net.Targets, hermes.platforms.slack.Actions,
+} fails { std.sync.ChannelClosed } {
+    match pending.recv()? {
+        .Channel(mine) => {
+            provide { Renewed(mine.settings) } { channel(mine.platform, mine.profile, bus, plugins, board) }
+            mine.platform.clone()
+        },
+        .Lend => { lend_while_asked(board, name, bus); "" },
+    }
+}
+
+/// Does what other profiles ask of these bots, until nothing waits any more.
+priv fn lend_while_asked(board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>, name: str, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>) needs { std.sys.Clock } {
+    hermes.gateway.lend_bots(board, name, { what => carry(bus, what) }, || -> bool { !hermes.gateway.has_orders(board, name) })
+}
+
 /// The bots of one profile, and through `board` the chats that others' bots keep for it. That could be a layer of its own
 /// above this one, but it would double the weight of everything above.
 layer GatewayHub(p: hermes.gateway.Profile, names: Vec<str>, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, plugins: Vec<(str, str)>, board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>): hermes.gateway.Adapter, hermes.gateway.Inbox needs {
@@ -611,17 +668,16 @@ layer GatewayHub(p: hermes.gateway.Profile, names: Vec<str>, bus: std.sync.Share
     fn failures() -> Vec<hermes.gateway.Failure> { std.sync.Shared.with_mutex(bus) { mut b => b.failed.clone() } }
     fn splits() -> bool { true }
     fn listen() -> bool {
-        let pending = std.sync.Channel.unbounded<Connect>()
+        let pending = std.sync.Channel.unbounded<HubErrand>()
         defer std.sync.Channel.release(move pending)
         std.sync.Shared.with_mutex(bus) { mut b => for name in names { b.starts.push(Connect { platform: name.clone(), profile: p.clone() }) } }
         hermes.gateway.open_bots(board, p.name, true)
         scope {
-            // Of two channels that start together either task may take the first one, so a task says which one it was.
+            // Of two errands that come together either task may take the first one, so a task says which one it was. "" is
+            // what other profiles ask of these bots, one after the other: a task is there only while something waits.
             let jobs: Vec<std.tasks.Task<str, std.sync.ChannelClosed>> = []
             let busy: Vec<str> = []
             let is_lost = false
-            // Alone and without its account it ends here: another gateway answers these people.
-            let lent = fork { hermes.gateway.lend_bots(board, p.name, { what => carry(bus, what) }, || -> bool { std.sync.Shared.with_mutex(bus, { mut b => b.stopped }) }) }
             while !is_lost && !std.sync.Shared.with_mutex(bus, { mut b => b.stopped }) {
                 let i: u64 = 0
                 while i < jobs.len() {
@@ -629,6 +685,7 @@ layer GatewayHub(p: hermes.gateway.Profile, names: Vec<str>, bus: std.sync.Share
                     let .Ok(job) = try jobs.swap_remove(i) else { break }
                     let .Ok(name) = job.join() else { continue }
                     busy = busy.filter({ n => n != name })
+                    if name.is_empty() { continue }
                     std.sync.Shared.with_mutex(bus) { mut b => b.halted = b.halted.filter({ n => n != name }) }
                     std.sync.Shared.with_mutex(board) { mut b => b.free_account(p.name, name) }
                 }
@@ -636,22 +693,20 @@ layer GatewayHub(p: hermes.gateway.Profile, names: Vec<str>, bus: std.sync.Share
                     for j in 0..b.starts.len() { if !busy.contains(b.starts[j].platform) { return (try b.starts.remove(j)).ok() } }
                     Option.None
                 }
-                if next is .Some(one) {
+                let errand: Option<HubErrand> = if next is .Some(one) { .Some(HubErrand.Channel(one.clone())) }
+                    else if !busy.contains("") && hermes.gateway.has_orders(board, p.name) { .Some(HubErrand.Lend) } else { .None }
+                if errand is .Some(one) {
+                    busy.push(match one { .Channel(c) => c.platform.clone(), .Lend => "" })
                     let _ = pending.send(one.clone())
-                    busy.push(one.platform.clone())
-                    jobs.push(fork {
-                        let mine = pending.recv()?
-                        provide { Renewed(mine.settings) } { channel(mine.platform, mine.profile, bus, plugins, board) }
-                        mine.platform.clone()
-                    })
+                    jobs.push(fork { next_errand(pending, p.name, bus, plugins, board)? })
                     continue
                 }
-                is_lost = jobs.is_empty() && std.sync.Shared.with_mutex(bus, { mut b => b.starts.is_empty() && b.failed.any({ f => f.is_conflict() }) })
+                // Alone and without its account it ends here: another gateway answers these people.
+                is_lost = !busy.any({ n => !n.is_empty() }) && std.sync.Shared.with_mutex(bus, { mut b => b.starts.is_empty() && b.failed.any({ f => f.is_conflict() }) })
                     && std.sync.Shared.with_mutex(board, { mut b => b.profiles().len() < 2 })
                 std.sys.Clock.sleep(std.time.millis(20))
             }
             if is_lost { hermes.gateway.open_bots(board, p.name, false) }
-            lent.join_ok()
             Vec.drain_with(move jobs) { move job => let _ = job.join() }
         }
         std.sync.Shared.with_mutex(bus, { mut b => b.stopped || b.shutdown })
@@ -686,7 +741,7 @@ layer GatewayHub(p: hermes.gateway.Profile, names: Vec<str>, bus: std.sync.Share
     fn comes_back() -> bool { std.sync.Shared.with_mutex(bus) { mut b => b.returns } }
     fn stop() {
         hermes.gateway.open_bots(board, p.name, false)
-        close_late(bus, p.drain_budget())
+        close_late(bus, board, p.drain_budget(), p.chat_drain())
     }
     fn send(output: hermes.gateway.Output) -> hermes.gateway.Receipt {
         for line in output.log_lines() { std.Log.log(.Warn, "gateway.platforms.base", line) }

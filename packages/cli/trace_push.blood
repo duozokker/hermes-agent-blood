@@ -1,0 +1,185 @@
+/// `hermes sessions export --format trace --upload`: one conversation goes to the user's own account at Hugging Face, into
+/// the dataset `<user>/hermes-traces`, which is private unless `--public` is given.
+namespace hermes.cli
+
+priv const NO_HF_TOKEN: str = """
+    Can't upload — no Hugging Face token is available. To set it up:
+
+    1. Create a token with WRITE access at https://huggingface.co/settings/tokens
+       (New token -> type "Write" -> copy it).
+    2. Add it to your environment as HF_TOKEN (e.g. in ~/.hermes/.env):
+         HF_TOKEN=hf_xxxxxxxxxxxxxxxxxxxx
+    3. Run `hermes sessions export --format trace --upload` again.
+    """
+
+priv const TRACE_BLOCKED: str = "Trace upload blocked: secret redaction failed, so the transcript may still contain credentials or other sensitive data. Fix the redactor or rerun with --no-redact only after manually reviewing the transcript."
+/// What stands in place of a text whose secrets could not be looked for (`hermes.safety.UNREAD`).
+priv const NOT_REDACTED: str = "\"[redaction-unavailable]\""
+
+priv struct Hub { site: str, token: str }
+
+fn is_trace_upload(args: Invocation) -> bool {
+    args.path == "sessions export" && args.value("format") == "trace" && args.has("upload") && !args.has("only")
+}
+
+priv fn hf_token() -> str needs { std.sys.Env } {
+    for key in ["HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_TOKEN"] {
+        let token = (std.sys.Env.var(key) ?? "").trim()
+        if !token.is_empty() { return token.clone() }
+    }
+    ""
+}
+
+/// What the other side sent back, or why there is nothing.
+priv fn hub_send(move req: http.ClientRequest) -> std.json.Value needs { http.Client } fails { UsageError } {
+    let timeout = http.ClientTimeout { connect_ms: 10000, headers_ms: 60000, idle_ms: 60000, total_ms: 600000 }
+    let resp = http.Client.execute(req.with_max_response_bytes(4194304).with_timeout(timeout)) catch { e => fail UsageError { message: "$e" } }
+    let text = std.text.from_utf8_lossy(resp.body.view_of())
+    let body = std.json.Value.parse(text) ?? .Null
+    if !resp.is_ok() {
+        let why = hermes.core.text_or(body, "error", "")
+        fail UsageError { message: if why.is_empty() { "HTTP ${resp.status}" } else { "HTTP ${resp.status}: $why" } }
+    }
+    body
+}
+
+/// The token goes to Hugging Face itself and to nobody else.
+priv fn hub_post(hub: Hub, path: str, body: str, kind: str) -> std.json.Value needs { http.Client } fails { UsageError } {
+    let req = http.ClientRequest.post("${hub.site}$path").with_text_body(body)
+    let named = req.with_header("Content-Type", kind) catch { _ => fail UsageError { message: "invalid header" } }
+    hub_send(named.with_bearer(hub.token) catch { _ => fail UsageError { message: "the token has characters no header can carry" } })?
+}
+
+/// A file the hub keeps outside its repository: it says where the bytes go, and may already have them.
+priv fn push_large(hub: Hub, repo: str, bytes: Vec<u8>, oid: str) needs { http.Client } fails { UsageError } {
+    let wish = hermes.core.Obj.new()
+    wish.text("operation", "upload")
+    wish.list("transfers", [.Str("basic")])
+    let object = hermes.core.Obj.new()
+    object.text("oid", oid)
+    object.uint("size", bytes.len())
+    wish.list("objects", [object.done()])
+    wish.text("hash_algo", "sha256")
+    let reply = hub_post(hub, "/datasets/$repo.git/info/lfs/objects/batch", wish.done().encode(), "application/vnd.git-lfs+json")?
+    let objects = hermes.core.items_at(reply, "objects")
+    if objects.is_empty() { fail UsageError { message: "the hub named no place for the file" } }
+    if hermes.core.at(objects[0], "error") is .Some(bad) { fail UsageError { message: hermes.core.text_or(bad, "message", "the hub refused the file") } }
+    let actions = hermes.core.at(objects[0], "actions") ?? return
+    let upload = hermes.core.at(actions, "upload") ?? return
+    let req = http.ClientRequest.put(hermes.core.text_or(upload, "href", "")).with_bytes_body(bytes.clone())
+    for (name, value) in text_fields(hermes.core.at(upload, "header") ?? .Null) {
+        req = req.with_header(name, value) catch { _ => fail UsageError { message: "the hub sent an invalid header" } }
+    }
+    let _ = hub_send(req)?
+    if hermes.core.at(actions, "verify") is .Some(verify) {
+        let href = hermes.core.text_or(verify, "href", "")
+        if !href.starts_with("${hub.site}/") { return }
+        let _ = hub_post(hub, href[hub.site.len()..].clone(), object_line(oid, bytes.len()), "application/vnd.git-lfs+json")?
+    }
+}
+
+priv fn object_line(oid: str, size: u64) -> str {
+    let o = hermes.core.Obj.new()
+    o.text("oid", oid)
+    o.uint("size", size)
+    o.done().encode()
+}
+
+priv fn text_fields(v: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    hermes.core.each_field(v) { k, item => if item.as_str() is .Some(text) { out.push((k.clone(), text.clone())) } }
+    out
+}
+
+/// One line of a commit: what it is and what it carries.
+priv fn commit_line(key: str, move value: hermes.core.Obj) -> str {
+    let o = hermes.core.Obj.new()
+    o.text("key", key)
+    o.put("value", value.done())
+    "${o.done().encode()}\n"
+}
+
+priv fn push_file(hub: Hub, repo: str, path: str, text: str, title: str) needs { http.Client } fails { UsageError } {
+    let bytes = std.bytes.of_str(text)
+    let sample = std.enc.base64_str(bytes[0..std.num.min(bytes.len(), 512)], .Standard)
+    let file = hermes.core.Obj.new()
+    file.text("path", path)
+    file.text("sample", sample)
+    file.uint("size", bytes.len())
+    let asked = hermes.core.Obj.new()
+    asked.list("files", [file.done()])
+    let modes = hermes.core.items_at(hub_post(hub, "/api/datasets/$repo/preupload/main", asked.done().encode(), "application/json")?, "files")
+    let head = hermes.core.Obj.new()
+    head.text("summary", title)
+    head.text("description", "")
+    let body = commit_line("header", move head)
+    let item = hermes.core.Obj.new()
+    if !modes.is_empty() && hermes.core.text_or(modes[0], "uploadMode", "") == "lfs" {
+        let oid = std.enc.hex_str(std.crypto.sha256(text))
+        push_large(hub, repo, bytes, oid)?
+        item.text("path", path)
+        item.text("algo", "sha256")
+        item.text("oid", oid)
+        item.uint("size", bytes.len())
+        body.push(commit_line("lfsFile", move item))
+    } else {
+        item.text("content", std.enc.base64_str(bytes, .Standard))
+        item.text("path", path)
+        item.text("encoding", "base64")
+        body.push(commit_line("file", move item))
+    }
+    let _ = hub_post(hub, "/api/datasets/$repo/commit/main", body, "application/x-ndjson")?
+}
+
+/// Makes the dataset if it is not there yet and puts the file into it. The answer is for the user.
+priv fn push_trace(hub: Hub, id: str, lines: str, is_private: bool) -> Outcome needs { http.Client } {
+    let rejected = session_error("Your Hugging Face token was rejected (whoami failed). Make sure it has WRITE access and isn't expired.")
+    let asked = http.ClientRequest.get("${hub.site}/api/whoami-v2").with_bearer(hub.token) catch { _ => return rejected }
+    let who = hub_send(asked) catch { _ => return rejected }
+    let user = hermes.core.text_or(who, "name", "")
+    if user.is_empty() { return session_error("Could not resolve your Hugging Face username from the token.") }
+    let repo = "$user/hermes-traces"
+    let wish = hermes.core.Obj.new()
+    wish.text("name", "hermes-traces")
+    wish.text("organization", user)
+    wish.text("visibility", if is_private { "private" } else { "public" })
+    wish.text("type", "dataset")
+    let _ = hub_post(hub, "/api/repos/create", wish.done().encode(), "application/json") catch { UsageError { message } => {
+        // 409: it is there already.
+        if !message.starts_with("HTTP 409") { return session_error("Could not create/access dataset $repo: $message") }
+        .Null
+    } }
+    let path = "sessions/${session_stem(id)}.jsonl"
+    push_file(hub, repo, path, lines, "add session trace $id") catch { UsageError { message } => return session_error("Upload to Hugging Face failed: $message") }
+    Outcome { text: clean("Uploaded -> ${hub.site}/datasets/$repo/blob/main/$path\nView in the trace viewer: ${hub.site}/datasets/$repo") }
+}
+
+fn upload_trace(home: str, args: Invocation) -> Outcome
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client, hermes.core.Settings, hermes.core.CommandGuard } {
+    let asked = args.value("session_id")
+    if asked.is_empty() && args.has("source") { return session_error("--upload exports one session: pass --session-id (or drop filters to use the most recent).") }
+    let path = hermes.store.choose_path(home)
+    if !(std.sys.Fs.exists(path) ?? true) { return Outcome { text: "No sessions found." } }
+    let profile = hermes.config.profile_of(home) ?? "default"
+    let found: Option<str> = try {
+        let db = hermes.store.open(path)?
+        defer bsqlite.Database.close(move db)
+        if asked.is_empty() { asked = last_session(mut db, profile)? }
+        let id = hermes.store.resolve_id(mut db, asked)? ?? ""
+        if !id.is_empty() && !hermes.store.owns_session(mut db, id, profile)? { id = "" }
+        .Some(id)
+    } catch { _ => .None }
+    let id = found ?? return session_error("Could not load session $asked: the session database could not be read")
+    if asked.is_empty() { return session_error(NO_TRACE) }
+    if id.is_empty() { return session_error("No session '$asked'. Run: hermes sessions list to find the id.") }
+    let token = hf_token()
+    if token.is_empty() { return session_error(NO_HF_TOKEN.trim_end()) }
+    let redact = !args.has("no_redact")
+    let row = saved_row(home, id, true, redact) catch { UsageError { message } => return session_error("Could not load session $id: $message") }
+    let lines = trace_lines(row, std.sys.Fs.resolve(".") ?? ".", trace_stamp())
+    if lines.is_empty() { return session_error("No transcript to upload for this session yet.") }
+    if redact && lines.contains(NOT_REDACTED) { return session_error(TRACE_BLOCKED) }
+    let site = (std.sys.Env.var("HF_ENDPOINT") ?? "").trim()
+    while site.ends_with("/") { site = site[0..site.len() - 1].clone() }
+    push_trace(Hub { site: if site.is_empty() { "https://huggingface.co" } else { site }, token }, id, lines, !args.has("public"))
+}

@@ -195,7 +195,7 @@ Commands, buttons
 - [ ] PLT-116 Update prompt `update_prompt:y|n:<id>` writes `$HERMES_HOME/.update_response` (tg/adapter.py:3811-3830, 4534-4574) <!-- void: see GWY-112: nothing waits for an answer to an update -->
 - [x] PLT-117 `gt:<verb>:<arg>` buttons run `$HERMES_HOME/scripts/gmail-triage/*.sh` (60s) for send/archive/draft/spam/mute/trust/vip verbs (tg/adapter.py:4576-4628) — Tests `a button below a mail runs the script of its owner and says what came of it` (packages/gateway/triage_tests.blood), `a button below a mail is handed on as it is, and the mail keeps its links and the buttons about its sender` (packages/platforms/telegram/flow_tests.blood)
 - [x] PLT-118 Every callback is answered, authorised, and unknown data acked (tg/adapter.py:4312-4366)
-- [ ] PLT-119 Vault one-time-code prompt: ForceReply card, the reply is deleted and never logged or turned into chat (tg/telegram_vault_code.py) (open: there is no vault code prompt)
+- [x] PLT-119 Vault one-time-code prompt: ForceReply card, the reply is deleted and never logged or turned into chat (tg/telegram_vault_code.py) — tests: `a code is the reply of the person asked: it is deleted, goes out as a code and never as a message`, `a code that cannot be deleted is its writer's to delete, and a request that ended says so once` (packages/platforms/telegram/code_tests.blood), `the code goes from the author into the turn, and into no history, title, hook, log or message` (packages/gateway/code_tests.blood)
 - [x] PLT-120 Plugin PTB handlers register before core handlers; `gateway_platform_event` hook gets reaction and edit events (tg/adapter.py:2570-2700, 2716-2760) — Python handlers cannot run (D3); the hook: tests `reactions and edits are events for plugins, in upstream's words`, `what happens in a chat reaches the plugins that listen, never a turn, and not from people without access`
 
 Standalone send and setup
@@ -267,7 +267,7 @@ Slash commands and components
 - [x] PLT-174 View timeout `approvals.discord_prompt_timeout` 300s (min 30) for confirm/update/clarify; pickers 120s (dc/adapter_config_readers.py:30-55, dc/adapter.py:5751-6096) — menus end after two minutes; tests `a press on a card asks again who may use the command`, `a question nobody answers is closed`
 - [x] PLT-175 Clarify buttons `clarify:<id>:<idx|other>` (max 24 + Other), numbered full text in content when labels >40 cols (dc/adapter.py:5044-5100, 6078-6100)
 - [x] PLT-176 Slash confirm, update yes/no, provider->model select-menu picker (25 options/menu), flat choice picker (dc/adapter.py:5026-5169, 5746-6077) — packages/gateway/picker_tests.blood, `a question nobody answers is closed`
-- [ ] PLT-177 Vault one-time-code view/modal (dc/adapter_vault_code.py) (open: there is no vault code prompt)
+- [x] PLT-177 Vault one-time-code view/modal (dc/adapter_vault_code.py) — tests: `the code of a site is typed into a form that only the person asked can open and send` (packages/platforms/discord/code_tests.blood), `the code goes from the author into the turn, and into no history, title, hook, log or message` (packages/gateway/code_tests.blood)
 - [x] PLT-178 Handoff thread under a text/forum channel, auto-archive 1440; none for DMs/voice/threads (dc/adapter.py:4838-4889)
 
 Events and voice
@@ -335,7 +335,7 @@ Slash commands, interactivity, setup
 - [x] PLT-228 Slash confirm `hermes_confirm_once|always|cancel`, value `session|confirm_id` (sl/adapter.py:5151-5178, 5744-5776)
 - [x] PLT-229 Clarify `hermes_clarify_choice_<n>` and `hermes_clarify_other`; retired when answered elsewhere (sl/adapter.py:5571-5625, 5829-5918)
 - [x] PLT-230 Model picker actions `hermes_model_provider|model|back|cancel` with 100 live states (sl/adapter.py:112-127, 5180-5569)
-- [ ] PLT-231 Vault one-time-code modal (sl/adapter_vault_code.py) (open: there is no vault code prompt)
+- [x] PLT-231 Vault one-time-code modal (sl/adapter_vault_code.py) — tests: `the code of a site is typed into a form that only the person asked can open and send` (packages/platforms/slack/code_tests.blood), `the code goes from the author into the turn, and into no history, title, hook, log or message` (packages/gateway/code_tests.blood)
 - [x] PLT-232 Button clicks authorised by the same rules as messages; plugin action handlers gated and acked (sl/adapter.py:5627-5672, 1693-1735)
 - [x] PLT-233 App manifest (`hermes slack manifest`, `$HERMES_HOME/slack-manifest.json`): Socket Mode, interactivity, bot scopes and events listed there, assistant/agent view variants (hermes_cli/slack_cli.py:14-78, sl/adapter.py:6992-7014)
 - [x] PLT-234 Setup prompts bot+app tokens, allowlist (empty = paired users only), home channel; YAML keys bridge to env per `_YAML_BRIDGE` (sl/adapter.py:6976-7093)

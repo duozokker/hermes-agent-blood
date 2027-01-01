@@ -1,0 +1,407 @@
+/// `/api/peer/…`: another agent's way to this one. It shows a pass, which a sign-in provider made for this agent and for a few
+/// minutes, and what the pass allows goes on to the API server of this machine's own gateway with the key that server wants. The
+/// key never leaves the machine. No cookie, ticket or token of this server opens the route, and a pass opens nothing else.
+///
+/// A pass for messages reaches only the agent's Bot Chat, one for control whatever the holder of the key could do.
+namespace hermes.server
+
+priv const PEER_PREFIX: str = "/api/peer/"
+/// What a pass may carry here, as its issuer reads it: 1 had messages and control, 2 has files besides.
+const PEER_CONTRACT: u64 = 2
+priv const PEER_MESSAGE: str = "agents:message"
+priv const PEER_CONTROL: str = "agents:control"
+priv const PEER_FILES: str = "agents:files"
+/// The longest body the API server reads.
+priv const PEER_BODY: u64 = 10_000_000
+priv const MOST_PEER_ANSWER: u64 = 67_108_864
+/// A turn takes as long as it takes.
+priv const PEER_WAIT_MS: i64 = 86_400_000
+priv const PEER_LOOK_MS: i64 = 10_000
+/// A stream of the API server says something at least every ten seconds.
+priv const PEER_QUIET_MS: u64 = 120_000
+
+/// What is passed on, and what a pass needs for it. Whatever is not here stays closed: the calls of the scheduler, what platforms
+/// send, the detailed health.
+priv const PEER_ROUTES: str = """
+    message GET health
+    message GET v1/health
+    message GET v1/capabilities
+    message GET api/sessions
+    message POST api/sessions
+    message GET api/sessions/*
+    message POST api/sessions/*/chat
+    message POST api/sessions/*/chat/stream
+    message POST v1/runs
+    message GET v1/runs/*
+    message GET v1/runs/*/events
+    message POST v1/runs/*/stop
+    control POST v1/runs/*/steer
+    control POST v1/runs/*/approval
+    control POST v1/runs/*/clarify
+    control POST v1/runs/*/resolve-unknown
+    control PATCH api/sessions/*
+    control DELETE api/sessions/*
+    control GET api/sessions/*/messages
+    control GET api/sessions/*/messages/*
+    control POST api/sessions/*/fork
+    control POST api/sessions/*/model
+    control GET api/jobs
+    control POST api/jobs
+    control GET api/jobs/*
+    control PATCH api/jobs/*
+    control DELETE api/jobs/*
+    control POST api/jobs/*/pause
+    control POST api/jobs/*/resume
+    control POST api/jobs/*/run
+    control GET api/model/options
+    control GET v1/models
+    control GET v1/skills
+    control GET v1/toolsets
+    control POST v1/chat/completions
+    control POST v1/responses
+    control GET v1/responses/*
+    control DELETE v1/responses/*
+    """
+
+/// What the caller says about itself or about the way to here. None of it goes on.
+priv const PEER_KEPT_BACK: [str; 24] = [
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host", "cookie", "authorization", "origin"
+    "referer", "forwarded", "x-real-ip", "x-hermes-session-token", "x-hermes-gateway-ticket", "x-hermes-window-ticket", "content-length", "content-type", "content-encoding"
+    "accept-encoding", "expect", "sec-fetch-site"
+]
+/// The memory a turn works with. Only a pass for control may name it.
+priv const PEER_MEMORY: str = "x-hermes-session-key"
+priv const PEER_BACK: [str; 8] = [
+    "cache-control", "x-accel-buffering", "retry-after", "x-hermes-session-id", "idempotency-replayed", "x-hermes-completed", "x-hermes-partial", "x-hermes-error"
+]
+
+/// Whose pass it is, and what it allows.
+struct PeerPass { holder: str, provider: str, scopes: Vec<str> = [] }
+
+fn PeerPass.allows(p: PeerPass, scope: str) -> bool { p.scopes.contains(scope) }
+
+fn is_for_peers(req: http.Request) -> bool { path_of(req).starts_with(PEER_PREFIX) }
+
+/// The providers that make passes for agents.
+fn pass_keepers(site: PanelSite) -> Vec<IdProvider> { site.providers.filter({ p => match p.plugin { .Some(o) => o.takes_passes, .None => p.name == PORTAL } }) }
+
+/// The pass in `token`, or `.None` when it is none for this agent. A sign-in of a person is one without any right here.
+fn IdProvider.peer_pass(p: IdProvider, desk: Desk, token: str) -> Option<PeerPass> needs { hermes.dashboard.Outside, std.sys.Clock } fails { IdFault } {
+    if p.plugin is .Some(_) { return p.plugin_principal("verify_peer_pass", token)? }
+    let claims = match (try p.claims(desk, token, false)) {
+        .Ok(c) => c.clone(),
+        .Err(f) => { if f.is_down { fail f.clone() }; return .None },
+    }
+    let holder = match hermes.core.at(claims, "sub") { .Some(.Str(s)) => s.trim().clone(), _ => "" }
+    if holder.is_empty() { return .None }
+    .Some(PeerPass { holder, provider: p.name.clone(), scopes: hermes.core.text_or(claims, "scope", "").split_whitespace() })
+}
+
+/// Whether this pass was good a short while ago.
+priv fn Desk.knows_pass(d: Desk, token: str) -> bool needs { std.sys.Clock } {
+    let (key, now) = (digest_of(token), unix_seconds())
+    d.state.with_mutex { mut s => s.roll.passes.any({ p => p.0 == key && p.1 + CHECKED_SECONDS > now }) }
+}
+
+priv fn Desk.note_pass(d: Desk, token: str) needs { std.sys.Clock } {
+    let (key, now) = (digest_of(token), unix_seconds())
+    d.state.with_mutex { mut s =>
+        s.roll.passes.retain({ p => p.0 != key && p.1 + CHECKED_SECONDS > now })
+        while s.roll.passes.len() >= MAX_MEMBERS { let _ = try s.roll.passes.remove(0) }
+        s.roll.passes.push((key.clone(), now))
+    }
+}
+
+priv fn peer_refusal(status: u16, error: str, detail: str) -> http.Response {
+    let o = hermes.core.Obj.new()
+    o.text("error", error)
+    o.text("detail", detail)
+    json_reply(status, o.done())
+}
+
+priv fn peer_unreachable() -> http.Response { peer_refusal(503, "peer_gateway_unavailable", "This agent's API server is not reachable yet.").with_header("Retry-After", "5") }
+priv fn peer_key_refused() -> http.Response { peer_refusal(502, "peer_gateway_auth", "This agent's API server refused the agent's own key.") }
+priv fn bot_chat_only() -> http.Response { peer_refusal(403, "bot_chat_only", "A messaging pass reaches only this agent's Bot Chat.") }
+
+priv fn Desk.refuse_pass(d: Desk, site: PanelSite, who: Asker, req: http.Request, reason: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    d.audit(site, who, "token_auth_failure", [("reason", reason.clone()), ("path", raw_path(req))])
+    peer_refusal(401, "unauthenticated", "A peer pass for this agent is required.")
+}
+
+/// The first look at a request for this route, before its body is read.
+fn meet_peer(site: PanelSite, desk: Desk, who: Asker, req: http.Request) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock } {
+    if pass_keepers(site).is_empty() { return .Some(peer_refusal(404, "peer_access_unavailable", "This agent does not accept peer passes.")) }
+    let token = req.bearer() ?? ""
+    if token.is_empty() { return .Some(desk.refuse_pass(site, who, req, "no_peer_pass")) }
+    // Nobody vouches for a pass yet that was not seen before: a long file follows a first, short request with it.
+    let most = if desk.knows_pass(token) { hermes.dashboard.UPLOAD_MAX + hermes.dashboard.FORM_ROOM } else { PEER_BODY }
+    let size = std.text.parse_u64((req.header("Content-Length") ?? "0").trim()) ?? return .Some(detail_reply(400, "Invalid Content-Length header."))
+    if size > most { return .Some(peer_refusal(413, "request_too_large", "The request body is too large.")) }
+    .None
+}
+
+/// The pass of a request, or the answer that there is none.
+priv fn Desk.take_pass(d: Desk, site: PanelSite, who: Asker, req: http.Request) -> Result<PeerPass, http.Response>
+    needs { hermes.dashboard.Outside, std.sys.Fs, std.sys.Clock }
+{
+    let token = req.bearer() ?? ""
+    let silent = ""
+    for p in pass_keepers(site) {
+        match (try p.peer_pass(d, token)) {
+            .Ok(.Some(pass)) => { d.note_pass(token); return .Ok(pass.clone()) },
+            .Ok(.None) => {},
+            .Err(_) => if silent.is_empty() { silent = p.name.clone() },
+        }
+    }
+    if silent.is_empty() { return .Err(d.refuse_pass(site, who, req, "peer_pass_rejected")) }
+    d.audit(site, who, "token_auth_failure", [("provider", silent.clone()), ("reason", "provider_unreachable"), ("path", raw_path(req))])
+    .Err(unreachable_reply(silent))
+}
+
+/// The profile an address names, empty without one, and its steps, each decoded for itself. `.None` for what this route never
+/// carries: an empty step, a dot or two, a control character, in whatever spelling.
+fn peer_steps(path: str) -> Option<(str, Vec<str>)> {
+    let at = path.find(PEER_PREFIX) ?? return .None
+    let steps: Vec<str> = []
+    let rest = path[at + PEER_PREFIX.len()..path.len()].clone()
+    for part in rest.split("/") {
+        let step = ""
+        std.enc.push_percent_decode(mut step, part) catch { _ => return .None }
+        if step.is_empty() || step == "." || step == ".." || std.bytes.of_str(step).any({ b => b < 32 || b == 127 }) { return .None }
+        steps.push(move step)
+    }
+    if steps.len() > 2 && steps[0] == "p" { return .Some((steps[1].clone(), steps[2..steps.len()].to_vec())) }
+    .Some(("", steps))
+}
+
+/// The row of `PEER_ROUTES` a request belongs to, and the right it needs.
+fn peer_row(method: str, steps: Vec<str>) -> Option<(str, str)> {
+    if steps[0] == "files" && (method == "GET" || method == "POST") { return .Some(("files", PEER_FILES)) }
+    for line in PEER_ROUTES.lines() {
+        let words = line.split_whitespace()
+        if words.len() != 3 || words[1] != method { continue }
+        let parts = words[2].split("/")
+        if parts.len() != steps.len() { continue }
+        let fits = true
+        for i in 0..parts.len() { if parts[i] != "*" && parts[i] != steps[i] { fits = false } }
+        if fits { return .Some((words[2].clone(), if words[0] == "message" { PEER_MESSAGE } else { PEER_CONTROL })) }
+    }
+    .None
+}
+
+/// What a pass for messages may put into a body, for the routes whose body is read here. The API server takes more there, which
+/// changes more than the one message: a model that stays, a system prompt, a history.
+priv fn message_fields(row: str) -> Option<Vec<str>> {
+    match row {
+        "POST api/sessions" => .Some(["title", "source"]),
+        "POST api/sessions/*/chat" | "POST api/sessions/*/chat/stream" => .Some(["message", "author"]),
+        "POST v1/runs" => .Some(["input", "session_id", "author"]),
+        _ => .None,
+    }
+}
+
+priv fn starts_turn(row: str) -> bool { is_one_of(row, ["POST api/sessions/*/chat", "POST api/sessions/*/chat/stream", "POST v1/runs"]) }
+
+/// What in a body only a pass for control may send. A list instead of a plain message could stand for a whole history.
+fn beyond_messages(row: str, body: std.json.Value) -> Vec<str> {
+    let allowed = message_fields(row) ?? []
+    let out: Vec<str> = []
+    hermes.core.each_field(body) { key, _ => if !allowed.contains(key) { out.push(key.clone()) } }
+    out.sort()
+    let text = if row == "POST v1/runs" { "input" } else { "message" }
+    if starts_turn(row) && hermes.core.at(body, text) is .Some(v) && v.as_str() is .None { out.push("a non-text $text") }
+    out
+}
+
+/// The author of a turn: whoever holds the pass, so that no one credits a turn to somebody else. The name to show and how often bots
+/// passed the message on stay as they came.
+priv fn holder_author(claimed: std.json.Value, pass: PeerPass) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    o.text("id", "${pass.provider}:${pass.holder}")
+    for key in ["name", "is_bot", "hops"] { if hermes.core.at(claimed, key) is .Some(v) { o.put(key, v.clone()) } }
+    o.done()
+}
+
+/// Where the API server of a gateway on this machine listens, and its key.
+priv struct NearApi { base: str, key: str }
+
+priv fn NearApi.ask(a: NearApi, method: str, path: str, headers: Vec<(str, str)> = [], body: str = "", wait_ms: i64 = PEER_LOOK_MS) -> Option<hermes.dashboard.Answered> needs { hermes.dashboard.Outside } {
+    let all = headers.clone()
+    all.push(("Authorization", "Bearer ${a.key}"))
+    hermes.dashboard.Outside.ask(hermes.dashboard.Question { method: method.clone(), url: "${a.base}$path", headers: all, body: body.clone(), wait_ms, most: MOST_PEER_ANSWER })
+}
+
+priv fn near_api_of(site: ApiSite) -> NearApi {
+    let host = if is_one_of(site.host, ["0.0.0.0", "::", "localhost"]) || is_loopback(site.host) { "127.0.0.1" } else { site.host.clone() }
+    NearApi { base: "http://${if host.contains(":") { "[$host]" } else { host }}:${site.port}", key: if is_usable_key(site.key) { site.key.clone() } else { "" } }
+}
+
+/// What a profile's settings and keys say about its API server. Another profile's are read from its own files, without this server's.
+priv fn near_api(site: PanelSite, at: Scope) -> NearApi needs { hermes.core.Settings, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if at.own { return near_api_of(ApiSite.read(at.profile, site.version, at.home)) }
+    let few: Vec<(str, str)> = [("HERMES_HOME", at.home.clone()), ("HOME", env("HOME")), ("PATH", env("PATH"))]
+    let plain = std.sys.EnvMap.from(few) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(plain.clone()) } {
+        let full = match (try hermes.config.load_env(at.home)) { .Ok(layer) => plain.apply(layer.patch()), .Err(_) => plain.clone() }
+        provide { std.sys.Env.Fixed(full) } {
+            let cfg = hermes.config.load_config(at.home, .None, false)
+            provide { hermes.config.LoadedSettings(cfg.values) } { near_api_of(ApiSite.read(at.profile, site.version, at.home)) }
+        }
+    }
+}
+
+/// The profile an address names as the API server reads it: `hermes` is the default one unless a profile has that name.
+priv fn peer_scope(site: PanelSite, name: str) -> Option<Scope> needs { std.sys.Fs } {
+    if name.is_empty() { return .Some(own_scope(site)) }
+    let low = std.text.ascii_lower_str(name.trim())
+    let found: Option<Scope> = try named_scope(site, low)
+    if found is .None && low == "hermes" { return try named_scope(site, "default") }
+    found
+}
+
+/// Answers a request for this route.
+fn answer_peer(site: PanelSite, desk: Desk, who: Asker, req: http.Request) -> http.Outcome
+    needs { hermes.dashboard.Outside, hermes.core.Settings, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
+{
+    let pass = match desk.take_pass(site, who, req) { .Ok(p) => p.clone(), .Err(no) => return .Reply(no) }
+    if !accepts_host(req.header("Host") ?? "", site.host, site.public_host()) {
+        return .Reply(detail_reply(400, "Invalid Host header. Dashboard requests must use the bound hostname or the configured public hostname."))
+    }
+    let method = req.method().name().clone()
+    let unknown = "This agent's peer route does not carry that path."
+    let .Some((name, steps)) = peer_steps(raw_path(req)) else { return .Reply(peer_refusal(404, "not_found", unknown)) }
+    if method == "PUT" { return .Reply(detail_reply(405, "Method Not Allowed")) }
+    let .Some((template, needed)) = peer_row(method, steps) else { return .Reply(peer_refusal(404, "not_found", unknown)) }
+    let row = "$method $template"
+    let controls = pass.allows(PEER_CONTROL)
+    let about: Vec<(str, str)> = [("principal", pass.holder.clone()), ("method", method.clone()), ("path", raw_path(req))]
+    if !pass.allows(needed) && (needed == PEER_FILES || !controls) {
+        about.push(("reason", "insufficient_scope"))
+        desk.audit(site, who, "token_auth_failure", about)
+        return .Reply(peer_refusal(403, "insufficient_scope", "This pass does not grant $needed."))
+    }
+    let at = peer_scope(site, name)
+    if needed == PEER_FILES {
+        about.push(("provider", pass.provider.clone()))
+        desk.audit(site, who, "peer_file", about)
+        let .Some(found) = at else { return .Reply(no_such_profile()) }
+        return .Reply(peer_file(req, method, found, steps[1..steps.len()].to_vec()))
+    }
+    if req.body_bytes().len() > PEER_BODY { return .Reply(peer_refusal(413, "request_too_large", "The request body is too large.")) }
+    let body: str = std.text.from_utf8_lossy(req.body_bytes())
+    if message_fields(row) is .Some(_) {
+        let given: Option<std.json.Value> = try std.json.Value.parse(body)
+        let sent = given ?? .Null
+        if !sent.is_object() { return .Reply(peer_refusal(400, "invalid_json", "The request body must be a JSON object.")) }
+        let more: Vec<str> = if controls { [] } else { beyond_messages(row, sent) }
+        if !more.is_empty() {
+            about.push(("reason", "insufficient_scope"))
+            desk.audit(site, who, "token_auth_failure", about)
+            let named: Vec<str> = []
+            for i in 0..std.num.min(more.len(), 5) { named.push(hermes.core.clip(more[i], 64)) }
+            return .Reply(peer_refusal(403, "insufficient_scope", "Sending ${std.text.join(named, ", ")} here needs $PEER_CONTROL."))
+        }
+        if starts_turn(row) { sent = hermes.config.with_field(sent, "author", holder_author(hermes.core.at(sent, "author") ?? .Null, pass)) }
+        body = sent.encode()
+    }
+    let .Some(found) = at else { return .Reply(no_such_profile()) }
+    let api = near_api(site, found)
+    if api.key.is_empty() { return .Reply(peer_refusal(503, "peer_gateway_unavailable", "This agent's API server has no key configured.")) }
+    // Asked first, so that whoever waits learns what can be tried again: afterwards nobody knows whether something was done.
+    match api.ask("GET", "/v1/capabilities") {
+        .Some(a) if a.status == 401 => return .Reply(peer_key_refused()),
+        .Some(a) if a.is_ok() => {},
+        _ => return .Reply(peer_unreachable()),
+    }
+    // The question goes on as it was read and checked here.
+    let pairs = http.parse_query_pairs(std.text.from_utf8_lossy(req.query())) catch { _ => return .Reply(detail_reply(400, "Invalid query")) }
+    if !controls && outside_bot_chat(api, row, steps, pairs, body) is .Some(no) { return .Reply(no) }
+    let target = "/${std.text.join(steps.map({ s => url_component(s) }), "/")}"
+    let question = if pairs.is_empty() { "" } else { "?${form_text(pairs)}" }
+    let headers: Vec<(str, str)> = []
+    for (key, value) in sent_headers(req) {
+        let low = std.text.ascii_lower_str(key)
+        if is_one_of(low, PEER_KEPT_BACK) || low.starts_with("x-forwarded-") || low.starts_with("x-hermes-peer-") || (low == PEER_MEMORY && !controls) { continue }
+        headers.push((key.clone(), value.clone()))
+    }
+    headers.push(("X-Hermes-Peer-Principal", pass.holder.clone()))
+    if !who.address.is_empty() { headers.push(("X-Forwarded-For", who.address.clone())) }
+    if is_one_of(row, ["POST api/sessions/*/chat/stream", "GET v1/runs/*/events"]) { return peer_stream(api, method, "$target$question", headers, body) }
+    let got = api.ask(method, "$target$question", headers, body, PEER_WAIT_MS)
+    if got is .Some(a) && a.status == 401 { return .Reply(peer_key_refused()) }
+    if needed == PEER_CONTROL {
+        let status: u16 = match got { .Some(a) => a.status, .None => 502 }
+        desk.audit(site, who, "peer_control", [("principal", pass.holder.clone()), ("provider", pass.provider.clone()), ("method", method), ("path", target), ("profile", name), ("status", "$status")])
+    }
+    let .Some(a) = got else { return .Reply(peer_refusal(502, "peer_gateway_dropped", "This agent's API server dropped the request before answering; it may have run.")) }
+    let out = http.Response.text(a.status, a.text.clone()).with_content_type(if a.kind.is_empty() { "application/json; charset=utf-8" } else { "${a.kind}; charset=utf-8" })
+    for key in PEER_BACK { if !a.header(key).is_empty() { out = out.with_header(key, a.header(key)) } }
+    if controls && !a.header(PEER_MEMORY).is_empty() { out = out.with_header(PEER_MEMORY, a.header(PEER_MEMORY)) }
+    .Reply(out)
+}
+
+priv fn no_such_profile() -> http.Response {
+    let o = hermes.core.Obj.new()
+    o.text("error", "Unknown or unconfigured profile")
+    o.text("code", "profile_unknown")
+    json_reply(404, o.done())
+}
+
+/// Passes on what the API server says while it says it.
+priv fn peer_stream(api: NearApi, method: str, target: str, headers: Vec<(str, str)>, body: str) -> http.Outcome {
+    let r = http.ClientRequest.get("${api.base}$target").with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: PEER_QUIET_MS, idle_ms: PEER_QUIET_MS, total_ms: 0 })
+    if method == "POST" { r.method = .Post; r.body = .Json(body.clone()) }
+    for (key, value) in headers { if (try r.headers.append(key, value)) is .Err { return .Reply(detail_reply(400, "Invalid header")) } }
+    if (try r.headers.set("Authorization", "Bearer ${api.key}")) is .Err { return .Reply(peer_key_refused()) }
+    .Pipe { upstream: move r }
+}
+
+/// The refusal of what would reach beyond the agent's Bot Chat, or `.None`. Which chat a session is, its title says, and the API
+/// server keeps that title to one chat.
+priv fn outside_bot_chat(api: NearApi, row: str, steps: Vec<str>, pairs: Vec<(str, str)>, body: str) -> Option<http.Response> needs { hermes.dashboard.Outside } {
+    let sent = std.json.Value.parse(body) ?? .Null
+    let session = ""
+    match row {
+        "GET api/sessions" => {
+            let titles = pairs.filter({ p => p.0 == "title" })
+            return if !titles.is_empty() && titles.all({ p => p.1.trim() == BOT_CHAT }) { .None } else { .Some(bot_chat_only()) }
+        },
+        "POST api/sessions" => return if hermes.core.text_or(sent, "title", "").trim() == BOT_CHAT { .None } else { .Some(bot_chat_only()) },
+        "POST v1/runs" => session = hermes.core.text_or(sent, "session_id", ""),
+        r if r.contains(" api/sessions/") => session = steps[2].clone(),
+        r if r.contains(" v1/runs/") => match peer_look(api, "/v1/runs/${url_component(steps[2])}") {
+            .Ok(run) => session = hermes.core.text_or(run, "session_id", ""),
+            .Err(no) => return .Some(no),
+        },
+        _ => return .None,
+    }
+    if session.is_empty() { return .Some(bot_chat_only()) }
+    match peer_look(api, "/api/sessions/${url_component(session)}") {
+        .Ok(found) => if hermes.core.text_or(hermes.core.at(found, "session") ?? .Null, "title", "").trim() == BOT_CHAT { .None } else { .Some(bot_chat_only()) },
+        .Err(no) => .Some(no),
+    }
+}
+
+/// Something the API server knows. What it does not know is not in the Bot Chat either.
+priv fn peer_look(api: NearApi, path: str) -> Result<std.json.Value, http.Response> needs { hermes.dashboard.Outside } {
+    let .Some(a) = api.ask("GET", path) else { return .Err(peer_unreachable()) }
+    match a.status {
+        200 => .Ok(std.json.Value.parse(a.text) ?? .Null),
+        401 => .Err(peer_key_refused()),
+        404 => .Err(bot_chat_only()),
+        _ => .Err(peer_unreachable()),
+    }
+}
+
+/// A file of the profile's workspace, which no API server has.
+priv fn peer_file(req: http.Request, method: str, at: Scope, steps: Vec<str>) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let uploads: Vec<hermes.dashboard.Upload> = []
+    if method == "POST" {
+        let wanted = "Send the file as multipart form data, in the field 'file'."
+        let mark = form_mark(req.header("Content-Type") ?? "") ?? return detail_reply(400, wanted)
+        uploads = match read_form(mark, req.body_bytes()) { .Ok(form) => form.0.clone(), .Err(why) => return detail_reply(400, why) }
+    }
+    let reply = hermes.dashboard.workspace_files(hermes.dashboard.Request { method: method.clone(), path: PEER_PREFIX, home: at.home.clone(), gate_passed: true, uploads }, steps)
+    if !reply.file.is_empty() { return send_file(req, reply) }
+    json_reply(reply.status, reply.body)
+}

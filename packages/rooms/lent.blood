@@ -1,0 +1,337 @@
+/// The gateway of a member whose room is on another machine: what a grant opens here. The room's home asks for one turn of
+/// the member after the other; each runs once, in a hidden conversation of that room, and is found again by its key however
+/// often the home asks. Nothing here opens without a grant, and no answer, list or log names one.
+namespace hermes.rooms
+
+priv const LENT: str = """
+    CREATE TABLE IF NOT EXISTS hosted_room_lent_runs(
+        scope_key TEXT NOT NULL, run_key TEXT NOT NULL, run_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
+        body_digest TEXT NOT NULL, status TEXT NOT NULL, result_json TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+        PRIMARY KEY(scope_key,run_key));
+    """
+/// As long as the longest grant that can ask for it.
+priv const LENT_SECONDS: f64 = 2_592_000.0
+priv const MOST_OUTPUT: u64 = 262_144
+
+/// One turn of a lent member.
+pub struct LentRun {
+    /// Its name in the conversation `session`, and for the home.
+    pub id: str
+    pub session: str
+    pub room: str
+    pub prompt: str = ""
+    /// What the turn may use, see `lending_policy`.
+    pub policy: std.json.Value = .Null
+}
+
+/// The host runs these. `start` says whether the turn is accepted now.
+pub shareable service LentTurns {
+    fn start(run: LentRun) -> bool;
+    fn inspect(run: LentRun) -> Inspection;
+    /// As `MemberControl.activity`.
+    fn activity(run: LentRun) -> std.json.Value;
+    fn stop(run: LentRun) -> bool;
+    fn approve(run: LentRun, request: str, choice: str) -> bool;
+}
+
+priv struct LinkFault { status: u16, code: str, message: str, kind: str = "invalid_request_error" }
+
+priv fn link_fault(status: u16, code: str, message: str) -> LinkFault { LinkFault { status, code: code.clone(), message: message.clone() } }
+
+priv fn unlent() -> LinkFault { LinkFault { status: 401, code: "invalid_room_grant", message: "Room authorization is invalid or expired.", kind: "gateway_auth_error" } }
+
+priv fn LinkFault.answer(f: LinkFault) -> LinkAnswer {
+    let o = hermes.core.Obj.new()
+    o.text("message", f.message)
+    o.text("type", f.kind)
+    o.null("param")
+    o.text("code", f.code)
+    LinkAnswer { status: f.status, body: hermes.store.replace_field(.Null, "error", .Some(o.done())) }
+}
+
+/// A refusal of the way itself, before a grant is looked at.
+pub fn link_refusal(status: u16, code: str, message: str) -> LinkAnswer { link_fault(status, code, message).answer() }
+
+/// Answers one request of a room's home. `catalog` is what this gateway says of itself now.
+pub fn Config.answer_home(c: Config, catalog: std.json.Value, secret: str, ask: LinkAsk) -> LinkAnswer
+    needs { LentTurns, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match (try lent_answer(c, catalog, secret, ask)) { .Ok(a) => a, .Err(f) => f.answer() }
+}
+
+/// `POST /v1/room-members/invitations`, for a caller that showed the key of the API server.
+pub fn Config.invited(c: Config, catalog: std.json.Value, secret: str, body: std.json.Value) -> LinkAnswer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let bad = "invalid_room_invitation"
+    let extra = false
+    hermes.core.each_field(body) { k, _ => if !"room_id home_install_id authority_gateway_id authority_epoch member_id grant_id ttl_seconds status_ttl_seconds".split(" ").contains(k) { extra = true } }
+    for key in ["room_id", "home_install_id", "authority_gateway_id", "authority_epoch", "member_id"] { if hermes.core.at(body, key) is .None { extra = true } }
+    if extra || !body.is_object() { return link_refusal(400, bad, "Invitation is missing required room authority fields.") }
+    let db = hermes.store.open(c.path) ?? return link_refusal(503, "room_grant_store_unavailable", "Room grant store is unavailable.")
+    defer bsqlite.Database.close(move db)
+    let made = invite(mut db, c, catalog, secret, body) catch {
+        hermes.store.Error.Invalid(why) => return link_refusal(400, bad, why),
+        _ => return link_refusal(503, "room_grant_store_unavailable", "Room grant store is unavailable."),
+    }
+    LinkAnswer { status: 201, body: hermes.store.replace_field(without_field(made, "endpoint"), "object", .Some(.Str("hermes.room_member.invitation"))) }
+}
+
+/// Whether the grant opens anything here. Before that is known, nothing is started for whoever shows it.
+pub fn Config.knows_grant(c: Config, secret: str, grant: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if secret.is_empty() || grant.is_empty() || grant.len() > MOST_GRANT || !(std.sys.Fs.exists(c.path) ?? false) { return false }
+    let db = hermes.store.open(c.path) ?? return false
+    defer bsqlite.Database.close(move db)
+    // One that was taken back may still be given back once more: that says so and does nothing.
+    let known: Result<std.json.Value, LinkFault> = try shown_grant(mut db, c, secret, grant, "status")
+    match known { .Ok(_) => true, .Err(f) => f.code == TAKEN_BACK }
+}
+
+/// The claims of the grant a request shows, when it still opens this.
+priv fn shown_grant(mut db: bsqlite.Database, c: Config, secret: str, grant: str, permission: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { LinkFault } {
+    current_grant(mut db, c, secret, grant, permission) catch {
+        hermes.store.Error.Invalid(why) => fail if why == TAKEN_BACK { taken_back() } else { unlent() },
+        _ => fail unlent(),
+    }
+}
+
+priv fn taken_back() -> LinkFault { LinkFault { status: 403, code: TAKEN_BACK, message: "Room authorization needs to be renewed.", kind: "gateway_auth_error" } }
+
+priv fn lent_answer(c: Config, catalog: std.json.Value, secret: str, ask: LinkAsk) -> LinkAnswer
+    needs { LentTurns, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LinkFault } {
+    let (pattern, id) = link_route(ask.method, ask.route) ?? fail link_fault(404, "not_found", "RoomLink does not carry that path.")
+    if ask.grant.trim().is_empty() || ask.grant.len() > MOST_GRANT { fail unlent() }
+    let db = hermes.store.open(c.path) ?? fail link_fault(503, "room_grant_store_unavailable", "Room grant store is unavailable.")
+    defer bsqlite.Database.close(move db)
+    let o = hermes.core.Obj.new()
+    match pattern {
+        "/v1/room-members/capabilities" => {
+            let v = shown_grant(mut db, c, secret, ask.grant, "status")?
+            o.text("object", "hermes.room_member.capabilities")
+            for key in ["room_id", "home_install_id", "authority_gateway_id", "member_id", "target_profile"] { o.text(key, field(v, key)) }
+            o.uint("authority_epoch", number(v, "authority_epoch"))
+            o.put("catalog", catalog.clone())
+            LinkAnswer { status: 200, body: o.done() }
+        },
+        "/v1/room-members/grants/refresh" => {
+            if ask.body.is_object() && !has_only(without_field(ask.body, "ttl_seconds"), "") { fail link_fault(400, "invalid_room_grant_refresh", "Grant refresh accepts only ttl_seconds.") }
+            let v = shown_grant(mut db, c, secret, ask.grant, "dispatch")?
+            let made = renewed(c, secret, v, hermes.core.at(catalog, "execution_policy") ?? .Null, amount(ask.body, "ttl_seconds", 86_400.0)) catch {
+                hermes.store.Error.Invalid(why) => fail if why == TAKEN_BACK { taken_back() } else { unlent() },
+                _ => fail unlent(),
+            }
+            LinkAnswer { status: 200, body: made }
+        },
+        "/v1/room-members/grants/revoke" => {
+            if ask.body.is_object() && ask.body.len() > 0 { fail link_fault(400, "invalid_room_grant_revoke", "Grant revoke accepts no fields.") }
+            // Asked again after a lost answer, the grant is revoked already, and that is no fault.
+            let _ = revoke(mut db, c, secret, hermes.store.replace_field(.Null, "grant", .Some(.Str(ask.grant.clone())))) catch {
+                hermes.store.Error.Invalid(_) => fail unlent(),
+                _ => fail LinkFault { status: 503, code: "room_grant_store_unavailable", message: "Room grant store is unavailable.", kind: "server_error" },
+            }
+            o.text("object", "hermes.room_member.grant.revocation")
+            o.flag("revoked", true)
+            LinkAnswer { status: 200, body: o.done() }
+        },
+        _ => lent_run_answer(mut db, c, catalog, secret, ask, pattern, id)?,
+    }
+}
+
+priv fn run_store_fault() -> LinkFault { LinkFault { status: 503, code: "run_store_unavailable", message: "Run store is unavailable.", kind: "server_error" } }
+
+priv fn lent_run_answer(mut db: bsqlite.Database, c: Config, catalog: std.json.Value, secret: str, ask: LinkAsk, pattern: str, id: str) -> LinkAnswer
+    needs { LentTurns, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LinkFault } {
+    let permission = match pattern { "/v1/runs" => "dispatch", "/v1/runs/*" => "status", "/v1/runs/*/approval" => "approve", _ => "stop" }
+    let v = shown_grant(mut db, c, secret, ask.grant, permission)?
+    let scope = scope_key(v)
+    let _ = db.exec(LENT) ?? fail run_store_fault()
+    match pattern {
+        "/v1/runs" => admit_lent(mut db, catalog, v, scope, ask)?,
+        "/v1/room-members/runs/close" => {
+            let (task, generation) = (field(ask.body, "task_id"), number(ask.body, "execution_generation"))
+            if !has_only(ask.body, "task_id execution_generation") || task.is_empty() || generation < 1 { fail link_fault(400, "invalid_room_run_close", "Run close takes task_id and execution_generation.") }
+            let found = close_lent(mut db, scope, "room:$task:$generation") ?? fail run_store_fault()
+            let o = hermes.core.Obj.new()
+            o.text("object", "hermes.room_member.run_close")
+            o.flag("closed", found.is_none())
+            o.text_opt("run_id", found)
+            LinkAnswer { status: 200, body: o.done() }
+        },
+        _ => {
+            // A run of another room is as unknown as one that never was.
+            let row = lent_row(mut db, scope, id) ?? fail run_store_fault()
+            let run = row ?? fail link_fault(404, "run_not_found", "Run not found: $id")
+            lent_act(mut db, run, pattern, ask.body)?
+        },
+    }
+}
+
+/// A turn somebody asked for, as it is kept.
+priv struct LentRow { run: LentRun, status: str, result: std.json.Value, created: f64, updated: f64 }
+
+priv fn lent_row(mut db: bsqlite.Database, scope: str, id: str) -> Option<LentRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT session_id,status,result_json,created_at,updated_at FROM hosted_room_lent_runs WHERE scope_key=? AND run_id=? AND status!='closed'", [bsqlite.OwnedVal.text(scope), bsqlite.OwnedVal.text(id)])?
+    if rows.is_empty() { return .None }
+    let v = rows.rows[0].vals
+    .Some(LentRow {
+        run: LentRun { id: id.clone(), session: v[0].as_str() ?? "", room: "" }, status: v[1].as_str() ?? ""
+        result: std.json.Value.parse(v[2].as_str() ?? "") ?? .Null, created: hermes.store.real(v[3]), updated: hermes.store.real(v[4])
+    })
+}
+
+/// The run a key started, or `.None`, and then it never starts one.
+priv fn close_lent(mut db: bsqlite.Database, scope: str, key: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let id = "closed_${hermes.store.uuid()?}"
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<str> {
+        let _ = tx.exec_params("""
+            INSERT OR IGNORE INTO hosted_room_lent_runs(scope_key,run_key,run_id,session_id,body_digest,status,created_at,updated_at)
+            VALUES(?1,?2,?3,'','','closed',?4,?4)
+            """, [bsqlite.OwnedVal.text(scope), bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(id), .Real(hermes.store.now())])?
+        let rows = tx.query_params("SELECT run_id,status FROM hosted_room_lent_runs WHERE scope_key=? AND run_key=?", [bsqlite.OwnedVal.text(scope), bsqlite.OwnedVal.text(key)])?
+        if rows.is_empty() || rows.rows[0].vals[1].as_str() == .Some("closed") { .None } else { rows.rows[0].vals[0].as_str() }
+    })?
+}
+
+priv const DISPATCH_NAMES: str = "room_id home_install_id authority_gateway_id member_id target_install_id target_profile task_id cancellation_scope_id trace_id"
+
+priv fn bad_dispatch(why: str) -> Option<LinkFault> { .Some(link_fault(403, "invalid_room_dispatch", why)) }
+
+/// Why a turn that was sent with a good grant does not start here.
+priv fn dispatch_fault(v: std.json.Value, catalog: std.json.Value, ask: LinkAsk) -> Option<LinkFault> {
+    let extra = false
+    hermes.core.each_field(ask.body) { k, _ => if k != "input" && k != "hosted_room_dispatch" { extra = true } }
+    if extra || !ask.body.is_object() { return .Some(link_fault(400, "invalid_room_dispatch", "Room dispatch accepts only input and hosted_room_dispatch.")) }
+    let d = hermes.core.at(ask.body, "hosted_room_dispatch") ?? .Null
+    if !has_only(d, "protocol_version authority_epoch execution_generation source_event_seq prompt prompt_digest capability_digest execution_policy_digest $DISPATCH_NAMES") { return bad_dispatch("dispatch fields are invalid") }
+    for key in DISPATCH_NAMES.split(" ") { if !is_link_name(field(d, key)) { return bad_dispatch("$key is invalid") } }
+    for key in ["protocol_version", "authority_epoch", "execution_generation", "source_event_seq"] { if number(d, key) < 1 { return bad_dispatch("$key must be a positive integer") } }
+    let prompt = field(d, "prompt")
+    if prompt.trim().is_empty() || prompt.len() > MOST_PROMPT { return bad_dispatch("prompt must be a non-empty string of at most $MOST_PROMPT bytes") }
+    if digest(prompt) != field(d, "prompt_digest") { return bad_dispatch("prompt_digest does not match prompt") }
+    if number(d, "protocol_version") != number(v, "version") { return bad_dispatch("room grant protocol does not match dispatch") }
+    for key in "room_id home_install_id authority_gateway_id member_id target_install_id target_profile execution_policy_digest".split(" ") {
+        if field(d, key) != field(v, key) { return bad_dispatch("room grant scope does not match dispatch") }
+    }
+    if number(d, "authority_epoch") != number(v, "authority_epoch") { return bad_dispatch("room grant scope does not match dispatch") }
+    let policy = hermes.core.at(catalog, "execution_policy") ?? .Null
+    if field(policy, "policy_digest") != field(d, "execution_policy_digest") { return .Some(link_fault(403, "room_execution_policy_changed", "Room execution policy changed; reauthorization is required.")) }
+    if field(catalog, "catalog_digest") != field(d, "capability_digest") { return .Some(link_fault(403, "room_capability_catalog_changed", "Room capability catalog changed; reauthorization is required.")) }
+    if hermes.core.at(ask.body, "input") is .Some(input) && !input.is_null() && input.as_str() != .Some(prompt.clone()) { return bad_dispatch("room dispatch input does not match its prompt") }
+    if ask.key.trim() != "room:${field(d, "task_id")}:${number(d, "execution_generation")}" { return bad_dispatch("room dispatch idempotency key is invalid") }
+    .None
+}
+
+/// Notes the turn under its key. What the key stands for already, with the digest of that turn, or empty when it is closed.
+priv fn note_lent(mut db: bsqlite.Database, run: LentRun, scope: str, key: str, sent: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = hermes.store.now()
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<(str, str)> {
+        let _ = tx.exec_params("DELETE FROM hosted_room_lent_runs WHERE updated_at<?", [bsqlite.OwnedVal.Real(now - LENT_SECONDS)])?
+        let rows = tx.query_params("SELECT run_id,body_digest,status FROM hosted_room_lent_runs WHERE scope_key=? AND run_key=?", [bsqlite.OwnedVal.text(scope), bsqlite.OwnedVal.text(key)])?
+        if !rows.is_empty() {
+            let old = rows.rows[0].vals
+            return .Some((old[0].as_str() ?? "", if old[2].as_str() == .Some("closed") { "" } else { old[1].as_str() ?? "" }))
+        }
+        let _ = tx.exec_params("""
+            INSERT INTO hosted_room_lent_runs(scope_key,run_key,run_id,session_id,body_digest,status,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'started',?6,?6)
+            """, [bsqlite.OwnedVal.text(scope), bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(run.id), bsqlite.OwnedVal.text(run.session), bsqlite.OwnedVal.text(sent), .Real(now)])?
+        .None
+    })?
+}
+
+/// Starts a turn, or finds the one this key started.
+priv fn admit_lent(mut db: bsqlite.Database, catalog: std.json.Value, v: std.json.Value, scope: str, ask: LinkAsk) -> LinkAnswer
+    needs { LentTurns, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LinkFault } {
+    if dispatch_fault(v, catalog, ask) is .Some(why) { fail why }
+    let d = hermes.core.at(ask.body, "hosted_room_dispatch") ?? .Null
+    let seat = digest("${field(d, "home_install_id")}\u{0}${field(d, "room_id")}\u{0}${field(d, "member_id")}\u{0}${field(d, "target_profile")}")
+    let run = LentRun {
+        id: "run_${hermes.store.uuid() ?? fail run_store_fault()}", session: "room_${seat[..32]}", room: field(d, "room_id")
+        prompt: field(d, "prompt"), policy: hermes.core.at(catalog, "execution_policy") ?? .Null
+    }
+    let (key, sent) = (ask.key.trim(), digest(hermes.store.ascii_json(d)))
+    let admitted = try note_lent(mut db, run, scope, key, sent)
+    let kept = match admitted { .Ok(found) => found.clone(), .Err(_) => fail run_store_fault() }
+    let o = hermes.core.Obj.new()
+    let id = run.id.clone()
+    if kept is .Some((old, was)) {
+        // Closed, or the same key for another turn.
+        if was != sent { fail link_fault(409, "idempotency_key_conflict", "Idempotency-Key was already used for another request.") }
+        id = old.clone()
+    } else if !LentTurns.start(run) {
+        let _ = try db.exec_params("DELETE FROM hosted_room_lent_runs WHERE run_id=?", [bsqlite.OwnedVal.text(run.id)])
+        fail link_fault(429, "session_busy", "This gateway takes no turns now.")
+    }
+    o.text("run_id", id)
+    o.text("status", "started")
+    o.text("session_id", run.session)
+    o.flag("replayed", kept.is_some())
+    LinkAnswer { status: 202, body: o.done() }
+}
+
+/// What a turn came to, kept for as long as somebody may ask.
+priv fn LentRow.end(mut r: LentRow, mut db: bsqlite.Database, status: str, result: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { LinkFault } {
+    r.status = status.clone()
+    r.result = result.clone()
+    r.updated = hermes.store.now()
+    let _ = db.exec_params("UPDATE hosted_room_lent_runs SET status=?,result_json=?,updated_at=? WHERE run_id=? AND status='started'",
+        [bsqlite.OwnedVal.text(status), bsqlite.OwnedVal.text(hermes.store.ascii_json(result)), .Real(r.updated), bsqlite.OwnedVal.text(r.run.id)]) ?? fail run_store_fault()
+}
+
+priv fn ended_as(report: hermes.core.TurnReport) -> (str, std.json.Value) {
+    let o = hermes.core.Obj.new()
+    if report.ending == .Answered { o.text("output", hermes.core.clip(report.text, MOST_OUTPUT)) }
+    else { o.text("error", hermes.core.clip(if report.error.is_empty() { "The turn ended without an answer." } else { report.error }, 4096)) }
+    (match report.ending { .Answered => "completed", .Interrupted => "interrupted", .Failed => "failed" }, o.done())
+}
+
+priv fn lent_act(mut db: bsqlite.Database, row: LentRow, pattern: str, body: std.json.Value) -> LinkAnswer needs { LentTurns, std.sys.Fs, std.sys.Clock } fails { LinkFault } {
+    let r = row.clone()
+    let (seen, is_lost) = (std.json.Value.Null, false)
+    if r.status == "started" {
+        match LentTurns.inspect(r.run) {
+            .Terminal(report) => { let (status, result) = ended_as(report); r.end(mut db, status, result)? },
+            .Active => seen = LentTurns.activity(r.run),
+            .Unknown => is_lost = true,
+        }
+    }
+    let is_over = r.status != "started"
+    let asks = hermes.core.at(seen, "approval") ?? .Null
+    let status = if is_over { r.status.clone() } else if is_lost { "unknown" } else if asks.is_object() { "waiting_for_approval" } else { "running" }
+    let o = hermes.core.Obj.new()
+    match pattern {
+        "/v1/runs/*/stop" => if !is_over {
+            if is_lost { fail link_fault(409, "unknown_execution", "What became of this run is not known.") }
+            if !LentTurns.stop(r.run) { fail link_fault(409, "unknown_execution", "What became of this run is not known.") }
+            status = "stopping"
+        },
+        "/v1/runs/*/approval" => {
+            let (choice, request) = (field(body, "choice"), field(body, "request_id"))
+            // A stranger says yes to one command, never to all that are like it.
+            if choice != "once" && choice != "deny" { fail link_fault(400, "invalid_approval_choice", "room approval choice must be once or deny") }
+            if request.is_empty() || field(asks, "request_id") != request || !LentTurns.approve(r.run, request, choice) { fail link_fault(409, "approval_not_pending", "No pending approval with this request_id.") }
+            o.text("object", "hermes.run.approval_response")
+            o.text("choice", choice)
+            o.uint("resolved", 1)
+            status = "running"
+        },
+        "/v1/runs/*/resolve-unknown" => if !is_over {
+            if !is_lost || field(body, "admission_id") != r.run.id || number(body, "execution_generation") != 1 { fail link_fault(409, "stale_generation", "This run is not lost.") }
+            r.end(mut db, "interrupted", hermes.store.replace_field(.Null, "error", .Some(.Str("member gateway restarted"))))?
+            status = "interrupted"
+            is_over = true
+        },
+        _ => {},
+    }
+    if pattern == "/v1/runs/*" { o.text("object", "hermes.run") }
+    o.text("run_id", r.run.id)
+    o.text("session_id", r.run.session)
+    o.text("status", status)
+    o.float("created_at", r.created)
+    o.float("updated_at", r.updated)
+    o.uint("execution_generation", 1)
+    if is_lost && !is_over { o.text("admission_id", r.run.id) }
+    if is_over { hermes.core.each_field(r.result) { k, x => o.put(k, x.clone()) } }
+    for key in ["tool", "progress_at"] { if hermes.core.at(seen, key) is .Some(x) { o.put(key, x.clone()) } }
+    if status == "waiting_for_approval" {
+        let card = hermes.core.at(asks, "approval") ?? .Null
+        o.put("approval", hermes.store.replace_field(card, "request_id", .Some(.Str(field(asks, "request_id")))))
+    }
+    LinkAnswer { status: if pattern == "/v1/runs/*/stop" { 202 } else { 200 }, body: o.done() }
+}

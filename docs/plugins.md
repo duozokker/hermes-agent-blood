@@ -213,7 +213,33 @@ A plugin names what it can make in its answer to `register`:
 {"media_providers":[{"family":"image_gen","name":"lab","label":"My lab","capabilities":{"modalities":["text","image"],"max_reference_images":2}}]}
 ```
 
-`family` is `image_gen`, `video_gen`, `tts` or `web_search`; the name must not be one Hermes uses itself. The user chooses it with `image_gen.provider`, `video_gen.provider`, `tts.provider` or `web.search_backend`. The tools then call `media` with `{family,name,action,args,session_id,tool_call_id}`, where `action` is `generate`, `synthesize` or `search` and `args` is what the model sent. The answer holds `image`, `video` or `audio` with an absolute path or an address, or the bytes in `image_base64`, `video_base64` or `audio_base64` with an `extension`; a search answers `{"web":[{"title","url","description"}]}`. `{"success":false,"error":"...","error_type":"..."}` tells the model what went wrong. `capabilities.voice_compatible: true` sends Ogg and Opus files as voice notes. Files the model may not read are refused before the plugin is asked. `ctx.provider_setting` with `family`, `name` and `key` (`api`, `key_env` or `model`) reads the open settings of the plugin's own provider. Transcription by a plugin, page extraction and the spoken replies of the messaging platforms do not go to plugins yet.
+`family` is `image_gen`, `video_gen`, `tts`, `transcription` or `web_search`; the name must not be one Hermes uses itself. The user chooses it with `image_gen.provider`, `video_gen.provider`, `tts.provider`, `stt.provider`, `web.search_backend` or `web.extract_backend`. A command provider of the same name in the settings goes first. The tools then call `media` with `{family,name,action,args,session_id,tool_call_id}`, where `action` is `generate`, `synthesize`, `transcribe`, `search` or `extract` and `args` is what the model sent. The answer holds `image`, `video` or `audio` with an absolute path or an address, or the bytes in `image_base64`, `video_base64` or `audio_base64` with an `extension`; a search answers `{"web":[{"title","url","description"}]}`. `{"success":false,"error":"...","error_type":"..."}` tells the model what went wrong. `capabilities.voice_compatible: true` sends Ogg and Opus files as voice notes. Files the model may not read are refused before the plugin is asked. `ctx.provider_setting` with `family`, `name` and `key` (`api`, `key_env` or `model`) reads the open settings of the plugin's own provider. `transcribe` gets `{file_path, model, language, prompt}`, without the fields the user did not set, and answers `{"transcript":"..."}`. A provider of `web_search` with `capabilities.extract: true` also reads pages: `extract` gets `{"urls":[...]}` with one address and answers `{"data":[{"url","title","content"}]}`; with `capabilities.search: false` it does nothing else. Hermes checks the address before and the one the plugin names afterwards. When a plugin fails, the user or the model sees its error and no other service is asked; only a voice message in a chat is then tried with what is installed on this machine. For a chat, send a recording as `audio_base64` or write it below `cache/audio` of the profile.
+
+### Signing in to the dashboard
+
+A plugin can offer a way to sign in to the dashboard of the profile the server was started with. It names it in its answer to `register`:
+
+```json
+{"dashboard_auth_providers":[{"name":"club","display_name":"Club","supports_password":false,"issuer_id":"public-client-id"}]}
+```
+
+The other fields are those of Hermes' provider contract: `supports_session` and `interactive_login` (both true unless you say no), `supports_password`, `supports_token`, `supports_peer_pass`, `single_account`, and `refresh_reuse_detection`, which is false when a token to renew with stays good after use. Everyone may see `issuer_id`. The name is one word; `basic`, `session-token`, `drain-secret`, `nous` and `self-hosted` belong to Hermes. The first plugin keeps a name that two ask for.
+
+The server then calls `dashboard_auth` with `{name,method,args}`:
+
+| `method` | `args` | result |
+| --- | --- | --- |
+| `start_login` | `redirect_uri` | `{"redirect_url":"https://…","cookie_payload":{"hermes_session_pkce":"state=…;verifier=…"}}` |
+| `complete_login` | `code`, `state`, `code_verifier`, `redirect_uri` | a session |
+| `complete_password_login` | `username`, `password` | a session |
+| `verify_session` | `access_token` | a session |
+| `refresh_session` | `refresh_token` | a session |
+| `revoke_session`, `revoke_access_session` | `refresh_token`, `access_token` | anything |
+| `verify_token`, `verify_peer_pass` | `token` | `{"principal":"…","scopes":[]}` |
+
+A session is `{"user_id","email","display_name","org_id","expires_at","access_token","refresh_token"}`, with `expires_at` in seconds since 1970. Without `user_id`, or when that time is over, nobody is signed in. Say no with null or `{"refused":"why"}`. An error means that you cannot tell right now, for example because the issuer does not answer: the page says so, nobody gets in and nobody is signed out. A plugin that ends or takes too long counts the same. Checks (`verify_…`) have ten seconds and the rest 30; `plugins.hook_callback_timeout` sets another limit, and the checks never get more than their ten.
+
+Every request behind such a sign-in asks the plugin, one after the other. Answer from memory where you can, and give tools that take long a plugin of their own. Passwords and tokens are blanked in what the plugin writes to stderr and in its errors, but it gets them in full. A new way to sign in appears when the server starts again; one whose plugin is switched off lets nobody in from then on.
 
 ## Addresses on the servers
 
