@@ -25,6 +25,48 @@ pub fn transition(mut db: bsqlite.Database,id: str,target: str,args: std.json.Va
     })?
 }
 
+priv const LOOP_LIMIT: i64 = 2
+
+/// The first line of a text, as the history and a chat message name it.
+pub fn headline(text: str,limit: u64) -> str { first_chars(text.trim().split("\n")[0].trim_end(),limit) }
+
+priv fn line_or_null(mut obj: hermes.core.Obj,key: str,text: str) { if text.is_empty() { obj.null(key) } else { obj.text(key,text) } }
+
+/// The files a handoff names, and those of them that are not there.
+priv fn handoff_fields(mut obj: hermes.core.Obj,args: std.json.Value) needs { std.sys.Fs } {
+    if hermes.core.flag_at(args,"deliver_files")==.Some(false) { obj.flag("deliver_files",false)
+        return }
+    let paths: Vec<std.json.Value> = []
+    let missing: Vec<std.json.Value> = []
+    for item in hermes.core.items_at(hermes.core.at(args,"metadata") ?? .Null,"artifacts") {
+        let path=(item.as_str() ?? "").trim()
+        if path.is_empty() { continue }
+        paths.push(.Str(path.clone()))
+        let there=path.starts_with("/") && (if (try std.sys.Fs.stat(path)) is .Ok(info) { info.kind is .File } else { false })
+        if !path.contains("://") && !there { missing.push(.Str(path.clone())) }
+    }
+    if !paths.is_empty() { obj.list("artifacts",move paths) }
+    if !missing.is_empty() { obj.list("missing_artifacts",move missing) }
+}
+
+/// Who did the work that is handed over: the one who holds the card, else its assignee unless that is the reviewer.
+priv fn implementer_of(mut db: bsqlite.Database,c: Lease,reviewer: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if c.run!=0 {
+        let run=rows(mut db,"SELECT profile FROM task_runs WHERE id=?",[bsqlite.OwnedVal.Int(c.run)])?
+        if !run.is_empty() && !field(run[0],"profile").is_empty() { return field(run[0],"profile") }
+    }
+    if c.profile==reviewer { "" } else { c.profile.clone() }
+}
+
+/// The reviewer of a card that comes back from requested changes, so that the same one looks again.
+priv fn last_reviewer(mut db: bsqlite.Database,id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error,Refused } {
+    let tries=rows(mut db,"SELECT id FROM task_runs WHERE task_id=? AND outcome='changes_requested' ORDER BY id DESC LIMIT 1",[sql(id)])?
+    if tries.is_empty() { return "" }
+    let name=field(previous(mut db,id,"changes_requested",number(tries[0],"id"))?,"reviewer").trim()
+    if name.is_empty() { fail Refused { message:"re-review has no durable reviewer provenance (the latest changes_requested event is missing or malformed); pass reviewer= explicitly" } }
+    move name
+}
+
 pub fn move_task(mut tx: bsqlite.Database,id: str,target: str,args: std.json.Value,worker: Option<Lease>,proof: Option<Acceptance> = .None) -> str
     needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,Refused } {
         let t = task(mut tx,id)?
@@ -36,22 +78,33 @@ pub fn move_task(mut tx: bsqlite.Database,id: str,target: str,args: std.json.Val
             fail Refused { message:"task $id has a live worker" }
         }
         if target=="running" { fail Refused { message:"Cannot set status to 'running' directly; use the dispatcher/claim path" } }
+        let reason = field(args,"reason").trim()
+        if target=="blocked" && source=="blocked" && worker.is_none() {
+            // A card that was parked without a cause may still be given one.
+            let kind=field(args,"kind")
+            if kind.is_empty() || !field(t,"block_kind").is_empty() || c.run!=0 { fail Refused { message:"cannot move $source to $target" } }
+            let _ = tx.exec_params("UPDATE tasks SET block_kind=?,block_recurrences=1 WHERE id=?",[sql(kind),sql(id)])?
+            let seen=hermes.core.Obj.new()
+            seen.text("kind",kind)
+            line_or_null(mut seen,"reason",reason)
+            seen.flag("classified_in_place",true)
+            event(mut tx,id,"blocked",hermes.core.Obj.done(move seen))?
+            return "blocked"
+        }
         if !manual(source,target) { fail Refused { message:"cannot move $source to $target" } }
         let status = target.clone()
-        let outcome = match target {
+        let kind_of = match target {
             "done" => "completed", "review" => "review_requested", "ready" => "unblocked",
             "archived" => "archived", "triage" | "todo" => "edited", _ => target.clone(),
         }
+        // What the run says of itself, where that is not the kind of the event.
+        let run_status=target.clone()
+        let run_outcome=""
         let summary=hermes.core.text_or(args,"summary",field(args,"result"))
         let data=hermes.core.at(args,"metadata") ?? .Null
+        let actor=c.profile.clone()
+        let synthesize=false
         let obj=hermes.core.Obj.new()
-        for key in ["summary","reason","metadata","result","created_cards"] {
-            if hermes.core.at(args,key) is .Some(v) && !(v is .Null) { obj.put(key,v.clone()) }
-        }
-        if target=="review" || target=="done" {
-            if hermes.core.flag_at(args,"deliver_files")==.Some(false) { obj.flag("deliver_files",false) }
-            else if hermes.core.at(data,"artifacts") is .Some(paths) { obj.put("artifacts",paths.clone()) }
-        }
         let ready = satisfied(mut tx,id)?
         if target=="done" {
             if !ready { fail Refused { message:"parents not done" } }
@@ -71,9 +124,15 @@ pub fn move_task(mut tx: bsqlite.Database,id: str,target: str,args: std.json.Val
                 }
                 verified.push(.Str(key.clone()))
             }
+            if source=="review" && summary.is_empty() {
+                summary="Review approved without additional evidence."
+                if c.run==0 && data is .Null { data=std.json.Value.parse(r#"{"source_status":"review","approval":"manual"}"#) ?? .Null }
+            }
+            synthesize=!summary.is_empty() || !(data is .Null)
+            obj.uint("result_len",field(args,"result").char_count())
+            line_or_null(mut obj,"summary",headline(summary,400))
             if !verified.is_empty() { obj.list("verified_cards",move verified) }
-            obj.uint("result_len",field(args,"result").len())
-            if !summary.is_empty() { obj.text("summary",hermes.core.clip(summary.split("\n")[0],400)) }
+            handoff_fields(mut obj,args)
             let _ = tx.exec_params("""
                 UPDATE tasks SET result=coalesce(?,result),completed_at=?,block_kind=NULL,block_recurrences=0,consecutive_failures=0,last_failure_error=NULL WHERE id=?
                 """,[value(args,"result"),.Int(now()),sql(id)])?
@@ -82,22 +141,47 @@ pub fn move_task(mut tx: bsqlite.Database,id: str,target: str,args: std.json.Val
             if !["","dependency","needs_input","capability","transient"].any({ k => k==kind }) {
                 fail Refused { message:"invalid block kind" }
             }
+            let asked=kind.clone()
             if kind=="dependency" && ready { kind="needs_input" }
-            let times = if kind==field(t,"block_kind") { number(t,"block_recurrences")+1 } else { 1 }
-            if kind=="dependency" { status="todo"
-                outcome="dependency_wait" }
-            else if times>=2 { status="triage"
-                outcome="block_loop_detected" }
-            obj.int("recurrences",times)
-            obj.text("kind",kind)
-            let _ = tx.exec_params("UPDATE tasks SET block_kind=?,block_recurrences=? WHERE id=?",[nullable(kind),.Int(times),sql(id)])?
+            // A card nobody has blocked yet carries no kind either: that is no repetition.
+            let seen=number(t,"block_recurrences")
+            let times = if kind==field(t,"block_kind") { seen+1 } else { 1 }
+            let origin=if source=="running" && field(previous(mut tx,id,"claimed",c.run)?,"source_status")=="review" { "review" } else { "ready" }
+            line_or_null(mut obj,"reason",reason)
+            line_or_null(mut obj,"kind",kind)
+            if kind=="dependency" {
+                status="todo"
+                kind_of="dependency_wait"
+                obj.text("source_status",origin)
+                let _ = tx.exec_params("UPDATE tasks SET block_kind=? WHERE id=?",[sql(kind),sql(id)])?
+            } else {
+                obj.int("recurrences",times)
+                obj.text("source_status",origin)
+                if times>=LOOP_LIMIT {
+                    status="triage"
+                    kind_of="block_loop_detected"
+                    obj.int("limit",LOOP_LIMIT)
+                }
+                let _ = tx.exec_params("UPDATE tasks SET block_kind=?,block_recurrences=? WHERE id=?",[nullable(kind),.Int(times),sql(id)])?
+            }
+            if asked!=kind {
+                obj.text("requested_kind",asked)
+                obj.text("rekind_reason","no_open_parent")
+            }
+            run_outcome="blocked"
         } else if target=="scheduled" {
             let _ = tx.exec_params("UPDATE tasks SET scheduled_until=? WHERE id=?",[value(args,"scheduled_until"),sql(id)])?
-            obj.put("scheduled_until",hermes.core.at(args,"scheduled_until") ?? .Null)
+            line_or_null(mut obj,"reason",reason)
+            if !value(args,"scheduled_until").is_null() { obj.int("scheduled_until",number(args,"scheduled_until")) }
         } else if target=="review" {
-            let reviewer = field(args,"reviewer")
-            obj.text("implementer",c.profile)
-            obj.text("reviewer",reviewer)
+            let reviewer = std.text.ascii_lower_str(field(args,"reviewer").trim())
+            if reviewer.is_empty() { reviewer=last_reviewer(mut tx,id)? }
+            actor=implementer_of(mut tx,c,reviewer)?
+            line_or_null(mut obj,"summary",headline(summary,400))
+            line_or_null(mut obj,"implementer",actor)
+            line_or_null(mut obj,"reviewer",reviewer)
+            handoff_fields(mut obj,args)
+            synthesize=!summary.is_empty() || !(data is .Null)
             if !reviewer.is_empty() {
                 let _ = tx.exec_params("UPDATE tasks SET assignee=? WHERE id=?",[sql(reviewer),sql(id)])?
             }
@@ -105,26 +189,52 @@ pub fn move_task(mut tx: bsqlite.Database,id: str,target: str,args: std.json.Val
             if !ready { status="todo" }
             let judged = source=="running" && field(previous(mut tx,id,"claimed",c.run)?,"source_status")=="review"
             if source=="review" || judged {
-                let prev=previous(mut tx,id,"review_requested")?
-                outcome=if judged { "changes_requested" } else { "review_reopened" }
-                obj.text_opt("implementer",hermes.core.text_at(prev,"implementer"))
-                if judged { obj.text("reviewer",field(t,"assignee")) }
-                obj.text("status",status)
-                let _ = tx.exec_params("UPDATE tasks SET assignee=coalesce(?,assignee) WHERE id=?",[value(prev,"implementer"),sql(id)])?
+                let implementer=field(previous(mut tx,id,"review_requested")?,"implementer")
+                kind_of=if judged { "changes_requested" } else { "review_reopened" }
+                if judged {
+                    line_or_null(mut obj,"reason",reason)
+                    obj.text("implementer",implementer)
+                    line_or_null(mut obj,"reviewer",field(t,"assignee"))
+                    obj.text("status",status)
+                } else if !implementer.is_empty() || status!="ready" {
+                    obj.text("status",status)
+                    if !implementer.is_empty() { obj.text("implementer",implementer) }
+                }
+                let _ = tx.exec_params("UPDATE tasks SET assignee=coalesce(?,assignee) WHERE id=?",[nullable(implementer),sql(id)])?
+            } else if source=="blocked" || source=="scheduled" || source=="triage" {
+                let resume=if source=="scheduled" { "ready" } else { resumes_in(mut tx,id)? }
+                if ready { status=resume.clone() }
+                if status!="ready" || resume!="ready" {
+                    obj.text("status",status)
+                    obj.text("resume_status",resume)
+                }
             }
-            let _ = tx.exec_params("UPDATE tasks SET scheduled_until=NULL,completed_at=NULL,consecutive_failures=0,last_failure_error=NULL WHERE id=?",[sql(id)])?
-        }
+            run_status=status.clone()
+            // Only a card that is done is done with its failures; what a review sends back keeps the count.
+            let _ = tx.exec_params("UPDATE tasks SET scheduled_until=NULL,completed_at=NULL WHERE id=?",[sql(id)])?
+            if source!="review" && !judged { let _ = tx.exec_params("UPDATE tasks SET consecutive_failures=0,last_failure_error=NULL WHERE id=?",[sql(id)])? }
+        } else if target=="archived" {
+            run_status="reclaimed"
+            run_outcome="reclaimed"
+            summary="task archived with run still active"
+        } else { for key in ["summary","reason","metadata","result"] { if hermes.core.at(args,key) is .Some(v) && !(v is .Null) { obj.put(key,v.clone()) } } }
+        if run_outcome.is_empty() { run_outcome=kind_of.clone() }
         // The reason is what these runs leave behind; the run list and the next worker read it there.
-        if summary.is_empty() && (target=="blocked" || target=="scheduled" || outcome=="changes_requested") { summary=field(args,"reason") }
-        if c.run==0 && (!summary.is_empty() || !(data is .Null)) {
-            let _ = tx.exec_params("INSERT INTO task_runs(task_id,profile,status,started_at) VALUES(?,?,'running',?)",[sql(id),nullable(c.profile),.Int(now())])?
-            c.run=tx.last_insert_rowid()
+        if target=="blocked" || target=="scheduled" || kind_of=="changes_requested" {
+            if summary.is_empty() { summary=reason.clone() }
+            synthesize=!summary.is_empty()
         }
-        end_run(mut tx,c,status,outcome,summary,data)?
+        if c.run==0 && synthesize {
+            let _ = tx.exec_params("INSERT INTO task_runs(task_id,profile,step_key,status,started_at) VALUES(?,?,?,'running',?)",
+                [sql(id),nullable(actor),value(t,"current_step_key"),.Int(now())])?
+            c.run=tx.last_insert_rowid()
+            run_status=run_outcome.clone()
+        }
+        end_run(mut tx,c,run_status,run_outcome,summary,data)?
         let _ = tx.exec_params("""
             UPDATE tasks SET status=?,claim_lock=NULL,claim_expires=NULL,worker_pid=NULL,worker_started_at=NULL,current_run_id=NULL WHERE id=?
             """,[sql(status),sql(id)])?
-        event(mut tx,id,outcome,hermes.core.Obj.done(move obj),c.run)?
+        event(mut tx,id,kind_of,hermes.core.Obj.done(move obj),c.run)?
         if status=="done" || status=="archived" { let _ = promote_children(mut tx)? }
         move status
 }

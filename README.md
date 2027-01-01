@@ -7,7 +7,7 @@ A rewrite of [Hermes Agent](https://github.com/NousResearch/hermes-agent) in
 > affiliated with this project. For the real thing, with support, apps and docs, go to
 > [hermesagent.com](https://hermesagent.com/).
 
-**Status: work in progress.** 5,744 of 7,875 upstream behaviours are proven by a test or a recorded run
+**Status: work in progress.** 5,799 of 7,875 upstream behaviours are proven by a test or a recorded run
 against the original. What is missing says "not ported yet" instead of pretending. The lists are in
 [docs/port](docs/port).
 
@@ -47,8 +47,8 @@ Your old conversations are not picked up by themselves. Blood's SQLite can't ope
 leaves that file alone and keeps its own `state.blood.db` next to it. Move conversations over with
 `hermes sessions export` in the original and `hermes sessions import` here.
 
-Both programs share that folder, so a full `hermes uninstall` of the port takes the original's data with it. To remove
-only the port, delete its one binary.
+Both programs share that folder. When the original is there too, `hermes uninstall` of the port says what the original
+would lose and asks first; with `--yes` it refuses. To remove only the port, delete its one binary.
 
 Try it on a copy first:
 
