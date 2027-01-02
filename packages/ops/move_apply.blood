@@ -1,0 +1,761 @@
+/// `hermes gateway migrate --backends --apply` and the way back. Before its first change a run writes down how everything
+/// was, and before every step that it begins; whatever ends it in between, the next run reads that and puts it all back. It
+/// never goes on in the middle.
+namespace hermes.ops
+
+const RECORD: str = "backend_migration.json"
+const STORE: str = "backend_migration"
+priv const BACK_STEPS: [str; 5] = ["stop_gateway", "restore_files", "restore_gateway_service", "start_old_backend", "verify_old_backend"]
+priv const GUARD_TEXT: str = "[Service]\nRestartPreventExitStatus=78\n"
+priv const BACK_S: u64 = 60
+priv const PORT_S: u64 = 30
+/// The files a move changes: the key of the copy, the file, and the name of the copy.
+priv const MOVED_FILES: [(str, str, str); 2] = [("config", "config.yaml", "config.yaml.bak"), ("env", ".env", "env.bak")]
+/// What starts a backend again that nobody looks after: the key of the copy and its name. Both can hold secrets.
+priv const LAUNCHER_FILES: [(str, str); 2] = [("launcher_argv", "launcher-argv.json"), ("launcher_env", "launcher-env.json")]
+
+/// Why a step stopped. `is_clean`: nothing was written yet.
+struct Halt { why: str, is_clean: bool = false }
+
+/// What a run knows and writes down. Keys it does not know stay, so a record of the Python version works too.
+struct Book { home: str, hermes: str, data: std.json.Value }
+
+priv fn must(r: Result<(), str>) fails { Halt } { if r is .Err(why) { fail Halt { why: why.clone() } } }
+
+fn Book.get(b: Book, key: str) -> std.json.Value { hermes.core.at(b.data, key) ?? .Null }
+fn Book.part(b: Book, key: str, name: str) -> std.json.Value { hermes.core.at(b.get(key), name) ?? .Null }
+fn Book.word(b: Book, key: str) -> str { hermes.core.text_or(b.data, key, "") }
+fn Book.set(mut b: Book, key: str, value: std.json.Value) { b.data = hermes.config.with_field(b.data, key, value) }
+fn Book.set_part(mut b: Book, key: str, name: str, value: std.json.Value) {
+    let whole = b.get(key)
+    b.set(key, hermes.config.with_field(if whole.is_object() { whole } else { hermes.core.Obj.new().done() }, name, value))
+}
+fn Book.old(b: Book) -> Old { Old.read(b.get("old_backend")) }
+/// Whether the changes of a step may have begun. A record without this list is taken as if all had.
+fn Book.entered(b: Book, step: str) -> bool { let all = b.get("entered"); all.is_null() || hermes.core.items_at(b.data, "entered").any({ v => (v.as_str() ?? "") == step }) }
+
+fn Book.save(b: Book) needs { Machine } fails { Halt } { must(Machine.put("${b.home}/$RECORD", std.bytes.of_str("${std.json.format_pretty(b.data.encode()) ?? b.data.encode()}\n"), 0o600u32))? }
+
+/// Writes down that a step begins or ends. It stands on the disk before the first change of that step.
+fn Book.step(mut b: Book, name: str, state: str = "running", message: str = "") needs { Machine } fails { Halt } {
+    let steps: Vec<std.json.Value> = []
+    for s in hermes.core.items_at(b.data, "steps") { steps.push(if hermes.core.text_or(s, "name", "") == name { hermes.config.with_field(s, "state", .Str(state.clone())) } else { s.clone() }) }
+    b.set("steps", hermes.core.list(move steps))
+    if state == "running" {
+        b.set("step", .Str(name.clone()))
+        if b.word("kind") == "apply" && (b.get("entered").is_null() || !b.entered(name)) {
+            let entered = hermes.core.items_at(b.data, "entered")
+            entered.push(.Str(name.clone()))
+            b.set("entered", hermes.core.list(move entered))
+        }
+    }
+    if !message.is_empty() { b.set("message", .Str(message.clone())) }
+    b.save()?
+}
+
+fn seconds_now() -> f64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_f64() / 1000.0 }
+
+/// The digest of a file: empty when it is not there.
+priv fn digest_of(path: str) -> str needs { std.sys.Fs } {
+    if !exists(path) { return "" }
+    std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(path) catch { _ => return "unreadable" }))
+}
+priv fn digest_word(d: str) -> std.json.Value { if d.is_empty() { .Null } else { .Str(d.clone()) } }
+
+fn Book.backup(b: Book, key: str) -> str { b.part("backups", key).as_str() ?? "" }
+
+/// What a file was before the move. `.None`: its copy is gone or cannot be read.
+fn Book.before(b: Book, key: str) -> Option<str> needs { std.sys.Fs } {
+    let copy = b.backup(key)
+    if copy.is_empty() { return .Some("") }
+    let d = digest_of(copy)
+    if d.is_empty() || d == "unreadable" { .None } else { .Some(d) }
+}
+
+/// The record of a home, nothing when there is none, or why it cannot be trusted.
+fn read_record(home: str) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs } {
+    let path = "$home/$RECORD"
+    if !exists(path) { return .Ok(.None) }
+    let v = std.json.Value.parse(hermes.config.read_regular(path) ?? "") ?? .Null
+    if !v.is_object() { return .Err("$path exists but cannot be read as a migration record") }
+    let state = hermes.core.text_or(v, "state", "")
+    if !["running", "failed", "done", "rolled_back", "restored"].any({ name => name == state }) { return .Err("$path has an unrecognized migration state") }
+    let missing = ["state", "steps", "old_backend", "gateway", "backups", "dial"].to_vec().filter({ key => hermes.core.at(v, key) is .None })
+    if !missing.is_empty() { return .Err("$path is missing ${std.text.join(missing, ", ")}") }
+    .Ok(.Some(v))
+}
+
+fn is_open(v: std.json.Value) -> bool { let state = hermes.core.text_or(v, "state", ""); state == "running" || state == "failed" }
+
+/// Whether the run that wrote a record still works: its process, or where nobody can tell, the lock it holds.
+fn is_live(home: str, v: std.json.Value) -> bool needs { std.sys.Fs } {
+    if hermes.core.text_or(v, "state", "") != "running" { return false }
+    let pid = hermes.core.uint_at(v, "pid") ?? 0
+    if pid > 1 && hermes.gateway.start_time(pid) is .Some(born) { return hermes.core.uint_at(v, "pid_start_time") == .Some(born) }
+    if std.os.macos() { is_held(home) } else { false }
+}
+
+priv fn is_held(home: str) -> bool needs { std.sys.Fs } {
+    let path = "$home/$STORE/run.lock"
+    if !exists(path) { return false }
+    match (try std.sys.Fs.with_lock(path, .ExclusiveNonBlocking) { true }) { .Ok(_) => false, .Err(e) => e.kind is .WouldBlock }
+}
+
+/// Files that hold secrets and that no run needs any more.
+priv fn sweep(home: str, all: bool) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree("$home/$STORE/stage") ?? ()
+    if all { for (_, name) in LAUNCHER_FILES { std.sys.Fs.remove("$home/$STORE/$name") ?? () } }
+}
+
+// --- the record of a new move ---
+
+/// Writes the copies and the record. Nothing outside of the record has changed when this returns.
+priv fn begin(m: Move) -> Book needs { Machine, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { Halt } {
+    let home = m.home.clone()
+    let old = m.old ?? fail Halt { why: "there is no old backend" }
+    hermes.config.make_spill_dir("$home/$STORE") catch { e => fail Halt { why: e.message.clone(), is_clean: true } }
+    sweep(home, true)
+    std.sys.Fs.remove("$home/$STORE/$REFUSED") ?? ()
+    let copies = hermes.core.Obj.new()
+    for (key, name, copy) in MOVED_FILES {
+        let path = "$home/$name"
+        if !exists(path) { copies.null(key); copies.null("${key}_mode"); continue }
+        let data = std.sys.Fs.read(path) catch { e => fail Halt { why: "cannot read $path: ${e.kind}", is_clean: true } }
+        must(Machine.put("$home/$STORE/$copy", data, 0o600u32))?
+        copies.text(key, "$home/$STORE/$copy")
+        copies.uint("${key}_mode", match (try std.sys.Fs.lstat(path)) { .Ok(st) => (st.mode & 0o777u16).to_u64(), .Err(_) => 0o600u64 })
+    }
+    if old.kind == "manual" {
+        must(Machine.put("$home/$STORE/${LAUNCHER_FILES[0].1}", std.bytes.of_str(hermes.core.list(words_of(m.argv)).encode()), 0o600u32))?
+        copies.text("launcher_argv", "$home/$STORE/${LAUNCHER_FILES[0].1}")
+        let env = hermes.core.Obj.new()
+        for (name, value) in m.env ?? [] { env.text(name, value) }
+        must(Machine.put("$home/$STORE/${LAUNCHER_FILES[1].1}", std.bytes.of_str(hermes.core.Obj.encode(move env)), 0o600u32))?
+        copies.text("launcher_env", "$home/$STORE/${LAUNCHER_FILES[1].1}")
+    }
+    let (from, to) = (m.from.clone() ?? ("", 0u16), m.to.clone() ?? ("", 0u16))
+    let dial = hermes.core.Obj.new()
+    dial.text("host", dialled(from.0))
+    dial.text("old_host", dialled(from.0))
+    dial.list("verify_hosts", [std.json.Value.Str(dialled(to.0))])
+    dial.uint("old_port", from.1.to_u64())
+    dial.uint("new_port", to.1.to_u64())
+    let me = std.sys.Process.pid().to_u64()
+    let o = hermes.core.Obj.new()
+    o.uint("version", 1)
+    for (key, value) in [("kind", "apply"), ("state", "running"), ("step", "manifest"), ("message", ""), ("home", home.clone()), ("old_address", address(from.0, from.1)), ("new_address", address(to.0, to.1))] { o.text(key, value) }
+    o.list("steps", MOVE_STEPS.to_vec().map({ name =>
+        let s = hermes.core.Obj.new()
+        s.text("name", name)
+        s.text("state", if name == "preflight" { "done" } else { "pending" })
+        s.done()
+    }))
+    o.list("entered", [])
+    o.put("dial", dial.done())
+    o.float("started_at", seconds_now())
+    o.null("finished_at")
+    o.uint("pid", me)
+    if hermes.gateway.start_time(me) is .Some(born) { o.uint("pid_start_time", born) } else { o.null("pid_start_time") }
+    o.put("backups", copies.done())
+    o.put("old_backend", old.json())
+    o.flag("old_backend_enabled", old.kind != "systemd" || old.state.starts_with("enabled"))
+    o.put("gateway", m.gate.json())
+    if m.linger is .Some(on) { o.flag("linger", on) } else { o.null("linger") }
+    o.put("webapp_before", hermes.config.value_at(yaml_file("$home/config.yaml") ?? .Null, "webapp") ?? .Null)
+    o.put("auth_before", match m.auth { .Some(way) => way.json(), .None => std.json.Value.Null })
+    o.list("copied_env_keys", words_of(m.carry.map({ pair => pair.0.clone() })))
+    Book { home, hermes: m.hermes.clone(), data: o.done() }
+}
+
+/// Why a backend nobody looks after could not be started again as it ran.
+fn Book.cannot_revive(b: Book) -> str needs { std.sys.Fs } {
+    let old = b.old()
+    if old.kind != "manual" { return "" }
+    let argv = b.launcher_argv()
+    if argv.is_empty() { return "the old backend's recorded command line is missing or unreadable" }
+    if old.cwd.is_empty() { return "the old backend's working directory could not be read" }
+    if old.cwd.ends_with(" (deleted)") || !directory(old.cwd) { return "the old backend's working directory ${old.cwd} no longer exists or cannot be entered" }
+    let env = b.launcher_env()
+    if env.is_empty() { return "the old backend's recorded environment is missing or unreadable" }
+    if !argv[0].contains("/") && found_in(argv[0], named_in(env, "PATH") ?? "").is_empty() { return "the old backend's program ${shell_word(argv[0])} is not on the PATH it was started with" }
+    ""
+}
+
+priv fn found_in(name: str, path: str) -> str needs { std.sys.Fs } {
+    for dir in path.split(":") { if dir.starts_with("/") && exists("$dir/$name") && !directory("$dir/$name") { return "$dir/$name" } }
+    ""
+}
+
+priv fn Book.launcher_argv(b: Book) -> Vec<str> needs { std.sys.Fs } {
+    let v = std.json.Value.parse(hermes.config.read_regular(b.backup("launcher_argv")) ?? return []) ?? return []
+    let o = hermes.core.Obj.new()
+    o.put("argv", v)
+    hermes.core.items_at(o.done(), "argv").map({ w => (w.as_str() ?? "").clone() })
+}
+
+priv fn Book.launcher_env(b: Book) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let v = std.json.Value.parse(hermes.config.read_regular(b.backup("launcher_env")) ?? return []) ?? return []
+    hermes.config.key_names(v).map({ name => (name.clone(), hermes.core.text_or(v, name, "")) })
+}
+
+/// The command line with the profile of this home in front of its verb, so a profile somebody chose since does not count.
+fn with_profile(argv: Vec<str>, home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let verb = serving_word(argv)
+    let name = hermes.config.profile_of(home) ?? return argv.clone()
+    if verb.is_empty() || argv.any({ w => w == "-p" || w == "--profile" || w.starts_with("--profile=") }) { return argv.clone() }
+    let (out, is_done) = (Vec.new<str>(), false)
+    for w in argv {
+        if !is_done && w == verb { out.push("-p"); out.push(name.clone()); is_done = true }
+        out.push(w.clone())
+    }
+    out
+}
+
+// --- the steps ---
+
+priv fn said(ok: str) needs { std.sys.Stdio } { say("  ✓ $ok") }
+
+/// The new text of both files, made on copies: the files of the home are replaced whole or not at all.
+priv fn staged(m: Move) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs, std.sys.Env } fails { Halt } {
+    let stage = "${m.home}/$STORE/stage"
+    sweep(m.home, false)
+    hermes.config.make_spill_dir(stage) catch { e => fail Halt { why: e.message.clone(), is_clean: true } }
+    defer sweep(m.home, false)
+    for name in ["config.yaml", ".env"] {
+        if !exists("${m.home}/$name") { continue }
+        let data = std.sys.Fs.read("${m.home}/$name") catch { e => fail Halt { why: "cannot read ${m.home}/$name: ${e.kind}", is_clean: true } }
+        hermes.config.write_private("$stage/$name", data) catch { e => fail Halt { why: "cannot write $stage/$name: ${e.kind}", is_clean: true } }
+    }
+    let out: Vec<(str, Vec<u8>)> = []
+    if !m.carry.is_empty() {
+        for (name, value) in m.carry {
+            let note = hermes.config.save_env(stage, name, value) catch { e => fail Halt { why: "$name cannot be written to the .env: ${e.message}", is_clean: true } }
+            if note.is_some() || named_in(env_file("$stage/.env"), name) != .Some(value.clone()) { fail Halt { why: "$name holds characters the .env cannot keep as they are. Put it into ${m.home}/.env yourself, then run this again", is_clean: true } }
+        }
+        out.push((".env", std.sys.Fs.read("$stage/.env") catch { e => fail Halt { why: "cannot read $stage/.env: ${e.kind}", is_clean: true } }))
+    }
+    let pins = hermes.config.pinned_keys()
+    let changes: Vec<(str, Option<std.json.Value>)> = []
+    for (key, value) in m.writes() { if !pins.contains(key) { changes.push((key.clone(), .Some(value.clone()))) } }
+    if changes.is_empty() { return out }
+    hermes.config.change_settings(stage, changes) catch { e => fail Halt { why: "config.yaml cannot be changed: ${e.message}", is_clean: true } }
+    let after = yaml_file("$stage/config.yaml") ?? .Null
+    for (key, value) in changes { if hermes.config.value_at(after, key) != value { fail Halt { why: "config.yaml would not hold $key as the move sets it", is_clean: true } } }
+    out.push(("config.yaml", std.sys.Fs.read("$stage/config.yaml") catch { e => fail Halt { why: "cannot read $stage/config.yaml: ${e.kind}", is_clean: true } }))
+    out
+}
+
+/// Replaces a file, only while it is what was copied.
+priv fn Book.replace(mut b: Book, key: str, name: str, data: Vec<u8>, is_first: bool) needs { Machine, std.sys.Fs, std.sys.Env } fails { Halt } {
+    let path = "${b.home}/$name"
+    let before = b.before(key) ?? fail Halt { why: "the copy of $name cannot be read", is_clean: is_first }
+    let mode = if key == "env" { 0o600u32 } else { (b.part("backups", "config_mode").as_u64() ?? 0o600).to_u32() }
+    let done: Result<(), str> = try {
+        hermes.config.with_file_lock(path) { if digest_of(path) == before { Machine.put(path, data, mode) } else { Result<(), str>.Err("$path changed after it was copied; your edit was kept") } }?
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot lock $path: $kind"),
+        hermes.config.ConfigError { message, .. } => .Err(message.clone()),
+    }
+    if done is .Err(why) {
+        // Not ours, so nothing of it is taken back.
+        if digest_of(path) != std.enc.hex_str(std.crypto.sha256(data)) { b.set_part("files_after_apply", name, digest_word(before)) }
+        fail Halt { why: why.clone(), is_clean: is_first }
+    }
+}
+
+priv fn Book.write_config(mut b: Book, m: Move) needs { Machine, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Halt } {
+    b.step("write_config")?
+    let files = staged(m)?
+    // What the files will be stands in the record first: a run that ends right behind the change still knows its own.
+    for (key, name, _) in MOVED_FILES { b.set_part("files_after_apply", name, digest_word(b.before(key) ?? "")) }
+    for (name, data) in files { b.set_part("files_after_apply", name, .Str(std.enc.hex_str(std.crypto.sha256(data)))) }
+    for (key, value) in m.writes() { b.set_part("config_values", key, value) }
+    for (name, value) in m.carry { b.set_part("env_digests", name, .Str(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(value))))) }
+    b.save()?
+    let is_first = true
+    for (key, name, _) in MOVED_FILES { for (file, data) in files { if file == name { b.replace(key, name, data, is_first)?; is_first = false } } }
+    if !m.carry.is_empty() { said(".env: ${std.text.join(m.carry.map({ pair => pair.0.clone() }), ", ")} (mode 600; values not shown)") }
+    said("config.yaml: ${std.text.join(m.writes().map({ w => w.0.clone() }), ", ")}")
+    b.step("write_config", "done")?
+}
+
+/// Something only the user may allow that began after the plan was made, or a backend that is another one by now.
+priv fn Book.began_since(b: Book, m: Move, force: bool) -> str needs { Machine, std.sys.Fs } {
+    let old = b.old()
+    let now = Machine.stand(old)
+    let pid = if old.kind == "manual" { now.pid } else if now.active { now.pid } else { 0 }
+    let born: Option<u64> = if pid > 0 { (Machine.program(pid) ?? Program {}).start } else { .None }
+    let was = if old.was_active { old.pid } else { 0 }
+    if pid != was || (was > 0 && born != old.start) {
+        return "the old backend changed since the check (it was ${if was > 0 { "pid $was" } else { "not running" }} at the check and is ${if pid > 0 { "pid $pid" } else { "not running" }} now), so the stop would reach a process the checks never saw. The old backend has not been stopped; run this command again."
+    }
+    let g = Machine.gate(b.home)
+    let stray: Option<Stray> = if g.active { .None } else if g.pid is .Some(n) { .Some(stray_of(b.home, n)) } else { .None }
+    if stray is .Some(s) && !s.system_unit.is_empty() { return "This home's gateway runs as the systemd system unit ${s.system_unit} (pid ${s.pid}), and this command changes no system unit, so it was not stopped. The old backend has not been stopped." }
+    if force { return "" }
+    if was > 0 {
+        let (turns, files) = turns_of(b.home, was)
+        if turns_say(turns, why_unclear(was, files, false)) is .Some((blocker, _)) { return "$blocker The old backend has not been stopped." }
+    }
+    let s = stray ?? return ""
+    if s.is_idle() { return "" }
+    if m.stray is .Some(seen) && seen.pid == s.pid { return "${if s.work is .None { "A chat whose state cannot be read" } else { s.runs() }} started on this home's gateway after the check (pid ${s.pid}); wait for it to finish, or re-run with --force-interrupt. The old backend has not been stopped." }
+    "A gateway for this home started outside its service after the check (pid ${s.pid}); re-run with --force-interrupt to let the move stop it. The old backend has not been stopped."
+}
+
+priv fn Book.retire_old(mut b: Book, m: Move, force: bool) needs { Machine, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Halt } {
+    let old = b.old()
+    let why = b.began_since(m, force)
+    if !why.is_empty() { fail Halt { why } }
+    b.set("old_backend_stopped", .Null)
+    b.set("old_backend_disabled", .Bool(false))
+    b.step("stop_old_backend")?
+    if old.was_active || old.kind == "launchd" { must(Machine.old("stop", old))? }
+    b.set("old_backend_stopped", .Bool(true))
+    b.set("old_backend_disabled", .Str("disabling"))
+    b.save()?
+    if old.kind == "launchd" || old.state.starts_with("enabled") { must(Machine.old("disable", old))? }
+    if old.kind == "launchd" { must(Machine.rename(old.path, "${old.path}.disabled"))? }
+    b.set("old_backend_disabled", .Bool(true))
+    let guard = guard_path(old)
+    if !guard.is_empty() { b.set("old_unit_dropin", .Str(guard.clone())) }
+    b.save()?
+    if !guard.is_empty() {
+        must(Machine.put(guard, std.bytes.of_str(GUARD_TEXT), 0o644u32))?
+        must(Machine.old("reload", old))?
+    }
+    let (host, port) = b.old_place()
+    if old.was_active && !waits(PORT_S, { => !Machine.listens(host, port) }) { fail Halt { why: "port $port is still held after the old backend stopped" } }
+    said("old backend stopped${if old.kind == "manual" { "" } else { " and disabled (unit file kept)" }}")
+    if !guard.is_empty() { said("started by hand it exits once and stays down: $guard") }
+    let g = Machine.gate(b.home)
+    if !g.active && g.pid is .Some(pid) {
+        let s = stray_of(b.home, pid)
+        if !s.system_unit.is_empty() { fail Halt { why: "this home's gateway runs as the systemd system unit ${s.system_unit} (pid $pid), so it was not stopped" } }
+        if !force && !s.is_idle() { fail Halt { why: "${if s.ends_itself { "${if s.work is .None { "a chat whose state cannot be read" } else { s.runs() }} started on this home's gateway outside its service (pid $pid)" } else { "a gateway for this home started outside its service (pid $pid)" }} while the old backend was being stopped, so that gateway was not stopped" } }
+        b.set_part("stopped_gateway", "pid", std.json.Value.from_u64(pid))
+        b.save()?
+        must(Machine.end(b.home, pid))?
+        said("stopped the gateway running outside its service (pid $pid)")
+    }
+    b.step("stop_old_backend", "done")?
+}
+
+priv fn Book.old_place(b: Book) -> (str, u16) {
+    let host = b.part("dial", "old_host").as_str() ?? b.part("dial", "host").as_str() ?? "127.0.0.1"
+    (host.clone(), (b.part("dial", "old_port").as_u64() ?? 0).to_u16())
+}
+
+priv fn Book.new_place(b: Book) -> (str, u16) {
+    let hosts = hermes.core.items_at(b.get("dial"), "verify_hosts")
+    let host = if hosts.is_empty() { b.part("dial", "host").as_str() ?? "127.0.0.1" } else { hosts[0].as_str() ?? "127.0.0.1" }
+    (host.clone(), (b.part("dial", "new_port").as_u64() ?? 0).to_u16())
+}
+
+@inline
+priv fn waits(seconds: u64, is_there: || -> bool) -> bool needs { Machine } {
+    let end = Machine.clock() + seconds * 1000
+    let is_done = false
+    while !is_done && Machine.clock() <= end {
+        is_done = is_there()
+        if !is_done { Machine.pause(500) }
+    }
+    is_done
+}
+
+/// What is still missing until the gateway serves the address as the old backend did; empty when nothing is.
+priv fn Book.not_serving(b: Book) -> str needs { Machine, std.sys.Fs } {
+    let (host, port) = b.new_place()
+    let at = address(host, port)
+    let pid = Machine.gate(b.home).pid ?? return "no gateway of this home is running"
+    let note = hermes.config.read_json("${b.home}/${hermes.core.PORCH_NOTE}")
+    if hermes.core.uint_at(note, "pid") != .Some(pid) { return "the gateway (pid $pid) does not serve the Webapp" }
+    let state = hermes.core.text_or(note, "state", "")
+    if state != "serving" { return "the gateway's Webapp is $state${match hermes.core.text_or(note, "reason", "") { "" => "", why => ": $why" }}" }
+    if hermes.core.uint_at(note, "port") != .Some(port.to_u64()) { return "the gateway's Webapp listens on another port" }
+    let status = Machine.page(host, port, "/api/status") ?? return "no HTTP 200 on $at/api/status"
+    if status.status != 200 { return "no HTTP 200 on $at/api/status" }
+    let v = std.json.Value.parse(status.body) ?? .Null
+    let gateway = hermes.core.text_or(v, "gateway_state", "")
+    if gateway != "running" && gateway != "degraded" { return "$at/api/status says gateway_state='$gateway'" }
+    if b.old().mode != "serve" {
+        let page = Machine.page(host, port, "/") ?? return "GET http://$at/ failed"
+        let is_sign_in = [302u64, 303, 307].any({ code => page.status == code }) && page.head.contains("/login")
+        if !is_sign_in && !(page.status == 200 && page.body.contains("<script")) { return "GET http://$at/ answered ${page.status}, not the Webapp page" }
+    }
+    let way = b.get("auth_before")
+    if hermes.core.flag_at(way, "auth_required") != .Some(true) { return "" }
+    if hermes.core.flag_at(v, "auth_required") != .Some(true) { return "sign-in was required before and is not now" }
+    let now = provider_names(hermes.core.items_at(v, "auth_providers"))
+    let lost = provider_names(hermes.core.items_at(way, "providers")).filter({ name => !now.contains(name) })
+    if lost.is_empty() { "" } else { "sign-in provider(s) ${std.text.join(lost, ", ")} are no longer listed" }
+}
+
+/// Every change, in its order. Returns when the old backend stopped to answer.
+priv fn Book.changes(mut b: Book, m: Move, force: bool) -> u64 needs { Machine, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Halt } {
+    b.step("manifest", "done")?
+    // The Webapp is part of this program.
+    b.step("webapp_bundle")?
+    b.step("webapp_bundle", "done")?
+    b.write_config(m)?
+    b.step("gateway_service")?
+    if !m.gate.installed { must(Machine.serve(b.home, "install"))? } else if !m.gate.enabled { must(Machine.serve(b.home, "enable"))? }
+    said("the gateway is installed and enabled as a user service")
+    b.step("gateway_service", "done")?
+    let since = Machine.clock()
+    b.retire_old(m, force)?
+    b.step("start_gateway")?
+    let before = if m.gate.active { Machine.gate(b.home).pid ?? m.gate.pid ?? 0 } else { 0 }
+    must(Machine.serve(b.home, if m.gate.active { "restart" } else { "start" }))?
+    let home = b.home.clone()
+    if before > 0 && !waits(HANDOFF_S, { => is_another(home, before) }) { say("⚠ gateway PID $before did not hand over within ${HANDOFF_S}s — verifying anyway") }
+    b.step("start_gateway", "done")?
+    b.step("verify")?
+    let why = ""
+    let end = Machine.clock() + VERIFY_S * 1000
+    loop {
+        why = b.not_serving()
+        if why.is_empty() { break }
+        // A gateway that says why it cannot serve will not serve by waiting.
+        if Machine.clock() > end || why.contains("Webapp is unavailable") || why.contains("Webapp is off") { fail Halt { why: "verification failed: $why" } }
+        Machine.pause(500)
+    }
+    b.step("verify", "done")?
+    since
+}
+
+priv fn is_another(home: str, before: u64) -> bool needs { Machine } { match Machine.gate(home).pid { .Some(pid) => pid != before, .None => false } }
+
+/// The move with everything around it: the record, the steps, and the way back when one fails.
+fn apply_move(m: Move, force: bool, is_detached: bool) -> u8 needs { Machine, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let b = begin(m) catch { e => { sweep(m.home, true); return refuse_run(m.home, "apply", e.why, 3, [], is_detached) } }
+    let missing = b.cannot_revive()
+    if !missing.is_empty() {
+        sweep(m.home, true)
+        return refuse_run(m.home, "apply", "$missing, so a rollback could not start it again as it ran. Start the old backend so that it can be (an absolute command, from a folder that exists), then run this again", 3, [], is_detached)
+    }
+    b.save() catch { e => { sweep(m.home, true); return refuse_run(m.home, "apply", e.why, 3, [], is_detached) } }
+    said("recorded the current state in ${m.home}/$RECORD")
+    let since = b.changes(m, force) catch { e => return b.give_up(e) }
+    let gap = (Machine.clock() - since).to_f64() / 1000.0
+    let linger = Machine.lingers()
+    b.set("linger_after", match linger { .Some(on) => std.json.Value.Bool(on), .None => std.json.Value.Null })
+    b.set("outage_seconds", std.json.Value.from_f64(gap))
+    // A move that could not be written down as done would be taken back by the next run anyway.
+    b.finish("done", "migrated: the gateway serves ${b.word("new_address")}") catch { e => return b.give_up(e) }
+    say("\n✓ Migrated: the gateway's Webapp now serves ${b.word("new_address")} (old address unavailable for ${std.text.fmt_f64_fixed(gap, 1)}s).")
+    say(if m.gate.kind == "launchd" { "  The gateway is a launchd agent of this user: like the old backend, it starts when you log in." } else {
+        match linger {
+            .Some(true) => "  Lingering is on: the gateway starts at boot without anyone logging in.",
+            .Some(false) => "  ⚠ Lingering is OFF: the gateway (like the old backend) starts only when you log in. To serve after a reboot without a login run: sudo loginctl enable-linger ${account_name()}",
+            .None => "  Lingering state unknown on this host.",
+        }
+    })
+    say("  Sign in again once in each browser/app (new cookies). Undo with: ${m.hermes} gateway migrate --backends --restore")
+    0
+}
+
+/// A step failed: everything goes back.
+priv fn Book.give_up(mut b: Book, e: Halt) -> u8 needs { Machine, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let step = b.word("step")
+    b.set("state", .Str("running"))
+    // The step is written down as the one that failed when the disk takes it; the way back does not depend on it.
+    let _ = try b.step(step, "failed", "$step failed: ${e.why}")
+    say("  ✗ $step failed: ${e.why}")
+    say("  ↩ Rolling back...")
+    let code = b.undo("$step failed: ${e.why}", "rolled_back")
+    if !e.is_clean || code != 4 { return code }
+    say("✗ Nothing changed: ${e.why}. Run the migration again once that is as you want it.")
+    3
+}
+
+priv fn Book.finish(mut b: Book, state: str, message: str) needs { Machine, std.sys.Clock } fails { Halt } {
+    b.set("state", .Str(state.clone()))
+    b.set("message", .Str(message.clone()))
+    b.set("finished_at", std.json.Value.from_f64(seconds_now()))
+    b.save()?
+}
+
+// --- the way back ---
+
+/// Puts one file back. What the user changed since stays: then only what the move itself wrote is taken out.
+priv fn Book.put_back(b: Book, key: str, name: str) -> Result<(), str> needs { Machine, std.sys.Fs, std.sys.Env } {
+    let path = "${b.home}/$name"
+    let before = b.before(key) ?? return .Err("the backup of $name (${b.backup(key)}) is missing or cannot be read, so $path was left as it is")
+    let now = digest_of(path)
+    if now == "unreadable" { return .Err("$path cannot be read, so it was left as it is") }
+    if now == before { return .Ok(()) }
+    let written = b.part("files_after_apply", name)
+    let ours = written.as_str() ?? ""
+    // Nothing of this file was written, so what it is now is the user's.
+    if b.get("files_after_apply").is_null() || (ours == before) { return .Ok(()) }
+    if now.is_empty() || now == ours || (key == "config" && now == (b.get("gateway_config_write").as_str() ?? "")) {
+        if before.is_empty() { return Machine.erase(path) }
+        let data = std.sys.Fs.read(b.backup(key)) catch { e => return .Err("the backup of $name cannot be read: ${e.kind}") }
+        return Machine.put(path, data, (b.part("backups", "${key}_mode").as_u64() ?? 0o600).to_u32())
+    }
+    if key == "env" { b.take_out_env(path) } else { b.take_out_settings(path) }
+}
+
+/// A copy of one file of the home to work on, in a folder that looks like a home. What comes of it replaces the file whole.
+priv fn Book.copied(b: Book, name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let stage = "${b.home}/$STORE/stage"
+    sweep(b.home, false)
+    hermes.config.make_spill_dir(stage) catch { e => return .Err(e.message.clone()) }
+    let data = std.sys.Fs.read("${b.home}/$name") catch { e => return .Err("cannot read ${b.home}/$name: ${e.kind}") }
+    hermes.config.write_private("$stage/$name", data) catch { e => return .Err("cannot write $stage/$name: ${e.kind}") }
+    .Ok(stage)
+}
+
+priv fn Book.taken_over(b: Book, name: str) -> Result<(), str> needs { Machine, std.sys.Fs } {
+    defer sweep(b.home, false)
+    let path = "${b.home}/$name"
+    let mode: u32 = match (try std.sys.Fs.lstat(path)) { .Ok(st) => (st.mode & 0o777u16).to_u32(), .Err(_) => 0o600u32 }
+    Machine.put(path, std.sys.Fs.read("${b.home}/$STORE/stage/$name") catch { e => return .Err("cannot read the changed copy of $path: ${e.kind}") }, mode)
+}
+
+priv fn Book.take_out_settings(b: Book, path: str) -> Result<(), str> needs { Machine, std.sys.Fs, std.sys.Env } {
+    let now = hermes.config.parse_yaml(hermes.config.read_regular(path) ?? "") catch { e => return .Err("$path cannot be read as settings (${e.message}), so it was left as it is") }
+    let copy = b.backup("config")
+    let was: std.json.Value = if copy.is_empty() { .Null } else { hermes.config.parse_yaml(hermes.config.read_regular(copy) ?? "") ?? .Null }
+    let wrote: Vec<(str, std.json.Value)> = []
+    let known = b.get("config_values")
+    for key in hermes.config.key_names(known) { wrote.push((key.clone(), hermes.core.at(known, key) ?? .Null)) }
+    if wrote.is_empty() && parted(b.word("new_address")) is .Some((host, port)) { wrote = [("webapp.enabled", std.json.Value.Bool(true)), ("webapp.host", std.json.Value.Str(host)), ("webapp.port", std.json.Value.from_u64(port.to_u64()))] }
+    let changes: Vec<(str, Option<std.json.Value>)> = []
+    for (key, value) in wrote {
+        if hermes.config.value_at(now, key) != .Some(value.clone()) { continue }
+        let old = hermes.config.value_at(was, key)
+        if old != .Some(value.clone()) { changes.push((key.clone(), old)) }
+    }
+    if changes.is_empty() { return .Ok(()) }
+    // A block that only the move made goes as a whole.
+    let block = hermes.core.at(now, "webapp") ?? .Null
+    if hermes.core.at(was, "webapp") is .None && changes.len() == hermes.config.key_names(block).len() { changes = [("webapp", Option<std.json.Value>.None)] }
+    let stage = b.copied("config.yaml")?
+    hermes.config.change_settings(stage, changes) catch { e => return .Err(e.message.clone()) }
+    b.taken_over("config.yaml")
+}
+
+priv fn Book.take_out_env(b: Book, path: str) -> Result<(), str> needs { Machine, std.sys.Fs, std.sys.Env } {
+    let now = env_file(path)
+    let was = env_file(b.backup("env"))
+    let (stage, is_other) = (b.copied(".env")?, false)
+    for v in hermes.core.items_at(b.data, "copied_env_keys") {
+        let name = v.as_str() ?? continue
+        let value = named_in(now, name) ?? continue
+        // Without the digest nobody can tell whose value it is; then it stays.
+        if b.part("env_digests", name).as_str() != .Some(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(value)))) { continue }
+        let failed = match named_in(was, name) {
+            .Some(old) => (try hermes.config.save_env(stage, name, old)) is .Err(_),
+            .None => (try hermes.config.remove_env(stage, name)) is .Err(_),
+        }
+        if failed { return .Err("$name could not be taken out of $path") }
+        is_other = true
+    }
+    if is_other { b.taken_over(".env") } else { .Ok(()) }
+}
+
+/// `HOST:PORT` or `[HOST]:PORT`.
+priv fn parted(text: str) -> Option<(str, u16)> {
+    let at = text.rfind(":") ?? return .None
+    let port = std.num.parse_u64(text[at + 1..]) ?? return .None
+    let host = text[..at].clone()
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    if host.is_empty() || port == 0 || port > 65_535 { .None } else { .Some((host, port.to_u16())) }
+}
+
+/// What a way back could not do. `is_safe`: nothing of the gateway can still hold the address of the old backend.
+priv struct Tally { errors: Vec<str> = [], is_safe: bool = true }
+
+priv fn Tally.note(mut t: Tally, what: str, r: Result<(), str>, guards: bool = false) -> bool needs { std.sys.Stdio } {
+    match r {
+        .Ok(_) => { said(what); true },
+        .Err(why) => {
+            say("  ✗ $what: $why")
+            t.errors.push("$what: $why")
+            if guards { t.is_safe = false }
+            false
+        },
+    }
+}
+
+/// The steps of a `--restore` are written down; the way back after a failure keeps the steps of its move. What cannot be
+/// written down does not stop it.
+priv fn Book.phase(mut b: Book, before: str, name: str) needs { Machine } {
+    if b.word("kind") != "restore" { return }
+    if !before.is_empty() { let _ = try b.step(before, "done") }
+    let _ = try b.step(name)
+}
+
+/// Puts back everything a run may have changed and checks that the old backend answers. Can be called again after any end.
+fn Book.undo(mut b: Book, reason: str, goal: str) -> u8 needs { Machine, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    sweep(b.home, false)
+    let t = Tally {}
+    b.phase("", "stop_gateway")
+    let home = b.home.clone()
+    let was_up = b.part("gateway", "active") == .Bool(true)
+    if b.entered("start_gateway") && Machine.gate(home).is_up {
+        if t.note("stopped the gateway", Machine.serve(home, "stop"), true) && !waits(PORT_S, { => !Machine.gate(home).is_up }) { let _ = t.note("waited for the gateway to end", .Err("it still runs"), true) }
+    }
+    b.phase("stop_gateway", "restore_files")
+    if b.entered("write_config") {
+        for (key, name, _) in MOVED_FILES {
+            let ok = t.note("restored $name", b.put_back(key, name), true)
+            b.set_part("files_put_back", name, .Str(if ok { "restored" } else { "kept" }))
+        }
+    }
+    b.phase("restore_files", "restore_gateway_service")
+    b.undo_service(mut t, home, was_up)
+    b.phase("restore_gateway_service", "start_old_backend")
+    if b.entered("stop_old_backend") { b.undo_stop(mut t) }
+    b.phase("start_old_backend", "verify_old_backend")
+    let why = if t.is_safe { b.old_problem() } else { "" }
+    let at = b.word("old_address")
+    if !t.errors.is_empty() || !why.is_empty() {
+        let detail = std.text.join(t.errors, "; ")
+        if !why.is_empty() { detail = "$detail${if detail.is_empty() { "" } else { "; " }}old backend not verified: $why" }
+        if !b.entered("stop_old_backend") { detail = "$detail; the old backend was not stopped" }
+        if (try b.finish("failed", "$reason; rollback incomplete: $detail")) is .Err(e) { say("⚠ That could not be written down: ${e.why}") }
+        say("\n✗ Rollback incomplete ($detail). Run this again to try once more, or do this by hand:")
+        say(numbered(b.by_hand(), "  "))
+        return 5
+    }
+    let is_restore = b.word("kind") == "restore"
+    let steps: Vec<std.json.Value> = []
+    for s in hermes.core.items_at(b.data, "steps") {
+        let (name, state) = (hermes.core.text_or(s, "name", ""), hermes.core.text_or(s, "state", ""))
+        steps.push(if is_restore { hermes.config.with_field(s, "state", .Str("done")) } else if name != "preflight" && name != "manifest" && state != "pending" { hermes.config.with_field(s, "state", .Str("undone")) } else { s.clone() })
+    }
+    b.set("steps", hermes.core.list(move steps))
+    let word = if goal == "restored" { "restored" } else { "rolled back" }
+    if (try b.finish(goal, "$reason; $word, old backend verified on $at")) is .Err(e) {
+        say("\n✗ Everything is back, but that could not be written down (${e.why}). Run this again to close the record.")
+        return 5
+    }
+    // Only now nobody needs them any more.
+    sweep(home, true)
+    for (key, _) in LAUNCHER_FILES { if !b.part("backups", key).is_null() { b.set_part("backups", key, .Null) } }
+    let _ = try b.save()
+    say("\n↩ ${if goal == "restored" { "Restored" } else { "Rolled back" }}: the old backend answers on $at again ($reason).")
+    if b.part("stopped_gateway", "pid").as_u64() is .Some(pid) { say("  The gateway that ran outside its service (pid $pid) was stopped by the move; a chat window starts one again when it needs it, and one you started by hand you start again yourself.") }
+    if goal == "restored" { 0 } else { 4 }
+}
+
+priv fn Book.undo_service(mut b: Book, mut t: Tally, home: str, was_up: bool) needs { Machine, std.sys.Stdio } {
+    if b.entered("gateway_service") {
+        let g = Machine.gate(home)
+        if b.part("gateway", "installed") != .Bool(true) {
+            if g.installed { let _ = t.note("removed the gateway service (it was not installed before)", Machine.serve(home, "uninstall")) }
+        } else if b.part("gateway", "enabled") != .Bool(true) && g.enabled && g.kind != "launchd" { let _ = t.note("disabled the gateway service again", Machine.serve(home, "disable")) }
+        if b.get("linger") == .Bool(false) && Machine.lingers() == .Some(true) { let _ = t.note("turned lingering off again", Machine.serve(home, "no-linger")) }
+    }
+    if b.entered("start_gateway") && was_up && t.is_safe { let _ = t.note("started the gateway again (it was running before)", Machine.serve(home, "start")) }
+}
+
+priv fn Book.undo_stop(mut b: Book, mut t: Tally) needs { Machine, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let old = b.old()
+    let guard = b.word("old_unit_dropin")
+    if !guard.is_empty() {
+        // Read again in any case: a run may have ended between the two.
+        let gone: Result<(), str> = if exists(guard) { Machine.erase(guard) } else { .Ok(()) }
+        if t.note("removed the restart guard of the old unit", gone) { if Machine.old("reload", old) is .Err(why) { let _ = t.note("read the unit files again", .Err(why)) } }
+    }
+    if old.kind == "launchd" && exists("${old.path}.disabled") && !exists(old.path) { let _ = t.note("put the plist of the old backend back", Machine.rename("${old.path}.disabled", old.path)) }
+    if !t.is_safe {
+        let _ = t.note("started the old backend", .Err("the gateway may still hold its address, so it was not started beside it"))
+        return
+    }
+    let now = Machine.stand(old)
+    if b.get("old_backend_enabled") == .Bool(true) && b.get("old_backend_disabled") != .Bool(false) && (old.kind == "launchd" || (old.kind == "systemd" && now.state != old.state)) {
+        if t.note("re-enabled the old backend", Machine.old("enable", old)) { b.set("old_backend_disabled", .Bool(false)) }
+    }
+    if old.kind != "manual" {
+        let is_wanted = if old.kind == "launchd" { !now.loaded } else { old.was_active && !now.active }
+        if is_wanted { if t.note("started the old backend", Machine.old("start", old)) { b.set("old_backend_stopped", .Bool(false)) } }
+        return
+    }
+    if old.was_active { let _ = t.note("started the old backend", b.revive(old)) }
+}
+
+/// Starts a backend nobody looks after, never a second one: the recorded process, the one an earlier way back started, or
+/// any of this home on that port counts.
+priv fn Book.revive(mut b: Book, old: Old) -> Result<(), str> needs { Machine, std.sys.Fs, std.sys.Env } {
+    if Machine.stand(old).active { return .Ok(()) }
+    let again = b.get("old_backend_respawned")
+    let other = Old { kind: "manual", pid: hermes.core.uint_at(again, "pid") ?? 0, start: hermes.core.uint_at(again, "start_time") }
+    if Machine.stand(other).active { return .Ok(()) }
+    let (_, port) = b.old_place()
+    let pid: u64 = 0
+    for s in Machine.sides(b.home) { if s.pid > 0 && s.is_mine && kind_of(s) == "manual" && address_in(s.argv) is .Some((_, at)) && at == port { pid = s.pid } }
+    if pid == 0 {
+        if Machine.inside().starts_with(MOVE_UNIT) { return .Err("this background run is in ${Machine.inside()}, which stops what it starts when the run ends; start it again from a terminal, without --detach: ${b.hermes} gateway migrate --backends --restore") }
+        let missing = b.cannot_revive()
+        if !missing.is_empty() { return .Err(missing) }
+        let env = b.launcher_env()
+        let argv = with_profile(b.launcher_argv(), b.home)
+        if !argv[0].contains("/") { argv[0] = found_in(argv[0], named_in(env, "PATH") ?? "") }
+        pid = Machine.revive(b.home, old, argv, env.map({ pair => "${pair.0}=${pair.1}" }))?
+    }
+    b.set_part("old_backend_respawned", "pid", std.json.Value.from_u64(pid))
+    if (Machine.program(pid) ?? Program {}).start is .Some(born) { b.set_part("old_backend_respawned", "start_time", std.json.Value.from_u64(born)) }
+    let _ = try b.save()
+    .Ok(())
+}
+
+/// Why the old backend does not answer as before, after a while of waiting.
+priv fn Book.old_problem(b: Book) -> str needs { Machine, std.sys.Fs } {
+    let old = b.old()
+    if !old.was_active { return "" }
+    let (host, port) = b.old_place()
+    let at = address(host, port)
+    let why = ""
+    let end = Machine.clock() + BACK_S * 1000
+    loop {
+        why = if old.kind == "systemd" && !Machine.stand(old).active { "${old.unit} is not active" } else {
+            match health_at(host, port) { .None => "no HTTP 200 on $at/api/health", .Some(h) => if h.is_missing { "$at/api/health answered without a health result (401, 403 or 404), so it is not proven to be the old backend" } else { "" } }
+        }
+        if why.is_empty() || Machine.clock() > end { return why }
+        Machine.pause(500)
+    }
+}
+
+// --- by hand ---
+
+fn numbered(lines: Vec<str>, indent: str) -> str {
+    let out: Vec<str> = []
+    for i in 0..lines.len() { out.push("$indent${i + 1}. ${lines[i]}") }
+    std.text.join(out, "\n")
+}
+
+/// What finishes a way back by hand, from the record.
+fn Book.by_hand(b: Book) -> Vec<str> needs { std.sys.Fs } {
+    let (h, old) = (b.hermes.clone(), b.old())
+    let out: Vec<str> = ["$h gateway stop"]
+    for (key, name, _) in MOVED_FILES {
+        let (path, copy) = ("${b.home}/$name", b.backup(key))
+        let state = b.part("files_put_back", name)
+        out.push(if state == .Str("restored") { "$path was restored from its backup (nothing to do for it)" }
+            else if b.before(key) is .None { "the backup $copy of $name is missing or cannot be read: recover it, or put $path back as it was before the migration by hand, before you start the old backend" }
+            else if state == .Str("kept") { "keep $path as it is: merge the lines you need from ${if copy.is_empty() { "nothing (it did not exist before the migration)" } else { copy }} into it by hand before you start the old backend" }
+            else if copy.is_empty() { "rm $path" } else { "cp $copy $path${if key == "env" { " && chmod 600 $path" } else { "" }}" })
+    }
+    if b.part("gateway", "installed") != .Bool(true) { out.push("$h gateway uninstall") } else if b.part("gateway", "active") == .Bool(true) { out.push("$h gateway start") }
+    let guard = b.word("old_unit_dropin")
+    if !guard.is_empty() { out.push("rm -f $guard && systemctl --user daemon-reload") }
+    let at = b.word("old_address")
+    if b.entered("stop_old_backend") {
+        if old.kind == "systemd" {
+            if old.state.starts_with("enabled") { out.push("systemctl --user enable ${if old.state == "enabled-runtime" { "--runtime " } else { "" }}${old.unit}") }
+            if old.was_active { out.push("systemctl --user start ${old.unit}") }
+        } else if old.kind == "launchd" {
+            let words: Vec<str> = []
+            if exists("${old.path}.disabled") { words.push("mv ${shell_word("${old.path}.disabled")} ${shell_word(old.path)}") }
+            words.push("launchctl enable ${old.scope}/${old.unit}")
+            words.push("launchctl bootstrap ${old.scope} ${shell_word(old.path)}")
+            out.push(std.text.join(words, "; "))
+        } else { out.push("start the old backend again the way you started it before${if old.pid > 0 { " (it was pid ${old.pid})" } else { "" }}, so it serves $at again") }
+    }
+    out.push("# once the old backend is answering on $at again, run `$h gateway migrate --backends --restore` to check it and close the record (or move ${b.home}/$RECORD aside)")
+    out
+}

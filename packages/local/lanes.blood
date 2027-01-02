@@ -1,0 +1,162 @@
+/// One large file over several connections. Each takes the next piece nobody has and writes it where it belongs; what is
+/// on disk is written down every few seconds, so that an end at any moment costs little.
+namespace hermes.local
+
+priv const LANES: u64 = 8
+priv const SMALLEST: u64 = 1_048_576
+priv const LARGEST: u64 = 67_108_864
+priv const NOTE_MS: u64 = 5_000
+
+priv struct Lanes {
+    /// Pieces nobody took yet.
+    left: Vec<(u64, u64)>
+    /// What is on disk.
+    have: Vec<(u64, u64)>
+    /// Connections at work.
+    open: u64
+    is_over: bool = false
+    error: Option<Error> = .None
+    /// The server does not want so many at a time.
+    is_refused: bool = false
+}
+
+/// In order, without overlaps.
+fn merged(parts: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let all = parts.clone()
+    all.sort_by_key({ part => part.0 })
+    let out: Vec<(u64, u64)> = []
+    for (from, to) in all {
+        if from >= to { continue }
+        if !out.is_empty() && from <= out[out.len() - 1].1 { let last = out.len() - 1; out[last].1 = std.num.max(out[last].1, to) } else { out.push((from, to)) }
+    }
+    out
+}
+
+fn bytes_in(parts: Vec<(u64, u64)>) -> u64 {
+    let n: u64 = 0
+    for (from, to) in parts { n += to - from }
+    n
+}
+
+/// What is missing of `total` bytes, in pieces of a size that keeps every connection busy to the end.
+fn pieces_left(total: u64, have: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let size = std.num.min(std.num.max(total / LANES + 1, SMALLEST), LARGEST)
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    let ends = merged(have)
+    ends.push((total, total))
+    for (from, to) in ends {
+        while at < from && at < total { let end = std.num.min(at + size, from); out.push((at, end)); at = end }
+        at = std.num.max(at, to)
+    }
+    out
+}
+
+fn receive_wide(mut p: Partial, fd: std.os.Fd, url: str, tick: |u64, u64| -> bool) -> u64 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let have = p.pieces()
+    std.sys.Fs.truncate(fd, p.total) catch { _ => fail error("cannot write download") }
+    for count in [LANES, 1] {
+        let left = pieces_left(p.total, have)
+        let n = std.num.min(count, left.len())
+        let b = std.sync.Shared.new_mutex(Lanes { left, have: have.clone(), open: n })
+        defer std.sync.Shared.release_mutex(move b)
+        let goes_on = run_lanes(mut p, fd, url, n, b, tick)
+        have = b.with_mutex { mut l => l.have.clone() }
+        p.keep_pieces(fd, url, have)
+        if !goes_on { fail error(PAUSED) }
+        let (why, is_refused) = b.with_mutex { mut l => (l.error.clone(), l.is_refused) }
+        if why is .Some(e) { if is_refused && count > 1 { continue }; fail e.clone() }
+        if bytes_in(have) == p.total { return p.total }
+        fail Error { message: "incomplete download", transport: true }
+    }
+    fail Error { message: "incomplete download", transport: true }
+}
+
+/// Writes down what has arrived, after the bytes themselves are safe.
+fn Partial.keep_pieces(mut p: Partial, fd: std.os.Fd, url: str, have: Vec<(u64, u64)>) needs { std.sys.Fs, std.sys.Env } {
+    if (try std.sys.Fs.sync(fd, .Ordered)) is .Err(_) { return }
+    p.parts = .Some(have.clone())
+    note_partial(p, url)
+}
+
+/// False when `tick` wants a pause.
+priv fn run_lanes(mut p: Partial, fd: std.os.Fd, url: str, count: u64, b: std.sync.Shared<std.sync.Mutex<Lanes>>, tick: |u64, u64| -> bool) -> bool needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let (etag, total) = (p.etag.clone(), p.total)
+    scope {
+        let lanes = fork { work_lanes(fd, url, etag, total, count, b) }
+        let goes_on = watch_lanes(mut p, fd, url, b, tick)
+        lanes.join_ok()
+        goes_on
+    }
+}
+
+/// All connections, until the last one is done. (A function without a closure: the build refuses a `fork` in a loop beside one.)
+fn work_lanes(fd: std.os.Fd, url: str, etag: str, total: u64, count: u64, b: std.sync.Shared<std.sync.Mutex<Lanes>>) needs { http.Client, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let open = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..count { open.push_linear(fork { run_lane(fd, url, etag, total, b) }) }
+        Vec.drain_with(move open) { move t => t.join_ok() }
+    }
+}
+
+priv fn watch_lanes(mut p: Partial, fd: std.os.Fd, url: str, b: std.sync.Shared<std.sync.Mutex<Lanes>>, tick: |u64, u64| -> bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let (told, noted, goes_on) = (std.u64.MAX, std.sys.Clock.now(), true)
+    loop {
+        let (have, open) = b.with_mutex { mut l => (l.have.clone(), l.open) }
+        let done = bytes_in(have)
+        if done != told { told = done; goes_on = tick(done, p.total) }
+        // A cancelled task is not asked any more, and its sleep would be none.
+        if std.tasks.scope_cancelled() { goes_on = false }
+        if !goes_on { b.with_mutex { mut l => l.is_over = true }; return false }
+        if open == 0 { return true }
+        if std.sys.Clock.now() - noted > NOTE_MS * 1_000_000 { p.keep_pieces(fd, url, have); noted = std.sys.Clock.now() }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// One connection: piece after piece until none is left, somebody failed or the download is to stop.
+fn run_lane(fd: std.os.Fd, url: str, etag: str, total: u64, b: std.sync.Shared<std.sync.Mutex<Lanes>>) needs { http.Client, std.sys.Fs } {
+    loop {
+        let next: Option<(u64, u64)> = b.with_mutex { mut l => if l.is_over { .None } else { (try l.left.remove(0)).ok() } }
+        let (from, to) = next ?? break
+        if (try bring_piece(fd, url, etag, total, from, to, b)) is .Err(e) {
+            let is_refused = e.message == "download returned HTTP 403" || e.message == "download returned HTTP 404"
+            b.with_mutex { mut l => if l.error is .None { l.error = .Some(e.clone()); l.is_refused = is_refused }; l.is_over = true }
+            break
+        }
+    }
+    b.with_mutex { mut l => l.open -= 1 }
+}
+
+priv fn bring_piece(fd: std.os.Fd, url: str, etag: str, total: u64, from: u64, to: u64, b: std.sync.Shared<std.sync.Mutex<Lanes>>) needs { http.Client, std.sys.Fs } fails { Error } {
+    let at = hermes.net.parse(url) catch { _ => fail error("invalid download URL") }
+    if at.scheme is .Http && !loopback(at) { fail error("downloads require HTTPS") }
+    for _ in 0..6 {
+        let req = http.ClientRequest.get(http.url_text(at)).with_max_response_bytes(1 << 40).with_timeout(http.ClientTimeout { total_ms: 0, idle_ms: 60_000 })
+        for (name, value) in [("User-Agent", "hermes-local-runtime"), ("Accept-Encoding", "identity"), ("Range", "bytes=$from-${to - 1}"), ("If-Range", etag.clone())] { req = req.with_header(name, value) catch { _ => fail error("invalid request") } }
+        let response = http.Client.open(req) catch { _ => fail Error { message: "download failed", transport: true } }
+        let (status, headers, body) = http.OpenedResponse.into_parts(move response)
+        defer { http.Client.close_body(move body) ?? () }
+        if http.is_redirect(status) { at = redirected(at, headers)?; continue }
+        // All of it, or nothing at this place: the file is another one now.
+        if status == 200 || status == 416 { fail error(MOVED_ON) }
+        if status != 206 { fail Error { message: "download returned HTTP $status", transport: true } }
+        let (first, whole) = range_of(headers.get("Content-Range") ?? "") ?? fail error("incomplete download")
+        if first != from || whole != total || headers.get("ETag") != .Some(etag.clone()) { fail error(MOVED_ON) }
+        let place = from
+        loop {
+            if b.with_mutex({ mut l => l.is_over }) { return }
+            let chunk = http.Client.read_body(mut body, SMALLEST) catch { _ => fail Error { message: "download interrupted", transport: true } }
+            // More than was asked for would be written over the piece of another.
+            if place + chunk.data.len() > to { fail error(MOVED_ON) }
+            if !chunk.data.is_empty() { let _ = std.sys.Fs.write_at(fd, place, chunk.data) catch { _ => fail error("cannot write download") } }
+            let begin = place
+            place += chunk.data.len()
+            b.with_mutex { mut l => l.have.push((begin, place)); l.have = merged(l.have) }
+            if chunk.done { break }
+        }
+        if place != to { fail Error { message: "incomplete download", transport: true } }
+        return
+    }
+    fail error("too many redirects")
+}

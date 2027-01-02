@@ -1,5 +1,6 @@
-/// Model files of many gigabytes: fetched in one stream that can stop at any point and go on later, also after a
-/// restart. What has arrived waits in `cache/partials` under the root until the file is whole.
+/// Model files of many gigabytes: fetched over several connections where the server can, so that they can stop at any
+/// point and go on later, also after a restart. What has arrived waits in `cache/partials` under the root until the file
+/// is whole.
 namespace hermes.local
 
 /// What an interrupted download fails with. It is no fault: the same call goes on where it stopped.
@@ -8,16 +9,30 @@ pub const PAUSED: str = "download paused"
 pub fn Error.is_pause(e: Error) -> bool { e.message == PAUSED }
 
 /// The part of a file that is on disk, bound to the version of the file it came from.
-priv struct Partial { path: str, etag: str = "", total: u64 = 0 }
+struct Partial {
+    path: str
+    etag: str = ""
+    total: u64 = 0
+    /// Which bytes of the file are there, as `(first, behind the last)`, in order and apart from each other. `.None`: all
+    /// from the start to the end of the file on disk.
+    parts: Option<Vec<(u64, u64)>> = .None
+}
 
 priv fn partial_of(root: str, url: str) -> Partial {
     Partial { path: "$root/cache/partials/${std.enc.hex_str(std.crypto.sha256(url))}" }
 }
 
-priv fn Partial.read(mut p: Partial) needs { std.sys.Fs } {
+fn Partial.read(mut p: Partial) needs { std.sys.Fs } {
     let doc = hermes.config.read_json("${p.path}.json")
     p.etag = hermes.core.text_or(doc, "etag", "")
     p.total = hermes.core.uint_at(doc, "total") ?? 0
+    if hermes.core.at(doc, "ranges") is .None { return }
+    let parts: Vec<(u64, u64)> = []
+    for row in hermes.core.items_at(doc, "ranges") {
+        let (from, to) = (row.at_view(0), row.at_view(1))
+        if from is .Some(a) && to is .Some(b) { parts.push((a.as_u64() ?? 0, b.as_u64() ?? 0)) }
+    }
+    p.parts = .Some(merged(parts))
 }
 
 priv fn note_partial(p: Partial, url: str) needs { std.sys.Fs, std.sys.Env } {
@@ -25,14 +40,24 @@ priv fn note_partial(p: Partial, url: str) needs { std.sys.Fs, std.sys.Env } {
     doc.text("url", url)
     doc.text("etag", p.etag)
     doc.uint("total", p.total)
+    if p.parts is .Some(parts) { doc.list("ranges", parts.map({ part => hermes.core.list([std.json.Value.from_u64(part.0), std.json.Value.from_u64(part.1)]) })) }
     let _ = try hermes.config.write_json("${p.path}.json", doc.done())
 }
 
 /// How many bytes of a file have arrived. Without a strong tag nothing could prove that the rest belongs to them.
-priv fn Partial.arrived(p: Partial) -> u64 needs { std.sys.Fs } {
+fn Partial.arrived(p: Partial) -> u64 needs { std.sys.Fs } {
     if !is_strong(p.etag) || p.total == 0 { return 0 }
     let n = size_at("${p.path}.part")
-    if n > p.total { 0 } else { n }
+    // Written in pieces the file has its whole length from the start, with holes.
+    if n > p.total || p.parts.is_some() { 0 } else { n }
+}
+
+/// The same for a file that came in pieces.
+fn Partial.pieces(p: Partial) -> Vec<(u64, u64)> needs { std.sys.Fs } {
+    if !is_strong(p.etag) || p.total == 0 { return [] }
+    let size = size_at("${p.path}.part")
+    let parts = p.parts ?? return if size == 0 || size > p.total { [] } else { [(0, size)] }
+    if parts.any({ part => part.1 > size || part.1 > p.total }) { [] } else { parts.clone() }
 }
 
 priv fn is_strong(etag: str) -> bool { etag.len() > 2 && etag.starts_with("\"") }
@@ -47,7 +72,7 @@ priv fn range_of(header: str) -> Option<(u64, u64)> {
 
 /// Brings `url` to `dest` and answers its size. `tick` hears how much there is and how much there will be, 0 when the
 /// server does not say; answering `false` pauses.
-pub fn fetch(root: str, url: str, dest: str, tick: |u64, u64| -> bool) -> u64 needs { http.Client, std.sys.Fs, std.sys.Env } fails { Error } {
+pub fn fetch(root: str, url: str, dest: str, tick: |u64, u64| -> bool) -> u64 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let p = partial_of(root, url)
     std.sys.Fs.make_dir_all("$root/cache/partials") catch { _ => fail error("cannot write download") }
     std.sys.Fs.make_dir_all(std.path.parent(dest) ?? ".") catch { _ => fail error("cannot write download") }
@@ -60,13 +85,7 @@ pub fn fetch(root: str, url: str, dest: str, tick: |u64, u64| -> bool) -> u64 ne
         return size_at(dest)
     }
     p.read()
-    let have = p.arrived()
-    let first: Result<u64, Error> = try receive_rest(mut p, fd, url, have, tick)
-    let size = match first {
-        .Ok(n) => n,
-        // The server has another version of the file by now, or nothing after these bytes.
-        .Err(e) => if e.message == MOVED_ON { receive_rest(mut p, fd, url, 0, tick)? } else { fail e.clone() },
-    }
+    let size = receive_all(mut p, fd, url, tick)?
     std.sys.Fs.sync(fd, .Ordered) catch { _ => fail error("cannot write download") }
     std.sys.Fs.rename("${p.path}.part", dest) catch { _ => fail error("cannot publish download") }
     std.sys.Fs.remove("${p.path}.json") ?? ()
@@ -87,8 +106,32 @@ priv fn open_part(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
 }
 
 priv const MOVED_ON: str = "the file changed"
+/// What one connection answers when the server could send the file over several.
+priv const MANY: str = "many connections"
+/// From this size on that is worth it.
+priv const BIG: u64 = 8_388_608
 
-priv fn receive_rest(mut p: Partial, fd: std.os.Fd, url: str, have: u64, tick: |u64, u64| -> bool) -> u64 needs { http.Client, std.sys.Fs, std.sys.Env } fails { Error } {
+/// The whole file, whatever of it is there. The server may have another version by now, or not keep its word about pieces:
+/// then it starts over, the last time on one connection.
+priv fn receive_all(mut p: Partial, fd: std.os.Fd, url: str, tick: |u64, u64| -> bool) -> u64 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let (have, is_wide) = (p.arrived(), p.total >= BIG && !p.pieces().is_empty())
+    for turn in 0..5 {
+        let done: Result<u64, Error> = if is_wide { try receive_wide(mut p, fd, url, tick) } else { try receive_rest(mut p, fd, url, have, turn < 3, tick) }
+        match done {
+            .Ok(n) => return n,
+            .Err(e) => {
+                if e.message != MOVED_ON && e.message != MANY { fail e.clone() }
+                is_wide = e.message == MANY
+                have = 0
+                if !is_wide { p.etag = ""; p.total = 0 }
+                p.parts = .None
+            },
+        }
+    }
+    fail error("incomplete download")
+}
+
+priv fn receive_rest(mut p: Partial, fd: std.os.Fd, url: str, have: u64, may_widen: bool, tick: |u64, u64| -> bool) -> u64 needs { http.Client, std.sys.Fs, std.sys.Env } fails { Error } {
     let at = hermes.net.parse(url) catch { _ => fail error("invalid download URL") }
     if at.scheme is .Http && !loopback(at) { fail error("downloads require HTTPS") }
     for _ in 0..6 {
@@ -113,6 +156,12 @@ priv fn receive_rest(mut p: Partial, fd: std.os.Fd, url: str, have: u64, tick: |
         }
         p.etag = headers.get("ETag") ?? ""
         p.total = total
+        p.parts = .None
+        if may_widen && start == 0 && total >= BIG && is_strong(p.etag) && std.text.ascii_lower_str(headers.get("Accept-Ranges") ?? "").contains("bytes") {
+            // What is there belongs to another version.
+            std.sys.Fs.truncate(fd, 0) catch { _ => fail error("cannot write download") }
+            fail error(MANY)
+        }
         note_partial(p, url)
         std.sys.Fs.truncate(fd, start) catch { _ => fail error("cannot write download") }
         return copy_body(mut body, fd, start, total, tick)?
