@@ -83,6 +83,10 @@ key reaches a third-party plugin only after you say yes to it by name; `hermes p
 waiting. If you used a plugin you do not fully trust, create a new key at the provider and revoke the old one. We know of no case
 where this was misused.
 
+**Taking a yes back needs a restart of the gateway for now** (`main` since `851a7b87`). If you withdraw a plugin's permission for a
+key while the gateway runs, the plugin can still ask for that key until you restart the gateway. The fix is in work. A plugin that
+already received a key may have kept it, so if you stop trusting a plugin, also replace the key at the provider.
+
 ## How it was made
 
 The port was written by AI agents (Claude and GPT, large parts reviewed by a second model), working from upstream commit [`932ca7f`](https://github.com/NousResearch/hermes-agent/commit/932ca7f). For every area
