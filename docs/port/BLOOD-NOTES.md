@@ -94,6 +94,15 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
 - `Dep.caps` must cover everything the dependency declares, its own dependencies included.
 - A package folder without a `.blood` source makes the whole workspace refuse. Add the manifest and a source together.
 - `bsqlite` has FTS5 and WAL, but no recursive CTE, `json_group_*`, right/full join or `ATTACH`.
+- `bsqlite` finds rows by the key only when the key is compared with a literal or a parameter. Compared with a subquery or an expression,
+  or joined with another condition by `OR`, it reads the whole table, and it never uses a partial index. `RowSet.outcome.plan`
+  says which way a query went.
+- `bsqlite.Database.open_rw` walks through the whole file at each open: 7 ms with 100 sessions, 18 ms with 1,000. So open once for a piece
+  of work and pass `mut db` on.
+- `Shared`, `Channel` and `Sink` are linear: a struct that holds one cannot be cloned. What everybody hands on as a copy, like the gateway's
+  `Profile`, has no room for a shared connection.
+- A thread of the pool keeps the stack it once used until it ends, 1 MB in a release build. So the number of threads counts, also of those
+  that wait. The pool has at most 510 (254 with 16 processors or fewer).
 
 ## Working fast
 

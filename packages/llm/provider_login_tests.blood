@@ -1,0 +1,111 @@
+namespace hermes.llm
+
+priv fn acme(more: str) -> std.json.Value {
+    std.json.Value.parse(r#"{"base_url":"https://acme.example/v1","name":"Acme","oauth":{"client_id":"own-client","authorize_url":"https://login.acme.example/authorize?tenant=a","token_url":"https://login.acme.example/token","scopes":["read","write"],"audience":"api","extra_authorize_params":{"state":"not-this","show":"yes"}MORE}}"#.replace("MORE",more)) ?? .Null
+}
+
+priv layer Typed(said: str): hermes.core.Front {
+    fn emit(_event: hermes.core.Event) {}
+    fn approve(_command: str, _rule: str, _why: str) -> hermes.core.Approval { .Deny }
+    fn stopped() -> bool { false }
+    fn ask_secret(_prompt: str) -> Option<str> { .Some(said.clone()) }
+}
+
+priv fn declared(name: str) -> OwnLogin needs { hermes.core.Settings, std.sys.Env } fails { NotFound } { match own_login(name) { .Some(l) => l, .None => fail NotFound {} } }
+
+test "a declared sign-in is checked before anything is sent" {
+    let wrong: Vec<(str,str)> = [
+        (r#","token_url":"https://evil.example/token""#,"acme: OAuth token_url host 'evil.example' is not on the allowlist [login.acme.example]."),
+        (r#","authorize_url":"http://login.acme.example/a""#,"OAuth authorize_url must use HTTPS."),
+        (r#","client_id":"""#,"acme: OAuth client_id is missing. Register a client with Acme and set auth.acme.client_id in config.yaml."),
+        (r#","redirect_host":"0.0.0.0""#,"acme: OAuth redirect_host must be 127.0.0.1 or localhost."),
+        (r#","redirect_port":70000"#,"acme: OAuth redirect_port must be within 0..65535."),
+        (r#","authorize_url":"""#,"OAuth authorize_url has no host."),
+    ]
+    provide { std.sys.Env.Empty } {
+        for (more,message) in wrong {
+            provide { hermes.core.Settings.Of([("providers.acme",acme(more))]) } {
+                match (try declared("acme")?.check()) { .Ok(_) => assert false, .Err(e) => assert e.message == message }
+            }
+        }
+        // The user's own client goes first, and another host for the tokens has to be named.
+        provide { hermes.core.Settings.Of([("providers.acme",acme(r#","token_url":"https://api.acme-auth.example/t","allowed_hosts":["acme-auth.example"]"#)),("auth.acme.client_id",.Str("mine"))]) } {
+            let l = declared("custom:acme")?
+            l.check()?
+            assert l.flow().client_id == "mine" && l.flow().scope == "read write" && l.flow().extra == [("audience","api")] && l.label == "Acme"
+        }
+        provide { hermes.core.Settings.None } { assert own_login("acme") is .None && own_login("openai-codex") is .None }
+    }
+}
+
+test "the sign-in of a provider plugin is saved for its address, used by the route and renewed before it ends" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, http.Client.Stub(.empty())
+        hermes.core.Settings.Of([("providers",hermes.config.with_field(.Null,"acme",acme("")))]) } {
+        let tmp = std.r#test.TempDir.new_in("/tmp","own-login")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SSH_TTY","here")])?) } {
+            // Somebody else's address, and one without a code.
+            for (said,why) in [("http://127.0.0.1:1/callback?code=c&state=other","callback state mismatch"),("https://nothing.example","carries no code")] {
+                provide { Typed(said) } {
+                    match (try declared("acme")?.sign_in(BrowserLogin { opens:false, timeout_ms:1000 })) { .Ok(_) => assert false, .Err(e) => assert e.message.contains(why) }
+                }
+            }
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+        let now = std.sys.Clock.wall().ns.to_u64()/1_000_000
+        provide { std.sys.Env.Empty, hermes.core.Front.Silent } {
+            match (try resolve_route(RouteOptions { provider:"acme", model:"m" },load_auth(home)?)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.message == "No usable credentials found for provider 'acme'. Run `hermes auth add acme` to sign in.",
+            }
+            let grant = std.json.Value.parse(r#"{"access_token":"fake-old","refresh_token":"fake-refresh","expires_in":60,"base_url":"https://acme.example/v1","client_id":"own-client"}"#)?
+            save_device_login(home,"acme",grant,"Acme","manual:oauth_pkce")?
+            assert auth_status("acme",load_auth(home)?) == "acme: logged in"
+            http.ClientStubCtrl.on_post("/token",200,r#"{"access_token":"fake-new","expires_in":3600}"#)
+            let auth = renewed_logins(home,RouteOptions { provider:"acme" },load_auth(home)?)
+            let r = resolve_route(RouteOptions { provider:"acme", model:"m" },auth)?
+            assert r.route.api_key == "fake-new" && r.route.base_url == "https://acme.example/v1"
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 1 && sent[0].url == "https://login.acme.example/token"
+            let .Text(body) = sent[0].body else { fail NotFound {} }
+            assert body == "grant_type=refresh_token&client_id=own-client&refresh_token=fake-refresh&scope=read+write&audience=api"
+            let row = live_rows(load_auth(home)?,"acme")[0]
+            assert hermes.core.text_or(row,"refresh_token","") == "fake-refresh" && (hermes.core.uint_at(row,"expires_at_ms") ?? 0) > now+3_000_000
+            // Refused in the middle of a turn: once more, by the name the route has.
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/token",200,r#"{"access_token":"fake-third","refresh_token":"fake-next","expires_in":3600}"#)
+            assert renewed_token(home,r.provider,"fake-new",true,LoginFlows.for_profile()) == .Some("fake-third")
+        }
+    }
+}
+
+/// Somebody who opens the address that is shown and pastes back where it leads.
+priv layer Follows: hermes.core.Front {
+    let states: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn emit(event: hermes.core.Event) {
+        let .Notice(text) = event else { return }
+        if !text.contains("&state=") { return }
+        let state = text.split("&state=")[1].split("&")[0].trim().clone()
+        states.with({ mut s => s.push(state.clone()) })
+    }
+    fn approve(_command: str, _rule: str, _why: str) -> hermes.core.Approval { .Deny }
+    fn stopped() -> bool { false }
+    fn ask_secret(_prompt: str) -> Option<str> {
+        let state = states.with({ mut s => if s.is_empty() { "" } else { s[0].clone() } })
+        .Some("http://127.0.0.1:1/callback?code=of-acme&state=$state")
+    }
+}
+
+test "the code of a declared sign-in is exchanged for a login of the client it was asked for" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, http.Client.Stub(.empty())
+        hermes.core.Settings.Of([("providers",hermes.config.with_field(.Null,"acme",acme("")))]), std.sys.Env.Fixed(std.sys.EnvMap.from([("SSH_TTY","here")])?), Follows } {
+        http.ClientStubCtrl.on_post("/token",200,r#"{"access_token":"fake-one","refresh_token":"fake-refresh","expires_in":3600}"#)
+        let grant = declared("acme")?.sign_in(BrowserLogin { opens:false, timeout_ms:1000 })?
+        assert hermes.core.text_or(grant,"access_token","") == "fake-one" && hermes.core.text_or(grant,"client_id","") == "own-client"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url == "https://login.acme.example/token"
+        let .Text(body) = sent[0].body else { fail NotFound {} }
+        assert body.starts_with("grant_type=authorization_code&code=of-acme&redirect_uri=http%3A%2F%2F127.0.0.1%3A") && body.contains("&client_id=own-client&code_verifier=") && body.ends_with("&audience=api")
+    }
+}

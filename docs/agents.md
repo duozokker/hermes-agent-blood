@@ -22,9 +22,12 @@ providers:
     args: [--acp, --stdio]
     login: acme login               # shown when it is not signed in
     request_timeout_seconds: 900    # for a whole turn
+    login_dir_env: ACME_HOME        # where it keeps its login; only for several accounts
 ```
 
 `/model custom:acme:MODEL` picks it. It signs in by itself: Hermes reads and stores no key of it. It reads and writes files only inside the folder of the session, and every permission it asks for is refused.
+
+With `login_dir_env`, `hermes auth add acme --label work` makes a folder for one more account and prints the line that signs in to it. The program keeps the login there; Hermes remembers the folder only. When an account is signed out or has used up its limit, the next one answers and you are told. `hermes auth list`, `reset` and `remove` work as with keys; without an added account the program uses the login it finds.
 
 ## Subagents after a crash
 

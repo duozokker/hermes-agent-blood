@@ -1,0 +1,228 @@
+/// Turns the Webapp of the gateway on and off, for the window of this computer. It writes `webapp:` into the settings of
+/// the gateway that serves the profile and restarts that gateway, which reads them only when it starts.
+///
+/// What this decides is who else can reach the machine, so only a program of this account on this computer may: one
+/// that shows a one-use pass, or the app that started this server for itself. A browser never can, signed in or not:
+/// what it holds also works from another machine, through a tunnel.
+namespace hermes.server
+
+priv const ACCESS: str = "/api/webapp-access/"
+/// How long a restart is followed: as long as the window waits for it.
+priv const FOLLOW_SECONDS: i64 = 90
+/// How many ports above the usual one are tried for a profile with a gateway of its own.
+priv const PORT_SEARCH: u64 = 100
+priv const USUAL_PORT: u64 = 9120
+
+priv fn is_owner_here(site: PanelSite, req: http.Request) -> bool {
+    if !site.is_direct || names_origin(req) || sent_headers(req).any({ h => h.0.eq_ignore_ascii_case("Sec-Fetch-Site") }) { return false }
+    // A server at the far end of an SSH connection is the app's own, too, but the app sits at another machine.
+    site.is_passed || (site.is_apps && site.nonce.is_empty() && site.pulse.interval_ms != TUNNEL_PULSE.interval_ms)
+}
+
+/// `/api/webapp-access/…` for the profile `at`.
+priv fn web_access(site: PanelSite, at: Scope, req: http.Request, route: str, body: std.json.Value) -> http.Response
+    needs { hermes.dashboard.Actions, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused }
+{
+    if !site.is_webapp && !site.is_apps { return detail_reply(404, "Not Found") }
+    if !is_owner_here(site, req) { return detail_reply(403, "Web Access can only be changed from the Hermes app on this computer.") }
+    let gateway = PanelSite { home: gateway_of(site.root, at.home), ..site.clone() }
+    if route == "GET ${ACCESS}status" { return json_reply(200, access_status(gateway.home)) }
+    if !is_one_of(route, ["POST ${ACCESS}start", "POST ${ACCESS}stop", "POST ${ACCESS}restart"]) { return detail_reply(404, "Not Found") }
+    let named = hermes.core.text_or(query_of(req), "profile", "").trim()
+    if named.is_empty() && site.stands_for.is_empty() && hermes.ops.names(site.root).len() > 1 {
+        fail refuse_with(400, "$route requires an explicit profile: this backend serves several profiles, so an unnamed target would act on the wrong profile's data.")
+    }
+    let folder = webapp_folder(gateway.home) catch { e => fail refuse_with(500, e.message) }
+    // One change at a time, whichever window asked: what was asked for last is what stays.
+    let done: Result<Result<std.json.Value, Refused>, std.sys.IoError> = try std.sys.Fs.with_lock("$folder/change.lock", .Exclusive) { try change_access(gateway, route, body) }
+    match done {
+        .Ok(.Ok(told)) => json_reply(200, told),
+        .Ok(.Err(e)) => fail e,
+        .Err(e) => detail_reply(500, "Could not lock the Webapp settings: $e"),
+    }
+}
+
+/// The home whose gateway serves `home`: the one of the whole installation, when it runs for that profile too.
+priv fn gateway_of(root: str, home: str) -> str needs { std.sys.Fs } {
+    if home == root || hermes.ops.gateway_pid(home) is .Some(_) || hermes.ops.gateway_pid(root) is .None { return home.clone() }
+    let name = std.path.file_name(home) ?? ""
+    let served = hermes.core.items_at(hermes.config.read_json("$root/gateway_state.json"), "served_profiles")
+    if served.any({ v => v.as_str() == .Some(name.clone()) }) { root.clone() } else { home.clone() }
+}
+
+priv fn change_access(site: PanelSite, route: str, body: std.json.Value) -> std.json.Value
+    needs { hermes.dashboard.Actions, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused }
+{
+    let note = "webapp-access ${site.home}"
+    let starts = route.ends_with("/start")
+    if !route.ends_with("/restart") {
+        if hermes.config.managed_by(site.home) is .Some(_) { fail refuse_with(400, hermes.config.managed_text(site.home, "save configuration")) }
+        let changes: Vec<(str, Option<std.json.Value>)> = if starts { plan_access(site, body)? } else { [("webapp.enabled", .Some(.Bool(false)))] }
+        hermes.config.change_settings(site.home, changes) catch { e => fail refuse_with(400, e.message) }
+    }
+    let replaced = hermes.ops.gateway_pid(site.home) ?? 0
+    hermes.dashboard.Actions.forget(note)
+    let o = hermes.core.Obj.new()
+    hermes.dashboard.restart_after(hermes.dashboard.Request { method: "POST", path: "", home: site.home.clone() }, mut o)
+    let asked = o.done()
+    if starts && hermes.core.uint_at(asked, "restart_pid") is .Some(pid) {
+        let record = hermes.core.Obj.new()
+        record.uint("restart_pid", pid)
+        record.uint("replaces", replaced)
+        record.float("started_at", std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0)
+        hermes.dashboard.Actions.keep(note, record.done(), FOLLOW_SECONDS)
+    }
+    let told = access_status(site.home)
+    hermes.core.each_field(asked) { key, v => told = hermes.config.with_field(told, key, v.clone()) }
+    told
+}
+
+/// What to write for a start, or why it cannot be. Nothing is written yet but the port of a profile that gets one.
+priv fn plan_access(site: PanelSite, body: std.json.Value) -> Vec<(str, Option<std.json.Value>)>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Refused }
+{
+    let mode = hermes.core.text_at(body, "mode") ?? fail refuse_with(422, "mode is required")
+    let config = hermes.config.load_config(site.home, .None, false)
+    let now = hermes.core.WebappPlace.read(hermes.config.value_at(config.values, "webapp") ?? .Null, hermes.config.config_path(site.home))
+    let out: Vec<(str, Option<std.json.Value>)> = [("webapp.enabled", .Some(.Bool(true)))]
+    let (host, url) = if mode == "lan" {
+        // Who chose one address of this machine never ends up with all of them.
+        let host = if is_one_address(now.host) { now.host.clone() } else { "0.0.0.0" }
+        if shown_address(host).is_empty() { fail refuse_with(400, "This machine has no network address other devices can reach.") }
+        (host, "")
+    } else if mode == "public" { ("127.0.0.1", reachable_url(hermes.core.text_or(body, "public_url", ""))?) } else { fail refuse_with(400, "Unknown access mode '$mode'.") }
+    if !may_sign_in(site, config.values, host, url) { fail refuse_with(400, "Nobody could sign in yet. Set a password with ${webapp_words(profile_of(site), "password")}, or set up a sign-in provider, then start again.") }
+    out.push(("webapp.host", .Some(.Str(host.clone()))))
+    out.push(("webapp.public_url", if url.is_empty() { .None } else { .Some(.Str(url)) }))
+    if site.home != site.root && hermes.config.value_at(config.own, "webapp.port") is .None {
+        let folder = webapp_folder(site.root) catch { e => fail refuse_with(500, e.message) }
+        // Gateways of other profiles choose theirs under the same lock, and see this one when it is written.
+        let chosen: Result<Result<(), Refused>, std.sys.IoError> = try std.sys.Fs.with_lock("$folder/port-claim.lock", .Exclusive) { try claim_port(site, host) }
+        match chosen { .Ok(.Ok(_)) => {}, .Ok(.Err(e)) => fail e, .Err(e) => fail refuse_with(400, "Another Hermes profile is choosing its Webapp port ($e). Start again in a moment.") }
+    }
+    out
+}
+
+priv fn profile_of(site: PanelSite) -> str { if site.home == site.root { "default" } else { std.path.file_name(site.home) ?? "default" } }
+
+/// The first port above the usual one that no other home has in its settings and nobody listens on, written down.
+priv fn claim_port(site: PanelSite, host: str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Refused } {
+    let taken: Vec<u64> = []
+    for name in hermes.ops.names(site.root) {
+        let home = hermes.ops.profile_dir(site.root, name)
+        if home == site.home { continue }
+        let own = hermes.config.value_at(hermes.config.load_config(home, .None, false).own, "webapp.port") ?? .Null
+        match hermes.core.webapp_port(own) { .Some(port) => taken.push(port.to_u64()), .None => if name == "default" { taken.push(USUAL_PORT) } }
+    }
+    for port in USUAL_PORT + 1..USUAL_PORT + 1 + PORT_SEARCH {
+        if taken.contains(port) || !is_port_free(host, port.to_u16()) { continue }
+        hermes.config.change_settings(site.home, [("webapp.port", .Some(.from_u64(port)))]) catch { e => fail refuse_with(400, e.message) }
+        return
+    }
+    fail refuse_with(400, "No free port for the Webapp from ${USUAL_PORT + 1} to ${USUAL_PORT + PORT_SEARCH}. Set webapp.port in ${hermes.config.config_path(site.home)} to a free port, then start again.")
+}
+
+priv fn is_port_free(host: str, port: u16) -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ipv4(host) ?? 0x7F00_0001), port), std.sys.ListenOptions {}) catch { _ => return false }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+/// Whether somebody could sign in to the Webapp of this home when others can reach it.
+priv fn may_sign_in(site: PanelSite, values: std.json.Value, host: str = "0.0.0.0", url: str = "") -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let env = std.sys.Env.snapshot()
+    if (try hermes.config.profile_env(site.home)) is .Ok(own) { for (name, value) in own.vars { env = env.clone().set(name, value) ?? env } }
+    provide { std.sys.Env.Fixed(env), hermes.config.LoadedSettings(values) } {
+        let there = PanelSite.read(site.home, "", "", host, site.port, true) catch { _ => return false }
+        there.public_url = url.clone()
+        (try there.check()) is .Ok(_)
+    }
+}
+
+priv fn reachable_url(raw: str) -> str fails { Refused } {
+    let text = raw.trim()
+    let url = hermes.core.webapp_address(.Str(text.clone())) ?? { if ["?", "#", "@"].any({ c => text.contains(c) }) { fail refuse_with(400, "The public URL cannot carry credentials, a query or a fragment.") }; "" }
+    let (scheme, authority) = url_parts(url)
+    if scheme != "https" || is_loopback(host_name(authority)) { fail refuse_with(400, "The public URL must be an https:// address other devices use.") }
+    url
+}
+
+/// Whether `host` is one address of this machine, and neither all of them nor only this machine.
+priv fn is_one_address(host: str) -> bool { !is_loopback(host) && host != "0.0.0.0" && host != "::" }
+
+/// What other devices of the network open; empty when there is none.
+priv fn shown_address(host: str) -> str needs { std.sys.Net } {
+    if is_one_address(host) { return dial_name(host) }
+    let (best, shown) = (0u64, "")
+    for address in std.sys.Net.local_addrs() ?? [] {
+        let worth = reach_of(address.bits())
+        if worth > best { best = worth; shown = address.text() }
+    }
+    shown
+}
+
+/// How likely another device of the network reaches this address; 0 when none does. Those of containers on this machine
+/// come last.
+priv fn reach_of(bits: u32) -> u64 {
+    let (top, half) = (bits >> 24, bits >> 16)
+    if top == 0 || top == 127 || half == 0xA9FE { 0 } else if half == 0xAC11 { 1 } else if half >> 4 == 0xAC1 { 2 } else { 3 }
+}
+
+/// What the window shows for the gateway at `home`.
+priv fn access_status(home: str) -> std.json.Value needs { hermes.dashboard.Actions, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let config = hermes.config.load_config(home, .None, false)
+    let block = hermes.config.value_at(config.values, "webapp") ?? .Null
+    let place = hermes.core.WebappPlace.read(block, hermes.config.config_path(home))
+    let is_on = gateways_webapp(block, "") is .Some(p) && p.problem.is_empty()
+    let o = hermes.core.Obj.new()
+    o.flag("enabled", is_on)
+    o.put("mode", if !is_on { .Null } else { .Str(if !place.public_url.is_empty() { "public" } else if is_loopback(place.host) { "local" } else { "lan" }) })
+    o.uint("port", place.port.to_u64())
+    let g = hermes.core.Obj.new()
+    let note = porch_at(home, false)
+    let (state, url, why) = match note { .Some(n) => (n.state.clone(), n.url.clone(), n.reason.clone()), .None => (if hermes.ops.running(home) { "off" } else { "stopped" }, "", "") }
+    g.text("state", state)
+    g.put("url", if url.is_empty() { .Null } else { .Str(url) })
+    g.put("reason", if why.is_empty() { .Null } else { .Str(why) })
+    o.put("gateway", g.done())
+    let address = shown_address(place.host)
+    o.put("lan_address", if address.is_empty() { .Null } else { .Str(address) })
+    o.text("public_url", place.public_url)
+    // Addresses are not registered with the Nous Portal here, so none can be lost there.
+    o.null("lost_lan_origin")
+    let site = PanelSite { home: home.clone(), root: hermes.config.layout_root(home), token: "", version: "" }
+    // The window offers a start only when this is true. What it has to know is whether somebody can sign in.
+    o.flag("nous_signed_in", may_sign_in(site, config.values))
+    let failure = restart_failure(home)
+    o.put("restart_failure", failure.clone())
+    let key = "webapp-access $home"
+    let progress: std.json.Value = .Null
+    if hermes.dashboard.Actions.kept(key) is .Some(record) {
+        let is_lost = hermes.core.uint_at(failure, "pid") == hermes.core.uint_at(record, "restart_pid")
+        let is_there = note is .Some(n) && n.state == "serving" && n.pid != (hermes.core.uint_at(record, "replaces") ?? 0) && is_on && n.port == place.port.to_u64()
+        if is_lost || is_there { hermes.dashboard.Actions.forget(key) } else {
+            let p = hermes.core.Obj.new()
+            p.text("step", "restarting")
+            p.put("started_at", hermes.core.at(record, "started_at") ?? .Null)
+            progress = p.done()
+        }
+    }
+    o.put("start_progress", progress)
+    o.done()
+}
+
+/// Why the last restart of this gateway did not bring another one; null while it runs and when it did.
+priv fn restart_failure(home: str) -> std.json.Value needs { hermes.dashboard.Actions } {
+    let name = "gateway-restart"
+    if hermes.core.text_or(hermes.dashboard.Actions.kept("$name home") ?? .Null, "home", "") != home { return .Null }
+    let last = hermes.dashboard.Actions.state(name) ?? return .Null
+    let code = last.code ?? return .Null
+    if code == 0 { return .Null }
+    let reason = "exit code $code"
+    for line in hermes.dashboard.Actions.lines(name, 20) { if !line.trim().is_empty() && !line.starts_with("===") { reason = line.trim().clone() } }
+    let o = hermes.core.Obj.new()
+    o.uint("pid", last.pid.to_u64())
+    o.put("exit_code", .from_i64(code))
+    o.text("reason", reason)
+    o.done()
+}

@@ -120,6 +120,7 @@ Each plugin receives its own settings. For each key, `plugins.entries.KEY.settin
 
 The following fields in the registration result are optional.
 
+* A tool in `tools` may say `"strict_args":true`: numbers and words that should be `true` or `false` then have to arrive in the type its `parameters` name, and a call with another type comes back to the model as an error. Without it Hermes converts what can be converted. `"emoji":"🦉"` is the sign before its calls in the terminal and in chats, at most eight characters.
 * `slack_actions` lists exact Slack button IDs or regular expressions. For example, `["pick",{"pattern":"^inbox_"}]` matches the button named `pick` and IDs starting with `inbox_`. The Slack adapter checks the user before handing the click to the first matching registration. IDs starting with `hermes_` stay with the adapter. The plugin receives the original Slack body and the selected action. Treat these as private. A failure or a three-second timeout ends that callback.
 * `hook_fields` maps hook names to arrays of accepted payload fields. For example, `{"pre_tool_call":["tool_name","args"]}` filters out fields added in later versions. Omit a hook from this map to receive its entire payload. Hermes redacts sensitive request and response keys and limits each API payload to `HERMES_PLUGIN_PAYLOAD_MAX_CHARS` (default 50,000, minimum 1,000).
 * The hook `gateway_platform_event` tells what happened in a chat without being a message to the bot. Its payload has `platform`, `event_type` and `payload`. Telegram reports `message_edited` and `reaction`, Discord `message_edited`, `message_deleted`, `thread_created` and `thread_renamed`. Only events of people who may write to the bot arrive, and the answer of the hook changes nothing.
@@ -195,6 +196,40 @@ A language pack is a plugin with `provides_locales: [pl]` (or `{id: pl, endonym:
 
 Use `kind: exclusive` in plugin.yaml. Hermes selects the directory by memory.provider, context.engine, or the secret store name supplied by the caller. Bundled providers take precedence. The built-in defaults are empty, compressor and local respectively. The `provider` method receives `{kind,name,method,args}` with kind memory, context_engine or secret_store. For example, an external memory provider receives its prefetch request with method `prefetch`. Return the requested method's JSON result. A failed secret store selection is an error and must never fall back to local files.
 
+### Model providers
+
+A folder in `plugins/model-providers/NAME/`, or any plugin with `kind: model-provider`, brings a model provider. It overrides the built-in provider of the same name or adds a new one. It needs no executable and starts no process: Hermes only reads what it declares and treats it as a default entry of `providers.NAME`. What the user writes there in config.yaml goes first. `plugins.disabled` turns the folder off.
+
+```yaml
+name: acme
+kind: model-provider
+provider:                       # or providers: with a list
+  name: acme
+  display_name: Acme
+  aliases: [acme-ai]
+  base_url: https://api.acme.example/v1
+  base_url_env_var: ACME_BASE_URL
+  env_vars: [ACME_API_KEY]
+  api_mode: chat_completions
+  fallback_models: [acme-large, acme-small]
+  default_aux_model: acme-small
+  oauth:
+    client_id: YOUR-REGISTERED-CLIENT
+    authorize_url: https://login.acme.example/authorize
+    token_url: https://login.acme.example/token
+    scopes: [inference]
+  account_usage:
+    url: /usage
+    display_mode: persistent
+    warn_used_percent: 80
+    danger_used_percent: 95
+```
+
+* The fields have the names of upstream's `ProviderProfile`. Besides, `account_usage`, `oauth`, `context_length` and the other fields of a `providers.` entry may be given.
+* **A folder written for the Python version** works as far as its `__init__.py` writes its provider out: the plain values in `ProviderProfile(...)`, of a class derived from it, and of one `OAuthPKCEConfig(...)`. Hermes reads the file and never runs it. What would need Python, such as an own method, is named in one line when the provider is used.
+* **Sign-in.** With `oauth` the provider shows up in `hermes auth add NAME`. The browser way uses PKCE; with `device_url` the user types a code instead. The token goes only to the host of the sign-in page or to one in `allowed_hosts`, and only by https. Optional are `audience`, `extra_authorize_params`, `extra_token_params`, `scope_separator`, `redirect_host`, `redirect_port`, `redirect_path`, `timeout_seconds` and `client_id_env`. Register a client of your own with the service; a user can use theirs with `auth.NAME.client_id` in config.yaml.
+* **Limits of the account.** `account_usage.url`, a full address or a path behind `base_url`, is asked with the provider's key and answers `{"plan","windows":[{"label","used_percent","resets_at"}],"details":[],"model_shares":[{"model_id","percent"}]}`. `/usage` and `hermes usage` show it. After a 429 nobody asks again before the time it names. `display_mode: persistent` shows the first window as one allowance with a bar, `summary_label` names it and `precision` is 0 or 1. `warn_used_percent` (80) and `danger_used_percent` (95) colour it in the model picker of the desktop app. `show_in_status` adds it to `/status`, `fetch_mode: on_demand` reads it when the picker opens, and `show_unavailable` says so when there is no number.
+
 ### Secret sources
 
 A plugin that fetches keys from a vault names it in its answer to `register`:
@@ -240,6 +275,26 @@ The server then calls `dashboard_auth` with `{name,method,args}`:
 A session is `{"user_id","email","display_name","org_id","expires_at","access_token","refresh_token"}`, with `expires_at` in seconds since 1970. Without `user_id`, or when that time is over, nobody is signed in. Say no with null or `{"refused":"why"}`. An error means that you cannot tell right now, for example because the issuer does not answer: the page says so, nobody gets in and nobody is signed out. A plugin that ends or takes too long counts the same. Checks (`verify_…`) have ten seconds and the rest 30; `plugins.hook_callback_timeout` sets another limit, and the checks never get more than their ten.
 
 Every request behind such a sign-in asks the plugin, one after the other. Answer from memory where you can, and give tools that take long a plugin of their own. Passwords and tokens are blanked in what the plugin writes to stderr and in its errors, but it gets them in full. A new way to sign in appears when the server starts again; one whose plugin is switched off lets nobody in from then on.
+
+### Places for commands, browsers and subagents
+
+Three more families in the same list `providers` are asked with the method `backend` and `{family,name,action,args}`. An answer `{"error":"..."}` is shown as it is. When the plugin is missing, ends or does not answer in time, the tool says so and nothing runs elsewhere instead.
+
+* `terminal_environment` is chosen with `terminal.backend`. `open` gets `{cwd,task_id,session_id,persistent,timeout}` and the limits `container_cpu`, `container_memory` and `container_disk` where they are set. It makes the sandbox within five minutes and answers `{"exec_prefix":["boxctl","exec","box-7"],"cwd":"/work","id":"box-7","cleanup":[["boxctl","rm","box-7"]]}`. Hermes starts `exec_prefix` with the words of each command behind it, so a running command goes on when the plugin ends. With an `id`, `status` is asked `{"id":"..."}`, and `{"running":false}` makes Hermes open a new one. `cleanup` holds at most eight commands that put the sandbox away. The file tools do not work in such a place yet.
+* `browser` is chosen with `browser.cloud_provider`. `open` gets `{task_id}` and answers within two minutes `{"cdp_url":"wss://...","local":false,"cleanup":["boxctl","close","7"]}`. `local` is for a socket on this machine. `cleanup` is one command that gives the browser back; it runs without any key of Hermes.
+* `delegation` is chosen with `delegation.backend`. `describe` gets the section `delegation` as `config`, without its `api_key`, and answers `{"description":"...","parameters":{"tier":{"type":"string","enum":["low","high"]}}}`, which the model finds in `delegate_task`; `{"available":false}` refuses every task. `route` gets one `task` as well and answers any of `provider`, `model`, `base_url`, `reasoning_effort`, `label` and `instructions`; an empty object means the route of the parent. `fallback_providers` may hold further routes. A plugin brings its own key: `key_env` names a variable that its plugin.yaml declares in `requires_env` or `optional_env`, and any other name, or a key itself, refuses the task. With `provider` the key the user has for it is used, but only at an address of that provider; a `base_url` elsewhere refuses the task, and one without a provider is asked without a key.
+
+### Skill catalogs
+
+A plugin with `capabilities: [skills.catalog]` in its plugin.yaml, which the user has to allow, may bring a catalog of skills:
+
+```json
+{"skill_catalogs":[{"schema_version":1,"name":"team","label":"Team","implementation_revision":"1"}]}
+```
+
+Hermes calls `skill_catalog` with `{name,method,request}`, where `method` is `availability`, `search`, `inspect`, `installed`, `check`, `review` or `confirm`. The answer is `{"ok":true,"data":{...}}` or `{"ok":false,"error":{"code":"...","message":"..."}}`. Fields outside the contract are dropped, and an answer that breaks it counts as invalid. Its skills are called `plugin.<SHA-256 of the plugin's key>.<name>:<id>` and appear in `hermes skills search`, `browse`, `inspect`, `check`, `install`, `update` and `uninstall`.
+
+Nothing is changed before the user has seen the `review`: the files, what the scan found and what has to be acknowledged. The plugin writes the skill itself in `confirm`, and beside the `SKILL.md` the file `.hermes-catalog.json` with `{"schema_version":1,"plugin_id":"...","source":"plugin....","identifier":"plugin....:id","local_edits":"refuse"}`. With `refuse` neither the model nor the curator changes the skill; `allow` is the default. Without the plugin it is an ordinary skill. While Hermes changes a skill it holds `skills/.locks/catalog.lock`; a plugin has to hold it too while it writes. When `confirm` ends or takes too long, Hermes looks at the folder and says that the outcome is unknown instead of asking again.
 
 ## Addresses on the servers
 

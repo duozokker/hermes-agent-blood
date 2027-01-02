@@ -9,13 +9,17 @@ pub struct RemoteLink {
     pub url: str
     /// Every configured header, credentials included.
     pub headers: Vec<(str, str)>
-    pub strict_redirects: bool = false
     /// The bearer token of a signed-in user. It wins over a configured `Authorization`.
     pub bearer: Option<str> = .None
     pub session: Option<str> = .None
     /// The protocol version both sides agreed on, sent with every later request.
     pub version: Option<str> = .None
+    /// Headers of the next request alone.
+    pub call_headers: Vec<(str, str)> = []
 }
+
+/// Whether the server is spoken to without a session. Giving up a request is then closing its answer, nothing more.
+priv fn RemoteLink.is_modern(l: RemoteLink) -> bool { l.version == .Some(MODERN_PROTOCOL) }
 
 /// What a request's reader task reports to the call that waits.
 priv enum Packet {
@@ -124,19 +128,19 @@ priv fn release_body(move shared: std.sync.Shared<std.sync.Mutex<http.BodyHandle
     std.sync.Shared.release_mutex_with(move shared) { move b => http.Client.close_body_quiet(move b) }
 }
 
-/// The request with this server's headers. `is_home` is false after a redirect to another origin.
-priv fn RemoteLink.request(l: RemoteLink, method: http.Method, url: str, accept: str, is_home: bool, timeout_ms: u64) -> http.ClientRequest fails { Fault } {
+/// The request with this server's headers. Its address is always one of the server's own origin.
+priv fn RemoteLink.request(l: RemoteLink, method: http.Method, url: str, accept: str, timeout_ms: u64) -> http.ClientRequest fails { Fault } {
     let r = http.ClientRequest.new(method, url)
     let headers: Vec<(str, str)> = [("Accept", accept.clone())]
     for h in l.headers {
         let is_auth = std.text.eq_ignore_ascii_case(h.0, "authorization")
-        if is_auth && (l.bearer is .Some(_) || !is_home) { continue }
-        if l.strict_redirects && !is_home { continue }
+        if is_auth && l.bearer is .Some(_) { continue }
         headers.push(h.clone())
     }
-    if l.bearer is .Some(token) && is_home { headers.push(("Authorization", "Bearer $token")) }
-    if l.session is .Some(id) && is_home { headers.push(("Mcp-Session-Id", id.clone())) }
+    if l.bearer is .Some(token) { headers.push(("Authorization", "Bearer $token")) }
+    if l.session is .Some(id) { headers.push(("Mcp-Session-Id", id.clone())) }
     if l.version is .Some(v) { headers.push(("MCP-Protocol-Version", v.clone())) }
+    for h in l.call_headers { headers.push(h.clone()) }
     for h in headers {
         r = match (try r.with_header(h.0, h.1)) {
             .Ok(next) => next,
@@ -146,13 +150,15 @@ priv fn RemoteLink.request(l: RemoteLink, method: http.Method, url: str, accept:
     r.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: timeout_ms, total_ms: 0, idle_ms: 0 })
 }
 
-/// Sends one request and follows redirects that keep the method. An answer outside 2xx is a fault.
+/// Sends one request and follows redirects that keep the method and stay at the server's origin. Any other address is the
+/// server's choice and not the user's: a service of this machine, say. It gets neither the headers nor the message.
+/// An answer outside 2xx is a fault.
 priv fn RemoteLink.open(l: RemoteLink, method: http.Method, start: str, accept: str, body: Option<str>, timeout_ms: u64) -> http.OpenedResponse
     needs { http.Client, std.tasks.Tasks } fails { Fault }
 {
     let url = start.clone()
     for _ in 0..REDIRECTS_MAX + 1 {
-        let request = l.request(method, url, accept, is_same_origin(l.url, url), timeout_ms)?
+        let request = l.request(method, url, accept, timeout_ms)?
         if body is .Some(text) { request = request.with_json_body(text) }
         let opened = match move (try http.Client.open(request)) {
             .Ok(r) => move r,
@@ -163,7 +169,9 @@ priv fn RemoteLink.open(l: RemoteLink, method: http.Method, start: str, accept: 
         let text = read_detail(move body, std.num.min(timeout_ms, 5_000))
         if (status == 307 || status == 308) && headers.get("location") is .Some(to) {
             let .Ok(next) = try std.url.resolve(url, to) else { break () }
-            if next.scheme != "https" && url.starts_with("https:") { break () }
+            if !is_same_origin(l.url, next.href()) {
+                fail Fault { kind: .Protocol, status, message: "The server redirects to another address, ${shown_url(next.href())}, which gets neither its headers nor the request. If that is where it lives now, set it as `url`" }
+            }
             url = next.href()
             continue
         }
@@ -202,13 +210,8 @@ priv fn RemoteLink.content_type(l: RemoteLink, method: http.Method, body: Option
 /// An HTTP error, with the start of what the server said about it.
 priv fn rejection(status: u16, headers: http.ClientHeaders, method: http.Method, url: str, body: str, has_session: bool) -> Fault {
     // Some servers answer with the JSON-RPC error itself.
-    let said = match (try std.json.Value.parse(body)) {
-        .Ok(v) => match hermes.core.at(v, "error") {
-            .Some(e) => hermes.core.text_or(e, "message", body),
-            .None => body.clone(),
-        },
-        .Err(_) => body.clone(),
-    }
+    let error = hermes.core.at((try std.json.Value.parse(body)).ok() ?? .Null, "error") ?? .Null
+    let said = hermes.core.text_or(error, "message", body)
     let words = hermes.core.clip(sanitize_error(squeeze(said)), REJECTION_CHARS)
     Fault {
         kind: if status == 404 && has_session { .Expired } else { .Http }
@@ -216,6 +219,7 @@ priv fn rejection(status: u16, headers: http.ClientHeaders, method: http.Method,
         message: "HTTP $status from ${http.method_name(method)} ${shown_url(url)}${if words.len() > 0 { ": $words" } else { "" }}"
         missing_scope: if status == 403 { asked_scope(headers.get("www-authenticate") ?? "") } else { .None }
         retry_after_ms: retry_after(headers, 300)
+        code: (hermes.core.at(error, "code") ?? .Null).as_i64() ?? 0, supported: named_versions(error)
     }
 }
 
@@ -339,7 +343,7 @@ pub fn RemoteLink.exchange(
     let outcome = scope {
         let reader = fork { sender.read_answer(id, frame, limits.timeout_ms, inbox) }
         let result = try wait_answer(inbox, id, limits, mut tools_changed, { p =>
-            if p is .Session { id: sid } { l.session = .Some(sid.clone()) }
+            if p is .Session { id: sid } && !l.is_modern() { l.session = .Some(sid.clone()) }
         }, { reply => sender.post_quiet(reply) ?? () }, answer)
         std.tasks.Task.cancel(move reader)
         result
@@ -347,7 +351,7 @@ pub fn RemoteLink.exchange(
     match outcome {
         .Ok(v) => v,
         .Err(fault) => {
-            if fault.kind is .Interrupted | .TimedOut { l.post_quiet(cancel_frame(id, fault.message)) ?? () }
+            if fault.kind is .Interrupted | .TimedOut && !l.is_modern() { l.post_quiet(cancel_frame(id, fault.message)) ?? () }
             // Nothing is left to say goodbye to.
             if fault.kind is .Expired { l.session = .None }
             fail fault

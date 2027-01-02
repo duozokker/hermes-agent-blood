@@ -97,14 +97,15 @@ pub fn Gateway.admit(g: Gateway, mut m: Inbound, mode: str, again: bool = false,
         return true
     }
     m.retain(g.profile)?
-    let session = g.profile.route(m.source, false)?
+    let db = hermes.store.open(g.profile.database())?
+    defer bsqlite.Database.close(move db)
+    let (route, _) = g.profile.route_in(mut db, m.source, false)?
+    let session = hermes.core.text_or(route, "session_id", "")
     let fallback = if m.message_id.is_empty() { hermes.store.uuid()? } else { "" }
     let admission = hermes.store.Admission {
         principal: m.source.principal(), request_id: if request.is_empty() { m.request_id(fallback) } else { request.clone() }, session_id: session.clone()
         input: m.payload(g.profile), intent: if mode == "steer" || mode == "redirect" { mode.clone() } else { "queue" }
     }
-    let db = hermes.store.open(g.profile.database())?
-    defer bsqlite.Database.close(move db)
     let id = if again { hermes.store.admit_retry(mut db, g.authority_epoch, admission, session)? } else { hermes.store.admit(mut db, g.authority_epoch, admission)? }
     if g.tracked(id) { return false }
     let .Some(receipt) = hermes.store.receipt(mut db, admission.principal, id)? else { return false }
@@ -123,9 +124,9 @@ pub fn Inbound.cancel_queued(m: Inbound, p: Profile, epoch: i64)
 
 /// Takes the rows of one turn out of the queue. `.None` when the store refuses this one now: a Stop holds the queue, or a lost turn
 /// waits for somebody to resolve it. An error is what keeps the store from answering at all.
-pub fn Profile.claim_input(p: Profile, epoch: i64, session: str, batch: [str]) -> Result<Option<hermes.store.Claim>, str>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    .Ok(p.claim_row(epoch, session, batch) catch {
+fn claim_input(mut db: bsqlite.Database, epoch: i64, session: str, batch: [str]) -> Result<Option<hermes.store.Claim>, str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    .Ok(hermes.store.claim(mut db, epoch, session, batch) catch {
         hermes.store.Error.Invalid(code) if !code.contains(" ") => .None,
         bsqlite.Error.Full => return .Err("database or disk is full"),
         bsqlite.Error.Busy => return .Err("database is locked"),
@@ -133,17 +134,20 @@ pub fn Profile.claim_input(p: Profile, epoch: i64, session: str, batch: [str]) -
     })
 }
 
-priv fn Profile.claim_row(p: Profile, epoch: i64, session: str, batch: [str]) -> Option<hermes.store.Claim>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error, hermes.store.Error } {
-    let db = hermes.store.open(p.database())?
-    defer bsqlite.Database.close(move db)
-    hermes.store.claim(mut db, epoch, session, batch)?
+/// The store for the start of a turn, which has a handful of questions one after the other, or why it does not open.
+fn Profile.claim_store(p: Profile, s: Source) -> Result<bsqlite.Database, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let db = p.open_routed(s) catch {
+        bsqlite.Error.Full => return .Err("database or disk is full"),
+        bsqlite.Error.Busy => return .Err("database is locked"),
+        _ => return .Err("the session database could not be read"),
+    }
+    .Ok(move db)
 }
 
 /// The conversation this message goes to, whether it is new, and an id for the turn.
-pub fn Profile.claim_route(p: Profile, s: Source, is_heard: bool = true) -> Result<(std.json.Value, bool, str), str>
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let (entry, fresh) = p.route_info(s, false, true, is_heard) catch {
+fn Profile.claim_route(p: Profile, mut db: bsqlite.Database, s: Source, is_heard: bool) -> Result<(std.json.Value, bool, str), str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let (entry, fresh) = p.route_in(mut db, s, true, is_heard) catch {
         bsqlite.Error.Full => return .Err("database or disk is full"),
         bsqlite.Error.Busy => return .Err("database is locked"),
         _ => return .Err("the session database could not be read"),
@@ -188,11 +192,12 @@ pub enum Settled {
 /// The end of a turn that the store could not take yet.
 pub struct Owed { pub report: hermes.core.TurnReport, pub until: f64, pub seconds: f64 }
 
-pub fn Active.settle(a: Active, p: Profile, ending: hermes.core.TurnEnding, delivery: Option<(hermes.store.Reply,hermes.store.Owner)>) -> Settled
+/// `mark` is what the chat's route keeps of the end, written once the end itself is on record.
+pub fn Active.settle(a: Active, p: Profile, ending: hermes.core.TurnEnding, delivery: Option<(hermes.store.Reply,hermes.store.Owner)>, mark: Option<TurnMark> = .None) -> Settled
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let .Some(turn) = a.claim else { return .Done }
     let outcome = if a.stopped || ending == .Interrupted { "interrupted" } else if ending == .Failed { "failed" } else { "completed" }
-    p.settle_row(turn, outcome, a.delivered, delivery) catch {
+    p.settle_row(turn, outcome, a.delivered, delivery, a.key, mark) catch {
         hermes.store.Error.Invalid(code) if !code.contains(" ") => return .Lost,
         bsqlite.Error.Full => return .Later("database or disk is full"),
         bsqlite.Error.Busy => return .Later("database is locked"),
@@ -201,11 +206,12 @@ pub fn Active.settle(a: Active, p: Profile, ending: hermes.core.TurnEnding, deli
     .Done
 }
 
-priv fn Profile.settle_row(p: Profile, turn: hermes.store.Claim, outcome: str, delivered: Vec<str>, delivery: Option<(hermes.store.Reply,hermes.store.Owner)>)
+priv fn Profile.settle_row(p: Profile, turn: hermes.store.Claim, outcome: str, delivered: Vec<str>, delivery: Option<(hermes.store.Reply,hermes.store.Owner)>, key: str, mark: Option<TurnMark>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error, hermes.store.Error } {
     let db = hermes.store.open(p.database())?
     defer bsqlite.Database.close(move db)
     hermes.store.settle(mut db, turn, outcome, .Null, delivered, [], "", delivery)?
+    if mark is .Some(what) { p.mark_in(mut db, key, what) }
 }
 
 /// Keeps the answer of a turn until the store takes it: a full disk or a locked database must not lose it. The chat

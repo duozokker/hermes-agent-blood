@@ -481,3 +481,43 @@ Totals: tier 1 (S0-S8) about 51,000-55,000; tier 2 (S9-S13) about 44,000; tier 3
 11. **Persisted state declares its scope** (global, connection, profile, session, window); a wrong scope leaks one profile's setting into another.
 12. `electron/main.ts` is 16,799 lines and holds routing rules that have no module of their own; the files in `electron/` with tests do not cover all of them.
 13. Upstream checks `event.keyCode === 229` so that IME composition Enter does not send (`composer/index.tsx:1106`).
+
+## 10. The user's own computer: what the window answers
+
+The agent acts on the computer of the person with `device="user"` on `terminal`, `read_file`, `write_file`, `patch` and
+`search_files` (packages/device). Everything goes through the window that shows the chat (packages/rpc/user_device.blood). The
+host never starts anything by itself instead: without an answer of the window the call is refused.
+
+**What it says first.** `client.capabilities` with `server_requests: true` and `device`: `device_id` (8 to 64 of `A-Za-z0-9_-`),
+`mode` (`ask`, `always`, `off`), `os` (`windows`, `macos`, `linux`), `os_version`, `arch`, `hostname`, `username`, `home`, `shell`,
+`shell_available`, `cwd`, `temp_dir` (texts up to 512, `arch` up to 32), and where it has them `hardware {cpu, cores, memory_gb,
+gpus}`, `computer_use`, `app_version`, `off_profiles`, `on_profiles`, `connection_id`. Anything else is refused with 4001. With
+`mode: "off"` only `device_id` and `connection_id` may stand beside it, and `device: null` takes everything back. Send it again when
+the switch is moved: a chat that is running hears of it at once.
+
+**Which chats.** Those of `cli`, `tui`, `gui`, `desktop` and `webapp`, and there the window that opened the chat or wrote in it last.
+Chats of a messenger, jobs, rooms and subagents never ask.
+
+| Request | The window answers | Time |
+|---|---|---|
+| `device.authorize {device_id, tool, summary, detail?, tool_call_id?}` | `{grant, scope: "once"|"session", expires_in_s?}`, or `{denied: true, reason?: "off"|text}`. `summary` is one line (500 characters), `detail` the whole command, text or patch (1,000,000) | 600 s |
+| `device.exec {device_id, exec_id, grant, command, login?, timeout_s, stdin?}` | `{output, exit_code, truncated?}` | `timeout_s` + 30 s |
+| `device.cancel {device_id, exec_id}` | `{cancelled}`; the whole family of the script ends | 10 s |
+| `device.release {device_id, grant}` | `{released}` | 10 s |
+
+Each carries `session_id` and `profile` as well. An error says why nothing ran, with its code: **4403** the grant is unknown or
+ran out (the host asks for a new one, once), **4404** this is another computer than `device_id`, **4500** it could not run.
+
+**What the host counts on.**
+
+1. `command` is a script for a POSIX shell with `stdin` as its input: run it as `bash -c` (`bash -lc` with `login: true`), on
+   Windows with Git Bash, and begin in the home. `output` is stdout and stderr in the order they came.
+2. After `timeout_s` the app ends the script itself and answers 124 with `[Command timed out after Ns]` at the end.
+3. `output` holds at least 1 MiB. Where more came, the end is kept and `truncated` is true. Files come in pieces of 512 KiB as
+   base64, so less would break every larger file.
+4. A grant `once` ends with `device.release`, and by itself after a while. One for the `session` is kept by the host and not asked
+   for again until it runs out (12 h unless `expires_in_s` says otherwise) or the switch is moved.
+5. A question a stop closed is over: an answer that comes later is dropped.
+6. The scripts keep the shell of a chat in `<temp_dir>/hermes-shell-<16 hex>` (folder, exports), readable for the user alone. The
+   app may clear it; the next command makes it anew.
+7. No script ever holds a path of the agent's machine, and none asks for a password.
