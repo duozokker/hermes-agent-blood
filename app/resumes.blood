@@ -32,12 +32,17 @@ priv fn rewrite(p: LedgerPlace, row: hermes.store.SubagentRecord, past: hermes.a
 
 /// Everything that is still owed its one message.
 priv fn owed_rows(p: LedgerPlace) -> Vec<(hermes.store.SubagentRecord, hermes.agent.Past)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if !(std.sys.Fs.exists(p.path) ?? false) { return [] }
+    if std.sys.Fs.exists(p.path) ?? false { read_owed_rows(p) ?? [] } else { [] }
+}
+
+/// The same, or nothing when the store could not be read.
+priv fn read_owed_rows(p: LedgerPlace) -> Option<Vec<(hermes.store.SubagentRecord, hermes.agent.Past)>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let rows: Option<Vec<hermes.store.SubagentRecord>> = with_ledger(p, Option<Vec<hermes.store.SubagentRecord>>.None) { mut db => try hermes.store.list_auto_resume_candidates(mut db, true) }
     let out: Vec<(hermes.store.SubagentRecord, hermes.agent.Past)> = []
-    for row in with_ledger(p, Vec<hermes.store.SubagentRecord>.new(), { mut db => hermes.store.list_auto_resume_candidates(mut db, true) ?? [] }) {
+    for row in rows ?? return .None {
         if hermes.agent.Past.from_record(row.subagent_id, row.document) is .Some(past) { out.push((row.clone(), past)) }
     }
-    out
+    .Some(out)
 }
 
 /// Those of them that work for this conversation.
@@ -92,21 +97,45 @@ priv fn promise_resumes(p: LedgerPlace, unit: hermes.store.Inflight) -> Vec<herm
     out
 }
 
-/// Takes the subagents whose time has come, one for each endpoint at a time, and gives up those that had their chances.
-priv fn due_resumes(p: LedgerPlace, deadline: Option<f64>, free: u64) -> Vec<hermes.core.TurnRequest> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+/// The last look at a store where no subagent could go on yet.
+struct ResumeLook {
+    priv calm: hermes.gateway.Calm = hermes.gateway.Calm.none()
+    /// The first moment at which one may go on or is given up, though nobody writes.
+    priv next: Option<f64> = .None
+    /// The setting the look was taken with.
+    priv deadline: Option<f64> = .None
+}
+
+fn ResumeLook.holds(l: ResumeLook, p: LedgerPlace, deadline: Option<f64>, now: f64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    l.deadline == deadline && !(l.next is .Some(t) && t <= now) && l.calm.holds(hermes.gateway.store_mark(p.path), std.sys.Clock.now())
+}
+
+priv fn sooner(a: Option<f64>, b: f64) -> Option<f64> { .Some(if a is .Some(t) && t < b { t } else { b }) }
+
+/// Takes the subagents whose time has come, one for each endpoint at a time, and gives up those that had their chances. Opens
+/// the store only when somebody wrote into it since the last `look`, or the first time found there has come.
+priv fn due_resumes(p: LedgerPlace, deadline: Option<f64>, free: u64, mut look: ResumeLook) -> Vec<hermes.core.TurnRequest> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let out: Vec<hermes.core.TurnRequest> = []
     if !(std.sys.Fs.exists(p.path) ?? false) { return out }
-    hand_back_lost(p)
     let now = unix_now()
+    if look.holds(p, deadline, now) { return out }
+    let (mark, at) = (hermes.gateway.store_mark(p.path), std.sys.Clock.now())
+    look = ResumeLook { deadline }
+    // Whatever can change without a write into the store leaves the next look open. A write of this one does so by itself.
+    let is_settled = hand_back_lost(p)
+    let next: Option<f64> = .None
     let lanes: Vec<str> = []
-    for (row, past) in owed_rows(p) {
+    for (row, past) in read_owed_rows(p) ?? return out {
         let a = past.again
         let over: Option<str> = if row.state == .Expired || (row.expires_at is .Some(end) && end <= now) { .Some("gave up: its record expired (delegation.resumable_ttl_hours) before it could resume") }
             else if deadline is .Some(most) { if a.off.is_empty() { a.gives_up(now, most) } else { .Some("not resumed automatically: ${a.off}") } }
             else { .Some("gave up: automatic resume was turned off (delegation.auto_resume: false)") }
-        if over is .Some(why) { give_up_work(p, row, past, why); continue }
-        if a.mode == hermes.agent.AT_TIME && now < (a.at ?? 0.0) { continue }
+        if over is .Some(why) { give_up_work(p, row, past, why); is_settled = false; continue }
+        if row.expires_at is .Some(end) { next = sooner(next, end) }
+        if deadline is .Some(most) && a.first_stop is .Some(first) { next = sooner(next, first + most) }
+        if a.mode == hermes.agent.AT_TIME && now < (a.at ?? 0.0) { next = sooner(next, a.at ?? 0.0); continue }
         if a.mode == hermes.agent.ON_BOOT && row.owner_pid == .Some(p.pid.to_i64()) && row.owner_started_at == .Some(p.started.to_i64()) { continue }
+        is_settled = false
         if out.len() >= free || lanes.contains(past.endpoint) { continue }
         let unit = unit_row(p, a.unit) ?? continue
         // The attempt counts before it begins: one that takes the program down with it is spent too.
@@ -118,16 +147,22 @@ priv fn due_resumes(p: LedgerPlace, deadline: Option<f64>, free: u64) -> Vec<her
         lanes.push(past.endpoint.clone())
         out.push(hermes.agent.resume_request(taken, unit.session_id, hermes.core.at(unit.task, "request") ?? .Null))
     }
+    if is_settled { look.calm = hermes.gateway.Calm.of(mark, at); look.next = next }
     out
 }
 
-/// A program that ended between taking a subagent and starting it leaves it taken.
-priv fn hand_back_lost(p: LedgerPlace) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    for row in with_ledger(p, Vec<hermes.store.SubagentRecord>.new(), { mut db => hermes.store.list_inflight_subagents(mut db) ?? [] }) {
+/// A program that ended between taking a subagent and starting it leaves it taken. False while one is taken, or when nobody
+/// knows: no write tells of the end of a program.
+priv fn hand_back_lost(p: LedgerPlace) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let is_settled = true
+    let rows: Option<Vec<hermes.store.SubagentRecord>> = with_ledger(p, Option<Vec<hermes.store.SubagentRecord>>.None) { mut db => try hermes.store.list_inflight_subagents(mut db) }
+    for row in rows ?? return false {
         if row.state != .Claimed || hermes.core.at(row.document, "auto_claim").is_none() { continue }
+        is_settled = false
         if still_there(row.owner_pid ?? 0, row.owner_started_at ?? 0) { continue }
         if hermes.agent.Past.from_record(row.subagent_id, row.document) is .Some(past) { let _ = rewrite(p, row, past, .Resumable) }
     }
+    is_settled
 }
 
 /// A start that was refused: it may be tried again, or it never works.

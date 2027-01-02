@@ -1,0 +1,103 @@
+/// The way out for the results of timed jobs while no gateway runs: each message goes through a `hermes send` of its
+/// own, which posts and never listens. While a gateway runs, the message waits in the queue and that one sends it.
+namespace hermes
+
+/// Set for such a `hermes send`: whether the chat's conversation hears of the message is a matter of the job.
+priv const UNMIRRORED: str = "HERMES_SEND_UNMIRRORED"
+
+/// What a platform takes at least, in bytes a second, and the longest wait for an upload.
+priv const UPLOAD_RATE: u64 = 131_072
+priv const LONGEST_UPLOAD_SECONDS: u64 = 3600
+
+layer ApartMail(p: hermes.gateway.Profile, names: Vec<str>, program: Vec<str>, place: hermes.cron.Place): hermes.core.Courier
+    needs { hermes.core.CommandGuard, hermes.core.Settings, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+    fn ready() -> bool { !hermes.cron.others_tick(place) }
+    fn outlets() -> Vec<hermes.core.Outlet> {
+        let out: Vec<hermes.core.Outlet> = []
+        for name in names {
+            if name == "webhook" || name == "msgraph_webhook" { continue }
+            let home: Option<hermes.core.Address> = match p.target(name, .None) { .Some(s) => .Some(address(s)), .None => .None }
+            out.push(hermes.core.Outlet { platform: name.clone(), connected: !needs_gateway(p, name), home })
+        }
+        out
+    }
+    fn find(platform: str, reference: str) -> Result<hermes.core.Address, str> {
+        if !names.contains(platform) { return .Err("no $platform channel is set up in this profile") }
+        match p.target("$platform:$reference", .None) {
+            .Some(s) => .Ok(address(s)),
+            .None => .Err("no chat '$reference' on $platform"),
+        }
+    }
+    fn send(parcel: hermes.core.Parcel) -> hermes.core.Receipt {
+        let to = parcel.to
+        if to.platform == "inbox" { return file_in_inbox(hermes.store.choose_path(p.home), parcel, p.redact(parcel.text, false)) }
+        if !names.contains(to.platform) { return .Refused { why: "no ${to.platform} channel is set up in this profile" } }
+        if needs_gateway(p, to.platform) { return .Offline }
+        let source = hermes.gateway.Source {
+            profile: p.name.clone(), platform: to.platform.clone(), chat_id: to.chat_id.clone(), user_id: "", thread_id: to.thread_id.clone() ?? ""
+        }
+        let why = p.unattested(source)
+        if !why.is_empty() { return .Refused { why } }
+        if p.unreachable(source) { return .Refused { why: "${to.platform}: this chat was found unreachable before" } }
+        let (receipt, id) = send_apart(p, program, place, parcel, source)
+        if receipt is .Delivered | .Unconfirmed { let _ = p.landed(hermes.gateway.Landing.at(source), parcel, id) }
+        receipt
+    }
+}
+
+/// Platforms that only a gateway which stays connected can write to.
+priv fn needs_gateway(p: hermes.gateway.Profile, platform: str) -> bool { platform == "irc" || p.by_relay(platform) }
+
+/// How long one message may take: `cron.standalone_send_timeout_seconds`, and with files at least
+/// `cron.media_send_timeout_seconds` for each, longer where a file is large.
+priv fn apart_seconds(place: hermes.cron.Place, text: str) -> u64 needs { std.sys.Fs, std.sys.Clock, hermes.core.Settings } {
+    let base = hermes.cron.positive_seconds(.None, "cron.standalone_send_timeout_seconds", 60)
+    let files = hermes.platforms.kit.extract_files(text, hermes.platforms.kit.MediaPolicy { home: place.var("HOME"), hermes_home: place.home.clone(), trust_recent_ms: 0 }).files
+    if files.is_empty() { return base }
+    let each = hermes.cron.positive_seconds(place.number("HERMES_CRON_MEDIA_SEND_TIMEOUT"), "cron.media_send_timeout_seconds", 300)
+    let all = base
+    for f in files { all = all.saturating_add(upload_seconds(each, match (try std.sys.Fs.stat(f.at)) { .Ok(s) => s.len, .Err(_) => 0 })) }
+    all
+}
+
+priv fn upload_seconds(least: u64, bytes: u64) -> u64 { std.num.max(least, std.num.min(LONGEST_UPLOAD_SECONDS, least + bytes / UPLOAD_RATE * 3 / 2)) }
+
+priv fn send_apart(p: hermes.gateway.Profile, program: Vec<str>, place: hermes.cron.Place, parcel: hermes.core.Parcel, to: hermes.gateway.Source) -> (hermes.core.Receipt, str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, hermes.core.Settings }
+{
+    // A command line can be read by everybody on this machine, a file of mine cannot.
+    let path = std.path.join(p.home, "cache/cron-message-${hermes.terminal.token(8)}.txt")
+    let written = try {
+        std.sys.Fs.make_dir_all(std.path.join(p.home, "cache"))?
+        hermes.terminal.write_private(path, parcel.text)?
+    }
+    defer { std.sys.Fs.remove(path) ?? () }
+    if written is .Err(e) { return (.Refused { why: "${to.platform}: the message could not be written down for its sender: $e" }, "") }
+    let env: Vec<hermes.terminal.EnvVar> = []
+    for e in place.env.entries_bytes() {
+        let (.Ok(name), .Ok(value)) = (try e.key.to_str(), try e.value.to_str()) else { continue }
+        if name != "HERMES_HOME" && name != UNMIRRORED { env.push(hermes.terminal.EnvVar { name, value }) }
+    }
+    env.push(hermes.terminal.EnvVar { name: "HERMES_HOME", value: p.home.clone() })
+    env.push(hermes.terminal.EnvVar { name: UNMIRRORED, value: "1" })
+    let argv = program.clone()
+    let whole = "${to.platform}:${to.chat_id}${if to.thread_id.is_empty() { "" } else { ":${to.thread_id}" }}"
+    for word in ["send", "--to", whole.clone(), "--file", path.clone(), "--json"] { argv.push(word.clone()) }
+    let seconds = apart_seconds(place, parcel.text)
+    let said = hermes.terminal.ask(argv, env, seconds.saturating_mul(1000))
+    if said.late { return (.Unknown { why: "standalone send to $whole timed out after ${seconds}s (it may have arrived)" }, "") }
+    read_sent(to.platform, said.code, said.out, said.err)
+}
+
+/// What `hermes send --json` said. A message that may have arrived, or did in part, is not sent again.
+priv fn read_sent(platform: str, code: i64, out: str, err: str) -> (hermes.core.Receipt, str) {
+    let answer = std.json.Value.parse(out.trim()) ?? .Null
+    if code == 0 && hermes.core.flag_at(answer, "success") == .Some(true) {
+        let id = hermes.core.text_or(answer, "message_id", "")
+        return (if id.is_empty() { .Unconfirmed } else { .Delivered }, id)
+    }
+    let why = hermes.core.text_or(answer, "error", "")
+    if why.is_empty() { why = "$platform: the sender ended with code $code${if err.trim().is_empty() { "" } else { ": ${hermes.core.clip(err.trim(), 300)}" }}" }
+    if answer is .Null || ["may have arrived", "took only a part", "Delivery incomplete"].any({ w => why.contains(w) }) { return (.Unknown { why }, "") }
+    (.Refused { why }, "")
+}

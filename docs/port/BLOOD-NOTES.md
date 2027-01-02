@@ -24,6 +24,12 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
   Compare bytes: `text.byte(i) == b'['`, `hermes.core.is_one_of(byte, "[](){}")`, `text.matches_at(at, needle)`. A large first letter is
   `hermes.core.capital(text)`. To cut at a length, go back until `text.is_char_boundary(n)`. A place that `find` or an ASCII sign gave is fine.
   Whatever walks over text gets a test with an umlaut or an emoji at the first place, at the last one and at the cut.
+- These end the program (exit 101): `+ - *` and unary `-` on integers that do not fit, `/` and `%` by 0, a shift by 64 or more, and with them
+  `std.time.seconds(n)` above 9.2e9, `std.time.millis(n)` above 9.2e12; `v[i]`, `v.slice(a, b)`, `s[a..b]` past the end or with a > b.
+- These do not: a cast between integers wraps without a word (`300.to_u8()` is 44, `u64.MAX.to_i64()` is -1), a cast from `f64` stops at the
+  ends (NaN and a negative to unsigned are 0), `saturating_*` and `checked_*`, and `Value.parse`, which refuses JSON nested deeper than 128.
+  So a number of a provider, a platform, a file or the settings goes through `hermes.core.nanos`, `millis`, `moment`, `unix_seconds` or
+  `tally_at` (packages/core/numbers.blood) before anybody reckons with it: a reset in milliseconds ended a whole gateway.
 - JSON: build with `hermes.core.Obj`, read with `hermes.core.at`, `text_at`, `text_or`, `uint_at`, `flag_at`, `items_at`.
   `Value.Object` keeps key order.
 
@@ -81,6 +87,7 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
 - The compiler makes a copy of a function for each set of services it is reached with. A layer around only one of several callers
   (`provide { Notes } { conversation(…) }`, while the gateway reaches the same code without it) therefore puts everything below it into
   the program once more: one such line cost 100 MB and a quarter of the build. Provide it inside the function all of them call.
+  It is easy to miss, as nothing fails: count the symbols of a function at the bottom (`hermes.respond`) in the program after a build.
 - `fork { … }` copies every field of every service its block reaches into one packet, and the type of that packet is written out at each
   access: the generated code grows with the square of the fields. 4,800 fields made 390 MB for one `fork`, and that was most of a build of
   two hours. A closure handed in as a parameter (`job: || -> R`, then `fork { job() }`, like `hermes.core.beside`) is one pointer and grows

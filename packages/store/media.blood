@@ -1,0 +1,152 @@
+/// The files that came with a message lie under `cache/documents/native-inputs/<digest>/<name>`. A deleted session writes
+/// down which ones its admissions held, and what nobody else holds or names goes after the commit.
+namespace hermes.store
+
+priv const NATIVE_INPUTS: str = "cache/documents/native-inputs"
+priv const RETIRED_MEDIA: str = "gateway.media.retired.v1."
+/// How the prompt of a shared room names a document that is not a picture.
+priv const SHARED_FILE: str = "\n[Shared attachment] file: "
+
+priv fn is_digest(name: str) -> bool {
+    if name.len() != 64 { return false }
+    for i in 0..64u64 { let c = name.byte(i); if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false } }
+    true
+}
+
+/// A picture of the API: `api_`, the first half of its digest and its ending.
+priv fn is_api_picture(name: str) -> bool {
+    if !name.starts_with("api_") || name.len() < 40 { return false }
+    for i in 4..36u64 { let c = name.byte(i); if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false } }
+    let ending = name[36..name.len()]
+    ending == ".png" || ending == ".jpg" || ending == ".gif" || ending == ".webp"
+}
+
+/// `<digest>/<name>` of a file right below `root`.
+priv fn kept_below(root: str, path: str) -> Option<(str, str)> {
+    if !path.starts_with("$root/") { return .None }
+    let rest = path[root.len() + 1..path.len()].clone().split("/")
+    if rest.len() != 2 || !is_digest(rest[0]) || rest[1].is_empty() || rest[1] == "." || rest[1] == ".." { return .None }
+    .Some((rest[0].clone(), rest[1].clone()))
+}
+
+/// The documents the prompt of a shared room names. The name of an API picture there gives nobody the right to delete it.
+priv fn shared_files(request_id: str, text: str, root: str) -> Vec<str> {
+    let found: Vec<str> = []
+    if !request_id.starts_with("hosted:") { return found }
+    let parts = text.split(SHARED_FILE)
+    for i in 1..parts.len() {
+        // A line without its end is not one of ours.
+        let .Ok(line) = try parts[i].split_once("\n") else { continue }
+        if kept_below(root, line.before) is .Some(at) && !is_api_picture(at.1) { found.push(line.before.clone()) }
+    }
+    found
+}
+
+priv fn media_of(payload: std.json.Value, part: str) -> Vec<std.json.Value> {
+    hermes.core.items_at(hermes.core.at(payload, part) ?? .Null, "media")
+}
+
+/// Where the files of a profile lie, as the messages name it.
+priv fn media_root(home: str) -> str needs { std.sys.Fs } { std.path.join(std.sys.Fs.resolve(home) ?? home, NATIVE_INPUTS) }
+
+/// Writes down what an admission held, inside the deletion transaction: its row goes with it.
+fn retire_media(mut tx: bsqlite.Database, payload: std.json.Value, request_id: str, home: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let files: Vec<std.json.Value> = []
+    for part in ["attachments_v1", "native_text_v1", "api_turn_v1"] { for item in media_of(payload, part) { files.push(item.clone()) } }
+    if !home.is_empty() && request_id.starts_with("hosted:") {
+        let root = media_root(home)
+        for path in shared_files(request_id, hermes.core.text_or(payload, "text", ""), root) {
+            let o = hermes.core.Obj.new()
+            o.text("path", path)
+            o.text("sha256", kept_below(root, path).map({ move at => at.0.clone() }) ?? "")
+            files.push(hermes.core.Obj.done(move o))
+        }
+    }
+    for file in files {
+        let path = hermes.core.text_or(file, "path", "")
+        if path.is_empty() { continue }
+        let _ = tx.exec_params("INSERT OR IGNORE INTO state_meta(key,value) VALUES(?,?)",
+            [bsqlite.OwnedVal.text("$RETIRED_MEDIA${hermes.agent.sha256_hex(path)}"), bsqlite.OwnedVal.text(std.json.encode(file))])?
+    }
+}
+
+/// Every path an admission still holds: those of a message that is not done, and the pictures of the API always, since they
+/// stay part of the conversation. None when a row cannot be read.
+priv fn held_media(mut db: bsqlite.Database, root: str) -> Option<Set<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let held = Set.new<str>()
+    let rows = db.query("""
+        SELECT request_id,payload_json,(status!='terminal' OR outcome='steering') FROM session_admissions
+        WHERE payload_json LIKE '%native-inputs%' AND (status!='terminal' OR outcome='steering' OR payload_json LIKE '%"api_turn_v1"%')
+        """)?
+    for row in rows.rows {
+        let .Ok(payload) = try std.json.Value.parse(row.vals[1].as_str() ?? "") else { return .None }
+        for item in media_of(payload, "api_turn_v1") { let _ = held.insert(hermes.core.text_or(item, "path", "")) }
+        if row.vals[2].as_i64() != .Some(1) { continue }
+        for part in ["attachments_v1", "native_text_v1"] { for item in media_of(payload, part) { let _ = held.insert(hermes.core.text_or(item, "path", "")) } }
+        for path in shared_files(row.vals[0].as_str() ?? "", hermes.core.text_or(payload, "text", ""), root) { let _ = held.insert(path.clone()) }
+    }
+    .Some(move held)
+}
+
+/// Deletes what nobody holds and no message names. Runs while the writer is held, so that no message that names one of the
+/// files is accepted in between. Returns the keys of what it deleted.
+priv fn release_media(mut tx: bsqlite.Database, root: str, files: [(str, str, str, str)]) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let done: Vec<str> = []
+    let .Some(held) = held_media(mut tx, root)? else { return done }
+    // Forty digests a time, one reading of the messages for each.
+    let texts: Vec<str> = []
+    let start: u64 = 0
+    while start < files.len() {
+        let params: Vec<bsqlite.OwnedVal> = []
+        let where_: Vec<str> = []
+        for i in start..std.num.min(start + 40, files.len()) {
+            params.push(bsqlite.OwnedVal.text(files[i].2.clone()))
+            where_.push("instr(coalesce(content,''),?${params.len()})>0 OR instr(coalesce(api_content,''),?${params.len()})>0")
+        }
+        for row in tx.query_params("SELECT content,api_content FROM messages WHERE ${std.text.join(where_, " OR ")}", params)?.rows {
+            for v in row.vals { if v.as_str() is .Some(text) { texts.push(text.clone()) } }
+        }
+        start += 40
+    }
+    for (key, path, digest, name) in files {
+        if held.contains(path) { continue }
+        // With either separator, and as it stands inside JSON.
+        let tails: Vec<str> = []
+        for tail in ["$digest/$name", "$digest\\$name"] {
+            let quoted = std.json.encode(tail)
+            tails.push(quoted[1..quoted.len() - 1].clone())
+            tails.push(tail.clone())
+        }
+        let is_named = texts.any({ text => tails.any({ t => text.contains(t) }) })
+        let dir = std.path.join(root, digest)
+        if is_named || (std.sys.Fs.resolve(dir) ?? "") != dir { continue }
+        let .Ok(info) = try std.sys.Fs.lstat(path) else { continue }
+        if info.kind != .File || (try std.sys.Fs.remove(path)).is_err() { continue }
+        done.push(key.clone())
+        // The folder goes with its last file.
+        let _ = try std.sys.Fs.remove(dir)
+    }
+    done
+}
+
+/// Deletes the recorded files that no admission holds and no message names, and forgets those that are gone. A file that is
+/// still named stays recorded until its last message goes. Returns how many were deleted.
+pub fn collect_retired_media(mut db: bsqlite.Database, home: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if home.is_empty() { return 0 }
+    let rows = db.query("SELECT key,value FROM state_meta WHERE key GLOB '$RETIRED_MEDIA*'")?
+    if rows.is_empty() { return 0 }
+    let root = media_root(home)
+    let files: Vec<(str, str, str, str)> = []
+    let done: Vec<str> = []
+    for row in rows.rows {
+        let key = row.vals[0].as_str() ?? ""
+        let path = hermes.core.text_or(std.json.Value.parse(row.vals[1].as_str() ?? "") ?? .Null, "path", "")
+        if !(std.sys.Fs.exists(path) ?? true) { done.push(key.clone()); continue }
+        if kept_below(root, path) is .Some(at) { files.push((key.clone(), path.clone(), at.0.clone(), at.1.clone())) }
+    }
+    let gone: Vec<str> = []
+    if !files.is_empty() { gone = write_now(mut db, |mut tx: bsqlite.Database| -> Vec<str> { release_media(mut tx, root, files)? })? }
+    for key in gone { done.push(key.clone()) }
+    for key in done { let _ = exec_now(mut db, "DELETE FROM state_meta WHERE key=?", [bsqlite.OwnedVal.text(key)])? }
+    gone.len()
+}

@@ -7,7 +7,7 @@ A rewrite of [Hermes Agent](https://github.com/NousResearch/hermes-agent) in
 > affiliated with this project. For the real thing, with support, apps and docs, go to
 > [hermesagent.com](https://hermesagent.com/).
 
-**Status: work in progress.** 7,298 of 7,875 upstream behaviours are proven by a test or a recorded run
+**Status: work in progress.** 7,336 of 7,875 upstream behaviours are proven by a test or a recorded run
 against the original. What is missing says "not ported yet" instead of pretending. The lists are in
 [docs/port](docs/port).
 
@@ -74,6 +74,15 @@ HERMES_HOME=/tmp/hermes-try ./hermes
 - **WhatsApp Web and Photon** need the original's Node bridge running; the port only talks to it.
 - **Telemetry, Nous billing screens and the anonymous free tier** are left out.
 
+## Known problems
+
+- **`hermes update` when one gateway service serves two or more profiles** stops with "was started by hand … Nothing was changed". Use
+  `hermes update --no-gateway-restart` and then `hermes gateway restart`; a scheduled job that is running is cut off after 30 seconds.
+- **Buzz, and Matrix with `catch_up_window_seconds` set:** if the gateway stops in the moment after a message arrived, it may answer that
+  message a second time after the restart.
+
+Both are mended in the next state.
+
 ## Security notes
 
 **Third-party plugins could read a provider's key** (v0.2.0, v0.2.1, v0.3.0 and `main` from 31 December 2026 until `851a7b87` of
@@ -83,9 +92,13 @@ key reaches a third-party plugin only after you say yes to it by name; `hermes p
 waiting. If you used a plugin you do not fully trust, create a new key at the provider and revoke the old one. We know of no case
 where this was misused.
 
-**Taking a yes back needs a restart of the gateway for now** (`main` since `851a7b87`). If you withdraw a plugin's permission for a
-key while the gateway runs, the plugin can still ask for that key until you restart the gateway. The fix is in work. A plugin that
-already received a key may have kept it, so if you stop trusting a plugin, also replace the key at the provider.
+**Taking a yes back works at once.** If you withdraw a plugin's permission for a key while the gateway runs, the plugin no longer gets
+it. In `main` of 2 January 2027, from `851a7b87` until the commit that brought this note, that needed a restart. A plugin that already
+received a key may have kept it, so if you stop trusting a plugin, also replace the key at the provider.
+
+**A broken request could end the gateway** (every version up to v0.3.0, and `main` until the commit that brought this note). A program
+that can reach the gateway's port could end it with one request whose `Origin` header is no address, such as `http://[`, without signing
+in. Web pages cannot send such a header. Nothing could be read or changed that way. If others can reach your gateway, update.
 
 ## How it was made
 

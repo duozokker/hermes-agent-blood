@@ -232,7 +232,7 @@ Total listed: 185603 lines, 522 files.
 - [x] GWY-049 Lifecycle sentinel `<home>/state/gateway.lifecycle.json`; a previous `phase=running` is reported as unclean exit (`gateway.previous_unclean_exit` in exit-diag log) (gateway/lifecycle_ledger.py:1) — test `a life that ended by itself leaves nothing to report, one that was killed is reported to the next`
 - [x] GWY-050 Loop heartbeat `<home>/state/gateway.heartbeat` every 30s; loop watchdog dumps stacks to `logs/gateway-shutdown-watchdog.log` and exits 75 after 3 missed probes (gateway/shutdown_watchdog.py:37) — tests `a life that ended by itself leaves nothing to report, one that was killed is reported to the next`, `a loop that hangs ends the process for its service, one that comes round or is over does not`, `the watch over the loop follows the settings within their limits`, `every request for the next message is a round of the loop, and waiting for a channel is no hang`; for the stacks it writes what the kernel tells about each thread
 - [x] GWY-051 `sd_notify` READY/WATCHDOG when `systemd_watchdog_seconds` > 0 (gateway/systemd_notify.py:1, gateway/config.py:307) — tests `GWY-051 systemd hears that the gateway runs, a sign for every round, and nothing more once the loop stands still` (packages/gateway/life_systemd_tests.blood), `GWY-051 a message reaches the socket of the service manager, by path and by name, and nobody there is no fault` (app/gateway_notify.blood); the unit gets `Type=notify`, `NotifyAccess=main` and `WatchdogSec` (packages/ops/systemd_tests.blood). A gateway under such a unit answers also when the setting was taken away since, or the service would never come up
-- [ ] GWY-052 Gateway children (cron, kanban worker, background command) can be placed in a `systemd-run --user --scope` outside the gateway cgroup (gateway/systemd_scope.py:1) — open: a board's worker gets its scope (packages/ops/scope.blood, tests `GWY-052 …` in scope_tests.blood with a stand-in for `systemd-run`); commands in the background of the terminal tool and the scripts of timed jobs still end with the service
+- [x] GWY-052 Gateway children (cron, kanban worker, background command) can be placed in a `systemd-run --user --scope` outside the gateway cgroup (gateway/systemd_scope.py:1) — packages/terminal/scope.blood, tests `GWY-052 …` in packages/terminal/scope_tests.blood and packages/cron/script_tests.blood with a stand-in for `systemd-run`. A command in the background (piped and on a terminal) and the script of a timed job only in the gateway that is the service, a board's worker in any unit. The look at `systemd-run` holds 60 seconds for commands; each script looks for itself. Without a scope the work runs inside the service as before. Not here: the scopes of commands in the foreground, and `cron.require_restart_safe_scope` (STA-308)
 - [x] GWY-053 `ExecStop` hook marks a supervisor-ordered stop as planned; `ExecStopPost` kills leftovers in the unit cgroup (gateway/systemd_stop_mark.py:1, gateway/cgroup_cleanup.py:1) — tests in app/stop_mark_tests.blood and packages/ops/unit_tests.blood; the unit says `KillMode=mixed`, with which systemd itself ends what is left in the group, so it needs no `ExecStopPost`
 - [x] GWY-054 Auto-started (`--idle-exit`) gateway exits after `gateway.unmanaged_idle_exit_seconds` (600) with no work, clients, due cron or kanban; reason `idle_exit` (gateway/run_idle_exit.py:34) — test `a gateway started for one client ends when nothing needs it, and stays for a timed job or a card` (the wiring in `app/gateway.blood` is checked, not run)
 - [x] GWY-055 `--sessions-only` runs a session owner with no messaging adapters and no cron ticker (gateway/run_sessions_only.py:1) — run with the built program: a sessions-only gateway has no platforms, says so in its log, goes when idle and the full gateway takes over, and it ends cleanly
@@ -1752,3 +1752,24 @@ Paths without a root are under upstream `gateway/`. `AGENTS.md` below is `gatewa
 - The start of a turn is one open (route, claim, the mark of a running turn), and so is its end (outcome, delivery row, mark, first name, whether a goal waits). The better name and the judge open again after their model has answered, and only when there is one to ask.
 - Measured on a program of 2027-01-02 before the end of a turn took the name and the goal along: about 25 raw file opens of `state.db` per webhook event, 33 in the program before that. A connection makes more than one of them.
 - What is left per webhook event in the gateway: admitting the message, the start, the end, and the rounds that look for handed-over chats, due wake-ups and the channel directory. In the turn itself: whether the chat is the one of the first setup, reading the stored prompt, storing a new one, the cache's clock after every model call, recall and the journal. They lie in `app/` and `packages/onboarding`, around calls that wait for a model, so each opens for itself.
+
+What an idle gateway does not do any more, and who tells it to look:
+
+- The looks for wishes, goals, loops, owed results and work of a home without a host open a store only when `state.db` or its
+  journal changed since a look that found nothing (`Calm`, packages/gateway/calm.blood), and once a minute anyway. A file that
+  changed less than a second ago counts as still being written.
+- The round over the work in the background visits the conversations where something goes on, each until ten seconds after the
+  last of it, and all known ones every ten seconds as a safety net. A conversation comes onto that list by `Gateway.stir`: when a
+  turn begins and ends (so also a due goal, a loop, a handoff and an owed result, which all become a turn), when a background
+  task begins, when subagents begin or go on after a restart; while a turn, a client's turn, subagents or a command in the
+  background are there; and when a hook wakes it (`Processes.woken`).
+- Subagents that go on later: the store is opened when it changed or when the first time read in it has come, whichever is
+  first. One that waits for a free place keeps the look open.
+
+What a gateway says while it starts, and on a terminal:
+
+- `identify` answers `starting` until the door for clients is open, `ready` from then on, and `failed` with the reason in
+  `state_detail` when the door will not open in this process. A client waits for the first and not for the last.
+- A person who runs `hermes gateway run` sees the log on stderr: warnings without a flag, `-v` adds what happens, `-vv` what is
+  for debugging, `-q` takes all of it away. The lines are those of the files, redacted, one line each. They are there under a
+  service manager too, as upstream does it. So a line goes to `std.Log` alone; who also prints it says it twice.
