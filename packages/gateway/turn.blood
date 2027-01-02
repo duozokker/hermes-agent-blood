@@ -22,6 +22,9 @@ pub fn Failure.is_conflict(f: Failure) -> bool {
     code == "lock_conflict" || code.ends_with("_lock")
 }
 
+/// So long a restart waits for a place that somebody holds without reported work, like a stopped turn that does not end.
+priv const UNREPORTED_NS: u64 = 30_000_000_000
+
 pub shareable service Inbox {
     fn listen() -> bool { true }
     fn live() -> bool { false }
@@ -39,6 +42,9 @@ pub shareable service Inbox {
     /// A place for one more turn, which `turn_over` gives back.
     fn takes_turn() -> bool { true }
     fn turn_over() {}
+    /// Before a restart: from now on no profile of this process starts a turn or a job. False while one is at work beside
+    /// `stuck` jobs, unless it `is_late`.
+    fn closes_doors(_stuck: u64, _is_late: bool) -> bool { true }
     fn stop() {}
     /// Return Tick on timeout so finished turns can be delivered.
     fn next(timeout_ms: u64) -> Input;
@@ -49,6 +55,10 @@ pub layer ChatStage(state: std.sync.Shared<std.sync.Mutex<Gateway>>): hermes.cor
     fn emit(turn_id: str, event: hermes.core.Event) {
         std.sync.Shared.with_mutex(state) { mut g =>
             for i in 0..g.active.len() {
+                if event is .Extra { kind, data } && kind == hermes.core.QUESTION_NOTE {
+                    if g.active[i].id == turn_id { g.active[i].note_asker(data) }
+                    continue
+                }
                 if g.active[i].id == turn_id && !g.active[i].stopped {
                     g.active[i].activity.note(event, std.sys.Clock.now())
                     g.active[i].stall_notified = false
@@ -161,6 +171,7 @@ pub layer ChatStage(state: std.sync.Shared<std.sync.Mutex<Gateway>>): hermes.cor
             g.active.any({ a => a.id == turn_id && !a.stopped && a.yolo && a.prompt.is_empty() })
         }
         if bypass { return .Once }
+        if std.tasks.scope_cancelled() { return .Deny }
         let bytes = std.sys.Random.bytes(16) ?? []
         let prompt = std.enc.hex_str(bytes)
         let record: Option<(Profile, PromptTurn, std.json.Value)> = .None
@@ -212,17 +223,21 @@ pub layer ChatStage(state: std.sync.Shared<std.sync.Mutex<Gateway>>): hermes.cor
                 for i in 0..g.active.len() {
                     if g.active[i].id != turn_id || g.active[i].prompt != prompt { continue }
                     let expired = (std.sys.Clock.now() - start) / 1000000000 >= timeout
-                    if !expired && !g.active[i].stopped && g.active[i].decision.is_none() { return Option.None }
+                    let is_gone = std.tasks.scope_cancelled() && g.active[i].decision.is_none()
+                    if !expired && !g.active[i].stopped && !is_gone && g.active[i].decision.is_none() { return Option.None }
                     let decision = g.active[i].decision ?? hermes.core.Approval.Deny
                     g.active[i].prompt = ""
                     g.active[i].decision = .None
                     let how: hermes.core.Denial = if expired { .TimedOut } else if g.active[i].stopped { .Withdrawn { why: "turn interrupted" } }
+                        else if is_gone { .Withdrawn { why: "no longer needed" } }
                         else { .Said { reason: g.active[i].deny_reason.clone() } }
                     g.active[i].denied = .Some((command.clone(), how))
                     if expired {
                         g.active[i].message.notice(hermes.platforms.kit.approval_expired(timeout, hermes.platforms.kit.CardKind.of(rule), g.profile.words))
                     }
-                    if expired || g.active[i].stopped { return Option.Some(hermes.core.Approval.Deny) }
+                    // The buttons stay where a card cannot be taken back; they answer that nobody waits any more.
+                    if is_gone && !expired && !g.active[i].stopped { g.active[i].message.notice(g.active[i].taken_back(g.profile, command)) }
+                    if expired || is_gone || g.active[i].stopped { return Option.Some(hermes.core.Approval.Deny) }
                     return Option.Some(decision)
                 }
                 Option.Some(hermes.core.Approval.Deny)
@@ -314,6 +329,8 @@ pub fn drive(state: std.sync.Shared<std.sync.Mutex<Gateway>>, record: std.json.V
         let current = epoch()
         let draining = drain_requested(home,current)
         let abandoned = false
+        // Since when nobody reports work and the restart is due.
+        let due: Option<u64> = .None
         let jobs: Vec<std.tasks.Task<(str, hermes.core.TurnReport), std.sync.ChannelClosed>> = []
         loop {
             let i: u64 = 0
@@ -386,8 +403,9 @@ pub fn drive(state: std.sync.Shared<std.sync.Mutex<Gateway>>, record: std.json.V
                 jobs.push(fork { execute(state, requests.recv()?) })
                 continue
             }
-            // A restart waits for every turn, also for those of clients that came by the door.
-            let (restart, closing, rev, is_free) = std.sync.Shared.with_mutex(state) { mut g => (g.restart, g.closing, g.status_rev, g.closing || g.guest_work.is_empty()) }
+            // A restart waits for every turn, also for those of clients that came by the door, for timed jobs and for the work of
+            // the other profiles. Those go on serving until the program ends, also the one in whose chat somebody asked for it.
+            let (restart, closing, rev, is_free, stuck) = std.sync.Shared.with_mutex(state) { mut g => (g.restart, g.closing, g.status_rev, g.closing || !(g.is_guest || g.waits_for_others(instant)), g.stuck_jobs(instant)) }
             let external = drain_requested(home,current)
             if jobs.len() != previous || draining != (restart || closing || external) || rev != last_rev
                 || instant >= published + 60_000_000_000 {
@@ -400,14 +418,15 @@ pub fn drive(state: std.sync.Shared<std.sync.Mutex<Gateway>>, record: std.json.V
                 }
                 publish_snapshot(home, snap) ?? ()
             }
-            if jobs.is_empty() && is_free && (restart || closing) {
+            due = if jobs.is_empty() && is_free && restart && !closing { .Some(due ?? instant) } else { .None }
+            if jobs.is_empty() && is_free && (closing || (due is .Some(since) && Inbox.closes_doors(stuck, instant - since >= UNREPORTED_NS))) {
                 std.sync.Shared.with_mutex(state) { mut g => g.hand_over() }
                 if !closing { std.sync.Shared.with_mutex(state) { mut g => g.goodbye() } }
                 break
             }
             if std.sync.Shared.with_mutex(state, { mut g => g.is_late(instant) }) {
                 std.sync.Shared.with_mutex(state) { mut g => g.hand_over(); g.leave_turns() }
-                std.sys.Stdio.eprintln("${jobs.len()} interrupted turn(s) did not end in time. The gateway ends without them; the next start takes them up again.")
+                std.Log.log(.Warn, "gateway.run", "${jobs.len()} interrupted turn(s) did not end in time. The gateway ends without them; the next start takes them up again.")
                 abandoned = true
                 break
             }

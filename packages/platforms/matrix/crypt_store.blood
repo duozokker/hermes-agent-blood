@@ -1,0 +1,100 @@
+/// What encryption has to know after a restart: the account of this device, its sessions, the keys of the rooms, and which
+/// devices people have. All of it lies in one SQLite file that only this user can read. See docs/port/matrix-encryption.md.
+namespace hermes.platforms.matrix
+
+priv const KEY_TABLES: str = r#"
+CREATE TABLE IF NOT EXISTS own (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (peer TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, used INTEGER NOT NULL, PRIMARY KEY (peer, id));
+CREATE TABLE IF NOT EXISTS readers (room TEXT NOT NULL, id TEXT NOT NULL, user TEXT NOT NULL, reader TEXT NOT NULL, PRIMARY KEY (room, id));
+CREATE TABLE IF NOT EXISTS senders (room TEXT PRIMARY KEY, sender TEXT NOT NULL, first TEXT NOT NULL, made INTEGER NOT NULL, is_shared INTEGER NOT NULL DEFAULT 0, missed TEXT NOT NULL DEFAULT '[]', asked INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS devices (user TEXT NOT NULL, device TEXT NOT NULL, identity TEXT NOT NULL, signing TEXT NOT NULL, PRIMARY KEY (user, device));
+CREATE TABLE IF NOT EXISTS people (user TEXT PRIMARY KEY, is_stale INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS seen (session TEXT NOT NULL, number INTEGER NOT NULL, event TEXT NOT NULL, PRIMARY KEY (session, number));
+CREATE TABLE IF NOT EXISTS rooms (room TEXT PRIMARY KEY, rule TEXT NOT NULL);
+"#
+
+/// A device of somebody, with its two public keys in base64.
+priv struct Device { user: str, device: str, identity: str, signing: str }
+
+priv fn crypt_error(why: str) -> ApiError { api_error(0, "", .Transient, "Matrix encryption: $why") }
+priv fn refused(r: hermes.olm.Refused) -> ApiError { crypt_error(r.why()) }
+/// The text of SQLite is for the log of a developer and may name a path, so a chat does not get it.
+priv fn store_trouble(_e: bsqlite.Error) -> ApiError { crypt_error("the file with this device's keys could not be used") }
+
+priv fn key_folder(c: Config) -> str needs { std.sys.Fs } { "${std.path.parent(cursor_file(c)) ?? c.media.hermes_home}/olm" }
+
+/// The open file, made with its tables where there is none.
+priv fn open_keys(c: Config) -> bsqlite.Database needs { std.sys.Fs } fails { ApiError } {
+    let folder = key_folder(c)
+    let path = "$folder/keys.db"
+    if !(std.sys.Fs.exists(path) ?? false) {
+        std.sys.Fs.make_dir_all(std.path.parent(folder) ?? "/") catch { _ => fail crypt_error("$folder cannot be written") }
+        // The folder keeps the files private that SQLite puts beside its own.
+        if !(std.sys.Fs.exists(folder) ?? false) { std.sys.Fs.create_dir_mode(folder, 0o700) catch { _ => fail crypt_error("$folder cannot be written") } }
+        hermes.platforms.kit.save_private(path, "") catch { _ => fail crypt_error("$folder cannot be written") }
+    }
+    let db = bsqlite.Database.open_rw(path) catch { e => fail store_trouble(e) }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(10))
+    let _ = db.exec(KEY_TABLES) catch { e => fail store_trouble(e) }
+    move db
+}
+
+priv fn t(text: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(text) }
+priv fn n(number: u64) -> bsqlite.OwnedVal { .Int(number.to_i64()) }
+
+/// The rows of a question, each cell as text.
+priv fn rows_of(mut db: bsqlite.Database, sql: str, args: [bsqlite.OwnedVal]) -> Vec<Vec<str>> needs { std.sys.Fs } fails { ApiError } {
+    let found = db.query_params(sql, args) catch { e => fail store_trouble(e) }
+    found.rows.map({ row => row.vals.map({ v => v.as_str() ?? (match v.as_i64() { .Some(i) => "$i", .None => "" }) }) })
+}
+
+priv fn first_row(mut db: bsqlite.Database, sql: str, args: [bsqlite.OwnedVal]) -> Option<Vec<str>> needs { std.sys.Fs } fails { ApiError } {
+    let rows = rows_of(mut db, sql, args)?
+    if rows.is_empty() { .None } else { .Some(rows[0].clone()) }
+}
+
+priv fn write(mut db: bsqlite.Database, sql: str, args: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { ApiError } {
+    let _ = db.exec_params(sql, args) catch { e => fail store_trouble(e) }
+}
+
+/// From here on nobody else reads or writes, until [[keep]]. Closing the file before that takes everything back.
+priv fn begin(mut db: bsqlite.Database) needs { std.sys.Fs } fails { ApiError } { let _ = db.exec("BEGIN IMMEDIATE") catch { e => fail store_trouble(e) } }
+priv fn keep(mut db: bsqlite.Database) needs { std.sys.Fs } fails { ApiError } { let _ = db.exec("COMMIT") catch { e => fail store_trouble(e) } }
+
+priv fn own_value(mut db: bsqlite.Database, name: str) -> str needs { std.sys.Fs } fails { ApiError } {
+    match first_row(mut db, "SELECT value FROM own WHERE name = ?", [t(name)])? { .Some(row) => row[0].clone(), .None => "" }
+}
+priv fn set_own(mut db: bsqlite.Database, name: str, value: str) needs { std.sys.Fs } fails { ApiError } {
+    write(mut db, "INSERT INTO own (name, value) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value", [t(name), t(value)])?
+}
+
+priv fn account_in(mut db: bsqlite.Database) -> hermes.olm.Account needs { std.sys.Fs } fails { ApiError } {
+    hermes.olm.Account.read(own_value(mut db, "account")?) ?? fail crypt_error("the keys of this device cannot be read")
+}
+
+/// The sessions with the device that has this identity key, the one used last first.
+priv fn sessions_with(mut db: bsqlite.Database, peer: str) -> Vec<hermes.olm.Session> needs { std.sys.Fs } fails { ApiError } {
+    let out: Vec<hermes.olm.Session> = []
+    for row in rows_of(mut db, "SELECT session FROM sessions WHERE peer = ? ORDER BY used DESC LIMIT 20", [t(peer)])? {
+        if hermes.olm.Session.stored_as(row[0]) is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+priv fn save_session(mut db: bsqlite.Database, peer: str, session: hermes.olm.Session, now: u64) needs { std.sys.Fs } fails { ApiError } {
+    write(mut db, "INSERT INTO sessions (peer, id, session, used) VALUES (?, ?, ?, ?) ON CONFLICT (peer, id) DO UPDATE SET session = excluded.session, used = excluded.used",
+        [t(peer), t(session.id), t(session.stored()), n(now)])?
+}
+
+priv fn devices_of(mut db: bsqlite.Database, user: str) -> Vec<Device> needs { std.sys.Fs } fails { ApiError } {
+    rows_of(mut db, "SELECT user, device, identity, signing FROM devices WHERE user = ? ORDER BY device", [t(user)])?
+        .map({ r => Device { user: r[0].clone(), device: r[1].clone(), identity: r[2].clone(), signing: r[3].clone() } })
+}
+
+/// The device lists of these people have to be asked for again, and no key that was handed out before is used any more.
+priv fn forget_devices(mut db: bsqlite.Database, users: Vec<str>) needs { std.sys.Fs } fails { ApiError } {
+    if users.is_empty() { return }
+    for user in users { write(mut db, "UPDATE people SET is_stale = 1 WHERE user = ?", [t(user)])? }
+    write(mut db, "DELETE FROM senders", [])?
+}

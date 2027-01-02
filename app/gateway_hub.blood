@@ -447,6 +447,28 @@ fn account_secret(name: str) -> (str, str) needs { hermes.core.Settings, std.sys
     (hermes.platforms.kit.text_option(name, key, variable).trim(), variable.clone())
 }
 
+/// The settings name a port for this channel. Then it listens there, also in a profile that another gateway serves.
+priv fn has_own_port(p: hermes.gateway.Profile, name: str) -> bool {
+    let (key, variable) = match name {
+        "line" => ("port", "LINE_PORT"), "teams" => ("port", "TEAMS_PORT"), "msgraph_webhook" => ("port", "MSGRAPH_WEBHOOK_PORT"), "google_chat" => return false,
+        "whatsapp_cloud" => ("webhook_port", "WHATSAPP_CLOUD_WEBHOOK_PORT"), "bluebubbles" => ("webhook_port", "BLUEBUBBLES_WEBHOOK_PORT"), _ => return true,
+    }
+    hermes.core.at(p.extra(name), key).is_some() || !(p.env.get(variable) ?? "").trim().is_empty()
+}
+
+/// Tells the switchboard where a channel takes calls. The channels of the launch profile have ports people know; those of the
+/// others stand behind its listener, see [[hermes.gateway.pass_on]].
+priv layer Doors(board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>, profile: str, name: str, has_port: bool): hermes.platforms.webhook.State needs { hermes.platforms.webhook.State, std.Log } {
+    fn is_behind() -> bool { !has_port && !hermes.gateway.is_launch(board, profile) }
+    fn opened(port: u16, limit: u64) {
+        std.sync.Shared.with_mutex(board) { mut b => b.open_door(hermes.gateway.Door { profile: profile.clone(), platform: name.clone(), port, limit }) }
+        if !has_port && !hermes.gateway.is_launch(board, profile) {
+            std.Log.log(.Info, "gateway.platforms.$name", "[$name] profile '$profile' is served on the shared listener under /p/$profile/: point the platform's callback URL at that path behind your public host")
+        }
+    }
+    ..
+}
+
 priv fn channel(name: str, p: hermes.gateway.Profile, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, plugins: [(str, str)], board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>) needs {
     std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll,
     hermes.core.Settings, hermes.core.Front, std.sys.Dns, std.sys.TlsRoots, tls.Tls, hermes.platforms.stream.Streams, hermes.platforms.webhook.Rsa, hermes.platforms.google_chat.Credentials,
@@ -490,8 +512,9 @@ priv fn channel(name: str, p: hermes.gateway.Profile, bus: std.sync.Shared<std.s
         hermes.socket.Sockets.Live,
         http.Client.Reactor(pool.clone()), ChannelHttp(endpoint),
         std.sys.Env.Fixed(move env), hermes.gateway.Intake(p), hermes.platforms.kit.Inbox.Queue, hermes.platforms.webhook.State.Local,
-        hermes.platforms.webhook.State.Persistent("${p.home}/gateway-$name.json"), SideEyes(bus),
+        hermes.platforms.webhook.State.Persistent("${p.home}/gateway-$name.json"), Doors(board, p.name, name, has_own_port(p, name)), SideEyes(bus),
     } {
+        defer { std.sync.Shared.with_mutex(board) { mut b => b.close_door(p.name, name) } }
         hermes.platforms.kit.warn_patterns(name)
         match name {
             "msgraph_webhook" => {
@@ -511,7 +534,8 @@ priv fn channel(name: str, p: hermes.gateway.Profile, bus: std.sync.Shared<std.s
                 provide { hermes.platforms.relay.PublicMedia.Guarded, hermes.platforms.relay.Media.Live(hermes.platforms.kit.MediaPolicy.load()), GatewayRelay(p), hermes.platforms.relay.Relay(config) } { listen_platform(p, bus) }
             },
             "a2a" => provide { hermes.net.GuardedLookup(false), hermes.core.CommandGuard.AskUnlessReadOnly, hermes.platforms.a2a.Profiles.None, hermes.platforms.a2a.State.Local, hermes.platforms.a2a.A2A(a2a_config(p)) } { listen_platform(p, bus) },
-            "webhook" => listen_hooks(p, bus, board),
+            // What is for a channel of another profile goes on to its port on this machine.
+            "webhook" => provide { http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } { listen_hooks(p, bus, board) },
             "slack" => {
                 let config = hermes.platforms.slack.Config.load(gateway_words())
                 if is_local { config.api = api.clone() }
@@ -560,7 +584,7 @@ priv fn channel(name: str, p: hermes.gateway.Profile, bus: std.sync.Shared<std.s
             "email" => {
                 let c = hermes.platforms.email.Config.load()
                 if !c.imap.verify || !c.smtp.verify {
-                    std.sys.Stdio.eprintln("[Email] Disabling TLS verification is not supported. Certificates will be verified.")
+                    std.Log.log(.Warn, "gateway.platforms.email", "[Email] Disabling TLS verification is not supported. Certificates will be verified.")
                     c.imap.verify = true
                     c.smtp.verify = true
                 }
@@ -629,6 +653,19 @@ priv fn carry(bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, what: hermes.gat
     }
 }
 
+/// So long [[GatewayHub]] waits at most before it looks for work again, in milliseconds: every profile does that all day.
+priv const HUB_NAP: u64 = 250
+/// A little longer each time nothing came, and never longer than [[HUB_NAP]]: a gateway may have nothing to do for weeks.
+priv fn longer(nap: u64) -> u64 { std.num.min(nap + nap / 10, HUB_NAP) }
+/// Waits `nap` milliseconds or until the bell rings, and says how long to wait the next time. In a cancelled task the bell answers
+/// at once; the channels are still being closed then, so the loop goes on without eating a processor.
+priv fn next_nap(bell: std.sync.Channel<bool>, nap: u64) -> u64 needs { std.sys.Clock } {
+    if std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(20)); return 20 }
+    if bell.recv_timeout(nap * 1_000_000) is .Ok(_) { 20 } else { longer(nap) }
+}
+priv fn open_hub_bell() -> std.sync.Channel<bool> { std.sync.Channel.new<bool>(4) }
+priv fn close_hub_bell(move b: std.sync.Channel<bool>) { std.sync.Channel.release<bool>(move b) }
+
 /// What a task of `listen` is there for.
 priv enum HubErrand {
     Channel(Connect)
@@ -638,12 +675,14 @@ priv enum HubErrand {
 
 /// Does the errand that waits first. A channel it keeps until that ends, and then says which one it was; lending is "".
 /// One function for both, because a second `fork` in that loop is refused when the program is built (BLOOD-NOTES.md, forks).
-priv fn next_errand(pending: std.sync.Channel<HubErrand>, name: str, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, plugins: [(str, str)], board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>) -> str needs {
+priv fn next_errand(pending: std.sync.Channel<HubErrand>, bell: std.sync.Channel<bool>, name: str, bus: std.sync.Shared<std.sync.Mutex<GatewayBus>>, plugins: [(str, str)], board: std.sync.Shared<std.sync.Mutex<hermes.gateway.Switchboard>>) -> str needs {
     std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll,
     hermes.core.Settings, hermes.core.Front, std.sys.Dns, std.sys.TlsRoots, tls.Tls, hermes.platforms.stream.Streams, hermes.platforms.webhook.Rsa, hermes.platforms.google_chat.Credentials,
     hermes.platforms.mattermost.Downloads, hermes.platforms.teams.GraphPeer, hermes.net.Targets, hermes.platforms.slack.Actions,
 } fails { std.sync.ChannelClosed } {
-    match pending.recv()? {
+    let errand = pending.recv()?
+    defer { let _ = bell.try_send(true) }
+    match errand {
         .Channel(mine) => {
             provide { Renewed(mine.settings) } { channel(mine.platform, mine.profile, bus, plugins, board) }
             mine.platform.clone()
@@ -664,6 +703,9 @@ layer GatewayHub(p: hermes.gateway.Profile, names: Vec<str>, bus: std.sync.Share
     hermes.core.Settings, hermes.core.Front, std.sys.Dns, std.sys.TlsRoots, tls.Tls, hermes.platforms.stream.Streams, hermes.platforms.webhook.Rsa, hermes.platforms.google_chat.Credentials,
     hermes.platforms.mattermost.Downloads, hermes.platforms.teams.GraphPeer, hermes.net.Targets, hermes.platforms.slack.Actions,
 } {
+    // Rings when a channel has ended and when the gateway does, so that neither waits for the next look.
+    let bell: std.sync.Channel<bool> = open_hub_bell()
+    defer close_hub_bell(move bell)
     fn live() -> bool { true }
     fn channels() -> Vec<str> { hermes.gateway.board_channels(board, p, reached(p, bus)) }
     fn neighbours(known: u64) -> Option<hermes.gateway.Neighbours> { std.sync.Shared.with_mutex(board) { mut b => b.neighbours(p.name, known) } }
@@ -680,11 +722,13 @@ layer GatewayHub(p: hermes.gateway.Profile, names: Vec<str>, bus: std.sync.Share
             let jobs: Vec<std.tasks.Task<str, std.sync.ChannelClosed>> = []
             let busy: Vec<str> = []
             let is_lost = false
+            let nap: u64 = 20
             while !is_lost && !std.sync.Shared.with_mutex(bus, { mut b => b.stopped }) {
                 let i: u64 = 0
                 while i < jobs.len() {
                     if !jobs[i].is_finished() { i += 1; continue }
                     let .Ok(job) = try jobs.swap_remove(i) else { break }
+                    nap = 20
                     let .Ok(name) = job.join() else { continue }
                     busy = busy.filter({ n => n != name })
                     if name.is_empty() { continue }
@@ -698,15 +742,18 @@ layer GatewayHub(p: hermes.gateway.Profile, names: Vec<str>, bus: std.sync.Share
                 let errand: Option<HubErrand> = if next is .Some(one) { .Some(HubErrand.Channel(one.clone())) }
                     else if !busy.contains("") && hermes.gateway.has_orders(board, p.name) { .Some(HubErrand.Lend) } else { .None }
                 if errand is .Some(one) {
+                    nap = 20
                     busy.push(match one { .Channel(c) => c.platform.clone(), .Lend => "" })
                     let _ = pending.send(one.clone())
-                    jobs.push(fork { next_errand(pending, p.name, bus, plugins, board)? })
+                    jobs.push(fork { next_errand(pending, bell, p.name, bus, plugins, board)? })
                     continue
                 }
                 // Alone and without its account it ends here: another gateway answers these people.
                 is_lost = !busy.any({ n => !n.is_empty() }) && std.sync.Shared.with_mutex(bus, { mut b => b.starts.is_empty() && b.failed.any({ f => f.is_conflict() }) })
                     && std.sync.Shared.with_mutex(board, { mut b => b.profiles().len() < 2 })
-                std.sys.Clock.sleep(std.time.millis(20))
+                // Quick for a second or so after there was something to do: one order of another profile seldom comes alone.
+                // The bell rings a moment before its task has ended, so the next look comes soon as well.
+                nap = next_nap(bell, nap)
             }
             if is_lost { hermes.gateway.open_bots(board, p.name, false) }
             Vec.drain_with(move jobs) { move job => let _ = job.join() }
@@ -744,12 +791,14 @@ layer GatewayHub(p: hermes.gateway.Profile, names: Vec<str>, bus: std.sync.Share
     }
     fn takes_turn() -> bool { hermes.gateway.takes_berth(board, p.name, hermes.agent.spawn_depth()) }
     fn turn_over() { hermes.gateway.leaves_berth(board, p.name) }
+    fn closes_doors(stuck: u64, is_late: bool) -> bool { hermes.gateway.close_doors(board, stuck, is_late) }
     fn is_ending() -> bool { is_ending(bus) }
     fn is_unplanned() -> bool { std.sync.Shared.with_mutex(bus) { mut b => b.unplanned } }
     fn comes_back() -> bool { std.sync.Shared.with_mutex(bus) { mut b => b.returns } }
     fn stop() {
         hermes.gateway.open_bots(board, p.name, false)
         close_late(bus, board, p.drain_budget(), p.chat_drain())
+        let _ = bell.try_send(true)
     }
     fn send(output: hermes.gateway.Output) -> hermes.gateway.Receipt {
         for line in output.log_lines() { std.Log.log(.Warn, "gateway.platforms.base", line) }

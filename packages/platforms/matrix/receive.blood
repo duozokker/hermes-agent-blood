@@ -12,7 +12,7 @@ priv const ENCRYPTED: str = "This room is encrypted, and I cannot read encrypted
 priv fn read_event(room: str, raw: std.json.Value) -> Event {
     Event {
         id: hermes.core.text_or(raw, "event_id", ""), room: room.clone(), sender: hermes.core.text_or(raw, "sender", ""),
-        kind: hermes.core.text_or(raw, "type", ""), at_ms: hermes.core.uint_at(raw, "origin_server_ts") ?? 0, content: hermes.core.at(raw, "content") ?? .Null,
+        kind: hermes.core.text_or(raw, "type", ""), at_ms: std.num.min(hermes.core.uint_at(raw, "origin_server_ts") ?? 0, hermes.core.LONGEST_MS), content: hermes.core.at(raw, "content") ?? .Null,
     }
 }
 
@@ -148,34 +148,35 @@ priv fn claim(mut st: State, room: str, sender: str, now: u64) -> Option<Event> 
 
 priv fn is_file(msgtype: str) -> bool { msgtype == "m.image" || msgtype == "m.audio" || msgtype == "m.video" || msgtype == "m.file" }
 
-priv fn handle_message(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, e: Event, was_claimed: bool)
-    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random }
+/// Whether the message was handed over.
+priv fn handle_message(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, e: Event, was_claimed: bool) -> bool
+    needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log }
 {
     let msgtype = hermes.core.text_or(e.content, "msgtype", "")
     let body = hermes.core.text_or(e.content, "body", "")
     let has_file = is_file(msgtype)
     let is_edit = hermes.core.text_or(relates_to(e.content), "rel_type", "") == "m.replace"
     let is_text = msgtype == "m.text" || (msgtype == "m.notice" && c.process_notices)
-    if is_edit || !(has_file || (is_text && !body.is_empty())) { return }
+    if is_edit || !(has_file || (is_text && !body.is_empty())) { return false }
     // Only the server's own media are fetched: any other address could point into this network.
-    if has_file && !hermes.core.text_or(e.content, "url", "").starts_with("mxc://") { return }
+    if has_file && !file_address(e.content).starts_with("mxc://") { return false }
 
     let room = room_of(c, s, e.room)
-    if !(hermes.platforms.kit.Access.admits(source_of(room, e, thread_of(e.content))) ?? c.is_allowed(e.sender)) { return }
+    if !(hermes.platforms.kit.Access.admits(source_of(room, e, thread_of(e.content))) ?? c.is_allowed(e.sender)) { return false }
     let (own, threads) = std.sync.Shared.with_mutex(s, { st => (st.own.clone(), st.threads.clone()) })
     let now = now_ms()
     if is_text && is_mentioned(own, body, e.content) && strip_mention(own, body, hermes.core.text_or(e.content, "formatted_body", "")).is_empty() {
         // Some clients send the mention for a voice message as a message of its own.
         if std.sync.Shared.with_mutex(s, { mut st => claim(mut st, e.room, e.sender, now) }) is .Some(voice) {
-            handle_message(c, s, voice, true)
+            let is_out = handle_message(c, s, voice, true)
             std.sync.Shared.with_mutex(s, { mut st => st.chores.push((now, .Read { room: e.room.clone(), event_id: e.id.clone() })) })
-            return
+            return is_out
         }
     }
     let content = bang_content(c, e.content, has_file)
     let is_named = match judge(c, room, own, threads, content, was_claimed) {
-        .Drop => return,
-        .Park => { std.sync.Shared.with_mutex(s, { mut st => park(mut st, e, now) }); return },
+        .Drop => return false,
+        .Park => { std.sync.Shared.with_mutex(s, { mut st => park(mut st, e, now) }); return false },
         .Take(named) => named,
     }
     let thread = answer_thread(c, room, e, is_named)
@@ -199,8 +200,9 @@ priv fn handle_message(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, e: 
         m.text = bang_command(m.text, c.commands)
         if m.text.starts_with("/") { m.kind = .Command }
     }
-    if std.tasks.scope_cancelled() { return }
+    if std.tasks.scope_cancelled() { return false }
     dispatch(c, s, m)
+    true
 }
 
 /// The content with `!command` as `/command`, so that a command at the start counts as one for the mention rule.
@@ -227,34 +229,45 @@ priv fn tell_encrypted(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, e: 
 }
 
 /// Handles the news of one room in order. What was cut off by `stop` is not marked and comes again.
-priv fn handle_room(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, events: Vec<Event>)
+priv fn handle_room(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>, events: Vec<Event>)
     needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log }
 {
     for e in events {
-        match e.kind {
-            "m.reaction" => handle_reaction(c, s, e),
-            "m.room.encrypted" => tell_encrypted(c, s, e),
+        let is_out = match e.kind {
+            "m.reaction" => { handle_reaction(c, s, e); false },
+            "m.room.encrypted" => if !is_encrypting(s) { tell_encrypted(c, s, e); false } else if readable(c, s, e) is .Some(plain) {
+                match plain.kind {
+                    "m.reaction" => { handle_reaction(c, s, plain); false },
+                    "m.room.message" => handle_message(c, s, plain, false),
+                    _ => false,
+                }
+            } else { false },
             _ => handle_message(c, s, e, false),
         }
-        if std.tasks.scope_cancelled() { return }
+        // A stop cuts off the questions to the server, too: what looks like nothing for the bot may be a message.
+        if !is_out && std.tasks.scope_cancelled() { return }
         let now = now_ms()
         std.sync.Shared.with_mutex(s, { mut st => st.seen.add(e.id, now) })
+        // A text that waits for its next piece is due soon, whatever the other rooms still fetch.
+        ring(bell)
+        if std.tasks.scope_cancelled() { return }
     }
 }
 
 /// Rooms do not wait for each other's downloads. A function of its own: beside the owned values of `absorb` a full build refuses the loop.
-priv fn handle_rooms(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, work: Vec<Vec<Event>>)
+priv fn handle_rooms(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>, work: Vec<Vec<Event>>)
     needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log }
 {
-    std.tasks.par_for(work, { events => handle_room(c, s, events) })
+    std.tasks.par_for(work, { events => handle_room(c, s, bell, events) })
 }
 
 /// Takes in one sync answer. The place to go on from moves only when everything in it is handled.
-priv fn absorb(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, data: std.json.Value)
+priv fn absorb(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, bell: std.sync.Channel<bool>, data: std.json.Value)
     needs { hermes.platforms.kit.Inbox, hermes.platforms.kit.Access, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log }
 {
     let rooms = hermes.core.at(data, "rooms") ?? .Null
     let (now, wall) = (now_ms(), hermes.platforms.kit.wall_ms())
+    let waited = absorb_keys(c, s, data)
     let work: Vec<Vec<Event>> = []
     hermes.core.each_field(hermes.core.at(rooms, "join") ?? .Null, { id, body =>
         let raw = hermes.core.items_at(hermes.core.at(body, "timeline") ?? .Null, "events")
@@ -263,20 +276,33 @@ priv fn absorb(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, data: std.j
         std.sync.Shared.with_mutex(s, { mut st =>
             if !st.joined.contains(id) { st.joined.push(id.clone()) }
             if has_changed { forget_room(mut st, id) }
-            let news: Vec<Event> = []
+            // What waited for its key is older than the news.
+            let news = waited.filter({ e => e.room == id })
+            waited = waited.filter({ e => e.room != id })
             for r in raw { let e = read_event(id, r); if is_news(c, mut st, e, now, wall) { news.push(e) } }
             if !news.is_empty() { work.push(news) }
         })
     })
-    handle_rooms(c, s, work)
-    if std.tasks.scope_cancelled() { return }
+    for e in waited { work.push([e.clone()]) }
+    handle_rooms(c, s, bell, work)
+    // A stop that cut off nothing moves the place on, or its last message would be answered again after a restart.
+    if std.tasks.scope_cancelled() {
+        let has_invites = false
+        hermes.core.each_field(hermes.core.at(rooms, "invite") ?? .Null, { _, _ => has_invites = true })
+        let is_whole = std.sync.Shared.with_mutex(s, { mut st =>
+            let all = true
+            for events in work { for e in events { if st.seen.contains(e.id, now) { st.handled.push(e.id.clone()) } else { all = false } } }
+            all
+        })
+        if !is_whole || has_invites { return }
+    }
     let skipped = std.sync.Shared.with_mutex(s, { mut st => let n = st.skipped; st.skipped = 0; if wall <= st.started_ms + 30_000 { n } else { 0 } })
     if skipped > 0 {
         std.Log.warn("Matrix: initial sync skipped $skipped message(s) older than startup; ${if c.catch_up_s > 0 { "those outside catch_up_window_seconds (${c.catch_up_s}s), before the saved sync checkpoint, or over the replay cap were not delivered" } else { "any sent while the gateway was offline were not delivered; set platforms.matrix.extra.catch_up_window_seconds to answer them after a restart" }}")
     }
     take_invites(c, s, hermes.core.at(rooms, "invite") ?? .Null)
     std.sync.Shared.with_mutex(s, { mut st =>
-        if hermes.core.text_at(data, "next_batch") is .Some(next) { st.since = .Some(next) }
+        if hermes.core.text_at(data, "next_batch") is .Some(next) { st.since = .Some(next); st.since_ms = wall; st.handled = [] }
         st.exempt = []
         save_cursor(c, st)
     })

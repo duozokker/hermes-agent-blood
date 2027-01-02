@@ -1,0 +1,238 @@
+/// Writing into encrypted rooms: a key for the room, handed to every device in it, and then the message.
+namespace hermes.platforms.matrix
+
+/// How many seconds a device that had no one-time key left waits for the next try.
+priv const ASK_AGAIN: u64 = 60
+
+/// The rule of an encrypted room, nothing for a room that is not. When nobody can say which, this fails: a plain text must not go
+/// into an encrypted room by mistake.
+priv fn rule_of(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, room: str) -> Option<std.json.Value> needs { http.Client, std.sys.Fs } fails { ApiError } {
+    if !c.keeps_keys() {
+        if c.e2ee_mode == .Required { fail api_error(0, "", .Forbidden, NOT_PORTED) }
+        return .None
+    }
+    if std.sync.Shared.with_mutex(s, { st => st.plain.contains(room) }) { return .None }
+    if known_rule(c, room)? is .Some(rule) { return .Some(rule) }
+    match (try call(c, s, .Get, "rooms/${enc(room)}/state/m.room.encryption")) {
+        .Ok(rule) => {
+            let db = open_keys(c)?
+            defer bsqlite.Database.close(move db)
+            remember_rule(mut db, room, rule.encode())?
+            .Some(rule)
+        },
+        .Err(e) => {
+            if e.status != 404 { fail e.clone() }
+            std.sync.Shared.with_mutex(s, { mut st => if !st.plain.contains(room) { st.plain.push(room.clone()) } })
+            .None
+        },
+    }
+}
+
+priv fn known_rule(c: Config, room: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { ApiError } {
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    first_row(mut db, "SELECT rule FROM rooms WHERE room = ?", [t(room)])?.map({ move row => std.json.Value.parse(row[0]) ?? .Null })
+}
+
+/// The event as it goes to the server: encrypted for everybody who is in the room now.
+priv fn sealed_event(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, room: str, rule: std.json.Value, kind: str, content: std.json.Value) -> std.json.Value
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log }
+    fails { ApiError }
+{
+    let algorithm = hermes.core.text_or(rule, "algorithm", "")
+    if algorithm != MEGOLM { fail api_error(0, "", .Forbidden, "Matrix encryption: this room is encrypted in a way this version does not know") }
+    let text = object([("type", text_value(kind)), ("content", content.clone()), ("room_id", text_value(room))]).encode()
+    // A program that only sends has not signed in yet.
+    if !is_encrypting(s) { set_up_keys(c, s, call(c, s, .Get, "account/whoami")?)? }
+    // A change of the members between the two steps takes the key away, and then it is made again.
+    for _ in 0..3 {
+        share_key(c, s, room, rule)?
+        let .Some((id, body, identity)) = seal_with_key(c, room, text)? else { continue }
+        let (_, device) = own_ids(s)
+        let fields: Vec<(str, std.json.Value)> = [
+            ("algorithm", text_value(MEGOLM)), ("sender_key", text_value(identity)), ("device_id", text_value(device)), ("session_id", text_value(id)), ("ciphertext", text_value(body)),
+        ]
+        if hermes.core.at(content, "m.relates_to") is .Some(relation) { fields.push(("m.relates_to", relation)) }
+        return object(fields)
+    }
+    fail crypt_error("the members of the room change all the time")
+}
+
+/// Encrypts with the key of the room. Its new state is on the disk before anybody gets the result, so no number is used twice.
+priv fn seal_with_key(c: Config, room: str, text: str) -> Option<(str, str, str)> needs { std.sys.Fs } fails { ApiError } {
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    begin(mut db)?
+    let .Some(row) = first_row(mut db, "SELECT sender FROM senders WHERE room = ? AND is_shared = 1", [t(room)])? else { return .None }
+    let sender = hermes.olm.RoomSender.read(row[0]) ?? fail crypt_error("the key of a room cannot be read")
+    let body = sender.seal(text) catch { r => fail refused(r) }
+    write(mut db, "UPDATE senders SET sender = ? WHERE room = ?", [t(sender.stored()), t(room)])?
+    let identity = account_in(mut db)?.identity_key()
+    keep(mut db)?
+    .Some((sender.id.clone(), body, identity))
+}
+
+/// The key of a room that still has to be handed out: its name, what to hand out, and the devices that did not get it before.
+priv struct Share { id: str, key: str, missed: Option<Vec<str>> }
+
+/// A key for the room that is not too old and not used too often, or nothing when everybody has it.
+priv fn key_to_share(c: Config, room: str, rule: std.json.Value, now: u64) -> Option<Share> needs { std.sys.Fs, std.sys.Random } fails { ApiError } {
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    begin(mut db)?
+    if first_row(mut db, "SELECT sender, first, made, is_shared, missed, asked FROM senders WHERE room = ?", [t(room)])? is .Some(row) {
+        let sender = hermes.olm.RoomSender.read(row[0]) ?? fail crypt_error("the key of a room cannot be read")
+        let most = hermes.core.uint_at(rule, "rotation_period_msgs") ?? 100
+        let longest = hermes.core.uint_at(rule, "rotation_period_ms") ?? 604_800_000
+        let made = number_in(row[2])
+        if sender.index() < std.num.max(most, 1) && now >= made && now - made < longest {
+            if row[3] != "1" { return .Some(Share { id: sender.id.clone(), key: row[1].clone(), missed: .None }) }
+            let missed = (std.json.Value.parse(row[4]) ?? .Null)
+            let names = hermes.core.items_at(object([("l", missed)]), "l").map({ v => v.as_str() ?? "" })
+            if names.is_empty() || now < number_in(row[5]) + ASK_AGAIN * c.second_ms { return .None }
+            return .Some(Share { id: sender.id.clone(), key: row[1].clone(), missed: .Some(names) })
+        }
+    }
+    let fresh = hermes.olm.RoomSender.new() catch { r => fail refused(r) }
+    // A device that gets the key late can read the messages it missed, so the first state is what is handed out.
+    let first = fresh.shared()
+    write(mut db, "INSERT OR REPLACE INTO senders (room, sender, first, made) VALUES (?, ?, ?, ?)", [t(room), t(fresh.stored()), t(first), n(now)])?
+    keep(mut db)?
+    .Some(Share { id: fresh.id.clone(), key: first, missed: .None })
+}
+
+priv fn number_in(text: str) -> u64 { text.parse_u64() ?? 0 }
+
+/// Sees to it that every device in the room has the key of the room. One without one-time keys cannot get it now and is asked for
+/// again with a later message; the others do not wait for it.
+priv fn share_key(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, room: str, rule: std.json.Value)
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log }
+    fails { ApiError }
+{
+    let now = hermes.platforms.kit.wall_ms()
+    let .Some(share) = key_to_share(c, room, rule, now)? else { return }
+    if (try hand_out(c, s, room, share, now)) is .Err(e) {
+        // Everybody else has the key already, so a message does not wait for the latecomers.
+        if share.missed is .None { fail e.clone() }
+        std.Log.debug("Matrix: the room key could not be sent again: ${e.error.message}")
+        let db = open_keys(c)?
+        defer bsqlite.Database.close(move db)
+        write(mut db, "UPDATE senders SET asked = ? WHERE room = ? AND first = ?", [n(now), t(room), t(share.key)])?
+    }
+}
+
+priv fn hand_out(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, room: str, share: Share, now: u64)
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log }
+    fails { ApiError }
+{
+    let users: Vec<str> = []
+    hermes.core.each_field(hermes.core.at(call(c, s, .Get, "rooms/${enc(room)}/joined_members")?, "joined") ?? .Null, { user, _ => users.push(user.clone()) })
+    learn_devices(c, s, users)?
+    let targets = devices_to_reach(c, s, users, share.missed)?
+    claim_sessions(c, s, targets)?
+    let (messages, missed) = notes_for(c, s, targets, object([
+        ("algorithm", text_value(MEGOLM)), ("room_id", text_value(room)), ("session_id", text_value(share.id)), ("session_key", text_value(share.key)),
+    ]))?
+    if messages is .Some(all) { let _ = call(c, s, .Put, "sendToDevice/m.room.encrypted/${fresh_id()}", .Some(object([("messages", all)])))? }
+    if !missed.is_empty() && share.missed is .None {
+        std.Log.warn("Matrix: the room key for ${hermes.platforms.kit.log_name(c.media.hermes_home, room)} did not reach ${missed.len()} device(s) with no one-time keys left. They cannot read new messages yet; this is tried again after later messages.")
+    }
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    write(mut db, "UPDATE senders SET is_shared = 1, missed = ?, asked = ? WHERE room = ? AND first = ?",
+        [t(hermes.core.list(missed.map({ m => text_value(m) })).encode()), n(now), t(room), t(share.key)])?
+}
+
+priv fn device_name(d: Device) -> str { "${d.user} ${d.device}" }
+
+priv fn devices_to_reach(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, users: Vec<str>, only: Option<Vec<str>>) -> Vec<Device> needs { std.sys.Fs } fails { ApiError } {
+    let (own, device) = own_ids(s)
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    let out: Vec<Device> = []
+    for user in users {
+        for d in devices_of(mut db, user)? {
+            if d.user == own && d.device == device { continue }
+            if only is .Some(names) && !names.contains(device_name(d)) { continue }
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// Opens a session with each of the devices there is none with, with a one-time key of theirs.
+priv fn claim_sessions(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, targets: Vec<Device>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { ApiError } {
+    let without = devices_without_session(c, targets)?
+    if without.is_empty() { return }
+    let wanted = hermes.core.Obj.new()
+    let users: Vec<str> = []
+    for d in without { if !users.contains(d.user) { users.push(d.user.clone()) } }
+    for user in users {
+        let rows: Vec<(str, std.json.Value)> = []
+        for d in without { if d.user == user { rows.push((d.device.clone(), text_value("signed_curve25519"))) } }
+        wanted.put(user, object(rows))
+    }
+    let answer = call(c, s, .Post, "keys/claim", .Some(object([("timeout", std.json.Value.from_u64(10_000)), ("one_time_keys", hermes.core.Obj.done(move wanted))])))?
+    let given = hermes.core.at(answer, "one_time_keys") ?? .Null
+    let now = hermes.platforms.kit.wall_ms()
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    begin(mut db)?
+    let account = account_in(mut db)?
+    for d in without {
+        let one_time = ""
+        hermes.core.each_field(hermes.core.at(hermes.core.at(given, d.user) ?? .Null, d.device) ?? .Null, { name, v =>
+            if name.starts_with("signed_curve25519:") && is_signed_by(v, d.user, d.device, d.signing) { one_time = hermes.core.text_or(v, "key", "") }
+        })
+        if one_time.is_empty() { continue }
+        match (try hermes.olm.Session.open(account, d.identity, one_time)) {
+            .Ok(session) => save_session(mut db, d.identity, session, now)?,
+            .Err(r) => std.Log.warn("Matrix: no session with a device of ${hermes.platforms.kit.log_name(c.media.hermes_home, d.user)}: ${r.why()}"),
+        }
+    }
+    keep(mut db)?
+}
+
+priv fn devices_without_session(c: Config, targets: Vec<Device>) -> Vec<Device> needs { std.sys.Fs } fails { ApiError } {
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    let out: Vec<Device> = []
+    for d in targets { if first_row(mut db, "SELECT id FROM sessions WHERE peer = ? LIMIT 1", [t(d.identity)])? is .None { out.push(d.clone()) } }
+    out
+}
+
+/// `content` for each device, encrypted for it alone, and the names of those that cannot be reached.
+priv fn notes_for(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, targets: Vec<Device>, content: std.json.Value) -> (Option<std.json.Value>, Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { ApiError }
+{
+    let (own, device) = own_ids(s)
+    let now = hermes.platforms.kit.wall_ms()
+    let (rows, missed): (Vec<(str, str, std.json.Value)>, Vec<str>) = ([], [])
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    begin(mut db)?
+    let account = account_in(mut db)?
+    for d in targets {
+        let known = sessions_with(mut db, d.identity)?
+        if known.is_empty() { missed.push(device_name(d)); continue }
+        let session = known[0].clone()
+        let text = object([
+            ("type", text_value("m.room_key")), ("content", content.clone()), ("sender", text_value(own)), ("sender_device", text_value(device)),
+            ("keys", object([("ed25519", text_value(account.signing_key()))])), ("recipient", text_value(d.user)), ("recipient_keys", object([("ed25519", text_value(d.signing))])),
+        ]).encode()
+        let sealed = session.seal(text) catch { r => fail refused(r) }
+        save_session(mut db, d.identity, session, now)?
+        rows.push((d.user.clone(), d.device.clone(), object([
+            ("algorithm", text_value(OLM)), ("sender_key", text_value(account.identity_key())),
+            ("ciphertext", object([(d.identity.clone(), object([("type", std.json.Value.from_u64(sealed.kind)), ("body", text_value(sealed.body))]))])),
+        ])))
+    }
+    keep(mut db)?
+    if rows.is_empty() { return (.None, missed) }
+    let all = hermes.core.Obj.new()
+    let users: Vec<str> = []
+    for r in rows { if !users.contains(r.0) { users.push(r.0.clone()) } }
+    for user in users { all.put(user, object(rows.filter({ r => r.0 == user }).map({ r => (r.1.clone(), r.2.clone()) }))) }
+    (.Some(hermes.core.Obj.done(move all)), missed)
+}

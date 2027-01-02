@@ -1,0 +1,179 @@
+/// This device as others see it: its keys on the server, its one-time keys, and the devices of everybody else.
+namespace hermes.platforms.matrix
+
+priv const OLM: str = "m.olm.v1.curve25519-aes-sha2"
+priv const MEGOLM: str = "m.megolm.v1.aes-sha2"
+/// So many one-time keys lie on the server, and when half of them is gone new ones follow.
+priv const PUBLISHED: u64 = hermes.olm.MOST_KEYS
+
+priv fn own_ids(s: std.sync.Shared<std.sync.Mutex<State>>) -> (str, str) { std.sync.Shared.with_mutex(s, { st => (st.own.clone(), st.device.clone()) }) }
+
+/// Whether this run reads and writes encrypted rooms.
+priv fn is_encrypting(s: std.sync.Shared<std.sync.Mutex<State>>) -> bool { std.sync.Shared.with_mutex(s, { st => !st.device.is_empty() }) }
+
+/// The object with the signature of this device.
+priv fn signed(account: hermes.olm.Account, own: str, device: str, fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = fields.clone()
+    let text = hermes.olm.signed_part(object(fields)) ?? ""
+    out.push(("signatures", object([(own.clone(), object([("ed25519:$device", text_value(account.sign(text)))]))])))
+    object(out)
+}
+
+/// Whether `v` carries the signature of a device with this key.
+priv fn is_signed_by(v: std.json.Value, user: str, device: str, key: str) -> bool {
+    let said = hermes.core.text_or(hermes.core.at(hermes.core.at(v, "signatures") ?? .Null, user) ?? .Null, "ed25519:$device", "")
+    let text = hermes.olm.signed_part(v) ?? return false
+    !said.is_empty() && hermes.olm.is_signed(key, std.bytes.of_str(text).view_of(), said)
+}
+
+priv fn device_keys(account: hermes.olm.Account, own: str, device: str) -> std.json.Value {
+    signed(account, own, device, [
+        ("user_id", text_value(own)), ("device_id", text_value(device)), ("algorithms", hermes.core.list([text_value(OLM), text_value(MEGOLM)])),
+        ("keys", object([("curve25519:$device", text_value(account.identity_key())), ("ed25519:$device", text_value(account.signing_key()))])),
+    ])
+}
+
+/// A device out of the answer to `keys/query`. It has to have signed its own keys, and to be the one that was asked for.
+priv fn read_device(user: str, device: str, v: std.json.Value) -> Option<Device> {
+    let keys = hermes.core.at(v, "keys") ?? .Null
+    let (identity, signing) = (hermes.core.text_or(keys, "curve25519:$device", ""), hermes.core.text_or(keys, "ed25519:$device", ""))
+    if hermes.core.text_or(v, "user_id", "") != user || hermes.core.text_or(v, "device_id", "") != device || identity.is_empty() { return .None }
+    if !is_signed_by(v, user, device, signing) { return .None }
+    .Some(Device { user: user.clone(), device: device.clone(), identity, signing })
+}
+
+/// What no new try mends: somebody has to change the settings or the device.
+priv fn setup_error(why: str) -> ApiError { api_error(0, "E2EE_SETUP", .Forbidden, "Matrix encryption: $why") }
+
+/// `me` is what the server says about the access token.
+priv fn set_up_keys(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, me: std.json.Value) needs { http.Client, std.sys.Fs, std.sys.Random, std.Log } fails { ApiError } {
+    let device = hermes.core.text_or(me, "device_id", "")
+    start_keys(c, s, hermes.core.text_or(me, "user_id", ""), if device.is_empty() { c.device_id.clone() } else { device })?
+}
+
+/// Makes this device one that encrypted rooms can talk to: reads or makes its keys, and sees to it that the server has them.
+priv fn start_keys(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, own: str, device: str) needs { http.Client, std.sys.Fs, std.sys.Random, std.Log } fails { ApiError } {
+    if own.is_empty() || device.is_empty() { fail setup_error("the server does not say which device the access token belongs to. Set MATRIX_DEVICE_ID") }
+    let account = own_account(c, own, device)?
+    let asked = call(c, s, .Post, "keys/query", .Some(object([("device_keys", object([(own.clone(), hermes.core.list([text_value(device)]))]))])))?
+    let there = hermes.core.at(hermes.core.at(hermes.core.at(asked, "device_keys") ?? .Null, own) ?? .Null, device) ?? .Null
+    let published = hermes.core.text_or(hermes.core.at(there, "keys") ?? .Null, "ed25519:$device", "")
+    if !published.is_empty() && published != account.signing_key() {
+        fail setup_error("the server has other keys for the device $device, and a device keeps its keys for ever. Create a new access token, which is a new device, and restart")
+    }
+    std.sync.Shared.with_mutex(s, { mut st => st.own = own.clone(); st.device = device.clone() })
+    errdefer std.sync.Shared.with_mutex(s, { mut st => st.device = "" })
+    // Without the first answer nobody knows how many one-time keys are left, so this asks with no new ones.
+    let fields: Vec<(str, std.json.Value)> = if published.is_empty() { [("device_keys", device_keys(account, own, device))] } else { [] }
+    let answer = call(c, s, .Post, "keys/upload", .Some(object(fields)))?
+    add_one_time_keys(c, s, hermes.core.uint_at(hermes.core.at(answer, "one_time_key_counts") ?? .Null, "signed_curve25519") ?? 0)?
+    // While this was away devices may have come and gone.
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    write(mut db, "UPDATE people SET is_stale = 1", [])?
+    write(mut db, "DELETE FROM senders", [])?
+}
+
+/// The account of this device. Another device than last time is a stranger and starts with nothing.
+priv fn own_account(c: Config, own: str, device: str) -> hermes.olm.Account needs { std.sys.Fs, std.sys.Random, std.Log } fails { ApiError } {
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    begin(mut db)?
+    let name = "$own $device"
+    let before = own_value(mut db, "device")?
+    if before == name {
+        let kept = account_in(mut db)?
+        return kept
+    }
+    if !before.is_empty() {
+        std.Log.warn("Matrix: the access token belongs to another device than before, so this starts with new keys. Messages from before cannot be read any more.")
+        for table in ["own", "sessions", "readers", "senders", "devices", "people", "seen"] { write(mut db, "DELETE FROM $table", [])? }
+    }
+    let account = hermes.olm.Account.new() catch { r => fail refused(r) }
+    set_own(mut db, "account", account.stored())?
+    set_own(mut db, "device", name)?
+    keep(mut db)?
+    account
+}
+
+/// Fills up the one-time keys when the server has less than half of them. They are stored before anybody can use them.
+priv fn add_one_time_keys(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, have: u64) needs { http.Client, std.sys.Fs, std.sys.Random } fails { ApiError } {
+    if have >= PUBLISHED / 2 { return }
+    let (own, device) = own_ids(s)
+    let fresh = more_keys(c, PUBLISHED - have)?
+    let keys: Vec<(str, std.json.Value)> = []
+    let account = fresh.0
+    for k in fresh.1 { keys.push(("signed_curve25519:${k.id}", signed(account, own, device, [("key", text_value(k.key))]))) }
+    let _ = call(c, s, .Post, "keys/upload", .Some(object([("one_time_keys", object(keys))]))) catch {
+        e => fail if e.error.message.contains("already exists") {
+            setup_error("the device $device has old one-time keys on the server, signed with another key. Delete the device on the server, or create a new access token, and restart")
+        } else { e.clone() }
+    }
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    begin(mut db)?
+    let now = account_in(mut db)?
+    now.published()
+    set_own(mut db, "account", now.stored())?
+    keep(mut db)?
+}
+
+/// Enough new keys that `want` can be uploaded. Those of an upload that failed go along again under their names.
+priv fn more_keys(c: Config, want: u64) -> (hermes.olm.Account, Vec<hermes.olm.PublicKey>) needs { std.sys.Fs, std.sys.Random } fails { ApiError } {
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    begin(mut db)?
+    let account = account_in(mut db)?
+    let waiting = account.new_keys().len()
+    if waiting < want { account.make_keys(want - waiting) catch { r => fail refused(r) } }
+    set_own(mut db, "account", account.stored())?
+    keep(mut db)?
+    let keys = account.new_keys()
+    (account, keys)
+}
+
+/// Asks the server for the devices of those people whose list is not known or may have changed. A server that does not answer for
+/// them leaves the list as it is, and it is asked again next time.
+priv fn learn_devices(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, users: Vec<str>) needs { http.Client, std.sys.Fs, std.sys.Random, std.Log } fails { ApiError } {
+    let unknown = unknown_people(c, users)?
+    if unknown.is_empty() { return }
+    let answer = call(c, s, .Post, "keys/query", .Some(object([
+        ("timeout", std.json.Value.from_u64(10_000)), ("device_keys", object(unknown.map({ u => (u.clone(), hermes.core.list([])) }))),
+    ])))?
+    let all = hermes.core.at(answer, "device_keys") ?? .Null
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    begin(mut db)?
+    for user in unknown {
+        let .Some(said) = hermes.core.at(all, user) else { continue }
+        let found: Vec<Device> = []
+        hermes.core.each_field(said, { id, v => if read_device(user, id, v) is .Some(d) { found.push(d) } })
+        for d in found {
+            let known = first_row(mut db, "SELECT signing FROM devices WHERE user = ? AND device = ?", [t(user), t(d.device)])?
+            // A device keeps its keys for ever. Other ones under its name are somebody else.
+            if known is .Some(k) && k[0] != d.signing {
+                std.Log.warn("Matrix: a device of ${hermes.platforms.kit.log_name(c.media.hermes_home, user)} came back with other keys; the new ones are not trusted.")
+                continue
+            }
+            write(mut db, "INSERT OR REPLACE INTO devices (user, device, identity, signing) VALUES (?, ?, ?, ?)", [t(user), t(d.device), t(d.identity), t(d.signing)])?
+        }
+        for old in devices_of(mut db, user)? {
+            if !found.any({ d => d.device == old.device }) { write(mut db, "DELETE FROM devices WHERE user = ? AND device = ?", [t(user), t(old.device)])? }
+        }
+        write(mut db, "INSERT OR REPLACE INTO people (user, is_stale) VALUES (?, 0)", [t(user)])?
+    }
+    keep(mut db)?
+}
+
+priv fn unknown_people(c: Config, users: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { ApiError } {
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    let known = rows_of(mut db, "SELECT user FROM people WHERE is_stale = 0", [])?
+    users.filter({ u => !known.any({ k => k[0] == u }) })
+}
+
+/// Asks the server how many one-time keys it has, and gives it new ones where it needs them.
+priv fn refresh_own_keys(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>) needs { http.Client, std.sys.Fs, std.sys.Random } fails { ApiError } {
+    let answer = call(c, s, .Post, "keys/upload", .Some(object([])))?
+    add_one_time_keys(c, s, hermes.core.uint_at(hermes.core.at(answer, "one_time_key_counts") ?? .Null, "signed_curve25519") ?? 0)?
+}

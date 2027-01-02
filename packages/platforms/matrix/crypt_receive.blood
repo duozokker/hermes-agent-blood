@@ -1,0 +1,238 @@
+/// Reading what is encrypted: first the keys that devices send each other, then the messages of the rooms.
+namespace hermes.platforms.matrix
+
+/// How many messages wait for a key that may still come.
+priv const MAX_UNREAD: u64 = 200
+
+/// Takes in what a sync says about keys, before its messages are looked at. Answers the messages that waited for a key that is here now.
+priv fn absorb_keys(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, data: std.json.Value) -> Vec<Event>
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log }
+{
+    let none: Vec<Event> = []
+    if !c.keeps_keys() { return none }
+    let trouble: Option<str> = .None
+    if (try note_changes(c, s, data)) is .Err(e) { trouble = .Some(e.error.message.clone()) }
+    if !is_encrypting(s) { return none }
+    let came: Vec<(str, str)> = []
+    for raw in hermes.core.items_at(hermes.core.at(data, "to_device") ?? .Null, "events") {
+        // One that cannot be read says nothing about the next one.
+        match (try take_note(c, s, raw)) {
+            .Ok(.Some(key)) => came.push(key),
+            .Ok(.None) => (),
+            .Err(e) => std.Log.warn("Matrix: a message between devices was not taken: ${e.error.message}"),
+        }
+    }
+    if hermes.core.at(data, "device_one_time_keys_count") is .Some(counts) {
+        if (try add_one_time_keys(c, s, hermes.core.uint_at(counts, "signed_curve25519") ?? 0)) is .Err(e) { trouble = .Some(e.error.message.clone()) }
+    }
+    if trouble is .Some(why) { std.Log.warn("Matrix: $why") }
+    if came.is_empty() { return none }
+    std.sync.Shared.with_mutex(s, { mut st =>
+        let ready = st.unread.filter({ e => has_key_in(came, e) })
+        st.unread = st.unread.filter({ e => !has_key_in(came, e) })
+        ready
+    })
+}
+
+priv fn has_key_in(came: [(str, str)], e: Event) -> bool { came.any({ k => k.0 == e.room && k.1 == hermes.core.text_or(e.content, "session_id", "") }) }
+
+/// Device lists that changed, rooms that became encrypted, and people who came or went: after each of them the next message gets
+/// a new key, which only those have who are there now.
+priv fn note_changes(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, data: std.json.Value) needs { std.sys.Fs } fails { ApiError } {
+    let lists = hermes.core.at(data, "device_lists") ?? .Null
+    let changed: Vec<str> = []
+    for part in ["changed", "left"] { for user in hermes.core.items_at(lists, part) { if user.as_str() is .Some(id) { changed.push(id) } } }
+    let (rules, moved): (Vec<(str, str)>, Vec<str>) = ([], [])
+    hermes.core.each_field(hermes.core.at(hermes.core.at(data, "rooms") ?? .Null, "join") ?? .Null, { room, body =>
+        for part in ["state", "timeline"] {
+            for e in hermes.core.items_at(hermes.core.at(body, part) ?? .Null, "events") {
+                if hermes.core.at(e, "state_key") is .None { continue }
+                match hermes.core.text_or(e, "type", "") {
+                    "m.room.encryption" => rules.push((room.clone(), (hermes.core.at(e, "content") ?? .Null).encode())),
+                    "m.room.member" => if !moved.contains(room) { moved.push(room.clone()) },
+                    _ => (),
+                }
+            }
+        }
+    })
+    if changed.is_empty() && rules.is_empty() && moved.is_empty() { return }
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    begin(mut db)?
+    forget_devices(mut db, changed)?
+    for r in rules { remember_rule(mut db, r.0, r.1)? }
+    for room in moved { write(mut db, "DELETE FROM senders WHERE room = ?", [t(room)])? }
+    keep(mut db)?
+    if !rules.is_empty() { std.sync.Shared.with_mutex(s, { mut st => st.plain = st.plain.filter({ p => !rules.any({ r => r.0 == p }) }) }) }
+}
+
+/// A room that was encrypted once stays so here. A later rule may change how often the key changes, and cannot switch it off.
+priv fn remember_rule(mut db: bsqlite.Database, room: str, rule: str) needs { std.sys.Fs } fails { ApiError } {
+    let v = std.json.Value.parse(rule) ?? .Null
+    if hermes.core.text_or(v, "algorithm", "").is_empty() {
+        write(mut db, "INSERT OR IGNORE INTO rooms (room, rule) VALUES (?, ?)", [t(room), t(rule)])?
+    } else { write(mut db, "INSERT OR REPLACE INTO rooms (room, rule) VALUES (?, ?)", [t(room), t(rule)])? }
+}
+
+/// One message between devices. Answers the room and the session a key came for.
+priv fn take_note(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, raw: std.json.Value) -> Option<(str, str)>
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log }
+    fails { ApiError }
+{
+    let content = hermes.core.at(raw, "content") ?? .Null
+    if hermes.core.text_or(raw, "type", "") != "m.room.encrypted" || hermes.core.text_or(content, "algorithm", "") != OLM { return .None }
+    let (sender, peer) = (hermes.core.text_or(raw, "sender", ""), hermes.core.text_or(content, "sender_key", ""))
+    let (own, _) = own_ids(s)
+    let text = open_note(c, peer, hermes.core.at(content, "ciphertext") ?? .Null)?
+    let said = std.json.Value.parse(text) ?? fail crypt_error("a message between devices is no JSON")
+    // Without these a message could be passed on under another name.
+    let signing = hermes.core.text_or(hermes.core.at(said, "keys") ?? .Null, "ed25519", "")
+    let to = hermes.core.text_or(hermes.core.at(said, "recipient_keys") ?? .Null, "ed25519", "")
+    if hermes.core.text_or(said, "sender", "") != sender || hermes.core.text_or(said, "recipient", "") != own || to != signing_key(c)? { fail crypt_error("a message between devices names others than it came from and to") }
+    let kind = hermes.core.text_or(said, "type", "")
+    if kind != "m.room_key" && kind != "m.forwarded_room_key" { return .None }
+    learn_devices(c, s, [sender.clone()])?
+    take_room_key(c, s, sender, peer, signing, kind == "m.forwarded_room_key", hermes.core.at(said, "content") ?? .Null)?
+}
+
+priv fn signing_key(c: Config) -> str needs { std.sys.Fs } fails { ApiError } {
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    account_in(mut db)?.signing_key()
+}
+
+/// Decrypts what was meant for this device, in a session that is there or one that begins with it.
+priv fn open_note(c: Config, peer: str, sealed: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    begin(mut db)?
+    let account = account_in(mut db)?
+    let part = hermes.core.at(sealed, account.identity_key()) ?? fail crypt_error("a message between devices is not for this one")
+    let (kind, body) = (hermes.core.uint_at(part, "type") ?? 9, hermes.core.text_or(part, "body", ""))
+    let now = hermes.platforms.kit.wall_ms()
+    let why = hermes.olm.Refused.WrongSession
+    let opening = if kind == 0 { hermes.olm.opening_of(body) ?? fail crypt_error("a message between devices is damaged") } else { ("", peer.clone()) }
+    if opening.1 != peer { fail crypt_error("a message between devices names another sender key") }
+    for known in sessions_with(mut db, peer)? {
+        let session = known.clone()
+        if kind == 0 && session.id != opening.0 { continue }
+        match (try session.read(kind, body)) {
+            .Ok(text) => {
+                save_session(mut db, peer, session, now)?
+                keep(mut db)?
+                return text
+            },
+            .Err(r) => { why = r; if kind == 0 { fail refused(r) } },
+        }
+    }
+    if kind != 0 { fail refused(why) }
+    let started = hermes.olm.Session.accept(mut account, peer, body) catch { r => fail refused(r) }
+    set_own(mut db, "account", account.stored())?
+    save_session(mut db, peer, started.session, now)?
+    keep(mut db)?
+    started.text
+}
+
+/// Keeps the key of a room, if the device that sent it is one of `user`'s. A key from somebody who passes it on is taken only for
+/// what was asked for, and only from the one whose messages it opens.
+priv fn take_room_key(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, user: str, peer: str, signing: str, is_passed_on: bool, v: std.json.Value) -> Option<(str, str)>
+    needs { std.sys.Fs }
+    fails { ApiError }
+{
+    let (room, id) = (hermes.core.text_or(v, "room_id", ""), hermes.core.text_or(v, "session_id", ""))
+    if hermes.core.text_or(v, "algorithm", "") != MEGOLM || room.is_empty() || id.is_empty() { return .None }
+    if is_passed_on && !std.sync.Shared.with_mutex(s, { st => st.asked.contains("$user $id") }) { fail crypt_error("a room key came that nobody asked for") }
+    let key = hermes.core.text_or(v, "session_key", "")
+    let reader = match (if is_passed_on { try hermes.olm.RoomReader.imported(key) } else { try hermes.olm.RoomReader.new(key) }) { .Ok(r) => r, .Err(r) => fail refused(r) }
+    if reader.id != id { fail crypt_error("a room key has another name than it says") }
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    begin(mut db)?
+    if !devices_of(mut db, user)?.any({ d => d.identity == peer && d.signing == signing }) { fail crypt_error("a room key came from a device its sender does not have") }
+    if first_row(mut db, "SELECT reader, user FROM readers WHERE room = ? AND id = ?", [t(room), t(id)])? is .Some(row) {
+        // The one that reads more stays, and it never changes hands.
+        if row[1] != user { fail crypt_error("a room key came from somebody else than before") }
+        if hermes.olm.RoomReader.read(row[0]) is .Some(known) && known.first_index() <= reader.first_index() { return .Some((room, id)) }
+    }
+    write(mut db, "INSERT OR REPLACE INTO readers (room, id, user, reader) VALUES (?, ?, ?, ?)", [t(room), t(id), t(user), t(reader.stored())])?
+    keep(mut db)?
+    .Some((room, id))
+}
+
+/// What became of an encrypted event.
+priv enum Opened { Event(Event), NoKey, Bad(str) }
+
+/// Decrypts an event of a room. A second event under a number that was there before is refused.
+priv fn open_event(c: Config, e: Event) -> Opened needs { std.sys.Fs } fails { ApiError } {
+    if hermes.core.text_or(e.content, "algorithm", "") != MEGOLM { return .Bad("it is encrypted in a way nobody here knows") }
+    let id = hermes.core.text_or(e.content, "session_id", "")
+    let db = open_keys(c)?
+    defer bsqlite.Database.close(move db)
+    begin(mut db)?
+    let .Some(row) = first_row(mut db, "SELECT reader, user FROM readers WHERE room = ? AND id = ?", [t(e.room), t(id)])? else { return .NoKey }
+    let reader = hermes.olm.RoomReader.read(row[0]) ?? fail crypt_error("the key of a room cannot be read")
+    if row[1] != e.sender { return .Bad("its key belongs to somebody else than its sender") }
+    let opened = match (try reader.open(hermes.core.text_or(e.content, "ciphertext", ""))) {
+        .Ok(m) => m,
+        .Err(r) => return if r is .NotShared { .NoKey } else { .Bad(r.why()) },
+    }
+    if first_row(mut db, "SELECT event FROM seen WHERE session = ? AND number = ?", [t(id), n(opened.index)])? is .Some(before) {
+        if before[0] != e.id { return .Bad("it repeats a message that was there before") }
+    }
+    write(mut db, "INSERT OR IGNORE INTO seen (session, number, event) VALUES (?, ?, ?)", [t(id), n(opened.index), t(e.id)])?
+    write(mut db, "UPDATE readers SET reader = ? WHERE room = ? AND id = ?", [t(reader.stored()), t(e.room), t(id)])?
+    keep(mut db)?
+    let said = std.json.Value.parse(opened.text) ?? .Null
+    if hermes.core.text_or(said, "room_id", "") != e.room { return .Bad("it was written for another room") }
+    let out = e.clone()
+    out.kind = hermes.core.text_or(said, "type", "")
+    out.content = with_relation(hermes.core.at(said, "content") ?? .Null, e.content)
+    .Event(out)
+}
+
+/// The relation of an encrypted event stands outside, where the server reads it.
+priv fn with_relation(inner: std.json.Value, outer: std.json.Value) -> std.json.Value {
+    let .Some(relation) = hermes.core.at(outer, "m.relates_to") else { return inner.clone() }
+    if hermes.core.at(inner, "m.relates_to") is .Some(_) || !(inner is .Object { .. }) { return inner.clone() }
+    let out = hermes.core.Obj.new()
+    hermes.core.each_field(inner, { key, value => out.put(key, value.clone()) })
+    out.put("m.relates_to", relation)
+    hermes.core.Obj.done(move out)
+}
+
+/// An event as it was written, or nothing when it has to wait for its key or cannot be read.
+priv fn readable(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, e: Event) -> Option<Event>
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log }
+{
+    let why = match (try open_event(c, e)) {
+        .Ok(.Event(plain)) => return .Some(plain),
+        .Ok(.NoKey) => {
+            ask_for_key(c, s, e)
+            "its key has not come"
+        },
+        .Ok(.Bad(why)) => why,
+        .Err(x) => x.error.message.clone(),
+    }
+    if std.sync.Shared.with_mutex(s, { mut st => let is_told = st.told.contains(e.room); if !is_told { st.told.push(e.room.clone()) }; is_told }) { return .None }
+    std.Log.warn("Matrix: a message in ${hermes.platforms.kit.log_name(c.media.hermes_home, e.room)} cannot be read: $why. Further ones of this room are not reported.")
+    .None
+}
+
+/// Keeps an event until its key comes, and asks the devices of its sender for it once.
+priv fn ask_for_key(c: Config, s: std.sync.Shared<std.sync.Mutex<State>>, e: Event) needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let id = hermes.core.text_or(e.content, "session_id", "")
+    let name = "${e.sender} $id"
+    let is_asked = std.sync.Shared.with_mutex(s, { mut st =>
+        if !st.unread.any({ u => u.id == e.id }) { st.unread.push(e.clone()) }
+        if st.unread.len() > MAX_UNREAD { st.unread = st.unread[1..st.unread.len()].to_vec() }
+        let known = st.asked.contains(name)
+        if !known { st.asked.push(name.clone()) }
+        if st.asked.len() > MAX_UNREAD { st.asked = st.asked[1..st.asked.len()].to_vec() }
+        known
+    })
+    if is_asked { return }
+    let (_, device) = own_ids(s)
+    let body = object([("algorithm", text_value(MEGOLM)), ("room_id", text_value(e.room)), ("session_id", text_value(id)), ("sender_key", text_value(hermes.core.text_or(e.content, "sender_key", "")))])
+    let ask = object([("action", text_value("request")), ("body", body), ("requesting_device_id", text_value(device)), ("request_id", text_value(fresh_id()))])
+    let _ = try call(c, s, .Put, "sendToDevice/m.room_key_request/${fresh_id()}", .Some(object([("messages", object([(e.sender.clone(), object([("*", ask)]))]))])))
+}

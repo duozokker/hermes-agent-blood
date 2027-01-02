@@ -35,7 +35,9 @@ A slash command can ask one question by returning `{"ask_choice":{"question":"Wh
 
 ### Asking Hermes
 
-While a plugin works on a request, it can ask Hermes for something. It writes a request of its own to stdout, `{"jsonrpc":"2.0","id":"q1","method":"ctx.get_config","params":{"key":"tone"}}`, and reads one line from stdin: the answer with the same id, a `result` or an `error` with a message. Then it goes on, or asks again. Its answer to Hermes' own request comes last. The time Hermes takes for an answer does not count against the plugin's limit. A question outside a request, or during `register`, gets an error.
+While a plugin works on a request, it can ask Hermes for something. It writes a request of its own to stdout, `{"jsonrpc":"2.0","id":"q1","method":"ctx.get_config","params":{"key":"tone"}}`, and reads one line from stdin: the answer with the same id, a `result` or an `error` with a message. Then it goes on, or asks again. Its answer to Hermes' own request comes last. The time Hermes takes for an answer does not count against the plugin's limit. A question during `register` gets an error.
+
+A plugin may also ask on its own, for example from a timer. Hermes keeps such a question and answers it before the next request goes out, as one that belongs to no conversation: `ctx.post_message` then says `no_conversation`, `ctx.facts` has no session. While Hermes waits for an answer, every question counts as part of that request; put `"own":true` beside `method` to say that it is not. Who asks on its own has to read stdin with care: a line with a `method` is a request of Hermes, any other is the answer to the question with that id. A line that is neither a question nor the awaited answer is dropped.
 
 Every answer is about the plugin that asks and the conversation it works for.
 

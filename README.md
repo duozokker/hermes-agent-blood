@@ -7,7 +7,7 @@ A rewrite of [Hermes Agent](https://github.com/NousResearch/hermes-agent) in
 > affiliated with this project. For the real thing, with support, apps and docs, go to
 > [hermesagent.com](https://hermesagent.com/).
 
-**Status: work in progress.** 7,336 of 7,875 upstream behaviours are proven by a test or a recorded run
+**Status: work in progress.** 7,355 of 7,875 upstream behaviours are proven by a test or a recorded run
 against the original. What is missing says "not ported yet" instead of pretending. The lists are in
 [docs/port](docs/port).
 
@@ -76,12 +76,14 @@ HERMES_HOME=/tmp/hermes-try ./hermes
 
 ## Known problems
 
-- **`hermes update` when one gateway service serves two or more profiles** stops with "was started by hand … Nothing was changed". Use
-  `hermes update --no-gateway-restart` and then `hermes gateway restart`; a scheduled job that is running is cut off after 30 seconds.
-- **Buzz, and Matrix with `catch_up_window_seconds` set:** if the gateway stops in the moment after a message arrived, it may answer that
-  message a second time after the restart.
+- **The desktop window, "Execution on this computer":** switching it off ends the background commands the window still knows of. After
+  the connection to the host broke it has forgotten them and says nothing, and a command that writes its own end is taken for ended
+  while it runs on. Look at your running programs after you switch it off.
+- **The store of conversations:** when one part of the program closes `state.db` in the very moment another one opens it, the second can
+  take the file for the original's and go on in `state.blood.db` next to it. We found this by reading the code; it has not been seen in
+  this state. Nothing is deleted. If a conversation seems to be missing, look whether `state.blood.db` is there.
 
-Both are mended in the next state.
+Both are being mended.
 
 ## Security notes
 

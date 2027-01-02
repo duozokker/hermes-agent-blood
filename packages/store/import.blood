@@ -13,15 +13,15 @@ priv fn number(v: std.json.Value, key: str, fallback: i64) -> i64 fails { Error 
     if x.is_null() { return fallback }
     if x.as_bool() is .Some(b) { return if b { 1 } else { 0 } }
     if x.as_str() is .Some(s) { return std.num.parse_i64(s) ?? fallback }
-    x.as_i64() ?? fail Error.Invalid("$key is outside SQLite's integer range")
+    if x.as_i64() is .Some(n) { return n }
+    if x.as_f64() is .Some(real) && real > -9.2e18 && real < 9.2e18 { return real.to_i64() }
+    fail Error.Invalid("$key is outside SQLite's integer range")
 }
 
 priv fn instant(v: std.json.Value, key: str) -> f64 needs { std.sys.Clock } fails { Error } {
     if v.get_view(key) is .Some(x) {
         if !x.is_null() {
-            let t = x.as_f64() ?? -1.0
-            if t < 0.0 || t > 4200000000.0 { fail Error.Invalid("$key must be a supported Unix timestamp") }
-            return t
+            return moment_of(x) ?? fail Error.Invalid("$key must be a supported Unix timestamp")
         }
     }
     now()
@@ -108,62 +108,84 @@ priv fn attach_parent(mut db: bsqlite.Database, id: str, parent: str) -> bool ne
     true
 }
 
-priv fn validate(input: str) -> Vec<(str,std.json.Value)> fails { Error } {
-    let items: Vec<(str,std.json.Value)> = []
-    let ids = Set.new<str>()
-    let bytes: u64 = 0
-    let count: u64 = 0
-    for line in input.lines() {
-        if line.trim().is_empty() { continue }
-        if items.len() >= 500 { fail Error.Invalid("sessions must contain at most 500 entries") }
-        let v = std.json.Value.parse(line) ?? fail Error.Invalid("invalid session JSON")
-        let id = hermes.core.text_or(v,"id","").trim()
-        if id.is_empty() { fail Error.Invalid("session id is required") }
-        for c in id.chars() {
-            if c < 32 || (c >= 127 && c <= 159) { fail Error.Invalid("session id contains control characters") }
-        }
-        if !ids.insert(id.clone()) { fail Error.Invalid("duplicate session id") }
-        if v.get_view("messages") is .Some(messages) {
-            if !messages.is_array() { fail Error.Invalid("messages must be a list") }
-            if messages.len() > 10000 { fail Error.Invalid("messages exceeds the per-session import limit") }
-            count += messages.len()
-            if count > 50000 { fail Error.Invalid("messages exceeds the total import limit") }
-        }
-        // Timings are regenerated, so they do not consume the import budget.
-        let data = hermes.core.Obj.new()
-        hermes.core.each_field(v) { key, x => if key != "timings" { data.put(key,x.clone()) } }
-        let size = hermes.core.Obj.encode(move data).len()
-        if size > 5242880 { fail Error.Invalid("session exceeds the import size limit") }
-        bytes += size
-        if bytes > 26214400 { fail Error.Invalid("import exceeds the total size limit") }
-        items.push((id,v))
-    }
-    items
+pub fn import_jsonl(mut db: bsqlite.Database, input: str, profile: str) -> ImportResult needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error } {
+    let checked = check_import(input)
+    if !checked.refused.is_empty() { fail Error.Invalid(checked.why()) }
+    write_import(mut db,checked,profile)?
 }
 
-pub fn import_jsonl(mut db: bsqlite.Database, input: str, profile: str) -> ImportResult needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error } {
-    let items = validate(input)?
+/// How much of a file of the user's own is written at once: a second or two, so that a running gateway gets its turn in between.
+priv const BATCH_BYTES: u64 = 2_000_000
+/// How long the store is left alone then. Who waits for it looks again every tenth of a second.
+priv const BATCH_REST_MS: i64 = 120
+
+/// Writes what `check_import` let through, all of it or nothing. Whoever calls it has told the refusals before. A file of the user's
+/// own goes in parts: what is there already is left out, so that a run that was cut off goes on where it ended.
+pub fn write_import(mut db: bsqlite.Database, checked: ImportCheck, profile: str) -> ImportResult needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error } {
+    if checked.limited { return write_part(mut db,checked.items,checked.parents,profile,true)? }
+    let out = ImportResult {}
+    let from: u64 = 0
+    while from < checked.items.len() {
+        let size: u64 = 0
+        let to = from
+        while to < checked.items.len() && size < BATCH_BYTES {
+            size += checked.items[to].1.len()
+            to += 1
+        }
+        let part = write_part(mut db,checked.items.slice(from,to),[],profile,false)?
+        out.imported += part.imported
+        out.skipped += part.skipped
+        for id in part.imported_ids { out.imported_ids.push(id.clone()) }
+        for id in part.skipped_ids { out.skipped_ids.push(id.clone()) }
+        from = to
+        if from < checked.items.len() { std.sys.Clock.sleep(std.time.millis(BATCH_REST_MS)) }
+    }
+    // Last, as a parent may stand after its child; and for all of them, as a run that was cut off did not come this far.
+    out.detached = write_now(mut db,|mut tx: bsqlite.Database| -> u64 { attach_all(mut tx,checked.parents,out.imported_ids,false)? })?
+    out
+}
+
+/// One transaction.
+priv fn write_part(mut db: bsqlite.Database, items: Vec<(str,str)>, parents: Vec<(str,str)>, profile: str, strict: bool) -> ImportResult needs { std.sys.Fs, std.sys.Clock } fails { Error, bsqlite.Error } {
     write_now(mut db,|mut tx: bsqlite.Database| -> ImportResult {
         let result = ImportResult {}
-        let parents: Vec<(str,str)> = []
-        for (id,v) in items {
+        let gone: Vec<str> = []
+        let deleted: Set<str> = Set.new<str>()
+        for (id,_) in items {
             if !tx.query_params("SELECT key FROM state_meta WHERE key=?", [bsqlite.OwnedVal.text("gateway.retired_session.v1.$id")])?.is_empty() {
-                fail Error.Invalid("session $id was deleted here; a deleted session is not restored")
+                gone.push("session $id was deleted here; a deleted session is not restored")
+                let _ = deleted.insert(id.clone())
             }
-            if !tx.query_params("SELECT id FROM sessions WHERE id=?", [bsqlite.OwnedVal.text(id)])?.is_empty() {
+        }
+        // In a file of years a few that were deleted since are no reason to bring nothing: they stay deleted.
+        if !gone.is_empty() && strict { fail Error.Invalid(std.text.join(gone,"\n")) }
+        for (id,line) in items {
+            if deleted.contains(id) || !tx.query_params("SELECT id FROM sessions WHERE id=?", [bsqlite.OwnedVal.text(id)])?.is_empty() {
                 result.skipped += 1
                 result.skipped_ids.push(id.clone())
                 continue
             }
-            insert_import(mut tx,id,v,profile)?
+            insert_import(mut tx,id,std.json.Value.parse(line) ?? fail Error.Invalid("invalid session JSON"),profile)?
             result.imported += 1
             result.imported_ids.push(id.clone())
-            let parent = hermes.core.text_or(v,"parent_session_id","").trim()
-            if !parent.is_empty() { parents.push((id.clone(),parent)) }
         }
-        for (id,parent) in parents {
-            if !attach_parent(mut tx,id,parent)? { result.detached += 1 }
-        }
+        result.detached = attach_all(mut tx,parents,result.imported_ids,true)?
         result
     })?
+}
+
+/// Ties the sessions to those they continue, and says how many of the new ones stay without. `only_new` leaves the others as they are.
+priv fn attach_all(mut db: bsqlite.Database, parents: Vec<(str,str)>, imported: Vec<str>, only_new: bool) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let fresh: Set<str> = Set.new<str>()
+    for id in imported { let _ = fresh.insert(id.clone()) }
+    let detached: u64 = 0
+    for (id,parent) in parents {
+        let is_new = fresh.contains(id)
+        if !is_new {
+            if only_new { continue }
+            if db.query_params("SELECT id FROM sessions WHERE id=? AND parent_session_id IS NULL", [bsqlite.OwnedVal.text(id)])?.is_empty() { continue }
+        }
+        if !attach_parent(mut db,id,parent)? && is_new { detached += 1 }
+    }
+    detached
 }
