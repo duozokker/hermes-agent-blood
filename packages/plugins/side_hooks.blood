@@ -1,0 +1,176 @@
+/// What plugins hear of the work beside the conversation: the requests to the side model, and what becomes of skills.
+namespace hermes.plugins
+
+/// Fires `pre_auxiliary_call` and `post_auxiliary_call` around each try of a request for a side task, further tries and
+/// other routes included. Those of the conversation itself are `ApiHooks`'. Lay it over the wire, under the model that retries.
+pub layer SideHooks(session_id: str, turn_id: str, platform: str): hermes.llm.Wire
+    needs { hermes.llm.Wire, hermes.core.Hooks, hermes.core.CommandGuard, std.sys.Clock } {
+    fn send(target: hermes.llm.ResolvedRoute, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        let after = !req.side_task.is_empty() && hermes.core.Hooks.has("post_auxiliary_call")
+        let before = !req.side_task.is_empty() && hermes.core.Hooks.has("pre_auxiliary_call")
+        if !before && !after { return hermes.llm.Wire.send(target, req, on)? }
+        let began = std.sys.Clock.wall().ns
+        let retries = req.attempt.saturating_sub(1)
+        let base = hermes.core.Obj.new()
+        base.text("session_id", session_id)
+        base.text("task_id", session_id)
+        base.text("turn_id", turn_id)
+        base.text("platform", shown_platform(platform))
+        base.text("aux_task", req.side_task)
+        base.text("api_request_id", "aux-${std.text.to_hex(std.crypto.sha256("$turn_id $began").to_vec())[0..8]}")
+        base.uint("retry_count", retries)
+        base.uint("api_call_count", retries + 1)
+        base.text("model", req.model)
+        base.text("provider", target.provider)
+        base.text("base_url", target.route.base_url)
+        base.text("api_mode", aux_mode(target.mode))
+        base.flag("streaming", false)
+        base.float("started_at", began.to_f64() / 1_000_000_000.0)
+        base.uint("message_count", req.messages.len())
+        let shared = base.done()
+        if before {
+            let all = messages_json(req.messages)
+            let chars: u64 = 0
+            for m in req.messages { chars += std.text.char_count(m.plain()) }
+            let p = hermes.config.with_field(shared, "request_messages", all.clone())
+            p = hermes.config.with_field(p, "system_prompt", .Str(if !req.messages.is_empty() && req.messages[0].role == .System { req.messages[0].plain() } else { "" }))
+            p = hermes.config.with_field(p, "tool_count", std.json.Value.from_u64(req.tools.len()))
+            p = hermes.config.with_field(p, "approx_input_tokens", std.json.Value.from_u64(chars / 4))
+            p = hermes.config.with_field(p, "request_char_count", std.json.Value.from_u64(chars))
+            p = hermes.config.with_field(p, "max_tokens", match req.max_tokens { .Some(n) => std.json.Value.from_u64(n), .None => .Null })
+            p = hermes.config.with_field(p, "request", request_payload(req, all))
+            tell_hidden("pre_auxiliary_call", p)
+        }
+        let result = try hermes.llm.Wire.send(target, req, on)
+        if after { tell_hidden("post_auxiliary_call", aux_outcome(shared, began, std.sys.Clock.wall().ns, result, target.route.api_key)) }
+        match result { .Ok(reply) => reply.clone(), .Err(e) => fail e.clone() }
+    }
+    ..
+}
+
+priv fn aux_mode(mode: hermes.llm.ApiMode) -> str {
+    match mode {
+        .ChatCompletions | .GeminiNative => "chat_completions", .CodexResponses => "codex_responses", .AnthropicMessages => "anthropic_messages"
+        .BedrockConverse => "bedrock_converse", .CodexAppServer => "codex_app_server", .ExternalProcess => "external_process",
+    }
+}
+
+priv fn aux_outcome(shared: std.json.Value, began: i64, ended: i64, result: Result<hermes.core.ModelReply, hermes.core.ModelError>, key: str) -> std.json.Value {
+    let o = hermes.core.Obj.new()
+    hermes.core.each_field(shared) { k, v => o.put(k, v.clone()) }
+    o.float("ended_at", ended.to_f64() / 1_000_000_000.0)
+    o.float("api_duration", std.num.max(ended - began, 0).to_f64() / 1_000_000_000.0)
+    match result {
+        .Ok(reply) => {
+            let finish = finish_name(reply.finish)
+            let served = reply.served_model ?? hermes.core.text_or(shared, "model", "")
+            o.null("error")
+            o.null("error_type")
+            o.text("outcome", "success")
+            o.text("error_class", "none")
+            o.text("finish_reason", finish)
+            o.text("response_model", served)
+            o.put("usage", usage_payload(reply.usage))
+            o.put("response", response_payload(reply, served, finish))
+            o.uint("assistant_content_chars", std.text.char_count(reply.message.plain()))
+            o.uint("assistant_tool_call_count", reply.message.tool_calls.len())
+        },
+        .Err(e) => {
+            let kind = hermes.core.case_name("${e.kind}")
+            let said = if key.is_empty() { e.message.clone() } else { e.message.replace(key, "***") }
+            o.text("error", hermes.core.clip("$kind: $said", 2_000))
+            o.text("error_type", kind)
+            o.text("outcome", if e.kind == .Cancelled { "cancelled" } else { "failed" })
+            o.text("error_class", if e.kind == .Cancelled { "none" } else { error_reason(e) })
+            for field in ["finish_reason", "response_model", "usage", "response"] { o.null(field) }
+            o.uint("assistant_content_chars", 0)
+            o.uint("assistant_tool_call_count", 0)
+        },
+    }
+    o.done()
+}
+
+/// What happened to a skill, as plugins hear it.
+struct SkillFact {
+    action: str
+    name: str
+    facts: std.json.Value
+    origin: str
+}
+
+fn skill_ledger(home: str) -> std.json.Value needs { std.sys.Fs } { hermes.skills.record("$home/skills/.usage.json") ?? .Null }
+
+priv fn counted(v: std.json.Value, key: str) -> u64 { hermes.core.uint_at(v, key) ?? 0 }
+
+/// What changed between two states of the skills' ledger. `edited`: a change was no patch.
+priv fn fact(action: str, name: str, origin: str, facts: std.json.Value) -> SkillFact {
+    SkillFact { action: action.clone(), name: name.clone(), facts: facts.clone(), origin: origin.clone() }
+}
+
+fn skill_facts(before: std.json.Value, after: std.json.Value, edited: bool) -> Vec<SkillFact> {
+    let out: Vec<SkillFact> = []
+    hermes.core.each_field(after) { name, row =>
+        let old = hermes.core.at(before, name) ?? .Null
+        let (by, was) = (hermes.core.text_or(row, "created_by", ""), hermes.core.text_or(old, "created_by", ""))
+        if by != was && (by == "agent" || by == "learn") { out.push(fact("created", name, by, .Null)) }
+        if by != was && by == "installed" { out.push(fact("installed", name, by, .Null)) }
+        let uses = counted(old, "use_count")
+        if counted(row, "use_count") > uses {
+            let facts = hermes.core.Obj.new()
+            facts.uint("use_count", counted(row, "use_count"))
+            facts.flag("reused", uses > 0)
+            facts.flag("reuse_after_patch", uses > 0 && counted(old, "patch_generation") > counted(old, "last_reused_patch_generation"))
+            out.push(fact("loaded", name, by, facts.done()))
+        }
+        if counted(row, "patch_count") > counted(old, "patch_count") { out.push(fact(if edited { "edited" } else { "patched" }, name, by, .Null)) }
+        let (state, had) = (hermes.core.text_or(row, "state", "active"), hermes.core.text_or(old, "state", "active"))
+        if state != had {
+            if state == "archived" || state == "stale" { out.push(fact(state, name, by, .Null)) } else if had == "archived" { out.push(fact("restored", name, by, .Null)) }
+        }
+    }
+    out
+}
+
+/// Where a skill comes from, in upstream's few words for it.
+priv fn skill_origin(home: str, f: SkillFact) -> str needs { std.sys.Fs } {
+    let installed = hermes.skills.install_records(home) ?? .Null
+    if f.origin == "installed" || f.name.contains(":") || hermes.core.at(installed, f.name).is_some() || hermes.skills.manifest("$home/skills").contains(f.name) { return "installed" }
+    if f.origin == "agent" { "agent_created" } else { "local" }
+}
+
+/// Fires `on_skill_lifecycle` for everything that changed since `before`, a state `skill_ledger` gave.
+pub fn tell_skills(home: str, before: std.json.Value, after: std.json.Value, edited: bool, session_id: str) needs { std.sys.Fs, hermes.core.Hooks } {
+    for f in skill_facts(before, after, edited) {
+        let o = hermes.core.Obj.new()
+        o.text("action", f.action)
+        o.text("skill_name", f.name)
+        o.text("provenance", skill_origin(home, f))
+        o.text("task_id", session_id)
+        o.text("session_id", session_id)
+        for key in ["use_count", "reused", "reuse_after_patch"] { o.put(key, hermes.core.at(f.facts, key) ?? .Null) }
+        let _ = hermes.core.Hooks.invoke("on_skill_lifecycle", o.done())
+    }
+}
+
+/// The ledger of `home` for `tell_skills`, or nothing when no plugin listens.
+pub fn skills_now(home: str) -> Option<std.json.Value> needs { std.sys.Fs, hermes.core.Hooks } {
+    if hermes.core.Hooks.has("on_skill_lifecycle") { .Some(skill_ledger(home)) } else { .None }
+}
+
+/// Fires `on_skill_lifecycle` for what the tools for skills do. Two calls at once tell each change once.
+pub layer SkillLife(home: str): hermes.core.Tools needs { hermes.core.Tools, hermes.core.Hooks, std.sys.Fs } {
+    let known: std.sync.Mutex<Option<std.json.Value>> = std.sync.Mutex.new<Option<std.json.Value>>(.None)
+
+    fn call(name: str, args: std.json.Value, ctx: hermes.core.ToolContext) -> hermes.core.ToolOutput {
+        if !name.starts_with("skill_") { return hermes.core.Tools.call(name, args, ctx) }
+        let .Some(now) = skills_now(home) else { return hermes.core.Tools.call(name, args, ctx) }
+        known.with { mut k => if k.is_none() { k = .Some(now.clone()) } }
+        let out = hermes.core.Tools.call(name, args, ctx)
+        let after = skill_ledger(home)
+        let before = known.with { mut k => let was = k.clone() ?? .Null; k = .Some(after.clone()); was }
+        let edited = hermes.core.text_or(args, "action", "") != "patch" && !hermes.core.items_at(args, "operations").any({ op => hermes.core.text_or(op, "action", "") == "patch" })
+        tell_skills(home, before, after, edited, ctx.session_id)
+        out
+    }
+    ..
+}

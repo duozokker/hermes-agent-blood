@@ -78,6 +78,9 @@ Read `skills/blood/SKILL.md` in the pinned Blood source first. This page only li
   loop needs goes below it. Nothing below may `need` `SideModel` or `Hooks` to reach the person. What asks the front runs inside
   `at_front_desk`, for outside it every question is a no and every event is dropped. That part is a closure which runs beside others,
   so it has no `std.sys.Env`: read the environment before it.
+- The compiler makes a copy of a function for each set of services it is reached with. A layer around only one of several callers
+  (`provide { Notes } { conversation(…) }`, while the gateway reaches the same code without it) therefore puts everything below it into
+  the program once more: one such line cost 100 MB and a quarter of the build. Provide it inside the function all of them call.
 - `fork { … }` copies every field of every service its block reaches into one packet, and the type of that packet is written out at each
   access: the generated code grows with the square of the fields. 4,800 fields made 390 MB for one `fork`, and that was most of a build of
   two hours. A closure handed in as a parameter (`job: || -> R`, then `fork { job() }`, like `hermes.core.beside`) is one pointer and grows

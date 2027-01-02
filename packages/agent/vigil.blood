@@ -1,0 +1,138 @@
+/// The watch over a turn: it keeps with the session that the turn is at work, and ends a turn in which nothing goes on.
+///
+/// Everything a turn does passes its front: it tells, asks, or looks whether it was stopped, also while it waits for the
+/// model or a tool. So a count of those visits that stands still means that something hangs where nobody looks.
+namespace hermes.agent
+
+const IDLE_S: f64 = 600.0
+const POLL_S: f64 = 15.0
+const LEAST_POLL_MS: u64 = 10
+/// How long a turn that was given up may take to come back by itself.
+const GRACE_MS: u64 = 5_000
+/// The store hears of a turn at most this often.
+const STAMP_MS: u64 = 60_000
+
+priv struct Limits {
+    /// Milliseconds without a sign of life; `.None` is no end.
+    idle_ms: Option<u64> = .None
+    poll_ms: u64 = 15_000
+}
+
+/// What is no number of seconds counts as not set, and so does a poll of zero or less.
+priv fn limits(is_watched: bool) -> Limits needs { hermes.core.Settings } {
+    let idle = seconds_at("agent.turn_liveness.timeout_s") ?? IDLE_S
+    let poll = seconds_at("agent.turn_liveness.poll_s") ?? POLL_S
+    if poll <= 0.0 { poll = POLL_S }
+    Limits {
+        idle_ms: if is_watched && idle > 0.0 { .Some((std.num.min(idle, MAX_RUN_SECONDS) * 1_000.0).to_u64()) } else { .None }
+        poll_ms: std.num.max((std.num.min(poll, MAX_RUN_SECONDS) * 1_000.0).to_u64(), LEAST_POLL_MS)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Look { Goes, Hangs, Gone }
+
+priv struct Vigil {
+    limits: Limits
+    visits: u64 = 0
+    since_ms: u64
+    given_up: bool = false
+    /// How long nothing had gone on when the turn was given up.
+    idle_ms: u64 = 0
+    stamped_ms: Option<u64> = .None
+    from: str = ""
+    began: f64 = 0.0
+}
+
+/// Judges one look. `.Hangs` is answered once; `.Gone` when the turn did not come back after it either.
+priv fn pass_judgement(mut v: Vigil, visits: u64, now: u64) -> Look {
+    if visits != v.visits {
+        v.visits = visits
+        v.since_ms = now
+    }
+    let idle = now.saturating_sub(v.since_ms)
+    if v.given_up { return if idle >= GRACE_MS { .Gone } else { .Goes } }
+    let .Some(limit) = v.limits.idle_ms else { return .Goes }
+    if idle < limit { return .Goes }
+    v.given_up = true
+    v.idle_ms = idle
+    v.since_ms = now
+    .Hangs
+}
+
+/// Whether the store should hear of the turn now: once a minute, and at once when a compaction begins or ends.
+priv fn stamp_due(mut v: Vigil, from: str, now: u64) -> bool {
+    let is_due = from != v.from || match v.stamped_ms { .Some(at) => now.saturating_sub(at) >= STAMP_MS, .None => true }
+    if is_due {
+        v.stamped_ms = .Some(now)
+        v.from = from.clone()
+    }
+    is_due
+}
+
+/// The last sentence of the notice. Sending again is offered only when the turn held no queued message: one that reached
+/// the model must not run twice, and one that did not runs by itself.
+priv fn resend_guidance(tickets: Vec<(str, hermes.core.SteerFate)>) -> str {
+    if tickets.is_empty() { return "You can retry your message." }
+    let out: Vec<str> = []
+    for fate in [hermes.core.SteerFate.Consumed, hermes.core.SteerFate.NeedsConfirmation, hermes.core.SteerFate.Unknown, hermes.core.SteerFate.Pending] {
+        let ids = [t.0.clone() for t in tickets if t.1 == fate]
+        if !ids.is_empty() { out.push("${fate.words()}: ${std.text.join(ids, ", ")}.") }
+    }
+    std.text.join(out, " ")
+}
+
+/// The turn with the watch beside it.
+priv fn with_watch(mut history: Vec<hermes.core.Message>, user: str, options: TurnOptions) -> TurnResult
+    needs {
+        hermes.core.Model, hermes.core.Tools, hermes.core.Front, hermes.core.Settings, hermes.core.Journal, hermes.core.Children,
+        hermes.core.CommandGuard, Subagents, hermes.core.Compactor, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks,
+    }
+{
+    let v = Vigil { limits: limits(options.is_watched), since_ms: now_ms(), began: std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0 }
+    let over = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move over)
+    let before = history.clone()
+    let (result, rows) = hermes.core.beside<(TurnResult, Vec<hermes.core.Message>)>({ =>
+        defer over.notify_all()
+        let rows = before.clone()
+        let result = go_through(mut rows, user, options)
+        (result, rows)
+    }, { => if keep_watch(mut v, over, options.session_id) { .Some((cut_off(), before.clone())) } else { .None } })
+    history = rows
+    hermes.core.Journal.stamp(options.session_id, .None)
+    if v.given_up && result.end == .Stopped {
+        hermes.core.Front.emit(.Notice("⚠️ Turn aborted by the liveness watchdog (${v.idle_ms / 1_000}s without activity); lease renewal stopped so the session can be reclaimed. ${resend_guidance(hermes.core.Front.steer_tickets())}"))
+    }
+    result
+}
+
+/// One look, and the wait before it. True when the turn has to be left behind.
+priv fn keep_watch(mut v: Vigil, over: std.sync.WaitFlag, session_id: str) -> bool needs { hermes.core.Front, hermes.core.Journal, std.sys.Clock, std.tasks.Tasks } {
+    let life = hermes.core.Front.life() ?? hermes.core.Life {}
+    if stamp_due(mut v, life.from, now_ms()) { hermes.core.Journal.stamp(session_id, .Some(hermes.core.Life { since: v.began, ..life })) }
+    let nap = if v.given_up { std.num.min(v.limits.poll_ms, 1_000) } else { v.limits.poll_ms }
+    if over.wait_timeout(nap * 1_000_000) {
+        // The turn is over. Its task ends in a moment.
+        std.tasks.sleep(std.time.millis(1)) ?? ()
+        return false
+    }
+    let now = hermes.core.Front.life() ?? hermes.core.Life {}
+    match pass_judgement(mut v, now.visits, now_ms()) {
+        .Goes => false,
+        .Gone => true,
+        .Hangs => {
+            // First, for it may be the front that hangs: from here on no call of it does.
+            hermes.core.Front.give_up(hermes.core.NO_PROGRESS)
+            hermes.core.Front.emit(.Notice("⚠️ This turn stopped making progress (${v.idle_ms / 1_000}s without activity); attempting recovery so the session can continue."))
+            false
+        },
+    }
+}
+
+/// The end of a turn that did not come back. What it had done stands in the journal.
+priv fn cut_off() -> TurnResult needs { hermes.core.Front } {
+    hermes.core.Front.steers_end()
+    let unread = pending_steer()
+    TurnResult { end: .Stopped, answer: "", reason: stop_exit(false), usage: .{}, model_calls: 0, leftover_steer: unread }
+}

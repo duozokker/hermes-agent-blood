@@ -1,0 +1,109 @@
+/// Watches a request from beside it, where the wire itself cannot: an answer that stops halfway, and a model that is still
+/// being loaded.
+namespace hermes.llm
+
+/// So long the answer to a side request may stand still once it has begun, unless `no_progress_timeout` says otherwise.
+priv const STANDSTILL_MS: u64 = 60_000
+/// A side request never takes longer than this, or four times its own limit when that is more.
+priv const SIDE_CEILING_MS: u64 = 600_000
+
+/// 0 stands for no limit.
+struct SideLimits { first_ms: u64, between_ms: u64, whole_ms: u64 }
+
+priv fn side_limits(target: ResolvedRoute, bytes: u64) -> SideLimits {
+    let all = target.route.idle_ms
+    let between = if target.route.progress_ms > 0 { target.route.progress_ms } else { STANDSTILL_MS }
+    // A model that thinks without a word is given the time a turn gives it. A local one reads a long prompt in silence.
+    let first = if target.mode != .ChatCompletions || waits_like_local(target.route.base_url) { 0 } else { std.num.max(between, stall_ms(target.route, target.model, bytes)) }
+    SideLimits {
+        first_ms: if all > 0 { std.num.min(first, all) } else { first }
+        between_ms: if all > 0 { std.num.min(between, all) } else { between }
+        whole_ms: std.num.max(SIDE_CEILING_MS, std.num.min(all, SIDE_CEILING_MS * 100) * 4)
+    }
+}
+
+/// How an answer is coming along, in milliseconds of the clock.
+struct Coming { begun: u64, last: u64, pieces: u64 = 0 }
+
+fn Coming.note(mut c: Coming, d: hermes.core.Delta, now: u64) {
+    if d is .Waiting { .. } {
+        // The time a server needs to read the prompt is not the answer's.
+        if c.pieces == 0 { c.begun = now }
+        return
+    }
+    c.last = now
+    c.pieces += 1
+}
+
+/// Why the request is given up now. One that had begun is not sent to the same place again.
+fn SideLimits.verdict(l: SideLimits, c: Coming, now: u64) -> Option<hermes.core.ModelError> {
+    let quiet = now.saturating_sub(c.last)
+    let message = if c.pieces > 0 && quiet >= l.between_ms { "Auxiliary chat stream stalled: no new output for ${tenths(l.between_ms)}s (${tenths(now.saturating_sub(c.begun))}s elapsed, timed out)" }
+        else if c.pieces == 0 && l.first_ms > 0 && quiet >= l.first_ms { "Auxiliary chat stream produced no output within ${tenths(l.first_ms)}s (no-progress timeout, ${tenths(quiet)}s elapsed)" }
+        else if now.saturating_sub(c.begun) >= l.whole_ms { "Auxiliary streamed call timed out after ${l.whole_ms / 1_000}s total ceiling (stream still open but over budget)" }
+        else { return .None }
+    .Some(hermes.core.ModelError { kind: .Timeout, message, retry_forbidden: c.pieces > 0 })
+}
+
+priv fn tenths(ms: u64) -> str { std.text.fmt_f64_fixed_ties_even(ms.to_f64() / 1_000.0, 1) }
+
+priv fn clock_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// How long the server has said nothing before its loads are asked for, and how many empty answers end the line.
+priv const LOAD_AFTER_MS: u64 = 2_000
+priv const LOAD_MISSES: u64 = 3
+
+/// What the task of a request leaves for the one that waits for it.
+priv struct Passing { coming: Coming, pieces: Vec<hermes.core.Delta> = [], is_over: bool = false }
+
+/// What came since the last look. The caller loops over it: a function that took `on` and was called twice would not build.
+priv fn fresh_pieces(passing: std.sync.Shared<std.sync.Mutex<Passing>>) -> Vec<hermes.core.Delta> {
+    std.sync.Shared.with_mutex(passing) { mut p => let all = p.pieces.clone(); p.pieces = []; all }
+}
+
+/// Nobody wants more of the answer: the next piece ends the request.
+priv fn end_it(passing: std.sync.Shared<std.sync.Mutex<Passing>>) { std.sync.Shared.with_mutex(passing) { mut p => p.is_over = true } }
+
+/// Puts the limits of a side request and the news of the server on this machine around every request.
+pub layer WatchedWire: Wire needs { Wire, WindowProbe, std.sys.Clock, std.tasks.Tasks } {
+    fn send(target: ResolvedRoute, req: hermes.core.ModelRequest, on: hermes.core.Delta -> bool) -> hermes.core.ModelReply fails { hermes.core.ModelError } {
+        let is_side = target.route.is_side
+        let is_here = !is_side && may_be_own(target) && is_loopback(target.route.base_url)
+        if !is_side && !is_here { return Wire.send(target, req, on)? }
+        let limits = side_limits(target, if is_side { hermes.compact.request_tokens(req.messages, req.tools) * 4 } else { 0 })
+        let now = clock_ms()
+        // The request runs in a task of its own, which cannot call `on`: its pieces wait here for this one.
+        let passing = std.sync.Shared.new_mutex(Passing { coming: Coming { begun: now, last: now } })
+        defer std.sync.Shared.release_mutex(move passing)
+        let (looks, misses) = (0u64, LOAD_MISSES)
+        let sent = hermes.core.beside({ =>
+            try Wire.send(target, req, { d =>
+                let at = clock_ms()
+                std.sync.Shared.with_mutex(passing) { mut p => p.coming.note(d, at); p.pieces.push(d.clone()); !p.is_over }
+            })
+        }, { =>
+            looks += 1
+            for d in fresh_pieces(passing) { if !on(d) { end_it(passing); break } }
+            std.tasks.sleep(std.time.millis(if looks < 200 { 1 } else { 10 })) ?? ()
+            if looks % 100 != 0 { return .None }
+            let c = std.sync.Shared.with_mutex(passing) { mut p => p.coming.clone() }
+            if is_side {
+                if limits.verdict(c, clock_ms()) is .Some(e) { return .Some(.Err(e.clone())) }
+                return .None
+            }
+            if c.pieces > 0 || clock_ms() < c.last + LOAD_AFTER_MS { return .None }
+            if WindowProbe.loading(target) is .Some(share) {
+                misses = 0
+                let _ = on(.Waiting("⏳ loading ${req.model} into memory — $share% (responses start once the model is loaded)"))
+            } else if misses < LOAD_MISSES {
+                // One look that finds nothing is no news: the line would flicker.
+                misses += 1
+                if misses == LOAD_MISSES { let _ = on(.Waiting("")) }
+            }
+            .None
+        })
+        for d in fresh_pieces(passing) { if !on(d) { break } }
+        sent?
+    }
+    ..
+}

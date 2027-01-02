@@ -143,7 +143,7 @@ Total: 431 files, 145936 lines (every line counted, including blank and comment 
 ### Shared constants and small parsers
 - [x] STA-029 Reasoning effort accepts minimal, low, medium, high, xhigh, max, ultra, persistent; none/false/disabled give `{"enabled": False}`; per-model overrides match the model name (hermes_constants.py:1433-1548)
 - [x] STA-030 Indicator styles are ascii, emoji, kaomoji, unicode; default kaomoji (hermes_constants.py:23-24) — test `settings are read and written through the host, with upstream's words` (default kaomoji, the four names), `packages/tui/status.blood` is what draws them
-- [ ] STA-031 Web app attachments are capped at 16 MiB (hermes_constants.py:30) (open: the limit of the Webapp, which is not ported)
+- [x] STA-031 Web app attachments are capped at 16 MiB (hermes_constants.py:30) — test `files somebody picked arrive at the routes that take them, up to the size each one allows` (packages/server/multipart_tests.blood)
 - [ ] STA-032 Windows and WSL paths are translated into each other where a path crosses the boundary (hermes_constants.py:1618-1628) (open: no path is translated: the program runs inside WSL like on any Linux)
 - [x] STA-033 The network IPv4 preference can be forced for all outbound connections (hermes_constants.py:1644-1670) (`hermes.net.PreferIpv4` around every client of the program, off unless `network.force_ipv4` is set; test `with force_ipv4 a name is answered with IPv4 only, and a host that has none is still reached` in packages/net/family.blood)
 - [x] STA-034 Default provider bases: `https://openrouter.ai/api/v1`, `https://ai-gateway.vercel.sh/v1` (hermes_constants.py:1673,1716) — test `resolve every registry row with isolated credentials`
