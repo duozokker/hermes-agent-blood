@@ -74,6 +74,15 @@ HERMES_HOME=/tmp/hermes-try ./hermes
 - **WhatsApp Web and Photon** need the original's Node bridge running; the port only talks to it.
 - **Telemetry, Nous billing screens and the anonymous free tier** are left out.
 
+## Security notes
+
+**Third-party plugins could read a provider's key** (v0.2.0, v0.2.1, v0.3.0 and `main` from 31 December 2026 until `851a7b87` of
+2 January 2027; v0.1.0 and v0.1.1 are not affected). If an enabled plugin listed a key that Hermes itself uses, such as
+`ANTHROPIC_API_KEY`, under `requires_env` or `optional_env`, and that key was set, Hermes handed it over without asking. Now such a
+key reaches a third-party plugin only after you say yes to it by name; `hermes plugins list` and `hermes doctor` show which ones are
+waiting. If you used a plugin you do not fully trust, create a new key at the provider and revoke the old one. We know of no case
+where this was misused.
+
 ## How it was made
 
 The port was written by AI agents (Claude and GPT, large parts reviewed by a second model), working from upstream commit [`932ca7f`](https://github.com/NousResearch/hermes-agent/commit/932ca7f). For every area
